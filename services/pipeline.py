@@ -97,7 +97,9 @@ class MediaPipeline:
             if not self.leases[path]:
                 del self.leases[path]
 
-    async def fetch(self, url: str, *, force: bool = False, render: RenderOptions = RenderOptions()) -> MediaBundle:
+    async def fetch(
+        self, url: str, *, force: bool = False, render: RenderOptions = RenderOptions(), audio: bool = False
+    ) -> MediaBundle:
         link = normalize_url(url)
         if link.is_live:
             raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
@@ -114,9 +116,18 @@ class MediaPipeline:
             gallery = GalleryAdapter(settings, self.gallery.http, tools)
         async with self.locks.hold(cache_key):
             cached = self.database.get_cache(cache_key)
-            if cached and not cached.motion_pending and not force:
-                logger.info("media_cache hit=disk platform=%s", link.platform)
-                return cached
+            if cached and (not cached.motion_pending or audio) and not force:
+                # Missing local files can still be sent through Telegram's cache,
+                # but extracting a new track needs a local source.
+                available = cached.audio or cached.audio_source
+                if (
+                    not audio
+                    or available is None
+                    or available.path(cached.directory).is_file()
+                    or (cached.audio_source and cached.audio_source.path(cached.directory).is_file())
+                ):
+                    logger.info("media_cache hit=disk platform=%s", link.platform)
+                    return await self._audio(cached, cache_key) if audio else cached
             # Keep the incoming request's key through redirects. Active jobs and
             # ready deliveries protect this exact cache entry from maintenance.
             if link.is_short_tiktok:
@@ -153,7 +164,7 @@ class MediaPipeline:
                             instagram_gallery = len(entries) > 1 or any(
                                 info.get("type") == "image" for _, info in entries
                             )
-                            bundle = await gallery.render_entries(link, directory, entries, extract_audio=True)
+                            bundle = await gallery.render_entries(link, directory, entries)
                         except MediaError as error:
                             preserve_limits(error)
                             instagram_gallery = instagram_gallery or isinstance(error, InstagramGalleryError)
@@ -225,15 +236,7 @@ class MediaPipeline:
                                 )
                         if bundle is None:
                             video, has_audio = await tools.compatible_video(source, directory)
-                            try:
-                                async with asyncio.timeout(min(30, self.settings.process_timeout)):
-                                    audio = await tools.extract_audio(source, directory)
-                            except (MediaError, TimeoutError) as error:
-                                logger.warning("optional_audio code=%s", getattr(error, "code", "timeout"))
-                                audio = None
-                            bundle = MediaBundle(
-                                directory, link.url, link.platform, title, video, audio=audio, has_audio=has_audio
-                            )
+                            bundle = MediaBundle(directory, link.url, link.platform, title, video, has_audio=has_audio)
                     if comment_task:
                         bundle = replace(bundle, source_url=comment_link.url, comment=await comment_task)
                     keep = {asset.filename for asset in bundle.assets}
@@ -249,7 +252,7 @@ class MediaPipeline:
                         bundle,
                         min(60, self.settings.cache_ttl) if bundle.motion_pending else self.settings.cache_ttl,
                     )
-                    return bundle
+                    return await self._audio(bundle, cache_key) if audio else bundle
             except TimeoutError as error:
                 raise MediaError(T.SERVICES_PIPELINE_TIMEOUT, code="timeout", retryable=True) from error
             except OSError as error:
@@ -261,6 +264,28 @@ class MediaPipeline:
                     await asyncio.gather(comment_task, return_exceptions=True)
                 if directory.exists():
                     remove_directory(directory, self.work)
+
+    async def _audio(self, bundle: MediaBundle, cache_key: str) -> MediaBundle:
+        if bundle.audio and bundle.audio.path(bundle.directory).is_file():
+            return bundle
+        source = bundle.audio_source
+        if source is None:
+            raise MediaError(T.DOWNLOAD_NO_AUDIO, code="no_audio")
+        directory = Path(tempfile.mkdtemp(prefix="audio-", dir=self.work))
+        try:
+            # The caller holds the cache-key lock. Publish only a completed track;
+            # cancellation cannot leave a partial file in the shared manifest.
+            with self.using(bundle):
+                async with asyncio.timeout(self.settings.process_timeout):
+                    audio = await self.tools.extract_audio(source.path(bundle.directory), directory)
+                if audio is None:
+                    raise MediaError(T.DOWNLOAD_NO_AUDIO, code="no_audio")
+                audio.path(directory).replace(audio.path(bundle.directory))
+                bundle = replace(bundle, audio=audio)
+                self.database.update_cache_bundle(cache_key, bundle)
+                return bundle
+        finally:
+            remove_directory(directory, self.work)
 
     def maintain(self, *, needed_free: int = 0) -> None:
         total = directory_size(self.cache)

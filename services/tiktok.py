@@ -244,13 +244,7 @@ class TikTokPhotos:
             # Once a valid video is downloaded, conversion failures must not
             # restart downloads/transcodes of every alternate URL of that file.
             asset, has_audio = await self.media.compatible_video(source, directory)
-            try:
-                async with asyncio.timeout(min(30, self.settings.process_timeout)):
-                    audio = await self.media.extract_audio(source, directory)
-            except (MediaError, TimeoutError) as error:
-                logger.info("optional_tiktok_audio code=%s", getattr(error, "code", "timeout"))
-                audio = None
-            return MediaBundle(directory, link.url, link.platform, title, asset, audio=audio, has_audio=has_audio)
+            return MediaBundle(directory, link.url, link.platform, title, asset, has_audio=has_audio)
         return await self.render_post(link, directory, post)
 
     async def render_post(self, link: VideoLink, directory: Path, post: PhotoPost) -> MediaBundle:

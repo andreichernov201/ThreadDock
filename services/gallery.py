@@ -5,7 +5,6 @@ copied into this MIT project and no user configuration is loaded. TikTok's
 optional public motion discovery is shared with the direct page adapter.
 """
 
-import asyncio
 import json
 import logging
 import re
@@ -121,9 +120,7 @@ class GalleryAdapter:
         entries = parse_gallery(result.stdout, self.settings.max_photos, story_id)
         return await self.render_entries(link, directory, entries)
 
-    async def render_entries(
-        self, link: VideoLink, directory: Path, entries: list[tuple[str, dict]], *, extract_audio: bool = False
-    ) -> MediaBundle:
+    async def render_entries(self, link: VideoLink, directory: Path, entries: list[tuple[str, dict]]) -> MediaBundle:
         # The same motion discovery/rendering must run when the independent
         # extractor succeeds after the direct page failed.
         image_entries = [(url, metadata) for url, metadata in entries if metadata.get("type") == "image"]
@@ -147,6 +144,7 @@ class GalleryAdapter:
             return await TikTokPhotos(self.settings, self.http, self.tools).render_post(link, directory, post)
         assets: list[Asset] = []
         audio = None
+        has_audio = False
         title = link.platform
         for index, (url, metadata) in enumerate(entries):
             extension = str(metadata.get("extension", "")).lower()
@@ -166,7 +164,8 @@ class GalleryAdapter:
                     or extension not in {"jpg", "jpeg", "png", "webp", "avif", "heic"}
                 ):
                     # Each conversion has its own output name, preserving mixed-post order.
-                    asset, _ = await self.tools.compatible_video(source, directory)
+                    asset, sound = await self.tools.compatible_video(source, directory)
+                    has_audio = has_audio or sound
                     output = directory / f"media-{index:03}.mp4"
                     asset.path(directory).replace(output)
                     assets.append(Asset(output.name, "video", asset.duration, asset.width, asset.height))
@@ -181,12 +180,6 @@ class GalleryAdapter:
                 raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
         if not assets:
             raise MediaError(T.SERVICES_YTDLP_UNAVAILABLE, code="unavailable")
-        if extract_audio and audio is None and len(assets) == 1 and assets[0].kind == "video":
-            try:
-                async with asyncio.timeout(min(10, self.settings.process_timeout)):
-                    audio = await self.tools.extract_audio(assets[0].path(directory), directory)
-            except (MediaError, TimeoutError) as error:
-                logger.info("optional_gallery_audio code=%s", getattr(error, "code", "timeout"))
         photos = tuple(asset for asset in assets if asset.kind == "photo")
         if len(photos) == len(assets):
             video, has_audio = None, False
@@ -200,4 +193,6 @@ class GalleryAdapter:
                 except (MediaError, TimeoutError) as error:
                     logger.info("optional_gallery_slideshow code=%s", getattr(error, "code", "timeout"))
             return MediaBundle(directory, link.url, link.platform, title, video, photos, audio, has_audio)
-        return MediaBundle(directory, link.url, link.platform, title, None, photos, audio, media=tuple(assets))
+        return MediaBundle(
+            directory, link.url, link.platform, title, None, photos, audio, has_audio, media=tuple(assets)
+        )

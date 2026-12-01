@@ -114,6 +114,8 @@ class JobQueue:
     def _failure_text(self, code: str, retryable: bool) -> str:
         if code == "no_photos":
             return T.DOWNLOAD_NO_PHOTOS
+        if code == "no_audio":
+            return T.DOWNLOAD_NO_AUDIO
         if code == "live_unsupported":
             return T.DOWNLOAD_LIVE_UNSUPPORTED
         if code == "request_expired":
@@ -281,6 +283,8 @@ class JobQueue:
 
     async def _fetch(self, job: Job, *, force=False):
         options = {"force": True} if force else {}
+        if job.mode == "audio":
+            options["audio"] = True
         if job.render != RenderOptions():
             options["render"] = job.render
         return await self.pipeline.fetch(job.url, **options)

@@ -128,6 +128,35 @@ class ResolverTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DirectVideoTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_direct_video_keeps_sound_without_preparing_a_separate_track(self):
+        from services.links import normalize_url
+
+        node = {
+            "id": "7000000000000000001",
+            "video": {"playAddr": ["https://v.tiktokcdn.com/one.mp4"]},
+        }
+        http = SimpleNamespace(
+            get=AsyncMock(
+                return_value=SimpleNamespace(
+                    url="https://www.tiktok.com/@user/video/7000000000000000001",
+                    body=('<script id="SIGI_STATE">' + json.dumps(node) + "</script>").encode(),
+                )
+            ),
+            get_browser=AsyncMock(return_value=SimpleNamespace(body=b'{"status_code":1}')),
+        )
+        media = SimpleNamespace(
+            probe=AsyncMock(return_value=SimpleNamespace(video_codec="h264")),
+            compatible_video=AsyncMock(return_value=(Asset("video.mp4", "video", 3, 320, 240), True)),
+            extract_audio=AsyncMock(side_effect=AssertionError("Audio must wait for a button click")),
+        )
+        photos = TikTokPhotos(self.settings, http, media)
+        photos._download_candidates = AsyncMock()
+        bundle = await photos.download(normalize_url(http.get.return_value.url), self.root)
+        self.assertTrue(bundle.has_audio)
+        self.assertEqual(bundle.audio_source, bundle.video)
+        self.assertIsNone(bundle.audio)
+        media.extract_audio.assert_not_awaited()
+
     async def test_conversion_timeout_never_downloads_and_encodes_each_alternate_again(self):
         from services.links import normalize_url
 
