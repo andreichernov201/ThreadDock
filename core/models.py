@@ -83,6 +83,16 @@ class MediaBundle:
     comment: str = ""
 
     @property
+    def audio_source(self) -> Asset | None:
+        if not self.has_audio:
+            return None
+        if self.video:
+            return self.video
+        if len(self.media) == 1 and self.media[0].kind == "video":
+            return self.media[0]
+        return None
+
+    @property
     def assets(self) -> tuple[Asset, ...]:
         items = (
             ((self.video,) if self.video else ()) + self.originals + self.media + ((self.audio,) if self.audio else ())

@@ -479,6 +479,14 @@ class Database(BusinessDedup):
             # Telegram file IDs outlive the disk cache. Their manifest is separate;
             # evicting a large local file must not require downloading it again.
 
+    def update_cache_bundle(self, key: str, bundle: MediaBundle) -> None:
+        # A derived track must not renew even a cache that expired during extraction.
+        with self.connection:
+            self.connection.execute(
+                "UPDATE cache SET bundle=?,accessed_at=? WHERE key=?",
+                (bundle.serialize(self.data_root), time.time(), key),
+            )
+
     def remember_delivery(self, key: str, bundle: MediaBundle) -> None:
         with self.connection:
             self.connection.execute(

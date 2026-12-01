@@ -88,7 +88,7 @@ class TelegramDelivery:
                     callback_data=f"m:{job.id}:photos",
                 )
             )
-        if bundle.audio and job.mode != "audio":
+        if (bundle.audio or bundle.audio_source) and job.mode != "audio":
             buttons.append(InlineKeyboardButton(text=T.SERVICES_DELIVERY_AUDIO, callback_data=f"m:{job.id}:audio"))
         return InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else None
 

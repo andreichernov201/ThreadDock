@@ -117,6 +117,120 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         (directory / "video.mp4").write_bytes(b"processed")
         return Asset("video.mp4", "video", 1, 320, 240), True
 
+    async def extract(self, source, directory):
+        self.assertEqual(source.read_bytes(), b"processed")
+        (directory / "audio.m4a").write_bytes(b"track")
+        return Asset("audio.m4a", "audio", 1)
+
+    async def test_video_does_not_wait_for_audio(self):
+        self.pipeline.tools.extract_audio.side_effect = AssertionError("Audio must wait for a button click")
+        bundle = await self.pipeline.fetch("https://youtu.be/abc")
+        self.assertTrue(bundle.audio_source.path(bundle.directory).is_file())
+        self.assertIsNone(bundle.audio)
+        self.pipeline.tools.extract_audio.assert_not_awaited()
+
+    async def test_audio_click_reuses_local_video_and_preserves_cache_expiry(self):
+        url = "https://youtu.be/abc"
+        first = await self.pipeline.fetch(url)
+        self.pipeline.tools.extract_audio.side_effect = self.extract
+        before = dict(self.database.connection.execute("SELECT saved_at,expires_at FROM cache").fetchone())
+        audio = await self.pipeline.fetch(url, audio=True)
+        self.assertEqual(audio.directory, first.directory)
+        self.assertEqual(audio.audio.path(audio.directory).read_bytes(), b"track")
+        self.assertEqual(audio.video, first.video)
+        self.pipeline.video.download.assert_awaited_once()
+        self.pipeline.tools.compatible_video.assert_awaited_once()
+        after = dict(self.database.connection.execute("SELECT saved_at,expires_at FROM cache").fetchone())
+        self.assertEqual(before, after)
+        self.assertEqual(self.database.get_cache(normalize_url(url).cache_key), audio)
+        self.assertEqual(await self.pipeline.fetch(url), audio)
+
+    async def test_concurrent_audio_clicks_extract_once(self):
+        url = "https://youtu.be/abc"
+        await self.pipeline.fetch(url)
+        self.pipeline.tools.extract_audio.side_effect = self.extract
+        first, second = await asyncio.gather(self.pipeline.fetch(url, audio=True), self.pipeline.fetch(url, audio=True))
+        self.assertEqual(first, second)
+        self.pipeline.tools.extract_audio.assert_awaited_once()
+        self.pipeline.video.download.assert_awaited_once()
+
+    async def test_audio_does_not_renew_cache_that_expires_during_extraction(self):
+        url = "https://youtu.be/abc"
+        await self.pipeline.fetch(url)
+        before = self.database.connection.execute("SELECT saved_at FROM cache").fetchone()[0]
+
+        async def extract(source, directory):
+            self.database.connection.execute("UPDATE cache SET expires_at=0")
+            self.database.connection.commit()
+            return await self.extract(source, directory)
+
+        self.pipeline.tools.extract_audio.side_effect = extract
+        await self.pipeline.fetch(url, audio=True)
+        row = self.database.connection.execute("SELECT saved_at,expires_at FROM cache").fetchone()
+        self.assertEqual(row["saved_at"], before)
+        self.assertEqual(row["expires_at"], 0)
+        self.assertIsNone(self.database.get_cache(normalize_url(url).cache_key))
+
+    async def test_audio_click_refetches_missing_local_video(self):
+        url = "https://youtu.be/abc"
+        first = await self.pipeline.fetch(url)
+        first.video.path(first.directory).unlink()
+        self.pipeline.tools.extract_audio.side_effect = self.extract
+        audio = await self.pipeline.fetch(url, audio=True)
+        self.assertEqual(audio.audio.path(audio.directory).read_bytes(), b"track")
+        self.assertEqual(self.pipeline.video.download.await_count, 2)
+
+    async def test_silent_video_has_no_audio_and_does_not_refetch(self):
+        self.pipeline.tools.compatible_video.side_effect = None
+        self.pipeline.tools.compatible_video.return_value = (Asset("source.mp4", "video"), False)
+        bundle = await self.pipeline.fetch("https://youtu.be/abc")
+        self.assertIsNone(bundle.audio_source)
+        with self.assertRaises(MediaError) as caught:
+            await self.pipeline.fetch("https://youtu.be/abc", audio=True)
+        self.assertEqual(caught.exception.code, "no_audio")
+        self.pipeline.video.download.assert_awaited_once()
+        self.pipeline.tools.extract_audio.assert_not_awaited()
+
+    async def test_cancelled_audio_removes_partial_track_and_preserves_video(self):
+        url = "https://youtu.be/abc"
+        first = await self.pipeline.fetch(url)
+        started = asyncio.Event()
+
+        async def extract(source, directory):
+            (directory / "audio.m4a").write_bytes(b"partial")
+            started.set()
+            await asyncio.Future()
+
+        self.pipeline.tools.extract_audio.side_effect = extract
+        task = asyncio.create_task(self.pipeline.fetch(url, audio=True))
+        await started.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(list(self.pipeline.work.iterdir()), [])
+        self.assertEqual(await self.pipeline.fetch(url), first)
+        self.assertEqual(list(first.directory.iterdir()), [first.video.path(first.directory)])
+        self.assertEqual(self.pipeline.leases, {})
+
+    async def test_single_gallery_video_defers_audio_and_keeps_its_sound_flag(self):
+        from types import SimpleNamespace
+
+        from services.gallery import GalleryAdapter
+
+        async def download(url, limit, *, destination):
+            destination.write_bytes(b"source")
+
+        self.pipeline.tools.probe = AsyncMock(return_value=SimpleNamespace(duration=1, video_codec="h264"))
+        gallery = GalleryAdapter(self.settings, SimpleNamespace(get=download), self.pipeline.tools)
+        bundle = await gallery.render_entries(
+            normalize_url("https://www.instagram.com/reel/example/"),
+            self.root,
+            [("https://cdninstagram.com/video.mp4", {"type": "video", "extension": "mp4"})],
+        )
+        self.assertIsNone(bundle.audio)
+        self.assertEqual(bundle.audio_source.path(bundle.directory).read_bytes(), b"processed")
+        self.pipeline.tools.extract_audio.assert_not_awaited()
+
     async def test_confirmed_photo_error_never_reaches_video_extractor(self):
         from services.tiktok import PhotoModeError
 
@@ -223,7 +337,8 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         await self.pipeline.fetch("https://www.instagram.com/reel/example/")
         self.pipeline.video.download.assert_not_awaited()
         self.pipeline.gallery.download.assert_not_awaited()
-        self.assertTrue(self.pipeline.gallery.render_entries.call_args.kwargs["extract_audio"])
+        self.assertEqual(self.pipeline.gallery.render_entries.call_args.kwargs, {})
+        self.pipeline.tools.extract_audio.assert_not_awaited()
 
     async def test_known_instagram_carousel_cannot_fall_back_to_partial_video(self):
         from services.instagram import InstagramGalleryError
@@ -328,21 +443,17 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.pipeline.maintain()
         self.assertFalse(orphan.exists())
 
-    async def test_oversized_optional_audio_does_not_discard_video(self):
-        from core.errors import MediaError
-
-        self.pipeline.tools.extract_audio.side_effect = MediaError("Too large", code="file_too_large")
-        bundle = await self.pipeline.fetch("https://youtu.be/abc")
-        self.assertTrue((bundle.directory / bundle.video.filename).is_file())
-        self.assertIsNone(bundle.audio)
-
-    async def test_optional_audio_conversion_failure_keeps_video(self):
-        from core.errors import MediaError
-
-        self.pipeline.tools.extract_audio.side_effect = MediaError("Conversion failed", code="conversion_failed")
-        bundle = await self.pipeline.fetch("https://youtu.be/abc")
-        self.assertTrue((bundle.directory / bundle.video.filename).is_file())
-        self.assertIsNone(bundle.audio)
+    async def test_failed_audio_click_does_not_discard_video(self):
+        url = "https://youtu.be/abc"
+        bundle = await self.pipeline.fetch(url)
+        for code in ("file_too_large", "conversion_failed"):
+            self.pipeline.tools.extract_audio.side_effect = MediaError("Internal failure", code=code)
+            with self.assertRaises(MediaError) as caught:
+                await self.pipeline.fetch(url, audio=True)
+            self.assertEqual(caught.exception.code, code)
+            self.assertEqual(await self.pipeline.fetch(url), bundle)
+            self.assertEqual(list(self.pipeline.work.iterdir()), [])
+        self.pipeline.video.download.assert_awaited_once()
 
 
 class LockTests(unittest.IsolatedAsyncioTestCase):

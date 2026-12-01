@@ -143,6 +143,18 @@ class DeliveryTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(MediaError, "нет"):
             await self.delivery.deliver(self.job(mode="audio"), self.bundle())
 
+    async def test_video_with_sound_has_audio_button_before_track_is_extracted(self):
+        job = self.job()
+        bundle = self.bundle()
+        self.assertIsNone(bundle.audio)
+        await self.delivery.deliver(job, bundle)
+        buttons = self.bot.send_video.call_args.kwargs["reply_markup"].inline_keyboard[0]
+        self.assertEqual([button.callback_data for button in buttons], [f"m:{job.id}:audio"])
+
+    async def test_silent_video_has_no_audio_button(self):
+        await self.delivery.deliver(self.job(), replace(self.bundle(), has_audio=False))
+        self.assertIsNone(self.bot.send_video.call_args.kwargs["reply_markup"])
+
     async def test_album_controls_are_a_separate_reply_to_the_album(self):
         self.database.set_group(-123, True)
         job = self.job(chat_id=-123, mode="photos")
@@ -182,5 +194,5 @@ class DeliveryTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def test_album_without_extra_assets_has_no_control_message(self):
         job = self.job(mode="photos")
         self.bot.send_media_group.return_value = [sent(11, "document"), sent(12, "document")]
-        await self.delivery.deliver(job, self.bundle(photos=2))
+        await self.delivery.deliver(job, replace(self.bundle(photos=2), has_audio=False))
         self.bot.send_message.assert_not_awaited()

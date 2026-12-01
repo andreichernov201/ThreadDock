@@ -266,6 +266,7 @@ DOWNLOAD_TIME_LIMIT = "Не успел скачать. Попробуй ещё �
 DOWNLOAD_LIVE_UNSUPPORTED = "Прямые эфиры скачать не получится. Пришли ссылку на обычное видео."
 DOWNLOAD_COMMENT_CAPTION = "💬 {text}"
 DOWNLOAD_NO_PHOTOS = "В этой публикации нет фотографий."
+DOWNLOAD_NO_AUDIO = "В этом видео нет звука."
 DOWNLOAD_UNAVAILABLE = "Пост недоступен."
 DOWNLOAD_FAILED = "Не получилось скачать видео."
 DOWNLOAD_TOO_LARGE = "Видео слишком большое."
