@@ -13,8 +13,8 @@ dependencies = [
 
 [project.optional-dependencies]
 media = [
-    "gallery-dl==1.32.20",
-    "yt-dlp[default,curl-cffi]==2026.10.26",
+    "gallery-dl==1.32.21",
+    "yt-dlp[default,curl-cffi]==2026.11.23",
 ]
 
 [project.urls]
@@ -22,7 +22,7 @@ Repository = "https://github.com/andreichernov201/ThreadDock"
 Issues = "https://github.com/andreichernov201/ThreadDock/issues"
 
 [dependency-groups]
-dev = ["ruff==0.16.7"]
+dev = ["ruff==0.17.6"]
 
 [tool.ruff]
 line-length = 120
