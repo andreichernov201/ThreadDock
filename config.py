@@ -69,6 +69,7 @@ class Settings:
     business_enabled: bool = True
     business_chats: frozenset[int] = frozenset()
     api_base: str = ""
+    inline_cache_chat_id: int = 0
 
     def __post_init__(self) -> None:
         positive = (
@@ -133,6 +134,7 @@ def load_settings(*, require_token: bool = True) -> Settings:
         business_enabled=_boolean("ENABLE_BUSINESS", True),
         business_chats=_ids("BUSINESS_ALLOWED_CHAT_IDS"),
         api_base=os.getenv("BOT_API_BASE_URL", "").strip().rstrip("/"),
+        inline_cache_chat_id=_integer("INLINE_CACHE_CHAT_ID", 0, minimum=-(10**15), maximum=0),
     )
 
 

@@ -14,6 +14,7 @@ from core.models import Destination, RenderOptions
 from services.access import sender_permitted
 from services.delivery import TelegramDelivery
 from services.http import PublicHttp
+from services.inline_video import InlineVideos
 from services.jobs import JobQueue
 from services.links import LinkError, extract_urls, normalize_url
 from services.pipeline import MediaPipeline
@@ -27,6 +28,7 @@ class Application:
         self.settings, self.database, self.bot = settings, database, bot
         self.pipeline = MediaPipeline(settings, database, http)
         self.delivery = TelegramDelivery(bot, database, settings)
+        self.inline_videos = InlineVideos(settings, database, bot, self.pipeline)
         self.queue = JobQueue(settings, database, self.pipeline, self.delivery)
         self.archive = ArchiveService(settings, database, bot)
         self.accepting = True
@@ -79,7 +81,9 @@ class Application:
         )
         return destination if await sender_permitted(self.bot, self.database, destination) else None
 
-    def submit(self, destination: Destination, text: str, entities=()) -> tuple[int, list[str]]:
+    def submit(
+        self, destination: Destination, text: str, entities=(), *, force_video: bool = False
+    ) -> tuple[int, list[str]]:
         errors: list[str] = []
         requests = []
         seen: set[str] = set()
@@ -107,7 +111,7 @@ class Application:
                 requests.append((request_key, link.url, render.cache_key(link.cache_key)))
         if not self.accepting:
             return 0, [T.SERVICES_APPLICATION_RESTARTING]
-        mode = "album" if prefs["mode"] == "photos" else "video"
+        mode = "album" if prefs["mode"] == "photos" and not force_video else "video"
         event = ""
         if connection and destination.sent_at:
             # The two Business accounts have different message IDs. Match the
