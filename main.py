@@ -13,7 +13,7 @@ from archive.web import start_web_server
 from config import load_settings
 from core import texts as T
 from core.logging import configure_logging
-from handlers import archive, business, callbacks, commands, links, preferences, start
+from handlers import archive, business, callbacks, commands, inline_video, links, preferences, start
 from services.application import Application
 from services.http import PublicHttp
 from services.runtime import check_configuration, validate_runtime
@@ -48,6 +48,7 @@ async def main() -> None:
                 dispatcher = Dispatcher(app=app)
                 ingestion_failed = asyncio.get_running_loop().create_future()
                 dispatcher.include_routers(
+                    inline_video.router,
                     start.router,
                     archive.router,
                     preferences.router,
@@ -110,6 +111,7 @@ async def main() -> None:
                     polling.cancel()
                     ingestion_failed.cancel()
                     await asyncio.gather(polling, return_exceptions=True)
+                    await app.inline_videos.close()
                     await app.queue.close()
                     await app.archive.close()
                     await web_runner.cleanup()
