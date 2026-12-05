@@ -7,7 +7,13 @@ import time
 from contextlib import suppress
 
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import FSInputFile, InlineQueryResultArticle, InlineQueryResultCachedVideo, InputTextMessageContent
+from aiogram.types import (
+    FSInputFile,
+    InlineQueryResultArticle,
+    InlineQueryResultCachedVideo,
+    InputMediaVideo,
+    InputTextMessageContent,
+)
 
 from core import texts as T
 from core.models import RenderOptions
@@ -31,6 +37,10 @@ def video_link(url: str) -> VideoLink | None:
     return None if link.is_live else link
 
 
+def pending_result_id(link: VideoLink) -> str:
+    return "pending_" + link.cache_key[:56]
+
+
 class InlineVideos:
     def __init__(self, settings, database, bot, pipeline):
         self.settings, self.database, self.bot, self.pipeline = settings, database, bot, pipeline
@@ -38,7 +48,8 @@ class InlineVideos:
         self.task: asyncio.Task | None = None
         self.last_attempt: tuple[str, float] = ("", 0)
         self.guest_tasks: dict[str, asyncio.Task] = {}
-        self.guest_lock = asyncio.Lock()
+        self.inline_tasks: dict[str, asyncio.Task] = {}
+        self.reply_lock = asyncio.Lock()
 
     def render(self, user_id: int) -> RenderOptions:
         prefs = self.database.preferences("user", user_id)
@@ -60,7 +71,7 @@ class InlineVideos:
     async def submit_guest(self, query_id: str, user_id: int, link: VideoLink | None) -> None:
         if query_id in self.guest_tasks:
             return
-        if len(self.guest_tasks) >= self.settings.queue_capacity:
+        if self._queue_full():
             await self._answer_guest(query_id, T.CORE_ERRORS_QUEUE_FULL)
             return
         deadline = asyncio.get_running_loop().time() + self.settings.request_timeout
@@ -69,23 +80,65 @@ class InlineVideos:
 
     async def _guest_video(self, query_id: str, user_id: int, link: VideoLink | None, deadline: float) -> None:
         try:
-            async with self.guest_lock:
+            async with self.reply_lock:
                 if link is None:
                     await self._answer_guest(query_id, T.GUEST_VIDEO_LINK_REQUIRED)
                     return
-                try:
-                    async with asyncio.timeout_at(deadline):
-                        result = await self._guest_result(link, self.render(user_id))
-                except TimeoutError:
-                    await self._answer_guest(query_id, T.DOWNLOAD_TIME_LIMIT)
-                    return
-                await self._answer_guest(query_id, result or T.GUEST_VIDEO_UNAVAILABLE)
+                result = await self._reply_result(link, user_id, deadline, T.GUEST_VIDEO_UNAVAILABLE)
+                await self._answer_guest(query_id, result)
         except Exception as error:
             logger.warning("guest_video_failed type=%s", type(error).__name__)
         finally:
             self.guest_tasks.pop(query_id, None)
 
-    async def _guest_result(self, link: VideoLink, render: RenderOptions) -> InlineQueryResultCachedVideo | None:
+    async def submit_inline(self, message_id: str, user_id: int, link: VideoLink) -> None:
+        if message_id in self.inline_tasks:
+            return
+        if self._queue_full():
+            await self._edit_inline(message_id, T.CORE_ERRORS_QUEUE_FULL)
+            return
+        deadline = asyncio.get_running_loop().time() + self.settings.request_timeout
+        task = asyncio.create_task(
+            self._finish_inline(message_id, user_id, link, deadline), name="selected-inline-video"
+        )
+        self.inline_tasks[message_id] = task
+
+    def _queue_full(self) -> bool:
+        return len(self.guest_tasks) + len(self.inline_tasks) >= self.settings.queue_capacity
+
+    async def _finish_inline(self, message_id: str, user_id: int, link: VideoLink, deadline: float) -> None:
+        try:
+            async with self.reply_lock:
+                result = await self._reply_result(link, user_id, deadline, T.INLINE_VIDEO_UNAVAILABLE)
+                await self._edit_inline(message_id, result)
+        except Exception as error:
+            logger.warning("inline_delivery_failed type=%s", type(error).__name__)
+        finally:
+            self.inline_tasks.pop(message_id, None)
+
+    async def _edit_inline(self, message_id: str, result: InlineQueryResultCachedVideo | str) -> None:
+        try:
+            if isinstance(result, str):
+                await self.bot.edit_message_text(inline_message_id=message_id, text=result, request_timeout=8)
+                return
+            media = InputMediaVideo(media=result.video_file_id, supports_streaming=True)
+            await self.bot.edit_message_media(inline_message_id=message_id, media=media, request_timeout=8)
+        except TelegramAPIError as error:
+            logger.warning("inline_edit_failed type=%s", type(error).__name__)
+        else:
+            logger.info("inline_video_delivered")
+
+    async def _reply_result(
+        self, link: VideoLink, user_id: int, deadline: float, unavailable: str
+    ) -> InlineQueryResultCachedVideo | str:
+        try:
+            async with asyncio.timeout_at(deadline):
+                result = await self._prepared_result(link, self.render(user_id))
+        except TimeoutError:
+            return T.DOWNLOAD_TIME_LIMIT
+        return result or unavailable
+
+    async def _prepared_result(self, link: VideoLink, render: RenderOptions) -> InlineQueryResultCachedVideo | None:
         key = render.cache_key(link.cache_key)
         result = self.result(link, render)
         while result is None and self.task is not None and not self.task.done():
@@ -149,8 +202,6 @@ class InlineVideos:
     async def _prepare(self, link: VideoLink, render: RenderOptions, key: str) -> None:
         try:
             async with asyncio.timeout(self.settings.request_timeout):
-                # Allow a paste to settle before starting work. Polling remains free.
-                await asyncio.sleep(0.5)
                 if self.result(link, render):
                     return
                 bundle = await self.pipeline.fetch(link.url, render=render)
@@ -186,10 +237,10 @@ class InlineVideos:
             logger.warning("inline_prepare_failed type=%s", type(error).__name__)
 
     async def close(self) -> None:
-        guests = tuple(self.guest_tasks.values())
-        for task in guests:
+        replies = (*self.guest_tasks.values(), *self.inline_tasks.values())
+        for task in replies:
             task.cancel()
-        await asyncio.gather(*guests, return_exceptions=True)
+        await asyncio.gather(*replies, return_exceptions=True)
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)

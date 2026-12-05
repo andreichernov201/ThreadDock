@@ -1,10 +1,20 @@
 from aiogram import F, Router
 from aiogram.filters import CommandObject, CommandStart
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, InlineQuery, InlineQueryResultsButton, Message
+from aiogram.types import (
+    CallbackQuery,
+    ChosenInlineResult,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultArticle,
+    InlineQueryResultsButton,
+    InputTextMessageContent,
+    Message,
+)
 
 from core import texts as T
 from services.application import Application
-from services.inline_video import inline_link, video_link
+from services.inline_video import inline_link, pending_result_id, video_link
 from services.links import extract_urls
 
 router = Router()
@@ -32,16 +42,38 @@ async def handle_inline(query: InlineQuery, app: Application) -> None:
     if result:
         await query.answer([result], cache_time=0, is_personal=True)
         return
-    preparing = app.inline_videos.prepare(link, render)
+    if app.settings.inline_cache_chat_id:
+        pending = InlineQueryResultArticle(
+            id=pending_result_id(link),
+            title=T.INLINE_SEND_VIDEO,
+            input_message_content=InputTextMessageContent(message_text=T.INLINE_LOADING),
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text=T.INLINE_STATUS, callback_data="inline:video:status")]]
+            ),
+        )
+        await query.answer([pending], cache_time=0, is_personal=True)
+        return
     token = app.inline_videos.ticket(query.from_user.id, query.query.strip())
     await query.answer(
         [],
         cache_time=0,
         is_personal=True,
-        button=InlineQueryResultsButton(
-            text=T.INLINE_PREPARING if preparing else T.INLINE_OPEN_BOT, start_parameter=token
-        ),
+        button=InlineQueryResultsButton(text=T.INLINE_OPEN_BOT, start_parameter=token),
     )
+
+
+@router.chosen_inline_result(F.inline_message_id, F.result_id.startswith("pending_"))
+async def handle_inline_choice(choice: ChosenInlineResult, app: Application) -> None:
+    if not app.accepting or not app.settings.inline_cache_chat_id:
+        return
+    link = inline_link(choice.query)
+    if link and choice.result_id == pending_result_id(link):
+        await app.inline_videos.submit_inline(choice.inline_message_id, choice.from_user.id, link)
+
+
+@router.callback_query(F.inline_message_id, F.data == "inline:video:status")
+async def show_inline_status(query: CallbackQuery) -> None:
+    await query.answer(T.INLINE_STATUS_HINT)
 
 
 @router.message(CommandStart(deep_link=True, magic=F.args.startswith("iv_")), F.chat.type == "private")
