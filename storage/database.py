@@ -5,6 +5,7 @@ Downloader tables store operational metadata and public URLs. The separate archi
 repository owns opt-in message storage in the same SQLite database.
 """
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -58,6 +59,8 @@ CREATE TABLE IF NOT EXISTS sender_allowlist (
  group_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY(group_id,user_id)
 );
 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS guest_replies (query_hash TEXT PRIMARY KEY, expires_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS guest_replies_expiry ON guest_replies(expires_at);
 """
 
 
@@ -486,6 +489,16 @@ class Database(BusinessDedup):
                 "UPDATE cache SET bundle=?,accessed_at=? WHERE key=?",
                 (bundle.serialize(self.data_root), time.time(), key),
             )
+
+    def claim_guest_reply(self, query_id: str) -> bool:
+        query_hash = hashlib.sha256(query_id.encode()).hexdigest()
+        now = time.time()
+        with self.connection:
+            self.connection.execute("DELETE FROM guest_replies WHERE expires_at <= ?", (now,))
+            claim = self.connection.execute(
+                "INSERT OR IGNORE INTO guest_replies VALUES (?,?)", (query_hash, now + 86400)
+            )
+            return claim.rowcount == 1
 
     def remember_delivery(self, key: str, bundle: MediaBundle) -> None:
         with self.connection:
