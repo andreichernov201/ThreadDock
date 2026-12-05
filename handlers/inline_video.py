@@ -4,9 +4,21 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, InlineQuer
 
 from core import texts as T
 from services.application import Application
-from services.inline_video import inline_link
+from services.inline_video import inline_link, video_link
+from services.links import extract_urls
 
 router = Router()
+
+
+@router.guest_message(F.guest_query_id, F.text)
+async def handle_guest_video(message: Message, app: Application) -> None:
+    if not app.accepting or not message.from_user or message.from_user.is_bot or message.sender_business_bot:
+        return
+    urls = extract_urls(message.text or "", message.entities or ())
+    if not urls:
+        return
+    link = video_link(urls[0]) if len(urls) == 1 else None
+    await app.inline_videos.submit_guest(message.guest_query_id, message.from_user.id, link)
 
 
 @router.inline_query()
