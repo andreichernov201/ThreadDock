@@ -7,13 +7,22 @@ from services.application import Application
 from services.inline_video import inline_link
 
 router = Router()
+HELP_START_PARAMETER = "inline_help"
 
 
 @router.inline_query()
 async def handle_inline(query: InlineQuery, app: Application) -> None:
-    link = inline_link(query.query)
-    if not link or not app.accepting:
+    if not app.accepting:
         await query.answer([], cache_time=0, is_personal=True)
+        return
+    link = inline_link(query.query)
+    if link is None:
+        await query.answer(
+            [],
+            cache_time=0,
+            is_personal=True,
+            button=InlineQueryResultsButton(text=T.INLINE_HELP_BUTTON, start_parameter=HELP_START_PARAMETER),
+        )
         return
     render = app.inline_videos.render(query.from_user.id)
     result = app.inline_videos.result(link, render)
@@ -30,6 +39,11 @@ async def handle_inline(query: InlineQuery, app: Application) -> None:
             text=T.INLINE_PREPARING if preparing else T.INLINE_OPEN_BOT, start_parameter=token
         ),
     )
+
+
+@router.message(CommandStart(deep_link=True, magic=F.args == HELP_START_PARAMETER), F.chat.type == "private")
+async def start_inline_help(message: Message) -> None:
+    await message.answer(T.INLINE_HELP)
 
 
 @router.message(CommandStart(deep_link=True, magic=F.args.startswith("iv_")), F.chat.type == "private")
