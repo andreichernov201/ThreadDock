@@ -42,6 +42,22 @@ class ArchiveReconnectTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             (owner, connection, peer),
         ).fetchone()
 
+    def test_legacy_merge_preserves_distinct_edits_within_one_second(self):
+        sent = time.time() - 100
+        self.repo.db.execute("DROP INDEX archive_chats_owner_telegram")
+        with patch.object(self.repo, "_capture_chat", side_effect=self.legacy_capture_chat):
+            first = self.capture(1, at=sent, update_id=1)
+            self.capture(1, at=sent, changed=sent + 1, body="A", update_id=2)
+            second = self.capture(1, connection="connection-new", at=sent, update_id=3)
+            for update_id, body in enumerate(("A", "B", "A"), 4):
+                self.capture(1, connection="connection-new", at=sent, changed=sent + 1, body=body, update_id=update_id)
+
+        self.repo = ArchiveRepository(self.database)
+        message = self.repo.message(10, second)
+        self.assertEqual(message["id"], first)
+        self.assertEqual(message["body"], "A")
+        self.assertEqual([version["body"] for version in message["versions"]], ["Original text", "A", "B", "A"])
+
     async def test_switch_preserves_chat_policy_and_routes_reads_to_current_connection(self):
         first = self.capture(1)
         chat = self.repo.message(10, first)["chat_id"]

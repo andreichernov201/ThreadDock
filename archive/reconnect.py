@@ -1,6 +1,7 @@
 """Merge archives that were split when Telegram changed a business connection ID."""
 
 import json
+from collections import defaultdict, deque
 
 from archive.content import visible_content
 
@@ -120,35 +121,37 @@ def merge_chat_messages(db, stable_chat, old_chat):
 
 def merge_messages(db, stable, old):
     keep, remove = stable["id"], old["id"]
-    versions = {}
+    versions = defaultdict(deque)
     hashes = {}
-    for message_id in (keep, remove):
-        for version in db.execute(
-            "SELECT * FROM archive_versions WHERE message_id=? ORDER BY id", (message_id,)
-        ).fetchall():
-            payload = json.loads(version["payload"])
-            key = (
-                version["changed_at"],
-                payload.get("archive_edit", version["changed_at"] > stable["sent_at"]),
-                visible_content(payload),
+    stable_versions = db.execute("SELECT * FROM archive_versions WHERE message_id=? ORDER BY id", (keep,)).fetchall()
+    old_versions = db.execute("SELECT * FROM archive_versions WHERE message_id=? ORDER BY id", (remove,)).fetchall()
+    old_hashes = {(version["changed_at"], version["content_hash"]) for version in old_versions}
+    for version in stable_versions:
+        hashed = (version["changed_at"], version["content_hash"])
+        if hashed in old_hashes:
+            hashes[hashed] = version
+        else:
+            versions[version_identity(version, stable["sent_at"])].append(version)
+    # Match each snapshot only once. A → B → A within one second is still two edits.
+    for version in old_versions:
+        candidates = versions.get(version_identity(version, old["sent_at"]))
+        matching = hashes.get((version["changed_at"], version["content_hash"]))
+        if not matching and candidates:
+            matching = candidates.popleft()
+        if not matching:
+            db.execute("UPDATE archive_versions SET message_id=? WHERE id=?", (keep, version["id"]))
+            db.execute("UPDATE archive_search SET message_id=? WHERE rowid=?", (keep, version["id"]))
+            continue
+        db.execute("UPDATE archive_events SET version_id=? WHERE version_id=?", (matching["id"], version["id"]))
+        if json.loads(matching["payload"]).get("archive_from_reply") and not json.loads(version["payload"]).get(
+            "archive_from_reply"
+        ):
+            db.execute("UPDATE archive_versions SET payload=? WHERE id=?", (version["payload"], matching["id"]))
+            db.execute(
+                "UPDATE archive_search SET body=(SELECT body FROM archive_search WHERE rowid=?) WHERE rowid=?",
+                (version["id"], matching["id"]),
             )
-            hashed = (version["changed_at"], version["content_hash"])
-            matching = versions.get(key) or hashes.get(hashed)
-            if message_id == remove and matching:
-                db.execute("UPDATE archive_events SET version_id=? WHERE version_id=?", (matching["id"], version["id"]))
-                if json.loads(matching["payload"]).get("archive_from_reply") and not payload.get("archive_from_reply"):
-                    db.execute("UPDATE archive_versions SET payload=? WHERE id=?", (version["payload"], matching["id"]))
-                    db.execute(
-                        "UPDATE archive_search SET body=(SELECT body FROM archive_search WHERE rowid=?) WHERE rowid=?",
-                        (version["id"], matching["id"]),
-                    )
-                db.execute("DELETE FROM archive_versions WHERE id=?", (version["id"],))
-            else:
-                versions[key] = version
-                hashes[hashed] = version
-                if message_id == remove:
-                    db.execute("UPDATE archive_versions SET message_id=? WHERE id=?", (keep, version["id"]))
-                    db.execute("UPDATE archive_search SET message_id=? WHERE rowid=?", (keep, version["id"]))
+        db.execute("DELETE FROM archive_versions WHERE id=?", (version["id"],))
     merge_media(db, keep, remove)
     db.execute("UPDATE archive_events SET message_id=? WHERE message_id=?", (keep, remove))
     db.execute(
@@ -207,6 +210,15 @@ def merge_messages(db, stable, old):
     retire_message(db, old, keep)
 
 
+def version_identity(version, sent_at):
+    payload = json.loads(version["payload"])
+    return (
+        version["changed_at"],
+        payload.get("archive_edit", version["changed_at"] > sent_at),
+        visible_content(payload),
+    )
+
+
 def retire_message(db, old, keep=None):
     owner, identifier = old["owner_id"], old["id"]
     if keep is not None:
@@ -232,7 +244,7 @@ def merge_media(db, keep, remove):
             """SELECT a.*,p.media_id IS NOT NULL AS cached FROM archive_media a
             LEFT JOIN archive_media_cache p ON p.media_id=a.id WHERE a.id IN (?,?)
             ORDER BY (a.local_path IS NOT NULL) DESC,cached DESC,(a.vault_message_id IS NOT NULL) DESC,
-                (a.status IN ('pending','staged')) DESC,a.created_at,a.id""",
+                (a.status IN ('pending','staged')) DESC,a.created_at DESC,a.id""",
             (stable_id, old_id),
         ).fetchall()
         db.execute(
