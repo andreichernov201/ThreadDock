@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from contextlib import nullcontext
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -44,7 +45,7 @@ class GuestVideoTests(unittest.IsolatedAsyncioTestCase):
                 database = Database(database_path, root)
                 app = SimpleNamespace(accepting=True, inline_videos=InlineVideos(settings, database, bot, pipeline))
                 dispatcher = Dispatcher(app=app)
-                dispatcher.include_router(inline_video.router)
+                dispatcher.include_router(deepcopy(inline_video.router))
                 self.assertIn("guest_message", dispatcher.resolve_used_update_types())
                 send = AsyncMock(side_effect=telegram)
                 with patch.object(Bot, "__call__", new=send):
