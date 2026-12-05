@@ -70,6 +70,8 @@ class Settings:
     business_chats: frozenset[int] = frozenset()
     api_base: str = ""
     inline_cache_chat_id: int = 0
+    # Only the separate DEV launcher enables this experiment.
+    reply_media_experiment: bool = False
 
     def __post_init__(self) -> None:
         positive = (

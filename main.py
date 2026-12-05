@@ -10,7 +10,7 @@ from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter, Telegra
 from aiogram.types import ErrorEvent
 
 from archive.web import start_web_server
-from config import load_settings
+from config import PROJECT_ROOT, Settings, load_settings
 from core import texts as T
 from core.logging import configure_logging
 from handlers import archive, business, callbacks, commands, inline_video, links, preferences, start
@@ -24,8 +24,10 @@ from storage.lock import InstanceLock
 logger = logging.getLogger(__name__)
 
 
-async def main() -> None:
-    settings = load_settings()
+async def main(settings: Settings | None = None, *, expected_bot_username: str | None = None) -> None:
+    settings = settings or load_settings()
+    if settings.reply_media_experiment and not expected_bot_username:
+        raise ValueError(T.DEV_BOT_REQUIRED)
     configure_logging(settings.data_dir / "logs")
     validate_runtime(settings)
     with InstanceLock(settings.data_dir / "app.lock"):
@@ -38,6 +40,8 @@ async def main() -> None:
         bot = Bot(settings.token, session=session)
         try:
             identity = await bot.get_me()
+            if expected_bot_username and (identity.username or "").casefold() != expected_bot_username.casefold():
+                raise ValueError(T.DEV_BOT_MISMATCH)
             database.bind_bot(identity.id)
             webhook = await bot.get_webhook_info()
             if webhook.url:
@@ -126,6 +130,9 @@ if __name__ == "__main__":
     parser.add_argument("--no-token", action="store_true", help=T.MAIN_NO_TOKEN_DESCRIPTION)
     arguments = parser.parse_args()
     configure_logging()
+    if (PROJECT_ROOT / ".env.dev").exists():
+        logger.error(T.DEV_LAUNCHER_REQUIRED)
+        raise SystemExit(1)
     if arguments.check:
         raise SystemExit(check_configuration(require_token=not arguments.no_token))
     try:

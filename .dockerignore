@@ -8,6 +8,7 @@
 .env
 .env.*
 !.env.example
+.dev-runtime
 data
 __pycache__
 **/__pycache__

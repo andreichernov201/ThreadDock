@@ -155,6 +155,7 @@ class ArchiveService:
                 media_group=item.media_group_id,
                 payload=payload,
                 captured_from_reply=from_reply,
+                retain_reply_media=self.settings.reply_media_experiment,
                 edited_update=item.edit_date is not None if from_reply else edited,
                 update_id=None if from_reply else update_id,
             )
@@ -414,6 +415,7 @@ class ArchiveService:
             "keyword": ("notify_keywords", T.ARCHIVE_SERVICE_KEYWORD_MATCH),
             "reply_media": ("notify_enabled", T.ARCHIVE_SERVICE_EPHEMERAL),
             "protected_media": ("notify_enabled", T.ARCHIVE_SERVICE_PROTECTED_ATTACHMENT),
+            "captured_reply_media": ("notify_enabled", T.ARCHIVE_SERVICE_CAPTURED_REPLY_MEDIA),
         }
         rows = [
             row

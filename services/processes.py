@@ -23,6 +23,10 @@ def worker_environment() -> dict[str, str]:
     allowed = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG", "LC_ALL", "SSL_CERT_FILE"}
     environment = {key: value for key, value in os.environ.items() if key.upper() in allowed}
     environment.update(DENO_NO_UPDATE_CHECK="1", DENO_NO_PROMPT="1", PYTHONUTF8="1")
+    # The DEV launcher clears inherited settings and pins these paths inside its worktree.
+    if os.getenv("THREADDOCK_DEV_RUNTIME") == "1":
+        dev_paths = {"TMPDIR", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"}
+        environment.update({key: value for key, value in os.environ.items() if key.upper() in dev_paths})
     environment["DENO_DIR"] = os.getenv("DENO_DIR", str(Path(tempfile.gettempdir()) / "threaddock-deno"))
     return environment
 

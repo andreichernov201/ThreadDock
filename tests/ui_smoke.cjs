@@ -147,7 +147,16 @@ const assert = require("node:assert/strict");
             "/api/auth": { token: "fixture", csrf: "fixture", locked: false, user: { id: 10 } },
             "/api/session": { owner: { enabled: 1, language: "ru" }, bot_username: "fixture_bot" },
             "/api/chats": { items: [] },
-            "/api/events": { items: [], counts: {} },
+            "/api/events": { items: [{
+                id: 1, kind: "captured_reply_media", chat_id: 1,
+                chat_title: "Fixture", message_id: 1, body: "Original photo caption",
+                occurred_at: created, payload: { from_reply: true, ephemeral: false },
+            }], counts: { captured_reply_media: 1 } },
+            "/api/messages/1": {
+                id: 1, kind: "captured_reply_media", chat_id: 1, chat_title: "Fixture",
+                body: "Original photo caption", sent_at: created, versions: [],
+                media: [{ ...media, ephemeral: 0 }],
+            },
             "/api/gallery": { items: [media] },
             [`/api/media/${mediaId}/send`]: { task_id: 14, status: "uncertain" },
             "/api/tasks/14": { id: 14, created_at: created, status: "uncertain" },
@@ -161,6 +170,15 @@ const assert = require("node:assert/strict");
             return route.fulfill({ json: responses[routePath] || {} });
         });
         await sendPage.goto(url.split("?")[0]);
+        await sendPage.locator('[data-mode="captured_reply_media"]').waitFor();
+        const replyEvent = sendPage.locator('.event-row[data-id="1"]');
+        assert.match(await replyEvent.getAttribute("aria-label"), /Вложение из ответа/);
+        assert.doesNotMatch(await replyEvent.getAttribute("aria-label"), /Исчезающее/);
+        await replyEvent.click();
+        await sendPage.locator('dialog[open][data-view="record"]').waitFor();
+        assert.match(await sendPage.locator(".record-state").innerText(), /Вложение из ответа/);
+        assert.equal(await sendPage.locator(".record-content pre").innerText(), "Original photo caption");
+        await sendPage.locator('.record-toolbar [data-action="close-modal"]').click();
         await sendPage.locator('.bottom-nav [data-view="gallery"]').click();
         await sendPage.locator('[data-action="send-media"]').click();
         const confirmation = sendPage.locator('dialog[open] #send-retry-form');

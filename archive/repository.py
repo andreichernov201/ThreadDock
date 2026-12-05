@@ -28,7 +28,7 @@ BOOLEAN_SETTINGS = {
     "auto_delete_disconnected",
 }
 MEDIA_TYPES = set(DEFAULT_MEDIA_TYPES)
-RECORD_KINDS = "('edited','deleted','unknown_deleted','reply_media','protected_media')"
+RECORD_KINDS = "('edited','deleted','unknown_deleted','reply_media','protected_media','captured_reply_media')"
 FEED_KINDS = RECORD_KINDS[:-1] + ",'profile')"
 LATEST_VERSION = "changed_at DESC,coalesce(json_extract(payload,'$.archive_edit'),1) DESC,id DESC"
 RETAINED_MESSAGE = (
@@ -293,6 +293,7 @@ class ArchiveRepository:
         media_group: str | None,
         payload: dict,
         captured_from_reply: bool = False,
+        retain_reply_media: bool = False,
         edited_update: bool | None = None,
         update_id: int | None = None,
     ) -> int | None:
@@ -433,6 +434,24 @@ class ArchiveRepository:
                 is not None
             )
             special = "reply_media" if ephemeral else "protected_media" if payload["protected"] else None
+            # DEV only: a reference seen for the first time inside the reply is
+            # evidence of its source, not evidence that the media is view-once.
+            if retain_reply_media and captured_from_reply and not special:
+                known = {
+                    (row["unique_id"], row["kind"])
+                    for row in self.db.execute(
+                        "SELECT unique_id,kind FROM archive_media WHERE owner_id=? AND message_id=?",
+                        (owner_id, message_id),
+                    )
+                }
+                if any(
+                    item["file_id"]
+                    and item["unique_id"]
+                    and item["kind"] in owner["media_types"]
+                    and (item["unique_id"], item["kind"]) not in known
+                    for item in payload["media"]
+                ):
+                    special = "captured_reply_media"
             if special == "reply_media" or (special and payload["media"]):
                 self._event(
                     owner_id,
@@ -486,7 +505,9 @@ class ArchiveRepository:
                     ).fetchone()
                     if staged:
                         self._enqueue(owner_id, "prefetch", {"media_id": staged[0]}, f"prefetch:{staged[0]}")
-            urgent = special == "reply_media" or (captured_from_reply and special == "protected_media")
+            urgent = special in {"reply_media", "captured_reply_media"} or (
+                captured_from_reply and special == "protected_media"
+            )
             self._activate_media(owner_id, message_id, owner["media_types"], urgent=urgent)
         return message_id
 
@@ -741,7 +762,8 @@ class ArchiveRepository:
         if row:
             row["kind"] = self.db.execute(
                 f"""SELECT kind FROM archive_events WHERE owner_id=? AND message_id=? AND kind IN {RECORD_KINDS}
-                ORDER BY CASE kind WHEN 'deleted' THEN 0 WHEN 'unknown_deleted' THEN 0 WHEN 'edited' THEN 1 ELSE 2 END,
+                ORDER BY CASE kind WHEN 'deleted' THEN 0 WHEN 'unknown_deleted' THEN 0 WHEN 'edited' THEN 1
+                    WHEN 'captured_reply_media' THEN 3 ELSE 2 END,
                 occurred_at DESC,id DESC LIMIT 1""",
                 (owner_id, identifier),
             ).fetchone()
@@ -822,7 +844,7 @@ class ArchiveRepository:
         elif kind == "all":
             where += f" AND e.kind IN {FEED_KINDS}"
         elif kind != "all":
-            if kind not in {"edited", "deleted", "profile", "reply_media", "protected_media"}:
+            if kind not in {"edited", "deleted", "profile", "reply_media", "protected_media", "captured_reply_media"}:
                 raise ValueError(T.ARCHIVE_REPOSITORY_UNKNOWN_EVENT_FILTER)
             where += " AND e.kind IN ('deleted','unknown_deleted')" if kind == "deleted" else " AND e.kind=?"
             if kind != "deleted":
@@ -870,6 +892,7 @@ class ArchiveRepository:
             "favorites": "m.favorite=1",
             "reply_media": "EXISTS(SELECT 1 FROM archive_events e WHERE e.message_id=m.id AND e.kind='reply_media')",
             "protected_media": "EXISTS(SELECT 1 FROM archive_events e WHERE e.message_id=m.id AND e.kind='protected_media')",
+            "captured_reply_media": "EXISTS(SELECT 1 FROM archive_events e WHERE e.message_id=m.id AND e.kind='captured_reply_media')",
         }
         if mode not in conditions:
             raise ValueError(T.ARCHIVE_REPOSITORY_UNKNOWN_MESSAGE_FILTER)

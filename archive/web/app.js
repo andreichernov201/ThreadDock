@@ -388,6 +388,9 @@ function filterBar() {
     ["edited", COPY.EDITS],
     ["reply_media", COPY.DISAPPEARING],
     ["protected_media", COPY.PROTECTED_ATTACHMENTS],
+    ...((S.counts.captured_reply_media || S.mode === "captured_reply_media")
+      ? [["captured_reply_media", COPY.CAPTURED_REPLIES]]
+      : []),
     ["favorites", COPY.FAVORITES],
   ];
   return `<div class="filters">${
@@ -467,6 +470,7 @@ function eventFeed() {
       unknown_deleted: COPY.MESSAGE_DELETED,
       profile: COPY.PROFILE_CHANGED,
       reply_media: COPY.REPLY_MEDIA,
+      captured_reply_media: COPY.CAPTURED_REPLY_MEDIA,
       protected_media: COPY.PROTECTED_ATTACHMENT,
       search: COPY.SEARCH_RESULTS,
     }[kind] || COPY.SERVICE_MESSAGE;
@@ -476,6 +480,7 @@ function eventFeed() {
       unknown_deleted: "trash",
       profile: "settings",
       reply_media: "file",
+      captured_reply_media: "file",
       protected_media: "file",
     }[kind] || "chats";
     const name = item.chat_title || S.chats.find((c) =>
@@ -1037,6 +1042,7 @@ async function openMessage(id) {
     unknown_deleted: COPY.MESSAGE_DELETED,
     edited: COPY.MESSAGE_EDITED,
     reply_media: COPY.REPLY_MEDIA,
+    captured_reply_media: COPY.CAPTURED_REPLY_MEDIA,
     protected_media: COPY.PROTECTED_ATTACHMENT,
   }[kind] || COPY.SERVICE_MESSAGE;
   const changes = (message.versions || []).filter((version) => version.edited);
