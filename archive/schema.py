@@ -2,6 +2,8 @@
 
 import json
 
+from archive.reconnect import migrate_chat_identity
+
 LEGACY_MEDIA_TYPES = ("photo", "video", "document", "audio", "voice", "video_note", "animation", "sticker")
 DEFAULT_MEDIA_TYPES = (*LEGACY_MEDIA_TYPES, "live_photo")
 DEFAULT_MEDIA_TYPES_JSON = json.dumps(DEFAULT_MEDIA_TYPES, separators=(",", ":"))
@@ -185,6 +187,11 @@ PRAGMA user_version = 2;
 
 def migrate(connection) -> None:
     connection.executescript(SCHEMA.replace("__DEFAULT_MEDIA_TYPES__", DEFAULT_MEDIA_TYPES_JSON))
+    _migrate_media_flags(connection)
+    migrate_chat_identity(connection)
+
+
+def _migrate_media_flags(connection) -> None:
     with connection:
         if connection.execute("SELECT 1 FROM state WHERE key='archive_media_flags_v1'").fetchone():
             return

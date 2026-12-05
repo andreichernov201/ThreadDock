@@ -18,6 +18,7 @@ def statistics_for(
     start = end - days * 86400 if start is None else start
     if not 0 <= start < end or end - start > 3660 * 86400:
         raise ValueError(T.ARCHIVE_ANALYTICS_INVALID_PERIOD)
+    chat_id = repository.chat_id_for(owner_id, chat_id)
     if chat_id and not repository.chat(owner_id, chat_id):
         raise LookupError("Chat not found")
     db = repository.db

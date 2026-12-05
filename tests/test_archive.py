@@ -618,6 +618,18 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request("GET", "/api/chats", origin="https://evil.test")).status, 403)
         self.assertEqual((await self.request("GET", "/api/chats", token="invalid")).status, 401)
 
+    async def test_legacy_archive_links_resolve_only_for_the_owner(self):
+        message = self.ingest(archived=True)
+        chat = self.repo.message(10, message)["chat_id"]
+        with self.repo.db:
+            self.repo.db.execute("INSERT INTO archive_chat_aliases VALUES (100,10,?)", (chat,))
+            self.repo.db.execute("INSERT INTO archive_message_aliases VALUES (200,10,?)", (message,))
+        self.assertEqual(json.loads((await self.request("GET", "/api/chats?chat=100")).text)["selected_chat"], chat)
+        self.assertEqual(json.loads((await self.request("GET", "/api/messages/200")).text)["id"], message)
+        other_token, _ = self.repo.create_session(20, 3600)
+        self.assertEqual((await self.request("GET", "/api/chats/100/messages", token=other_token)).status, 404)
+        self.assertEqual((await self.request("GET", "/api/messages/200", token=other_token)).status, 404)
+
     async def test_pin_gate_and_failure_counter_shared_by_sessions(self):
         hashed, salt = hash_pin("123456")
         with self.repo.db:

@@ -245,7 +245,11 @@ async function bootstrap() {
   S.owner = S.meta.owner;
   S.lang = S.owner.language;
   S.lastActivity = Date.now();
-  S.chats = (await api.request("/api/chats")).items;
+  const chats = await api.request(
+    S.chat ? `/api/chats?chat=${S.chat}` : "/api/chats",
+  );
+  S.chats = chats.items;
+  S.chat = chats.selected_chat ?? S.chat;
   await load(false);
   if (S.pendingMessage) {
     const id = S.pendingMessage;

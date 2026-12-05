@@ -71,6 +71,7 @@ async def write_export(
 ) -> list[Path]:
     if format_name not in FORMATS:
         raise ValueError(T.ARCHIVE_EXPORTS_UNKNOWN_FORMAT)
+    chat_id = repository.chat_id_for(owner_id, chat_id)
     if chat_id and not repository.chat(owner_id, chat_id):
         raise LookupError("Chat not found")
     directory.mkdir(parents=True, exist_ok=True)

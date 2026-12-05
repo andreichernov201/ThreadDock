@@ -81,7 +81,9 @@ class ArchiveService:
 
     def connection_changed(self, connection) -> None:
         rights = connection.rights.model_dump(exclude_none=True) if connection.rights else {}
-        self.repository.save_connection(connection.id, connection.user.id, connection.is_enabled, rights)
+        self.repository.save_connection(
+            connection.id, connection.user.id, connection.is_enabled, rights, connected_at=connection.date.timestamp()
+        )
 
     async def ensure_connection(self, identifier: str) -> dict | None:
         info = self.database.connection_info(identifier)
@@ -814,6 +816,7 @@ class ArchiveService:
         chat = self.repository.chat(owner["owner_id"], task["payload"]["chat_id"])
         if (
             not chat
+            or chat["excluded"]
             or owner["read_mode"] == "none"
             or not self.settings.business_enabled
             or (self.settings.business_chats and chat["telegram_id"] not in self.settings.business_chats)
@@ -821,10 +824,10 @@ class ArchiveService:
             return
         if owner["read_mode"] == "selected" and not chat["mark_read"]:
             return
-        connection = self.repository.connection(owner["owner_id"], chat["connection_id"])
+        connection = self.repository.current_connection(owner["owner_id"])
         if connection and connection["enabled"] and connection["rights"].get("can_read_messages"):
             await self.bot.read_business_message(
-                business_connection_id=chat["connection_id"],
+                business_connection_id=connection["connection_id"],
                 chat_id=chat["telegram_id"],
                 message_id=task["payload"]["telegram_id"],
             )
@@ -849,7 +852,7 @@ class ArchiveService:
         owner_id = owner["owner_id"]
         folder = self.exports / str(owner_id) / uuid.uuid4().hex
         format_name = task["payload"].get("format", "json")
-        chat_id = task["payload"].get("chat_id", 0)
+        chat_id = self.repository.chat_id_for(owner_id, task["payload"].get("chat_id", 0))
         limit = self.settings.max_upload_bytes
         stopped = self._active_exports[owner_id] = Event()
         try:
