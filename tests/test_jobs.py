@@ -1,4 +1,5 @@
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -14,7 +15,7 @@ from tests.support import DatabaseFixture
 class JobTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         super().setUp()
-        self.pipeline = SimpleNamespace(fetch=AsyncMock(return_value=self.bundle()))
+        self.pipeline = SimpleNamespace(using=lambda bundle: nullcontext(), fetch=AsyncMock(return_value=self.bundle()))
         self.delivery = SimpleNamespace(
             permitted=lambda target: True, cached=lambda job: None, deliver=AsyncMock(), text=AsyncMock()
         )
@@ -24,6 +25,30 @@ class JobTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         job = self.job()
         await self.queue._process(job)
         self.assertEqual(self.database.get_job(job.id)["status"], "done")
+
+    async def test_audio_job_requests_track_preparation(self):
+        job = self.job(mode="audio")
+        await self.queue._process(job)
+        self.pipeline.fetch.assert_awaited_once_with(job.url, audio=True)
+
+    async def test_silent_audio_job_has_a_clear_reply(self):
+        from core import texts as T
+
+        job = self.job(mode="audio")
+        self.pipeline.fetch.side_effect = MediaError("Internal wording", code="no_audio")
+        await self.queue._process(job)
+        self.assertEqual(self.delivery.text.call_args.args[1], T.DOWNLOAD_NO_AUDIO)
+
+    async def test_live_rejection_is_explained_in_order_without_retry(self):
+        from core import texts as T
+
+        job = self.job()
+        self.pipeline.fetch.side_effect = MediaError("Internal wording", code="live_unsupported")
+        await self.queue._process(job, prepare_only=True)
+        self.delivery.text.assert_not_awaited()
+        await self.queue._deliver_ready(self.database.claim_ready())
+        self.assertEqual(self.delivery.text.call_args.args[1], T.DOWNLOAD_LIVE_UNSUPPORTED)
+        self.assertFalse(self.database.get_job(job.id)["retryable"])
 
     async def test_transient_source_failure_is_requeued(self):
         job = self.job()
@@ -61,6 +86,21 @@ class JobTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.database.get_job(job.id)["status"], "uncertain")
         self.assertIsNone(self.database.claim())
         self.assertIsNone(self.delivery.text.call_args.args[2])
+
+    async def test_failed_connection_before_request_is_safe_to_retry(self):
+        from aiohttp import ClientConnectorError
+
+        job = self.job()
+        error = TelegramNetworkError(method=SendVideo(chat_id=10, video="file"), message="connect failed")
+        error.__cause__ = ClientConnectorError(
+            SimpleNamespace(ssl=True, host="example.org", port=443), OSError("unreachable")
+        )
+        self.delivery.deliver.side_effect = error
+        await self.queue._process(job)
+        row = self.database.get_job(job.id)
+        self.assertEqual(row["status"], "queued")
+        self.assertEqual(row["error_code"], "telegram_connect")
+        self.delivery.text.assert_not_awaited()
 
     async def test_telegram_rate_limit_schedules_instead_of_failing(self):
         job = self.job()

@@ -1,4 +1,5 @@
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -17,7 +18,7 @@ class DeliveryCacheTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         super().setUp()
         self.bot = SimpleNamespace(id=123, send_video=AsyncMock(return_value=sent()))
         self.delivery = TelegramDelivery(self.bot, self.database, self.settings)
-        self.pipeline = SimpleNamespace(fetch=AsyncMock())
+        self.pipeline = SimpleNamespace(using=lambda bundle: nullcontext(), fetch=AsyncMock())
 
     async def saved_video(self):
         job = self.job()
@@ -57,7 +58,8 @@ class DeliveryCacheTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.delivery.cached(job))
 
     async def test_plain_video_has_no_redundant_source_button(self):
-        self.assertIsNone(self.delivery.keyboard(self.job(), self.bundle()))
+        markup = self.delivery.keyboard(self.job(), self.bundle())
+        self.assertTrue(all(button.url is None for row in markup.inline_keyboard for button in row))
 
     async def test_existing_sent_cache_is_migrated_before_disk_cleanup(self):
         job, bundle = self.job(), self.bundle()

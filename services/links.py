@@ -1,5 +1,7 @@
 """Извлечение ссылок и проверка поддерживаемых платформ. Без сетевых запросов."""
 
+from __future__ import annotations
+
 import hashlib
 import re
 from collections.abc import Sequence
@@ -11,7 +13,11 @@ from core import texts as T
 
 
 class LinkError(ValueError):
-    """Ссылку нельзя использовать для скачивания."""
+    """The link cannot be used for a download."""
+
+    def __init__(self, key: str):
+        self.key = key
+        super().__init__(T.text(key))
 
 
 class UrlEntity(Protocol):
@@ -27,6 +33,46 @@ class VideoLink:
     platform: str
 
     @property
+    def youtube_post_id(self) -> str:
+        if self.platform != "YouTube":
+            return ""
+        match = re.fullmatch(r"/post/([A-Za-z0-9_-]{10,128})/?", urlsplit(self.url).path)
+        return match[1] if match else ""
+
+    @property
+    def is_short_tiktok(self) -> bool:
+        parts = urlsplit(self.url)
+        return self.platform == "TikTok" and (
+            parts.hostname in {"vt.tiktok.com", "vm.tiktok.com"} or parts.path.startswith("/t/")
+        )
+
+    @property
+    def comment_id(self) -> str:
+        if self.platform != "TikTok":
+            return ""
+        query = parse_qs(urlsplit(self.url).query)
+        for key in ("share_comment_id", "comment_id"):
+            value = query.get(key, [""])[0]
+            if re.fullmatch(r"[0-9]{1,25}", value):
+                return value
+        return ""
+
+    @property
+    def without_comment(self) -> VideoLink:
+        parts = urlsplit(self.url)
+        query = [(k, v) for k, v in parse_qsl(parts.query) if k not in {"share_comment_id", "comment_id"}]
+        return VideoLink(urlunsplit(parts._replace(query=urlencode(query))), self.platform)
+
+    @property
+    def is_live(self) -> bool:
+        path = urlsplit(self.url).path
+        if self.platform == "TikTok":
+            return bool(re.fullmatch(r"/(?:@[\w.-]+/live|share/live/\d+|live)(?:/.*)?", path))
+        if self.platform == "Instagram":
+            return bool(re.fullmatch(r"/(?:[\w.]+/)?live(?:/.*)?", path))
+        return False
+
+    @property
     def cache_key(self) -> str:
         # Versioned: incompatible rendering changes can safely invalidate old media.
         identity = self.url
@@ -34,7 +80,9 @@ class VideoLink:
         if self.platform == "YouTube":
             video_id = parse_qs(parts.query).get("v", [""])[0]
             short = re.fullmatch(r"/(?:shorts|live)/([\w-]+)/?", parts.path, re.ASCII)
-            if video_id or short:
+            if self.youtube_post_id:
+                identity = "youtube:post:" + self.youtube_post_id
+            elif video_id or short:
                 identity = "youtube:" + (video_id or short[1])
         if self.platform == "TikTok":
             match = re.search(r"/(?:video|photo)/(\d+)", parts.path)
@@ -48,7 +96,12 @@ class VideoLink:
             match = re.search(r"/status/(\d+)", parts.path)
             if match:
                 identity = f"x:{match[1]}"
-        return hashlib.sha256(("media-v1:" + identity).encode()).hexdigest()
+        if self.comment_id:
+            identity += ":comment:" + self.comment_id
+        # Earlier short-link manifests omitted the selected comment. Do not
+        # reuse their captionless Telegram file_id delivery manifests.
+        version = "media-v6:" if self.is_short_tiktok else "media-v5:" if self.platform == "TikTok" else "media-v3:"
+        return hashlib.sha256((version + identity).encode()).hexdigest()
 
 
 # Только точные имена: youtube.com.evil.example и произвольные поддомены запрещены.
@@ -108,9 +161,9 @@ def normalize_url(raw_url: str) -> VideoLink:
     """Разрешает известные платформы; DNS и адрес назначения проверяются при соединении."""
     url = raw_url.strip()
     if not url or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url):
-        raise LinkError(T.SERVICES_LINKS_INVALID_CHARACTERS)
+        raise LinkError("SERVICES_LINKS_INVALID_CHARACTERS")
     if "\\" in url or len(url) > 8192 or re.search(r"%(?:0[0-9a-f]|1[0-9a-f]|7f)", url, re.IGNORECASE):
-        raise LinkError(T.SERVICES_LINKS_INVALID_URL)
+        raise LinkError("SERVICES_LINKS_INVALID_URL")
     if "://" not in url:
         url = "https://" + url
     try:
@@ -118,18 +171,18 @@ def normalize_url(raw_url: str) -> VideoLink:
         host = (parts.hostname or "").lower()
         port = parts.port
     except ValueError as error:
-        raise LinkError(T.SERVICES_LINKS_INVALID_HOST) from error
+        raise LinkError("SERVICES_LINKS_INVALID_HOST") from error
     if parts.scheme.lower() not in {"http", "https"}:
-        raise LinkError(T.SERVICES_LINKS_WEB_URL_REQUIRED)
+        raise LinkError("SERVICES_LINKS_WEB_URL_REQUIRED")
     if parts.username is not None or parts.password is not None or port not in {None, 443}:
-        raise LinkError(T.SERVICES_LINKS_CREDENTIALS_OR_PORT)
+        raise LinkError("SERVICES_LINKS_CREDENTIALS_OR_PORT")
     platform = next((name for name, hosts in PLATFORM_HOSTS.items() if host in hosts), None)
     if platform is None:
-        raise LinkError(T.SERVICES_LINKS_UNSUPPORTED_SITE)
+        raise LinkError("SERVICES_LINKS_UNSUPPORTED_SITE")
     if not parts.path.strip("/"):
-        raise LinkError(T.SERVICES_LINKS_PUBLICATION_REQUIRED)
+        raise LinkError("SERVICES_LINKS_PUBLICATION_REQUIRED")
     if platform == "YouTube" and parts.path.rstrip("/") == "/playlist":
-        raise LinkError(T.SERVICES_LINKS_PLAYLIST_UNSUPPORTED)
+        raise LinkError("SERVICES_LINKS_PLAYLIST_UNSUPPORTED")
     query = [
         (key, value)
         for key, value in parse_qsl(parts.query, keep_blank_values=True)
@@ -138,7 +191,7 @@ def normalize_url(raw_url: str) -> VideoLink:
     if host in {"youtu.be", "www.youtu.be"}:
         video_id = parts.path.strip("/")
         if not re.fullmatch(r"[\w-]+", video_id, flags=re.ASCII):
-            raise LinkError(T.SERVICES_LINKS_INVALID_YOUTUBE_SHORT_URL)
+            raise LinkError("SERVICES_LINKS_INVALID_YOUTUBE_SHORT_URL")
         host, path = "www.youtube.com", "/watch"
         query = [("v", video_id)] + [(key, value) for key, value in query if key != "v"]
     else:
@@ -147,5 +200,15 @@ def normalize_url(raw_url: str) -> VideoLink:
         if host in {"youtube.com", "m.youtube.com", "music.youtube.com"}:
             host = "www.youtube.com"
         query = [(key, value) for key, value in query if key not in {"list", "index"}]
+        post = re.fullmatch(r"/post/([A-Za-z0-9_-]{10,128})/?", path)
+        legacy = next((value for key, value in query if key == "lb"), "")
+        if not post and re.fullmatch(r"/(?:@[^/]+|channel/[^/]+|c/[^/]+|user/[^/]+)/(?:community|posts)/?", path):
+            if re.fullmatch(r"[A-Za-z0-9_-]{10,128}", legacy):
+                path = "/post/" + legacy
+                post = re.fullmatch(r"/post/([A-Za-z0-9_-]{10,128})", path)
+        if post:
+            host, path, query = "www.youtube.com", "/post/" + post[1], []
+        elif path.startswith("/post/"):
+            raise LinkError("SERVICES_LINKS_INVALID_URL")
     # Пользовательские HTTP-ссылки повышаем до HTTPS. Фрагмент серверу не нужен.
     return VideoLink(urlunsplit(("https", host, path, urlencode(query), "")), platform)
