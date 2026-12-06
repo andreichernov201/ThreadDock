@@ -95,6 +95,10 @@ const assert = require("node:assert/strict");
                 );
             }
         }
+        await page.goto(url + "?chat=99");
+        await page.locator("#archive-chat").waitFor();
+        assert.equal(await page.locator("#archive-chat").inputValue(), "1");
+        assert.match(await page.locator("#archive-chat option:checked").innerText(), /@anna_demo/);
         await page.goto(url + "?demo=1");
         await page.locator(".event-row").first().waitFor();
         assert(await page.locator(".feed-day").count() > 0);
@@ -136,6 +140,7 @@ const assert = require("node:assert/strict");
         assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
         assert.equal(await page.locator(".statistics-section").count(), 5);
         assert.equal(await page.locator(".insight-metrics").count(), 2);
+        assert.match(await page.locator('#stats-chat option[value="1"]').innerText(), /@anna_demo/);
         await page.locator("#stats-chat").selectOption("1");
         await page.locator("#stats-days").selectOption("7");
         const filteredStats = page.waitForRequest((req) => {

@@ -1,12 +1,32 @@
 """Merge archives that were split when Telegram changed a business connection ID."""
 
 import json
-from collections import defaultdict, deque
+from difflib import SequenceMatcher
+from heapq import merge
 
 from archive.content import visible_content
 
-LATEST_VERSION = "changed_at DESC,coalesce(json_extract(payload,'$.archive_edit'),1) DESC,id DESC"
 CHAT_ID_INDEX = "archive_chats_owner_telegram"
+
+
+def version_fields(alias=""):
+    prefix = f"{alias}." if alias else ""
+    return (
+        f"{prefix}changed_at",
+        f"coalesce(json_extract({prefix}payload,'$.archive_edit'),1)",
+        f"coalesce({prefix}sequence,{prefix}id)",
+    )
+
+
+def version_order(alias="", *, descending=False):
+    return ",".join(field + (" DESC" if descending else "") for field in version_fields(alias))
+
+
+def version_position(alias):
+    return "(" + ",".join(version_fields(alias)) + ")"
+
+
+LATEST_VERSION = version_order(descending=True)
 
 
 def migrate_chat_identity(db):
@@ -17,6 +37,15 @@ def migrate_chat_identity(db):
         columns = {row[1] for row in db.execute("PRAGMA table_info(archive_connection_details)")}
         if "connected_at" not in columns:
             db.execute("ALTER TABLE archive_connection_details ADD COLUMN connected_at REAL NOT NULL DEFAULT 0")
+        versions = {row[1] for row in db.execute("PRAGMA table_info(archive_versions)")}
+        if "sequence" not in versions:
+            db.execute("ALTER TABLE archive_versions ADD COLUMN sequence INTEGER")
+        chats = {row[1] for row in db.execute("PRAGMA table_info(archive_chats)")}
+        if "profile_at" not in chats:
+            db.execute("ALTER TABLE archive_chats ADD COLUMN profile_at REAL NOT NULL DEFAULT 0")
+            db.execute("UPDATE archive_chats SET profile_at=last_at")
+        if "profile_update_id" not in chats:
+            db.execute("ALTER TABLE archive_chats ADD COLUMN profile_update_id INTEGER NOT NULL DEFAULT 0")
         db.execute("""CREATE TABLE IF NOT EXISTS archive_current_connections (
             owner_id INTEGER PRIMARY KEY REFERENCES archive_owners(owner_id) ON DELETE CASCADE,
             connection_id TEXT NOT NULL REFERENCES archive_connection_details(connection_id) ON DELETE CASCADE
@@ -49,18 +78,29 @@ def merge_chats(db, owner_id, telegram_id, stable_id):
         ORDER BY last_at DESC,id DESC""",
         (owner_id, telegram_id),
     ).fetchall()
-    latest = chats[0]
+    latest = max(
+        chats,
+        key=lambda chat: (
+            chat["title"] != str(telegram_id) or bool(chat["username"]),
+            chat["profile_at"],
+            chat["profile_update_id"],
+            chat["id"],
+        ),
+    )
     stable = next(chat for chat in chats if chat["id"] == stable_id)
     topic = stable["topic_id"] or next((chat["topic_id"] for chat in chats if chat["topic_id"]), None)
     db.execute(
-        """UPDATE archive_chats SET title=?,username=?,last_at=?,excluded=?,muted=?,topic_id=? WHERE id=?""",
+        """UPDATE archive_chats SET title=?,username=?,last_at=?,excluded=?,muted=?,topic_id=?,
+        profile_at=?,profile_update_id=? WHERE id=?""",
         (
             latest["title"],
             latest["username"],
-            latest["last_at"],
+            chats[0]["last_at"],
             max(chat["excluded"] for chat in chats),
             max(chat["muted"] for chat in chats),
             topic,
+            latest["profile_at"],
+            latest["profile_update_id"],
             stable_id,
         ),
     )
@@ -121,37 +161,7 @@ def merge_chat_messages(db, stable_chat, old_chat):
 
 def merge_messages(db, stable, old):
     keep, remove = stable["id"], old["id"]
-    versions = defaultdict(deque)
-    hashes = {}
-    stable_versions = db.execute("SELECT * FROM archive_versions WHERE message_id=? ORDER BY id", (keep,)).fetchall()
-    old_versions = db.execute("SELECT * FROM archive_versions WHERE message_id=? ORDER BY id", (remove,)).fetchall()
-    old_hashes = {(version["changed_at"], version["content_hash"]) for version in old_versions}
-    for version in stable_versions:
-        hashed = (version["changed_at"], version["content_hash"])
-        if hashed in old_hashes:
-            hashes[hashed] = version
-        else:
-            versions[version_identity(version, stable["sent_at"])].append(version)
-    # Match each snapshot only once. A → B → A within one second is still two edits.
-    for version in old_versions:
-        candidates = versions.get(version_identity(version, old["sent_at"]))
-        matching = hashes.get((version["changed_at"], version["content_hash"]))
-        if not matching and candidates:
-            matching = candidates.popleft()
-        if not matching:
-            db.execute("UPDATE archive_versions SET message_id=? WHERE id=?", (keep, version["id"]))
-            db.execute("UPDATE archive_search SET message_id=? WHERE rowid=?", (keep, version["id"]))
-            continue
-        db.execute("UPDATE archive_events SET version_id=? WHERE version_id=?", (matching["id"], version["id"]))
-        if json.loads(matching["payload"]).get("archive_from_reply") and not json.loads(version["payload"]).get(
-            "archive_from_reply"
-        ):
-            db.execute("UPDATE archive_versions SET payload=? WHERE id=?", (version["payload"], matching["id"]))
-            db.execute(
-                "UPDATE archive_search SET body=(SELECT body FROM archive_search WHERE rowid=?) WHERE rowid=?",
-                (version["id"], matching["id"]),
-            )
-        db.execute("DELETE FROM archive_versions WHERE id=?", (version["id"],))
+    merge_versions(db, stable, old)
     merge_media(db, keep, remove)
     db.execute("UPDATE archive_events SET message_id=? WHERE message_id=?", (keep, remove))
     db.execute(
@@ -210,13 +220,69 @@ def merge_messages(db, stable, old):
     retire_message(db, old, keep)
 
 
-def version_identity(version, sent_at):
-    payload = json.loads(version["payload"])
-    return (
-        version["changed_at"],
-        payload.get("archive_edit", version["changed_at"] > sent_at),
-        visible_content(payload),
+def merge_versions(db, stable, old):
+    keep = stable["id"]
+    query = f"SELECT * FROM archive_versions WHERE message_id=? ORDER BY {version_order()}"
+    before = db.execute(query, (keep,)).fetchall()
+    after = db.execute(query, (old["id"],)).fetchall()
+    stable_by_hash = {version_hash(row): row for row in before}
+    shared = stable_by_hash.keys() & {version_hash(row) for row in after}
+    alignment = SequenceMatcher(
+        None,
+        [version_identity(row, shared) for row in before],
+        [version_identity(row, shared) for row in after],
+        autojunk=False,
     )
+    merged_ids = []
+    for tag, start_before, end_before, start_after, end_after in alignment.get_opcodes():
+        left, right = before[start_before:end_before], after[start_after:end_after]
+        if tag == "equal":
+            for stable_version, old_version in zip(left, right, strict=True):
+                merge_version_pair(db, stable_version, old_version)
+                merged_ids.append(stable_version["id"])
+        else:
+            # Keep each captured sequence intact between shared snapshots.
+            for row in merge(left, right, key=lambda version: version["changed_at"]):
+                if row["message_id"] != keep:
+                    same = stable_by_hash.get(version_hash(row))
+                    if same:
+                        # The same update can appear in contradictory arrival orders.
+                        merge_version_pair(db, same, row)
+                        continue
+                    db.execute("UPDATE archive_versions SET message_id=? WHERE id=?", (keep, row["id"]))
+                    db.execute("UPDATE archive_search SET message_id=? WHERE rowid=?", (keep, row["id"]))
+                merged_ids.append(row["id"])
+    # New updates at the same timestamp sort after the migrated versions.
+    db.executemany(
+        "UPDATE archive_versions SET sequence=? WHERE id=?",
+        enumerate(merged_ids, start=-len(merged_ids)),
+    )
+
+
+def version_hash(version):
+    return version["changed_at"], version["content_hash"]
+
+
+def version_identity(version, shared):
+    hashed = version_hash(version)
+    if hashed in shared:
+        return hashed
+    payload = json.loads(version["payload"])
+    return version["changed_at"], payload.get("archive_edit", 1), visible_content(payload)
+
+
+def merge_version_pair(db, stable, old):
+    db.execute("UPDATE archive_events SET version_id=? WHERE version_id=?", (stable["id"], old["id"]))
+    if json.loads(stable["payload"]).get("archive_from_reply") and not json.loads(old["payload"]).get(
+        "archive_from_reply"
+    ):
+        db.execute("UPDATE archive_versions SET payload=? WHERE id=?", (old["payload"], stable["id"]))
+        db.execute(
+            """UPDATE archive_search SET body=coalesce((SELECT body FROM archive_search WHERE rowid=?),body)
+            WHERE rowid=?""",
+            (old["id"], stable["id"]),
+        )
+    db.execute("DELETE FROM archive_versions WHERE id=?", (old["id"],))
 
 
 def retire_message(db, old, keep=None):
