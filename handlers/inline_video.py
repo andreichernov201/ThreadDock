@@ -18,6 +18,7 @@ from services.inline_video import inline_link, pending_result_id, video_link
 from services.links import extract_urls
 
 router = Router()
+HELP_START_PARAMETER = "inline_help"
 
 
 @router.guest_message(F.guest_query_id, F.text)
@@ -33,9 +34,17 @@ async def handle_guest_video(message: Message, app: Application) -> None:
 
 @router.inline_query()
 async def handle_inline(query: InlineQuery, app: Application) -> None:
-    link = inline_link(query.query)
-    if not link or not app.accepting:
+    if not app.accepting:
         await query.answer([], cache_time=0, is_personal=True)
+        return
+    link = inline_link(query.query)
+    if link is None:
+        await query.answer(
+            [],
+            cache_time=0,
+            is_personal=True,
+            button=InlineQueryResultsButton(text=T.text("INLINE_HELP_BUTTON"), start_parameter=HELP_START_PARAMETER),
+        )
         return
     render = app.inline_videos.render(query.from_user.id)
     result = app.inline_videos.result(link, render)
@@ -80,6 +89,11 @@ async def handle_inline_choice(choice: ChosenInlineResult, app: Application) -> 
 @router.callback_query(F.inline_message_id, F.data == "inline:video:status")
 async def show_inline_status(query: CallbackQuery) -> None:
     await query.answer()
+
+
+@router.message(CommandStart(deep_link=True, magic=F.args == HELP_START_PARAMETER), F.chat.type == "private")
+async def start_inline_help(message: Message) -> None:
+    await message.answer(T.text("INLINE_HELP"))
 
 
 @router.message(CommandStart(deep_link=True, magic=F.args.startswith("iv_")), F.chat.type == "private")

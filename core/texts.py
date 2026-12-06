@@ -44,7 +44,7 @@ ARCHIVE_REPOSITORY_UNKNOWN_MESSAGE_FILTER = "Неизвестный фильтр
 ARCHIVE_REPOSITORY_UNKNOWN_EVENT_FILTER = "Неизвестный фильтр событий."
 ARCHIVE_SERVICE_MEDIA_PREVIEW_TOO_LARGE = "Файл слишком большой для просмотра."
 ARCHIVE_SERVICE_OPEN_ARCHIVE = "Открыть архив"
-ARCHIVE_SERVICE_MESSAGE_EDITED = "✏️ Сообщение изменено"
+ARCHIVE_SERVICE_MESSAGE_EDITED = "Сообщение изменено"
 ARCHIVE_SERVICE_MESSAGE_DELETED = "Сообщение удалено"
 ARCHIVE_SERVICE_UNKNOWN_DELETION = "Удалено несохранённое сообщение"
 ARCHIVE_SERVICE_KEYWORD_MATCH = "Найдено ключевое слово"
@@ -58,10 +58,10 @@ ARCHIVE_SERVICE_COPY_EDITED = "Изменено"
 ARCHIVE_SERVICE_COPY_SAVED = "Сохранено"
 ARCHIVE_SERVICE_REPLY_NOT_ALLOWED = "Telegram не разрешает ответ: проверь подключение и окно 24 часа."
 ARCHIVE_SERVICE_VAULT_REQUIREMENTS = (
-    "Нужна личная закрытая группа с темами: только ты и бот, оба с правами управления темами."
+    "Нужна закрытая группа с темами для владельца архива и бота. Требуется право управления темами."
 )
 ARCHIVE_SERVICE_SELECT_VAULT = "Выбрать группу-хранилище"
-ARCHIVE_SERVICE_VAULT_INSTRUCTIONS = "Создай личную закрытую группу с темами, добавь бота администратором с управлением темами. В группе должны быть только ты и бот. Затем выбери её кнопкой ниже. Копии в Telegram хранятся отдельно от базы и удаляются через саму группу."
+ARCHIVE_SERVICE_VAULT_INSTRUCTIONS = "Для хранения вложений нужна закрытая группа с темами. Участники — владелец архива и бот. Боту требуется право управления темами. Копии можно удалить в группе."
 ARCHIVE_WEB_INVALID_QUERY = "Некорректный параметр запроса."
 ARCHIVE_WEB_JSON_OBJECT_REQUIRED = "Ожидается JSON-объект."
 ARCHIVE_WEB_ARCHIVE_LOCKED = "Архив заблокирован."
@@ -92,66 +92,62 @@ ARCHIVE_WEB_REPLY_TOO_LONG = "Ответ слишком длинный."
 ARCHIVE_WEB_REPLY_LENGTH_LIMIT = "Сократи текст ответа: до 4096 символов, с файлом — до 1024."
 ARCHIVE_WEB_REPLY_REQUIRED = "Напиши ответ или приложи файл."
 ARCHIVE_WEB_VAULT_ID_REQUIRED = "Укажи ID личной группы-архива."
-CORE_ERRORS_CACHE_MISSING = "Сохранённый файл недоступен. Скачай его заново."
-CORE_ERRORS_QUEUE_FULL = "Бот занят. Отправь ссылку чуть позже."
-HANDLERS_ARCHIVE_PIN_REQUIRED = "Архив защищён PIN-кодом. Управляй им из приложения после разблокировки."
+CORE_ERRORS_CACHE_MISSING = "Сохранённый файл недоступен."
+CORE_ERRORS_QUEUE_FULL = "Слишком много загрузок. Повтор доступен позже."
+HANDLERS_ARCHIVE_PIN_REQUIRED = "Для этого действия нужно разблокировать архив в приложении."
 HANDLERS_ARCHIVE_ARCHIVE_ENABLED = "Архив включён для разрешённых переписок Telegram Business. Сохраняются новые сообщения, которые бот получит с этого момента."
 HANDLERS_ARCHIVE_ARCHIVE_RESUMED = "Сохранение возобновлено."
 HANDLERS_ARCHIVE_ARCHIVE_PAUSED = "Архив на паузе. Новые сообщения не сохраняются."
 HANDLERS_ARCHIVE_NOTIFICATIONS_ENABLED = "Уведомления включены."
 HANDLERS_ARCHIVE_NOTIFICATIONS_DISABLED = "Уведомления выключены. Сохранение архива продолжается."
-HANDLERS_ARCHIVE_STATS_SUMMARY = "Твой архив · последние 30 дней\n\nПереписок: {chats}\nСообщений: {messages}\nУдалено: {deleted}\nИзменено: {edited}\nИзбранное: {favorites}"
+HANDLERS_ARCHIVE_STATS_SUMMARY = "Архив · 30 дней\n\nПереписок: {chats}\nСообщений: {messages}\nУдалено: {deleted}\nИзменено: {edited}\nИзбранное: {favorites}"
 HANDLERS_ARCHIVE_STATS_BUTTON = "Статистика"
 HANDLERS_ARCHIVE_EXPORT_FORMATS = "Форматы: /export json, /export csv, /export md, /export html"
-HANDLERS_ARCHIVE_EXPORT_QUEUED = "Готовлю экспорт. Файлы придут в этот чат."
+HANDLERS_ARCHIVE_EXPORT_QUEUED = "Подготовка экспорта…"
 HANDLERS_ARCHIVE_DELETE_INSTRUCTIONS = "В настройках приложения можно очистить историю с сохранением статистики, сбросить статистику или удалить все данные. Бот попробует удалить известные копии из группы-хранилища. Остатки, отправленные экспорты и резервные копии удаляются вручную."
 HANDLERS_ARCHIVE_SETTINGS_BUTTON = "Настройки архива"
 HANDLERS_ARCHIVE_ARCHIVE_INTRO = "Архив удалений и правок. Уведомления приходят при удалении, изменении сообщения или совпадении ключевого слова. Открой архив, чтобы увидеть содержимое и историю версий. Сохранение включается в настройках приложения."
 HANDLERS_ARCHIVE_ARCHIVE_NO_WEB = (
     "Приложение архива недоступно. В этом чате доступны /archive_on, /pause, /mute, /stats и /export."
 )
-HANDLERS_ARCHIVE_CONSENT_PROMPT = (
-    "Включить архив? ThreadDock будет хранить на сервере новые сообщения и вложения из личных переписок, "
-    "которые ты разрешил боту в Telegram Business. История до подключения недоступна. "
-    "Сохранение можно приостановить через /pause. Авторы могут запретить сохранение своих сообщений через /optout."
-)
+HANDLERS_ARCHIVE_CONSENT_PROMPT = "ThreadDock будет хранить новые сообщения и вложения из разрешённых личных переписок Telegram Business. История до подключения недоступна.\n\n/pause — приостановить сохранение. /optout — запретить сохранение сообщений автора."
 HANDLERS_ARCHIVE_CONSENT_ENABLE = "Включить архив"
 HANDLERS_ARCHIVE_CONSENT_CANCEL = "Отмена"
 HANDLERS_ARCHIVE_CONSENT_CANCELLED = "Подтверждение отменено."
-HANDLERS_ARCHIVE_CONSENT_EXPIRED = "Подтверждение устарело. Отправь /archive_on ещё раз."
+HANDLERS_ARCHIVE_CONSENT_EXPIRED = "Срок подтверждения истёк. Доступна команда /archive_on."
 
-HANDLERS_ARCHIVE_VAULT_REQUEST_REQUIRED = "Сначала запроси выбор группы в настройках приложения."
+HANDLERS_ARCHIVE_VAULT_REQUEST_REQUIRED = "Выбор группы доступен в настройках архива."
 HANDLERS_ARCHIVE_VAULT_BOUND = (
     "Группа-хранилище подключена. У каждой переписки своя тема. Бот перенесёт доступные вложения."
 )
-HANDLERS_ARCHIVE_PRIVATE_ARCHIVE_REQUIRED = "Открой собственный архив в личном чате бота."
+HANDLERS_ARCHIVE_PRIVATE_ARCHIVE_REQUIRED = "Архив доступен в личном чате с ботом."
 HANDLERS_ARCHIVE_INVALID_BUTTON = "Кнопка недействительна."
-HANDLERS_ARCHIVE_UNLOCK_REQUIRED = "Выполни действие в приложении после разблокировки."
+HANDLERS_ARCHIVE_UNLOCK_REQUIRED = "Архив заблокирован. Действие доступно после разблокировки."
 HANDLERS_ARCHIVE_FAVORITE_REMOVED = "Убрано из избранного."
 HANDLERS_ARCHIVE_FAVORITE_ADDED = "Добавлено в избранное."
 HANDLERS_ARCHIVE_CHAT_UNMUTED = "Уведомления этой переписки включены."
 HANDLERS_ARCHIVE_CHAT_MUTED = "Уведомления этой переписки выключены."
-HANDLERS_ARCHIVE_RECORD_MISSING = "Запись больше не доступна в твоём архиве."
+HANDLERS_ARCHIVE_RECORD_MISSING = "Запись недоступна."
 HANDLERS_CALLBACKS_INVALID_BUTTON = "Некорректная кнопка."
-HANDLERS_CALLBACKS_JOB_EXPIRED = "Запрос устарел. Пришли ссылку ещё раз."
+HANDLERS_CALLBACKS_JOB_EXPIRED = "Срок действия запроса истёк."
 HANDLERS_CALLBACKS_SENDER_ONLY = "Эта кнопка доступна отправителю ссылки."
 HANDLERS_CALLBACKS_DELIVERY_UNAVAILABLE = "Отправка сейчас недоступна."
-HANDLERS_CALLBACKS_QUEUED = "Загрузка запрошена."
-HANDLERS_COMMANDS_HELP = "Личный чат: отправь ссылку на публикацию. /settings — формат фото и слайдшоу, /status — состояние загрузок.\n\nГруппы: администратор включает обработку через /enable и отключает через /disable. /photos и /slideshow меняют формат.\n\nTelegram Business: бот обрабатывает ссылки, пока Telegram разрешает ему отвечать. Если бот подключён у обоих участников, ответ придёт один раз.\n\nInline: введи @имя_бота и ссылку, чтобы отправить видео из другого чата.\n\nАрхив: /archive — открыть, /archive_on — включить, /pause — приостановить или возобновить, /mute — уведомления, /stats — статистика, /export — выгрузка, /delete_me — параметры удаления. /optout запрещает сохранять твои сообщения во всех архивах бота, /optin снова разрешает.\n\nИсточники: TikTok, Instagram, YouTube, VK, X, Reddit, Pinterest и Vimeo. Фото и звук зависят от публикации. Закрытые и недоступные публикации могут не загрузиться."
+HANDLERS_CALLBACKS_QUEUED = "Загрузка…"
+HANDLERS_COMMANDS_HELP = "Личный чат — загрузка публикаций по ссылке. /settings — формат фото, /status — состояние загрузок.\n\nГруппы — /enable и /disable включают и отключают обработку ссылок. /photos и /slideshow задают формат. Команды доступны администраторам.\n\nTelegram Business — загрузка по ссылкам в подключённых переписках, пока доступен ответ. При двух подключениях приходит один результат.\n\nInline — имя бота и ссылка на видео в поле сообщения.\n\nАрхив — /archive, /archive_on, /pause, /mute, /stats, /export, /delete_me.\n/optout запрещает архивировать сообщения автора, /optin разрешает снова.\n\nTikTok, Instagram, YouTube, VK, X, Reddit, Pinterest и Vimeo. Фото и аудио зависят от публикации."
 HANDLERS_COMMANDS_GROUP_ONLY = "Эта команда используется администратором в группе."
 HANDLERS_COMMANDS_GROUP_ADMIN_ONLY = "Изменить эту настройку может администратор группы."
 HANDLERS_COMMANDS_GROUP_ENABLED = "Автоматическая обработка ссылок включена."
 HANDLERS_COMMANDS_GROUP_DISABLED = "Автоматическая обработка ссылок выключена."
-HANDLERS_COMMANDS_STATUS_PENDING = "В очереди"
-HANDLERS_COMMANDS_STATUS_RUNNING = "Обрабатываются"
-HANDLERS_COMMANDS_STATUS_SENDING = "Отправляются"
-HANDLERS_COMMANDS_STATUS_DONE = "Готовы"
-HANDLERS_COMMANDS_STATUS_FAILED = "С ошибкой"
+HANDLERS_COMMANDS_STATUS_PENDING = "Ожидание"
+HANDLERS_COMMANDS_STATUS_RUNNING = "Загрузка"
+HANDLERS_COMMANDS_STATUS_SENDING = "Отправка"
+HANDLERS_COMMANDS_STATUS_DONE = "Доставлено"
+HANDLERS_COMMANDS_STATUS_FAILED = "Не загружено"
 HANDLERS_COMMANDS_STATUS_UNCERTAIN = "Отправка не подтверждена"
-HANDLERS_COMMANDS_NO_JOBS = "Загрузок нет. Пришли ссылку на публикацию."
+HANDLERS_COMMANDS_NO_JOBS = "Нет загрузок."
 HANDLERS_LINKS_LINKS_ACCEPTED = "Принято ссылок: {count}. Пришлю результат сюда."
-HANDLERS_START_WELCOME = "ThreadDock\n\nПришли ссылку на видео или фотопубликацию — я отправлю результат сюда.\n\n/settings — настройки · /archive — архив\n/status — загрузки · /help — помощь"
-SERVICES_APPLICATION_RESTARTING = "Бот перезапускается. Отправь ссылку немного позже."
+HANDLERS_START_WELCOME = "ThreadDock\n\nЗагрузка видео и фотопубликаций по ссылке.\n\n/settings — настройки · /archive — архив\n/status — загрузки · /help — справка"
+SERVICES_APPLICATION_RESTARTING = "Загрузка недоступна. Повтор доступен позже."
 SERVICES_DELIVERY_FILE_TOO_LARGE = "Файл превышает допустимый размер Telegram."
 SERVICES_DELIVERY_ORIGINAL_PHOTOS = "Фото"
 SERVICES_DELIVERY_AUDIO = "Аудио"
@@ -163,23 +159,23 @@ SERVICES_DELIVERY_SEND_PERMISSION_REVOKED = "Разрешение на отпр�
 SERVICES_HTTP_UNSAFE_MEDIA_URL = "Источник вернул небезопасный адрес файла."
 SERVICES_HTTP_SOURCE_DENIED = "Источник не разрешил получить публикацию."
 SERVICES_HTTP_SOURCE_TOO_LARGE = "Файл источника слишком большой."
-SERVICES_HTTP_EMPTY_FILE = "Источник вернул пустой файл."
+SERVICES_HTTP_EMPTY_FILE = "Файл недоступен."
 SERVICES_HTTP_TOO_MANY_REDIRECTS = "Слишком много перенаправлений у ссылки."
 SERVICES_HTTP_SOURCE_UNAVAILABLE = "Источник временно недоступен. Попробуй позже."
 SERVICES_JOBS_CHAT_DISABLED = "Обработка в этом чате отключена."
-SERVICES_JOBS_SEND_UNCERTAIN = "Отправка не подтверждена. Проверь чат, прежде чем отправить ссылку ещё раз."
+SERVICES_JOBS_SEND_UNCERTAIN = "Отправка не подтверждена. Перед повтором требуется проверить чат."
 SERVICES_JOBS_FILE_REJECTED = "Не удалось отправить файл."
-SERVICES_JOBS_INTERNAL_ERROR = "Не удалось обработать публикацию. Попробуй позже."
+SERVICES_JOBS_INTERNAL_ERROR = "Не удалось выполнить загрузку."
 SERVICES_JOBS_RETRY = "Повторить"
 SERVICES_DELIVERY_ALBUM_ACTIONS = "Скачать отдельно"
-SERVICES_LINKS_INVALID_CHARACTERS = "В ссылке есть недопустимые символы."
-SERVICES_LINKS_INVALID_URL = "Некорректная ссылка."
-SERVICES_LINKS_INVALID_HOST = "Некорректный адрес сайта."
-SERVICES_LINKS_WEB_URL_REQUIRED = "Разрешены только веб-ссылки."
-SERVICES_LINKS_CREDENTIALS_OR_PORT = "Ссылки с паролями или нестандартными портами запрещены."
-SERVICES_LINKS_UNSUPPORTED_SITE = "Ссылки с этого сайта не поддерживаются."
-SERVICES_LINKS_PUBLICATION_REQUIRED = "Пришли ссылку на публикацию, а не на главную страницу."
-SERVICES_LINKS_PLAYLIST_UNSUPPORTED = "Пришли ссылку на отдельную публикацию."
+SERVICES_LINKS_INVALID_CHARACTERS = "Не удалось открыть ссылку."
+SERVICES_LINKS_INVALID_URL = "Не удалось открыть ссылку."
+SERVICES_LINKS_INVALID_HOST = "Не удалось открыть ссылку."
+SERVICES_LINKS_WEB_URL_REQUIRED = "Нужна ссылка на публикацию."
+SERVICES_LINKS_CREDENTIALS_OR_PORT = "Нужна общедоступная ссылка."
+SERVICES_LINKS_UNSUPPORTED_SITE = "Сайт не поддерживается."
+SERVICES_LINKS_PUBLICATION_REQUIRED = "Нужна ссылка на публикацию."
+SERVICES_LINKS_PLAYLIST_UNSUPPORTED = "Нужна ссылка на одну публикацию."
 SERVICES_LINKS_INVALID_YOUTUBE_SHORT_URL = "Некорректная короткая ссылка YouTube."
 SERVICES_MEDIA_PROBE_FAILED = "Не удалось проверить медиафайл."
 SERVICES_MEDIA_INVALID_FILE = "Источник вернул повреждённый или неподдерживаемый файл."
@@ -248,10 +244,10 @@ COMMON_PRESENT = "есть"
 COMMON_ABSENT = "нет"
 
 HANDLERS_CALLBACKS_ALREADY_REQUESTED = "Файл уже запрошен."
-HANDLERS_CALLBACKS_ACTION_UNAVAILABLE = "Дождись завершения загрузки."
+HANDLERS_CALLBACKS_ACTION_UNAVAILABLE = "Загрузка продолжается."
 ARCHIVE_REASON_MATCHES = "Совпало: {words}."
-ARCHIVE_AUTHOR_OPTOUT = "Сохранение твоих сообщений отключено для всех владельцев. Записи и локальные файлы удалены. Бот попробует удалить известные ему копии в группах-хранилищах. Остатки в Telegram, скачанные экспорты и резервные копии удаляют их владельцы. /optin — снова разрешить сохранение новых сообщений."
-ARCHIVE_AUTHOR_OPTIN = "Сохранение твоих новых сообщений снова разрешено. Удалённая история не восстанавливается."
+ARCHIVE_AUTHOR_OPTOUT = "Сохранение сообщений автора отключено во всех архивах. Записи и локальные файлы удалены. Удаление известных копий в группах-хранилищах выполняется отдельно. Экспорты, резервные копии и оставшиеся копии удаляются вручную. /optin — разрешить сохранение новых сообщений."
+ARCHIVE_AUTHOR_OPTIN = "Сохранение новых сообщений автора разрешено. Удалённые записи не восстанавливаются."
 ARCHIVE_AUTHOR_OPTOUT_COMMAND = "Запретить архивировать мои сообщения"
 ARCHIVE_AUTHOR_OPTIN_COMMAND = "Разрешить архивировать мои сообщения"
 ARCHIVE_CONFIG_DOMAIN_MISMATCH = "ARCHIVE_DOMAIN должен совпадать с доменом ARCHIVE_PUBLIC_URL."
@@ -268,20 +264,20 @@ ARCHIVE_SERVICE_EDIT_COMPARISON = (
 ARCHIVE_SERVICE_EXPORT_INVALIDATED = "Данные архива удалены во время подготовки экспорта."
 ARCHIVE_SERVICE_EXPORT_INCOMPLETE = "Telegram прервал отправку архива. Доставлены только первые части."
 
-HANDLERS_CALLBACKS_ALREADY_QUEUED = "Файл уже запрошен. Он придёт один раз."
+HANDLERS_CALLBACKS_ALREADY_QUEUED = "Файл уже запрошен."
 
 HANDLERS_CALLBACKS_ALREADY_RUNNING = "Файл уже загружается или отправляется."
 
 HANDLERS_CALLBACKS_ALREADY_DONE = "Этот файл уже отправлен в переписку."
 
-DOWNLOAD_TRY_LATER = "Не удалось скачать публикацию. Попробуй позже."
-DOWNLOAD_TIME_LIMIT = "Не успел скачать. Попробуй ещё раз."
-DOWNLOAD_LIVE_UNSUPPORTED = "Прямые эфиры скачать не получится. Пришли ссылку на обычное видео."
+DOWNLOAD_TRY_LATER = "Публикация недоступна. Повтор доступен позже."
+DOWNLOAD_TIME_LIMIT = "Время загрузки истекло."
+DOWNLOAD_LIVE_UNSUPPORTED = "Загрузка прямых эфиров недоступна."
 DOWNLOAD_COMMENT_CAPTION = "💬 {text}"
 DOWNLOAD_NO_PHOTOS = "В этой публикации нет фотографий."
 DOWNLOAD_NO_AUDIO = "В этом видео нет звука."
 DOWNLOAD_UNAVAILABLE = "Публикация недоступна."
-DOWNLOAD_FAILED = "Не получилось скачать видео."
+DOWNLOAD_FAILED = "Не удалось скачать видео."
 DOWNLOAD_TOO_LARGE = "Видео слишком большое."
 GROUP_MODE_PHOTOS = "Фото будут приходить альбомом."
 GROUP_MODE_SLIDESHOW = "Фото с музыкой будут приходить слайдшоу."
@@ -292,25 +288,25 @@ ARCHIVE_SERVICE_NOTIFICATION_HEADER = "<b>{title}</b>\n{chat}"
 
 ARCHIVE_SERVICE_EMPTY_PREVIEW = "Без текста или подписи"
 
-HANDLERS_ARCHIVE_OVERVIEW = "Архив\n\nСохранение: {state}\nTelegram Business: {connection}\n\nВыбери переписки в настройках Telegram Business → Чат-боты. Затем включи архив в приложении или через /archive_on. Сообщения до подключения недоступны.\n\n/pause — пауза · /mute — уведомления · /export — выгрузка"
+HANDLERS_ARCHIVE_OVERVIEW = "Архив\n\nСохранение: {state}\nTelegram Business: {connection}\n\nСохраняются новые сообщения из разрешённых переписок Telegram Business.\n\n/archive_on — включить · /pause — пауза · /mute — уведомления · /export — экспорт"
 
 HANDLERS_ARCHIVE_STATE_ENABLED = "включено"
 
-HANDLERS_ARCHIVE_STATE_DISABLED = "выключено — отправь /archive_on"
+HANDLERS_ARCHIVE_STATE_DISABLED = "выключено"
 
-HANDLERS_ARCHIVE_STATE_PAUSED = "на паузе — отправь /pause"
+HANDLERS_ARCHIVE_STATE_PAUSED = "на паузе"
 
 HANDLERS_ARCHIVE_CONNECTED = "подключён"
 
-HANDLERS_ARCHIVE_NOT_CONNECTED = "подключение пока не найдено"
+HANDLERS_ARCHIVE_NOT_CONNECTED = "отключён"
 
 SERVICES_TELEGRAM_SETUP_COMMAND_ARCHIVE_ON = "Включить сохранение переписок"
 
 PREF_COMMAND = "Настройки загрузчика"
 PREF_ALLOW_COMMAND = "Разрешить ссылки участника (ответом)"
 PREF_DENY_COMMAND = "Убрать участника из списка (ответом)"
-PREF_PERSONAL = "Настройки загрузчика\n\nДействуют в чате с ботом и твоих Business-переписках.\n1. Фото: слайдшоу или альбом.\n2. Сколько показывать обычное фото.\n3. Сколько показывать живое фото. Если есть живое фото, остальные фото показываются столько же, но не меньше 2 секунд.\n\nСсылки с обеих сторон принимаются автоматически. Если ThreadDock подключён у вас обоих, ответ придёт один раз."
-PREF_GROUP = "Настройки загрузчика этой группы\n\n1. Фото: слайдшоу или альбом.\n2. Сколько показывать обычное фото.\n3. Сколько показывать живое фото. Если есть живое фото, остальные фото показываются столько же, но не меньше 2 секунд.\n4. Чьи ссылки принимать. Для списка участников используй /allow или /deny ответом на сообщение человека. Настройки меняют администраторы."
+PREF_PERSONAL = "Настройки загрузок в личном чате и Telegram Business.\n\nФормат фото, длительность кадра и Live Photo. При наличии Live Photo обычный кадр длится столько же, минимум 2 секунды."
+PREF_GROUP = "Настройки загрузок в группе.\n\nФормат фото, длительность кадра и Live Photo. /allow и /deny управляют списком участников при ответе на их сообщения."
 PREF_SLIDESHOW = "Слайдшоу"
 PREF_PHOTOS = "Фото"
 PREF_SECONDS = "{n} с / фото"
@@ -322,21 +318,23 @@ PREF_ALL = "Все участники"
 PREF_ADMINS = "Администраторы"
 PREF_SELECTED = "Из списка"
 PREF_FORBIDDEN = "Личные настройки доступны в чате с ботом, настройки группы — её администраторам."
-PREF_REPLY_REQUIRED = "Отправь эту команду ответом на сообщение участника. Затем выбери «Из списка» в /settings."
+PREF_REPLY_REQUIRED = "Команда применяется в ответ на сообщение участника."
 PREF_ALLOWED = "Участник добавлен в список. Фильтр «Из списка» включается в /settings."
 PREF_DENIED = "Участник убран из списка."
-PREF_SAVED = "Сохранено. Новые ссылки будут обработаны с этими настройками."
+PREF_SAVED = "Настройки сохранены для новых загрузок."
 
+INLINE_HELP_BUTTON = "Справка"
+INLINE_HELP = "Для отправки видео нужна одна ссылка после имени бота."
 INLINE_SEND_VIDEO = "Отправить видео"
 INLINE_OPEN_BOT = "Загрузить видео в боте"
-INLINE_LOADING = "Готовлю видео…"
+INLINE_LOADING = "Подготовка видео…"
 INLINE_STATUS = "Статус загрузки"
-INLINE_VIDEO_UNAVAILABLE = "Не удалось подготовить видео. Попробуй отправить ссылку ещё раз."
-INLINE_EXPIRED = "Запрос устарел. Вызови бота через @ ещё раз."
-INLINE_QUEUED = "Готовлю видео. После отправки вернись к inline-запросу."
+INLINE_VIDEO_UNAVAILABLE = "Видео недоступно."
+INLINE_EXPIRED = "Срок действия запроса истёк."
+INLINE_QUEUED = "Подготовка видео…"
 INLINE_RETURN = "Отправить в другой чат"
-GUEST_VIDEO_LINK_REQUIRED = "Пришли одну ссылку на видео с поддерживаемого сайта."
-GUEST_VIDEO_UNAVAILABLE = "Не удалось подготовить видео. Попробуй другую ссылку на видео."
+GUEST_VIDEO_LINK_REQUIRED = "Нужна одна ссылка на видео с поддерживаемого сайта."
+GUEST_VIDEO_UNAVAILABLE = "Видео недоступно."
 
 
 ARCHIVE_EXPORTS_TITLE = "Архив ThreadDock"
@@ -405,13 +403,13 @@ TELEGRAM_EN = {
     "ARCHIVE_WEB_EPHEMERAL_COPY_MISSING": "A saved copy is required to send this attachment.",
     "ARCHIVE_WEB_PROTECTED_MEDIA": "Telegram does not allow access to this attachment.",
     "ARCHIVE_WEB_REMOTE_MEDIA": "This attachment is available through Telegram.",
-    "CORE_ERRORS_CACHE_MISSING": "The saved file has expired. Download it again.",
-    "CORE_ERRORS_QUEUE_FULL": "The bot is busy. Try again shortly.",
+    "CORE_ERRORS_CACHE_MISSING": "The saved file is unavailable.",
+    "CORE_ERRORS_QUEUE_FULL": "Too many downloads. Try again later.",
     "DOWNLOAD_FAILED": "Could not download the video.",
-    "DOWNLOAD_LIVE_UNSUPPORTED": "Send a link to a recorded video. Live streams are unsupported.",
+    "DOWNLOAD_LIVE_UNSUPPORTED": "Live stream downloads are unavailable.",
     "DOWNLOAD_NO_AUDIO": "No audio is available for this video.",
     "DOWNLOAD_NO_PHOTOS": "There are no photos in this post.",
-    "DOWNLOAD_TIME_LIMIT": "The download timed out. Try again.",
+    "DOWNLOAD_TIME_LIMIT": "The download timed out.",
     "DOWNLOAD_TOO_LARGE": "The video is too large.",
     "DOWNLOAD_TRY_LATER": "Could not download the post. Try again later.",
     "DOWNLOAD_UNAVAILABLE": "This post is unavailable.",
@@ -420,7 +418,7 @@ TELEGRAM_EN = {
     "GROUP_MODE_PHOTOS": "Photos will arrive as albums.",
     "GROUP_MODE_SLIDESHOW": "Photos with music will arrive as slideshows.",
     "GUEST_VIDEO_LINK_REQUIRED": "Send one video link from a supported site.",
-    "GUEST_VIDEO_UNAVAILABLE": "Could not prepare the video. Send a link to another video.",
+    "GUEST_VIDEO_UNAVAILABLE": "Video unavailable.",
     "HANDLERS_ARCHIVE_ARCHIVE_ENABLED": "Archive enabled for the conversations allowed in Telegram Business. Only new messages the bot receives can be archived.",
     "HANDLERS_ARCHIVE_ARCHIVE_NO_WEB": "The archive app is unavailable. Use /archive_on, /pause, /mute, /stats or /export in this chat.",
     "HANDLERS_ARCHIVE_ARCHIVE_PAUSED": "Archive paused. New messages will not be saved.",
@@ -431,60 +429,62 @@ TELEGRAM_EN = {
     "HANDLERS_ARCHIVE_CONSENT_CANCEL": "Cancel",
     "HANDLERS_ARCHIVE_CONSENT_CANCELLED": "Confirmation cancelled.",
     "HANDLERS_ARCHIVE_CONSENT_ENABLE": "Enable archive",
-    "HANDLERS_ARCHIVE_CONSENT_EXPIRED": "Confirmation expired. Send /archive_on again.",
-    "HANDLERS_ARCHIVE_CONSENT_PROMPT": "Enable the archive? ThreadDock will store new messages and attachments from the private conversations you allow in Telegram Business. Earlier history is unavailable. Use /pause to pause archiving. Authors can use /optout to exclude their messages.",
+    "HANDLERS_ARCHIVE_CONSENT_EXPIRED": "Confirmation expired. Use /archive_on to start again.",
+    "HANDLERS_ARCHIVE_CONSENT_PROMPT": "ThreadDock will store new messages and attachments from permitted private Telegram Business conversations. Earlier history is unavailable.\n\n/pause pauses archiving. /optout excludes the author’s messages.",
     "HANDLERS_ARCHIVE_DELETE_INSTRUCTIONS": "In the app settings you can clear history, reset statistics or delete the archive. The bot will try to remove known storage group copies. Remove any remaining copies, exports and backups yourself.",
     "HANDLERS_ARCHIVE_EXPORT_FORMATS": "Formats: /export json, /export csv, /export md, /export html",
-    "HANDLERS_ARCHIVE_EXPORT_QUEUED": "Preparing the export. Check this chat for the files.",
+    "HANDLERS_ARCHIVE_EXPORT_QUEUED": "Preparing export…",
     "HANDLERS_ARCHIVE_FAVORITE_ADDED": "Added to favorites.",
     "HANDLERS_ARCHIVE_FAVORITE_REMOVED": "Removed from favorites.",
     "HANDLERS_ARCHIVE_INVALID_BUTTON": "This button is no longer available.",
     "HANDLERS_ARCHIVE_NOTIFICATIONS_DISABLED": "Notifications disabled. Archiving continues.",
     "HANDLERS_ARCHIVE_NOTIFICATIONS_ENABLED": "Notifications enabled.",
     "HANDLERS_ARCHIVE_NOT_CONNECTED": "disconnected",
-    "HANDLERS_ARCHIVE_OVERVIEW": "Archive\n\nArchiving: {state}\nTelegram Business: {connection}\n\nChoose conversations in Telegram Business → Chatbots. Enable the archive in the app or with /archive_on. Earlier messages are unavailable.\n\n/pause — pause · /mute — notifications · /export — export",
+    "HANDLERS_ARCHIVE_OVERVIEW": "Archive\n\nArchiving: {state}\nTelegram Business: {connection}\n\nThe archive stores new messages from permitted Telegram Business conversations.\n\n/archive_on — enable · /pause — pause · /mute — notifications · /export — export",
     "HANDLERS_ARCHIVE_PIN_REQUIRED": "This archive uses a PIN. Open the app and unlock it to continue.",
     "HANDLERS_ARCHIVE_PRIVATE_ARCHIVE_REQUIRED": "Open your archive in your private chat with the bot.",
     "HANDLERS_ARCHIVE_RECORD_MISSING": "This record is no longer available in your archive.",
     "HANDLERS_ARCHIVE_SETTINGS_BUTTON": "Archive settings",
-    "HANDLERS_ARCHIVE_STATE_DISABLED": "off — use /archive_on",
+    "HANDLERS_ARCHIVE_STATE_DISABLED": "off",
     "HANDLERS_ARCHIVE_STATE_ENABLED": "on",
-    "HANDLERS_ARCHIVE_STATE_PAUSED": "paused — use /pause",
+    "HANDLERS_ARCHIVE_STATE_PAUSED": "paused",
     "HANDLERS_ARCHIVE_STATS_BUTTON": "Statistics",
-    "HANDLERS_ARCHIVE_STATS_SUMMARY": "Archive · last 30 days\n\nConversations: {chats}\nMessages: {messages}\nDeleted: {deleted}\nEdited: {edited}\nFavorites: {favorites}",
+    "HANDLERS_ARCHIVE_STATS_SUMMARY": "Archive · 30 days\n\nConversations: {chats}\nMessages: {messages}\nDeleted: {deleted}\nEdited: {edited}\nFavorites: {favorites}",
     "HANDLERS_ARCHIVE_UNLOCK_REQUIRED": "Unlock the archive in the app first.",
     "HANDLERS_ARCHIVE_VAULT_BOUND": "Storage group connected. Each conversation has its own topic. The bot will copy existing attachments as they are available.",
     "HANDLERS_ARCHIVE_VAULT_REQUEST_REQUIRED": "Request a group picker in the archive settings first.",
     "HANDLERS_CALLBACKS_ALREADY_DONE": "This file was already sent to the conversation.",
-    "HANDLERS_CALLBACKS_ALREADY_QUEUED": "Already requested. The file will arrive once.",
+    "HANDLERS_CALLBACKS_ALREADY_QUEUED": "This file was already requested.",
     "HANDLERS_CALLBACKS_ALREADY_REQUESTED": "This file was already requested.",
     "HANDLERS_CALLBACKS_ALREADY_RUNNING": "Already downloading or sending.",
     "HANDLERS_CALLBACKS_DELIVERY_UNAVAILABLE": "The file cannot be sent right now.",
     "HANDLERS_CALLBACKS_INVALID_BUTTON": "This button is no longer available.",
-    "HANDLERS_CALLBACKS_JOB_EXPIRED": "This request expired. Send the link again.",
-    "HANDLERS_CALLBACKS_QUEUED": "Download requested.",
+    "HANDLERS_CALLBACKS_JOB_EXPIRED": "The request expired.",
+    "HANDLERS_CALLBACKS_QUEUED": "Downloading…",
     "HANDLERS_CALLBACKS_SENDER_ONLY": "Only the person who sent the link can use this button.",
     "HANDLERS_COMMANDS_GROUP_ADMIN_ONLY": "Only group admins can change this setting.",
     "HANDLERS_COMMANDS_GROUP_DISABLED": "Automatic downloads disabled.",
     "HANDLERS_COMMANDS_GROUP_ENABLED": "Automatic downloads enabled.",
     "HANDLERS_COMMANDS_GROUP_ONLY": "This command is for group admins.",
-    "HANDLERS_COMMANDS_HELP": "Private chat: send a link to a post. Use /settings for photo and slideshow formats and /status to check downloads.\n\nGroups: admins use /enable and /disable for automatic downloads. /photos and /slideshow change the format.\n\nTelegram Business: the bot handles links while Telegram allows it to reply. If both people connected it, only one reply is sent.\n\nInline: type @botname and a video link to share from another conversation.\n\nArchive: /archive opens the archive, /archive_on enables it, /pause pauses or resumes it, /mute toggles notices, /stats shows statistics, /export sends an export, and /delete_me opens deletion settings. /optout excludes your messages from all archives and /optin allows new messages again.\n\nSources: TikTok, Instagram, YouTube, VK, X, Reddit, Pinterest and Vimeo. Photos and audio depend on the post. Restricted or unavailable posts may fail.",
-    "HANDLERS_COMMANDS_NO_JOBS": "No downloads. Send a link to a post.",
+    "HANDLERS_COMMANDS_HELP": "Private chat — downloads from links. /settings for photo format, /status for downloads.\n\nGroups — admins can turn downloads on or off with /enable and /disable, and choose a format with /photos and /slideshow.\n\nTelegram Business — links in connected conversations are handled while replies are allowed. Two connections still produce one result.\n\nInline — the bot’s username and a video link in the message field.\n\nArchive — /archive, /archive_on, /pause, /mute, /stats, /export, /delete_me.\n/optout excludes an author’s messages from archives. /optin allows new messages again.\n\nTikTok, Instagram, YouTube, VK, X, Reddit, Pinterest and Vimeo. Photos and audio depend on the post.",
+    "HANDLERS_COMMANDS_NO_JOBS": "No downloads.",
     "HANDLERS_COMMANDS_STATUS_DONE": "Complete",
     "HANDLERS_COMMANDS_STATUS_FAILED": "Failed",
     "HANDLERS_COMMANDS_STATUS_PENDING": "Waiting",
     "HANDLERS_COMMANDS_STATUS_RUNNING": "Downloading",
     "HANDLERS_COMMANDS_STATUS_SENDING": "Sending",
     "HANDLERS_COMMANDS_STATUS_UNCERTAIN": "Delivery unconfirmed",
-    "HANDLERS_START_WELCOME": "ThreadDock\n\nSend a link to a video or photo post and I’ll send the result here.\n\n/settings — settings · /archive — archive\n/status — downloads · /help — help",
-    "INLINE_EXPIRED": "The request expired. Mention the bot again with @.",
+    "HANDLERS_START_WELCOME": "ThreadDock\n\nDownload videos and photo posts from links.\n\n/settings — settings · /archive — archive\n/status — downloads · /help — help",
+    "INLINE_EXPIRED": "The request expired.",
+    "INLINE_HELP_BUTTON": "Help",
+    "INLINE_HELP": "One video link is required after the bot’s username.",
     "INLINE_LOADING": "Preparing video…",
     "INLINE_OPEN_BOT": "Download video in the bot",
-    "INLINE_QUEUED": "Preparing the video. When it arrives, return to the inline search.",
+    "INLINE_QUEUED": "Preparing video…",
     "INLINE_RETURN": "Send to another chat",
     "INLINE_SEND_VIDEO": "Send video",
     "INLINE_STATUS": "Download status",
-    "INLINE_VIDEO_UNAVAILABLE": "Could not prepare the video. Try sending the link again.",
+    "INLINE_VIDEO_UNAVAILABLE": "Video unavailable.",
     "PREF_ADMINS": "Admins",
     "PREF_ALL": "Everyone",
     "PREF_ALLOWED": "Member added. Choose Allowlist in /settings to use the list.",
@@ -495,11 +495,11 @@ TELEGRAM_EN = {
     "PREF_DENY_COMMAND": "Remove a member from the allowlist (reply)",
     "PREF_FORBIDDEN": "Open your settings in a private bot chat. Group settings require an admin.",
     "PREF_FULL": "Full Live Photo",
-    "PREF_GROUP": "Group download settings\n\n1. Choose slideshows or albums.\n2. Set the duration for still photos.\n3. Set the duration for Live Photos. When present, still photos follow that duration with a minimum of 2 seconds.\n4. Choose whose links to accept. Admins can reply to a member with /allow or /deny.",
+    "PREF_GROUP": "Group download settings.\n\nPhoto format and duration for stills and Live Photos. Admins can reply to a member’s message with /allow or /deny to manage the allowlist.",
     "PREF_LIMIT": "Live Photo up to {n} s",
-    "PREF_PERSONAL": "Download settings\n\nApplies to your private bot chat and Business conversations. Choose slideshows or albums and set the duration for still and Live Photos. When a Live Photo is present, stills follow its duration with a minimum of 2 seconds.\n\nThe bot accepts links from both sides of a Business conversation. If both people connected it, only one reply is sent.",
+    "PREF_PERSONAL": "Download settings for the private bot chat and Telegram Business.\n\nPhoto format and duration for stills and Live Photos. When a Live Photo is included, stills follow its duration with a minimum of 2 seconds.",
     "PREF_PHOTOS": "Photos",
-    "PREF_REPLY_REQUIRED": "Reply to a member’s message with the command. Then choose Allowlist in /settings.",
+    "PREF_REPLY_REQUIRED": "This command applies when used in reply to a member’s message.",
     "PREF_SAVED": "Saved. These settings apply to new links.",
     "PREF_SECONDS": "{n} s per photo",
     "PREF_SELECTED": "Allowlist",
@@ -514,9 +514,9 @@ TELEGRAM_EN = {
     "SERVICES_DELIVERY_SEND_PERMISSION_REVOKED": "The bot no longer has permission to send.",
     "SERVICES_JOBS_CHAT_DISABLED": "Automatic downloads are disabled in this chat.",
     "SERVICES_JOBS_FILE_REJECTED": "Could not send this file.",
-    "SERVICES_JOBS_INTERNAL_ERROR": "Could not process the post. Try again later.",
+    "SERVICES_JOBS_INTERNAL_ERROR": "Could not complete the download.",
     "SERVICES_JOBS_RETRY": "Retry",
-    "SERVICES_JOBS_SEND_UNCERTAIN": "Delivery is unconfirmed. Check the chat before sending the link again.",
+    "SERVICES_JOBS_SEND_UNCERTAIN": "Delivery is unconfirmed. Check the chat before retrying.",
     "SERVICES_LINKS_CREDENTIALS_OR_PORT": "Send a public link to the post.",
     "SERVICES_LINKS_INVALID_CHARACTERS": "Could not open the link.",
     "SERVICES_LINKS_INVALID_HOST": "Could not open the link.",
