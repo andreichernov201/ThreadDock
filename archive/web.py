@@ -396,9 +396,11 @@ def create_web_app(service) -> web.Application:
 
     @routes.get("/api/chats")
     async def chats(request):
-        return web.json_response(
-            {"items": repository.chats(request["owner"]["owner_id"], query=request.query.get("q", ""))}
-        )
+        owner_id = request["owner"]["owner_id"]
+        response = {"items": repository.chats(owner_id, query=request.query.get("q", ""))}
+        if "chat" in request.query:
+            response["selected_chat"] = repository.chat_id_for(owner_id, number(request, "chat"))
+        return web.json_response(response)
 
     @routes.get("/api/events")
     async def events(request):

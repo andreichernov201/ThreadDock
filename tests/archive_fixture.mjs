@@ -319,7 +319,13 @@ export function createArchiveFixture() {
                     operator: false,
                 };
             }
-            if (route === "/api/chats") return { items: chats };
+            if (route === "/api/chats") {
+                const selected = Number(url.searchParams.get("chat"));
+                return {
+                    items: chats,
+                    selected_chat: selected === 99 ? 1 : selected || undefined,
+                };
+            }
             if (route === "/api/events") {
                 let items = events.filter((item) =>
                     !["new", "keyword"].includes(item.kind) &&
@@ -428,6 +434,7 @@ export function createArchiveFixture() {
                             chat.id === Number(url.searchParams.get("chat"))
                         ).map((chat) => ({
                             title: chat.title,
+                            username: chat.username,
                             messages: chat.message_count,
                         })),
                         media_types: [{ kind: "photo", files: 42 }, {

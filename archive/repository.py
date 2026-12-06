@@ -10,6 +10,7 @@ import uuid
 from archive.auth import new_token, token_hash
 from archive.config import PREFETCH_TTL
 from archive.content import keyword_matches, visible_content, word_diff
+from archive.reconnect import LATEST_VERSION, version_order, version_position
 from archive.schema import DEFAULT_MEDIA_TYPES, DEFAULT_MEDIA_TYPES_JSON, migrate
 from archive.timezones import local_timestamp, zone_info
 from core import texts as T
@@ -31,7 +32,6 @@ BOOLEAN_SETTINGS = {
 MEDIA_TYPES = set(DEFAULT_MEDIA_TYPES)
 RECORD_KINDS = "('edited','deleted','unknown_deleted','reply_media','protected_media')"
 FEED_KINDS = RECORD_KINDS[:-1] + ",'profile')"
-LATEST_VERSION = "changed_at DESC,coalesce(json_extract(payload,'$.archive_edit'),1) DESC,id DESC"
 RETAINED_MESSAGE = (
     """EXISTS (SELECT 1 FROM archive_events retained
  WHERE retained.message_id=m.id AND retained.owner_id=m.owner_id
@@ -219,29 +219,114 @@ class ArchiveRepository:
                 )
         return self.public_owner(owner_id)
 
-    def save_connection(self, identifier: str, owner_id: int, enabled: bool, rights: dict) -> None:
+    def save_connection(
+        self, identifier: str, owner_id: int, enabled: bool, rights: dict, *, connected_at: float = 0
+    ) -> None:
         self.ensure_owner(owner_id)
-        old = self.db.execute(
-            "SELECT disconnected_at FROM archive_connection_details WHERE connection_id=? AND owner_id=?",
-            (identifier, owner_id),
-        ).fetchone()
-        disconnected = None if enabled else ((old[0] if old else None) or time.time())
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            old = self.connection(owner_id, identifier)
+            current = self.current_connection(owner_id)
+            disconnected = None if enabled else ((old and old["disconnected_at"]) or time.time())
             self.db.execute(
-                "INSERT OR REPLACE INTO archive_connection_details VALUES (?,?,?,?,?)",
-                (identifier, owner_id, json.dumps(rights), int(enabled), disconnected),
+                """INSERT INTO archive_connection_details(connection_id,owner_id,rights,enabled,disconnected_at,connected_at)
+                VALUES (?,?,?,?,?,?) ON CONFLICT(connection_id) DO UPDATE SET rights=excluded.rights,
+                enabled=excluded.enabled, disconnected_at=excluded.disconnected_at,
+                connected_at=max(archive_connection_details.connected_at,excluded.connected_at)
+                WHERE archive_connection_details.owner_id=excluded.owner_id""",
+                (identifier, owner_id, json.dumps(rights), int(enabled), disconnected, connected_at),
             )
+            newer = current and (
+                (connected_at, old is None) > (current["connected_at"], False)
+                if connected_at and current["connected_at"]
+                else old is None
+            )
+            if (not current or (enabled and newer)) and self.connection(owner_id, identifier):
+                self.db.execute(
+                    """INSERT INTO archive_current_connections(owner_id,connection_id) VALUES (?,?)
+                    ON CONFLICT(owner_id) DO UPDATE SET connection_id=excluded.connection_id""",
+                    (owner_id, identifier),
+                )
 
     def connections(self, owner_id: int) -> list[dict]:
-        rows = self.db.execute("SELECT * FROM archive_connection_details WHERE owner_id=?", (owner_id,)).fetchall()
+        rows = self.db.execute(
+            """SELECT d.connection_id,d.owner_id,d.rights,d.disconnected_at,
+            (d.enabled AND d.connection_id IS c.connection_id) AS enabled
+            FROM archive_connection_details d LEFT JOIN archive_current_connections c ON c.owner_id=d.owner_id
+            WHERE d.owner_id=?""",
+            (owner_id,),
+        ).fetchall()
         return [{**dict(row), "rights": json.loads(row["rights"])} for row in rows]
 
     def connection(self, owner_id: int, identifier: str) -> dict | None:
-        return next((row for row in self.connections(owner_id) if row["connection_id"] == identifier), None)
+        row = self.db.execute(
+            "SELECT * FROM archive_connection_details WHERE owner_id=? AND connection_id=?", (owner_id, identifier)
+        ).fetchone()
+        return {**dict(row), "rights": json.loads(row["rights"])} if row else None
+
+    def current_connection(self, owner_id: int) -> dict | None:
+        row = self.db.execute(
+            """SELECT d.* FROM archive_current_connections c JOIN archive_connection_details d
+            ON d.connection_id=c.connection_id AND d.owner_id=c.owner_id WHERE c.owner_id=?""",
+            (owner_id,),
+        ).fetchone()
+        return {**dict(row), "rights": json.loads(row["rights"])} if row else None
+
+    def chat_id_for(self, owner_id: int, identifier: int) -> int:
+        row = self.db.execute(
+            "SELECT chat_id FROM archive_chat_aliases WHERE owner_id=? AND old_id=?", (owner_id, identifier)
+        ).fetchone()
+        return row[0] if row else identifier
+
+    def _message_id_for(self, owner_id: int, identifier: int) -> int:
+        row = self.db.execute(
+            "SELECT message_id FROM archive_message_aliases WHERE owner_id=? AND old_id=?", (owner_id, identifier)
+        ).fetchone()
+        return row[0] if row and row[0] is not None else identifier
 
     def chat(self, owner_id: int, identifier: int) -> dict | None:
         return _dict(
-            self.db.execute("SELECT * FROM archive_chats WHERE owner_id=? AND id=?", (owner_id, identifier)).fetchone()
+            self.db.execute(
+                "SELECT * FROM archive_chats WHERE owner_id=? AND id=?",
+                (owner_id, self.chat_id_for(owner_id, identifier)),
+            ).fetchone()
+        )
+
+    def _capture_chat(self, owner_id, connection_id, telegram_id, title, username, at):
+        self.db.execute(
+            """INSERT INTO archive_chats(id,owner_id,connection_id,telegram_id,title,username,last_at)
+            VALUES (max(coalesce((SELECT max(id) FROM archive_chats),0),
+                        coalesce((SELECT max(old_id) FROM archive_chat_aliases),0))+1,?,?,?,?,?,?)
+            ON CONFLICT(owner_id,telegram_id) DO NOTHING""",
+            (owner_id, connection_id, telegram_id, title, username, at),
+        )
+        return self.db.execute(
+            "SELECT * FROM archive_chats WHERE owner_id=? AND telegram_id=?", (owner_id, telegram_id)
+        ).fetchone()
+
+    def _update_chat_profile(self, chat, title, username, at, update_id):
+        if at < chat["profile_at"] or (at == chat["profile_at"] and (update_id or 0) < chat["profile_update_id"]):
+            return
+        if title == str(chat["telegram_id"]):
+            if not username:
+                return
+            title = chat["title"]
+        if (chat["title"], chat["username"]) != (title, username):
+            self._event(
+                chat["owner_id"],
+                chat["id"],
+                None,
+                "profile",
+                at,
+                f"profile:{chat['id']}:{hashlib.sha256((title + username).encode()).hexdigest()}:{int(at // 60)}",
+                payload={
+                    "before": {"title": chat["title"], "username": chat["username"]},
+                    "after": {"title": title, "username": username},
+                },
+            )
+        self.db.execute(
+            "UPDATE archive_chats SET title=?,username=?,profile_at=?,profile_update_id=? WHERE id=?",
+            (title, username, at, update_id or 0, chat["id"]),
         )
 
     def chats(self, owner_id: int, *, query: str = "") -> list[dict]:
@@ -262,6 +347,7 @@ class ArchiveRepository:
         return [dict(row) for row in rows]
 
     def update_chat(self, owner_id: int, identifier: int, changes: dict) -> dict:
+        identifier = self.chat_id_for(owner_id, identifier)
         if not self.chat(owner_id, identifier):
             raise LookupError("Chat not found")
         if set(changes) - {"muted", "mark_read", "excluded"} or any(
@@ -332,45 +418,27 @@ class ArchiveRepository:
         ).hexdigest()
         now = time.time()
         with self.db:
-            self.db.execute(
-                "INSERT OR IGNORE INTO archive_chats(owner_id,connection_id,telegram_id,title,username,last_at) VALUES (?,?,?,?,?,?)",
-                (owner_id, connection_id, source_chat_id, title, username, sent_at),
-            )
-            chat = self.db.execute(
-                "SELECT * FROM archive_chats WHERE owner_id=? AND connection_id=? AND telegram_id=?",
-                (owner_id, connection_id, source_chat_id),
-            ).fetchone()
-            if (
-                chat["excluded"]
-                or self.db.execute(
-                    "SELECT 1 FROM archive_stat_messages WHERE chat_id=? AND telegram_id=?",
-                    (chat["id"], telegram_id),
-                ).fetchone()
-            ):
+            chat = self._capture_chat(owner_id, connection_id, source_chat_id, title, username, sent_at)
+            if chat["excluded"]:
                 return None
-            if (chat["title"], chat["username"]) != (title, username):
-                self._event(
-                    owner_id,
-                    chat["id"],
-                    None,
-                    "profile",
-                    now,
-                    f"profile:{chat['id']}:{hashlib.sha256((title + username).encode()).hexdigest()}:{int(now // 60)}",
-                    payload={
-                        "before": {"title": chat["title"], "username": chat["username"]},
-                        "after": {"title": title, "username": username},
-                    },
-                )
+            if not captured_from_reply:
+                self._update_chat_profile(chat, title, username, changed_at, update_id)
+            if self.db.execute(
+                "SELECT 1 FROM archive_stat_messages WHERE chat_id=? AND telegram_id=?", (chat["id"], telegram_id)
+            ).fetchone():
+                return None
             self.db.execute(
-                "UPDATE archive_chats SET title=?,username=?,last_at=max(last_at,?) WHERE id=?",
-                (title, username, sent_at, chat["id"]),
+                "UPDATE archive_chats SET last_at=max(last_at,?) WHERE id=?",
+                (sent_at, chat["id"]),
             )
             old = self.db.execute(
                 "SELECT * FROM archive_messages WHERE chat_id=? AND telegram_id=?", (chat["id"], telegram_id)
             ).fetchone()
             if old is None:
                 cursor = self.db.execute(
-                    "INSERT INTO archive_messages(owner_id,chat_id,telegram_id,sent_at,outgoing,sender_id,body,media_group_id,reply_to) VALUES (?,?,?,?,?,?,?,?,?)",
+                    """INSERT INTO archive_messages(id,owner_id,chat_id,telegram_id,sent_at,outgoing,sender_id,body,media_group_id,reply_to)
+                    VALUES (max(coalesce((SELECT max(id) FROM archive_messages),0),
+                                coalesce((SELECT max(old_id) FROM archive_message_aliases),0))+1,?,?,?,?,?,?,?,?,?)""",
                     (
                         owner_id,
                         chat["id"],
@@ -387,9 +455,9 @@ class ArchiveRepository:
             else:
                 message_id = old["id"]
             before = self.db.execute(
-                """SELECT * FROM archive_versions WHERE message_id=? AND changed_at<=?
+                f"""SELECT * FROM archive_versions WHERE message_id=? AND changed_at<=?
                 AND (? OR coalesce(json_extract(payload,'$.archive_edit'),changed_at>?)=0)
-                ORDER BY changed_at DESC,coalesce(json_extract(payload,'$.archive_edit'),1) DESC,id DESC LIMIT 1""",
+                ORDER BY {LATEST_VERSION} LIMIT 1""",
                 (message_id, changed_at, int(edited_update), sent_at),
             ).fetchone()
             # Nested replies can omit fields or carry an older copy of a known version.
@@ -550,12 +618,11 @@ class ArchiveRepository:
         )
         # A late original can prove that the next alleged edit had identical content.
         next_edit = self.db.execute(
-            """SELECT e.id,e.kind,v.payload FROM archive_versions current JOIN archive_versions v
+            f"""SELECT e.id,e.kind,v.payload FROM archive_versions current JOIN archive_versions v
             ON v.message_id=current.message_id JOIN archive_events e ON e.version_id=v.id
             WHERE current.id=? AND e.kind IN ('new','edited')
-            AND (v.changed_at,coalesce(json_extract(v.payload,'$.archive_edit'),1),v.id)
-                >(current.changed_at,coalesce(json_extract(current.payload,'$.archive_edit'),1),current.id)
-            ORDER BY v.changed_at,v.id LIMIT 1""",
+            AND {version_position("v")}>{version_position("current")}
+            ORDER BY {version_order("v")} LIMIT 1""",
             (version_id,),
         ).fetchone()
         if (
@@ -590,14 +657,7 @@ class ArchiveRepository:
             return 0
         now, count = time.time(), 0
         with self.db:
-            self.db.execute(
-                "INSERT OR IGNORE INTO archive_chats(owner_id,connection_id,telegram_id,title,username,last_at) VALUES (?,?,?,?,?,?)",
-                (owner_id, connection_id, source_chat_id, title, username, now),
-            )
-            chat = self.db.execute(
-                "SELECT * FROM archive_chats WHERE owner_id=? AND connection_id=? AND telegram_id=?",
-                (owner_id, connection_id, source_chat_id),
-            ).fetchone()
+            chat = self._capture_chat(owner_id, connection_id, source_chat_id, title, username, now)
             if chat["excluded"]:
                 return 0
             for telegram_id in dict.fromkeys(telegram_ids):
@@ -626,7 +686,9 @@ class ArchiveRepository:
                     if self.author_excluded(source_chat_id):
                         continue
                     cursor = self.db.execute(
-                        "INSERT INTO archive_messages(owner_id,chat_id,telegram_id,sent_at,outgoing,deleted_at) VALUES (?,?,?,?,0,?)",
+                        """INSERT INTO archive_messages(id,owner_id,chat_id,telegram_id,sent_at,outgoing,deleted_at)
+                        VALUES (max(coalesce((SELECT max(id) FROM archive_messages),0),
+                                    coalesce((SELECT max(old_id) FROM archive_message_aliases),0))+1,?,?,?,?,0,?)""",
                         (owner_id, chat["id"], telegram_id, now, now),
                     )
                     message_id, kind = cursor.lastrowid, "unknown_deleted"
@@ -653,6 +715,7 @@ class ArchiveRepository:
         return count
 
     def retained(self, owner_id: int, message_id: int) -> bool:
+        message_id = self._message_id_for(owner_id, message_id)
         return (
             self.db.execute(
                 f"SELECT 1 FROM archive_messages m WHERE m.owner_id=? AND m.id=? AND {RETAINED_MESSAGE}",
@@ -732,12 +795,11 @@ class ArchiveRepository:
     def previous_version(self, owner_id: int, message_id: int, version_id: int) -> dict | None:
         return _dict(
             self.db.execute(
-                """SELECT before.* FROM archive_versions before JOIN archive_versions current
+                f"""SELECT before.* FROM archive_versions before JOIN archive_versions current
             ON current.owner_id=before.owner_id AND current.message_id=before.message_id
             WHERE current.id=? AND current.owner_id=? AND current.message_id=?
-            AND (before.changed_at,coalesce(json_extract(before.payload,'$.archive_edit'),1),before.id)
-                <(current.changed_at,coalesce(json_extract(current.payload,'$.archive_edit'),1),current.id)
-            ORDER BY before.changed_at DESC,coalesce(json_extract(before.payload,'$.archive_edit'),1) DESC,before.id DESC LIMIT 1""",
+            AND {version_position("before")}<{version_position("current")}
+            ORDER BY {version_order("before", descending=True)} LIMIT 1""",
                 (version_id, owner_id, message_id),
             ).fetchone()
         )
@@ -750,14 +812,19 @@ class ArchiveRepository:
                 AND EXISTS (
                   SELECT 1 FROM archive_messages m JOIN archive_chats c ON c.id=m.chat_id
                   JOIN archive_media a ON a.message_id=m.id
-                  WHERE c.connection_id=jobs.business_id AND c.telegram_id=jobs.chat_id
+                  WHERE c.telegram_id=jobs.chat_id AND (c.connection_id=jobs.business_id OR EXISTS (
+                    SELECT 1 FROM connections route WHERE route.id=jobs.business_id AND route.owner_id=c.owner_id
+                  ))
                   AND m.telegram_id=jobs.message_id)"""
             ).rowcount
 
     def message(self, owner_id: int, identifier: int) -> dict | None:
+        identifier = self._message_id_for(owner_id, identifier)
         row = _dict(
             self.db.execute(
-                "SELECT m.*,c.title AS chat_title,c.connection_id,c.telegram_id AS source_chat_id FROM archive_messages m JOIN archive_chats c ON c.id=m.chat_id WHERE m.owner_id=? AND m.id=?",
+                """SELECT m.*,c.title AS chat_title,c.username AS chat_username,c.connection_id,
+                c.telegram_id AS source_chat_id FROM archive_messages m
+                JOIN archive_chats c ON c.id=m.chat_id WHERE m.owner_id=? AND m.id=?""",
                 (owner_id, identifier),
             ).fetchone()
         )
@@ -771,10 +838,10 @@ class ArchiveRepository:
             row["kind"] = row["kind"][0] if row["kind"] else None
             row["media"] = self.media_for_message(owner_id, identifier)
             versions = self.db.execute(
-                """SELECT v.*, e.kind AS event_kind FROM archive_versions v LEFT JOIN archive_events e
+                f"""SELECT v.*, e.kind AS event_kind FROM archive_versions v LEFT JOIN archive_events e
                 ON e.version_id=v.id AND e.kind IN ('new','edited')
                 WHERE v.owner_id=? AND v.message_id=?
-                ORDER BY v.changed_at,coalesce(json_extract(v.payload,'$.archive_edit'),1),v.id""",
+                ORDER BY {version_order("v")}""",
                 (owner_id, identifier),
             ).fetchall()
             before = None
@@ -796,6 +863,7 @@ class ArchiveRepository:
         return row
 
     def messages(self, owner_id: int, chat_id: int, *, cursor: int = 0, mode: str = "all", limit: int = 50) -> dict:
+        chat_id = self.chat_id_for(owner_id, chat_id)
         if not self.chat(owner_id, chat_id):
             raise LookupError("Chat not found")
         conditions = {
@@ -825,6 +893,7 @@ class ArchiveRepository:
         chat_id: int = 0,
         limit: int = 50,
     ) -> dict:
+        chat_id = self.chat_id_for(owner_id, chat_id)
         where = "e.owner_id=? AND (?=0 OR e.chat_id=?)"
         values = [owner_id, chat_id, chat_id]
         if cursor and before is None:
@@ -882,6 +951,7 @@ class ArchiveRepository:
         mode: str = "all",
         events_only: bool = True,
     ) -> dict:
+        chat_id = self.chat_id_for(owner_id, chat_id)
         words = re.findall(r"\w+", query[:200], re.UNICODE)[:12]
         if not words:
             return {"items": [], "next_cursor": None}
@@ -900,12 +970,13 @@ class ArchiveRepository:
         if events_only:
             where += f" AND {RETAINED_MESSAGE}"
         rows = self.db.execute(
-            f"""SELECT m.*,c.title AS chat_title,v.body AS match_text,
+            f"""SELECT m.*,c.title AS chat_title,c.username,v.body AS match_text,
               (SELECT group_concat(json_extract(a.value,'$.filename'),', ')
                FROM json_each(v.payload,'$.media') a) AS match_filenames FROM archive_messages m
             JOIN archive_chats c ON c.id=m.chat_id JOIN archive_versions v ON v.id=(
-              SELECT max(s.rowid) FROM archive_search s WHERE archive_search MATCH ?
-              AND s.owner_id=? AND s.message_id=m.id)
+              SELECT s.rowid FROM archive_search s JOIN archive_versions matched ON matched.id=s.rowid
+              WHERE archive_search MATCH ? AND s.owner_id=? AND s.message_id=m.id
+              ORDER BY {version_order("matched", descending=True)} LIMIT 1)
             WHERE m.owner_id=? AND (?=0 OR m.chat_id=?) AND (?=0 OR m.id<?) AND ({where})
             ORDER BY m.id DESC LIMIT ?""",
             (match, owner_id, owner_id, chat_id, chat_id, cursor, cursor, limit + 1),
@@ -914,6 +985,7 @@ class ArchiveRepository:
         return {"items": items, "next_cursor": items[-1]["id"] if len(rows) > limit else None}
 
     def favorite(self, owner_id: int, identifier: int, value: bool) -> None:
+        identifier = self._message_id_for(owner_id, identifier)
         with self.db:
             result = self.db.execute(
                 "UPDATE archive_messages SET favorite=? WHERE owner_id=? AND id=?", (int(value), owner_id, identifier)
@@ -922,6 +994,7 @@ class ArchiveRepository:
             raise LookupError("Message not found")
 
     def purge_message(self, owner_id: int, identifier: int) -> None:
+        identifier = self._message_id_for(owner_id, identifier)
         with self.db:
             count = self._clear_messages(owner_id, "m.id=?", (identifier,))
         if not count:
@@ -960,6 +1033,7 @@ class ArchiveRepository:
         ]
 
     def gallery(self, owner_id: int, *, chat_id: int = 0, cursor: int = 0, limit: int = 40) -> dict:
+        chat_id = self.chat_id_for(owner_id, chat_id)
         # A timestamp alone loses media when an album has identical creation times.
         rows = self.db.execute(
             f"SELECT a.rowid AS position,a.id,a.kind,a.filename,a.mime_type,a.size,a.status,a.protected,a.ephemeral,a.created_at,a.message_id,m.chat_id,c.title AS chat_title FROM archive_media a JOIN archive_messages m ON m.id=a.message_id JOIN archive_chats c ON c.id=m.chat_id WHERE a.owner_id=? AND a.status!='staged' AND {RETAINED_MESSAGE} AND (?=0 OR m.chat_id=?) AND (?=0 OR a.rowid<?) ORDER BY a.rowid DESC LIMIT ?",
@@ -1114,6 +1188,7 @@ class ArchiveRepository:
         return token, csrf
 
     def purge_chat(self, owner_id: int, chat_id: int, *, since: float = 0, exclude: bool = False) -> None:
+        chat_id = self.chat_id_for(owner_id, chat_id)
         if not self.chat(owner_id, chat_id):
             raise LookupError("Chat not found")
         with self.db:
@@ -1131,11 +1206,16 @@ class ArchiveRepository:
         return self._clear_messages(owner_id, "m.favorite=0 AND m.sent_at<?", (before,))
 
     def clear_disconnected(self, owner_id: int, before: float) -> int:
-        disconnected = """SELECT c.id FROM archive_chats c JOIN archive_connection_details d
-        ON c.connection_id=d.connection_id AND c.owner_id=d.owner_id
-        WHERE d.owner_id=? AND d.enabled=0 AND d.disconnected_at<?"""
-        count = self._clear_messages(owner_id, f"m.chat_id IN ({disconnected})", (owner_id, before))
-        self._clear_chat_events(owner_id, f"e.chat_id IN ({disconnected})", (owner_id, before))
+        current = self.current_connection(owner_id)
+        if (
+            not current
+            or current["enabled"]
+            or current["disconnected_at"] is None
+            or current["disconnected_at"] >= before
+        ):
+            return 0
+        count = self._clear_messages(owner_id, "1", ())
+        self._clear_chat_events(owner_id, "1", ())
         return count
 
     def _clear_messages(self, owner_id: int, condition: str, params: tuple) -> int:

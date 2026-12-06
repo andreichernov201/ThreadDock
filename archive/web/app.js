@@ -110,6 +110,8 @@ const date = (stamp) =>
     day: "numeric",
     month: "long",
   }).format(new Date(stamp * 1000));
+const chatLabel = (title, username) =>
+  username ? `${title} · @${username}` : title;
 const initials = (name) =>
   String(name || "?").trim().split(/\s+/).slice(0, 2).map((word) => word[0])
     .join("").toUpperCase();
@@ -322,7 +324,11 @@ async function bootstrap() {
   await syncTimezone();
   if (epoch !== S.epoch) return;
   S.lastActivity = Date.now();
-  S.chats = (await api.request("/api/chats")).items;
+  const chats = await api.request(
+    S.chat ? `/api/chats?chat=${S.chat}` : "/api/chats",
+  );
+  S.chats = chats.items;
+  S.chat = chats.selected_chat ?? S.chat;
   await load(false);
   if (S.pendingMessage) {
     const id = S.pendingMessage;
@@ -488,7 +494,7 @@ function filterBar() {
   }</option>${
     S.chats.map((chat) =>
       `<option value="${chat.id}" ${S.chat === chat.id ? "selected" : ""}>${
-        e(chat.title)
+        e(chatLabel(chat.title, chat.username))
       }</option>`
     ).join("")
   }</select>
@@ -552,9 +558,11 @@ function eventFeed() {
       reply_media: "file",
       protected_media: "file",
     }[kind] || "chats";
-    const name = item.chat_title || S.chats.find((c) =>
-      c.id === item.chat_id
-    )?.title || COPY.CONVERSATION;
+    const chat = S.chats.find((c) => c.id === item.chat_id);
+    const name = chatLabel(
+      item.chat_title || chat?.title || COPY.CONVERSATION,
+      item.username ?? chat?.username,
+    );
     const message = item.message_id || kind === "search";
     const id = message ? (item.message_id || item.id) : item.chat_id;
     const body =
@@ -693,7 +701,7 @@ function statsDateField(label, id, value) {
 function statsControls() {
   const conversations = [
     [0, COPY.ALL_CHATS],
-    ...S.chats.map((chat) => [chat.id, chat.title]),
+    ...S.chats.map((chat) => [chat.id, chatLabel(chat.title, chat.username)]),
   ];
   const periods = [
     ["7", COPY.STATS_7_DAYS],
@@ -846,7 +854,12 @@ function renderStats() {
     cards(
       statsCard(
         COPY.INSIGHT_CHATS,
-        statsBars(a.top_chats.map((chat) => [chat.title, chat.messages])),
+        statsBars(
+          a.top_chats.map((chat) => [
+            chatLabel(chat.title, chat.username),
+            chat.messages,
+          ]),
+        ),
       ),
       statsCard(
         COPY.STATS_MESSAGES_DIRECTION,
@@ -1274,6 +1287,7 @@ function openModal(title, body, actions = "") {
 }
 async function openMessage(id) {
   const message = await api.request(`/api/messages/${id}`);
+  const name = chatLabel(message.chat_title, message.chat_username);
   S.openMessage = message;
   const kind = message.kind;
   const label = {
@@ -1337,7 +1351,7 @@ async function openMessage(id) {
     }" aria-label="${e(COPY.FAVORITES)}">${icon("star")}</button></div>
   <div class="record-header"><div class="avatar c${message.chat_id % 5}">${
       e(initials(message.chat_title))
-    }</div><div><h2>${e(message.chat_title)}</h2><p>${
+    }</div><div><h2>${e(name)}</h2><p>${
       time(message.sent_at, true)
     }</p></div></div>
   <span class="record-state ${kind}">${
@@ -1388,7 +1402,7 @@ async function openMessage(id) {
       e(COPY.ARCHIVE_COPY_NOTE)
     }</p>`;
   modal.dataset.view = "record";
-  modal.setAttribute("aria-label", message.chat_title);
+  modal.setAttribute("aria-label", name);
   if (!modal.open) modal.showModal();
   showTaskProgress();
 }
@@ -1402,7 +1416,7 @@ function exportModal() {
       e(COPY.CONVERSATION),
       S.chats.map((chat) =>
         `<option value="${chat.id}" ${S.chat === chat.id ? "selected" : ""}>${
-          e(chat.title)
+          e(chatLabel(chat.title, chat.username))
         }</option>`
       ).join(""),
       e(COPY.EXPORT),

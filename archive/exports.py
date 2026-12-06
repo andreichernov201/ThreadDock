@@ -11,6 +11,7 @@ from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile
 
 from archive.content import clean_filename
+from archive.reconnect import version_order
 from archive.repository import RETAINED_MESSAGE
 from core import texts as T
 
@@ -71,6 +72,7 @@ async def write_export(
 ) -> list[Path]:
     if format_name not in FORMATS:
         raise ValueError(T.ARCHIVE_EXPORTS_UNKNOWN_FORMAT)
+    chat_id = repository.chat_id_for(owner_id, chat_id)
     if chat_id and not repository.chat(owner_id, chat_id):
         raise LookupError("Chat not found")
     directory.mkdir(parents=True, exist_ok=True)
@@ -89,8 +91,8 @@ async def write_export(
         for index, message in enumerate(messages):
             chat = repository.chat(owner_id, message["chat_id"])
             versions = repository.db.execute(
-                """SELECT changed_at,body,payload FROM archive_versions WHERE owner_id=? AND message_id=?
-                ORDER BY changed_at,coalesce(json_extract(payload,'$.archive_edit'),1),id""",
+                f"""SELECT changed_at,body,payload FROM archive_versions WHERE owner_id=? AND message_id=?
+                ORDER BY {version_order()}""",
                 (owner_id, message["id"]),
             ).fetchall() or [None]
             media = {

@@ -36,7 +36,7 @@ def insights(repository, owner_id, start, end, chat_id, owner, sample):
         count(*) AS messages FROM archive_message_statistics m WHERE {where} GROUP BY weekday ORDER BY weekday""",
         (adjustment, *args),
     )
-    chats = rows(f"""SELECT m.chat_id,c.title,count(*) AS messages,sum(m.outgoing) AS outgoing,
+    chats = rows(f"""SELECT m.chat_id,c.title,c.username,count(*) AS messages,sum(m.outgoing) AS outgoing,
         sum(m.deleted_at IS NOT NULL) AS deleted,sum(m.edited) AS edited,
         min(m.sent_at) AS first_at,max(m.sent_at) AS last_at
         FROM archive_message_statistics m JOIN archive_chats c ON c.id=m.chat_id AND c.owner_id=m.owner_id
