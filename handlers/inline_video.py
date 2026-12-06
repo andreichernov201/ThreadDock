@@ -18,6 +18,7 @@ from services.inline_video import inline_link, pending_result_id, video_link
 from services.links import extract_urls
 
 router = Router()
+HELP_START_PARAMETER = "inline_help"
 
 
 @router.guest_message(F.guest_query_id, F.text)
@@ -33,9 +34,17 @@ async def handle_guest_video(message: Message, app: Application) -> None:
 
 @router.inline_query()
 async def handle_inline(query: InlineQuery, app: Application) -> None:
-    link = inline_link(query.query)
-    if not link or not app.accepting:
+    if not app.accepting:
         await query.answer([], cache_time=0, is_personal=True)
+        return
+    link = inline_link(query.query)
+    if link is None:
+        await query.answer(
+            [],
+            cache_time=0,
+            is_personal=True,
+            button=InlineQueryResultsButton(text=T.text("INLINE_HELP_BUTTON"), start_parameter=HELP_START_PARAMETER),
+        )
         return
     render = app.inline_videos.render(query.from_user.id)
     result = app.inline_videos.result(link, render)
@@ -46,13 +55,15 @@ async def handle_inline(query: InlineQuery, app: Application) -> None:
         public_url = app.archive.config.public_url
         pending = InlineQueryResultArticle(
             id=pending_result_id(link),
-            title=T.INLINE_SEND_VIDEO,
+            title=T.text("INLINE_SEND_VIDEO"),
             thumbnail_url=f"{public_url}/assets/inline-video.png" if public_url else None,
             thumbnail_width=128 if public_url else None,
             thumbnail_height=128 if public_url else None,
-            input_message_content=InputTextMessageContent(message_text=T.INLINE_LOADING),
+            input_message_content=InputTextMessageContent(message_text=T.text("INLINE_LOADING")),
             reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text=T.INLINE_STATUS, callback_data="inline:video:status")]]
+                inline_keyboard=[
+                    [InlineKeyboardButton(text=T.text("INLINE_STATUS"), callback_data="inline:video:status")]
+                ]
             ),
         )
         await query.answer([pending], cache_time=0, is_personal=True)
@@ -62,7 +73,7 @@ async def handle_inline(query: InlineQuery, app: Application) -> None:
         [],
         cache_time=0,
         is_personal=True,
-        button=InlineQueryResultsButton(text=T.INLINE_OPEN_BOT, start_parameter=token),
+        button=InlineQueryResultsButton(text=T.text("INLINE_OPEN_BOT"), start_parameter=token),
     )
 
 
@@ -80,6 +91,11 @@ async def show_inline_status(query: CallbackQuery) -> None:
     await query.answer()
 
 
+@router.message(CommandStart(deep_link=True, magic=F.args == HELP_START_PARAMETER), F.chat.type == "private")
+async def start_inline_help(message: Message) -> None:
+    await message.answer(T.text("INLINE_HELP"))
+
+
 @router.message(CommandStart(deep_link=True, magic=F.args.startswith("iv_")), F.chat.type == "private")
 async def start_inline(message: Message, command: CommandObject, app: Application) -> None:
     if not message.from_user or not command.args:
@@ -87,7 +103,7 @@ async def start_inline(message: Message, command: CommandObject, app: Applicatio
     raw = app.inline_videos.consume(message.from_user.id, command.args)
     link = inline_link(raw or "")
     if not link:
-        await message.answer(T.INLINE_EXPIRED)
+        await message.answer(T.text("INLINE_EXPIRED"))
         return
     destination = await app.destination(message)
     if destination is None:
@@ -97,8 +113,8 @@ async def start_inline(message: Message, command: CommandObject, app: Applicatio
         await message.answer("\n".join(errors))
         return
     await message.answer(
-        T.INLINE_QUEUED,
+        T.text("INLINE_QUEUED"),
         reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text=T.INLINE_RETURN, switch_inline_query=raw)]]
+            inline_keyboard=[[InlineKeyboardButton(text=T.text("INLINE_RETURN"), switch_inline_query=raw)]]
         ),
     )

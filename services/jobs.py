@@ -89,56 +89,62 @@ class JobQueue:
             await self._deliver_ready(job)
 
     async def _deliver_ready(self, job: Job) -> None:
-        self.database.pause_request(job.id)
-        key = self.database.business_lock(job.id, f"{job.destination.business_id}:{job.destination.chat_id}")
-        async with self.delivery_locks.hold(key):
-            row = self.database.get_job(job.id)
-            if row["status"] == "cancelled":
-                self.prepared.pop(job.id, None)
-                return
-            if row["error_code"]:
-                await self._notify(
-                    job, self._failure_text(row["error_code"], bool(row["retryable"])), retry=bool(row["retryable"])
+        with T.use_language(job.destination.language):
+            self.database.pause_request(job.id)
+            key = self.database.business_lock(job.id, f"{job.destination.business_id}:{job.destination.chat_id}")
+            async with self.delivery_locks.hold(key):
+                row = self.database.get_job(job.id)
+                if row["status"] == "cancelled":
+                    self.prepared.pop(job.id, None)
+                    return
+                if row["error_code"]:
+                    await self._notify(
+                        job, self._failure_text(row["error_code"], bool(row["retryable"])), retry=bool(row["retryable"])
+                    )
+                    self.database.status(job.id, "failed", row["error_code"])
+                    return
+                bundle = (
+                    self.prepared.pop(job.id, None)
+                    or self.delivery.cached(job)
+                    or self.database.get_cache(job.cache_key)
                 )
-                self.database.status(job.id, "failed", row["error_code"])
-                return
-            bundle = (
-                self.prepared.pop(job.id, None) or self.delivery.cached(job) or self.database.get_cache(job.cache_key)
-            )
-            if bundle is None:
-                self.database.status(job.id, "queued")
-                return
-            self.database.status(job.id, "running")
-            await self._process(job, bundle=bundle)
+                if bundle is None:
+                    self.database.status(job.id, "queued")
+                    return
+                self.database.status(job.id, "running")
+                await self._process(job, bundle=bundle)
 
     def _failure_text(self, code: str, retryable: bool) -> str:
         if code == "no_photos":
-            return T.DOWNLOAD_NO_PHOTOS
+            return T.text("DOWNLOAD_NO_PHOTOS")
         if code == "no_audio":
-            return T.DOWNLOAD_NO_AUDIO
+            return T.text("DOWNLOAD_NO_AUDIO")
         if code == "live_unsupported":
-            return T.DOWNLOAD_LIVE_UNSUPPORTED
+            return T.text("DOWNLOAD_LIVE_UNSUPPORTED")
         if code == "request_expired":
-            return T.DOWNLOAD_TIME_LIMIT.format(seconds=int(self.settings.request_timeout))
+            return T.text("DOWNLOAD_TIME_LIMIT").format(seconds=int(self.settings.request_timeout))
         if code == "internal_error":
-            return T.SERVICES_JOBS_INTERNAL_ERROR
+            return T.text("SERVICES_JOBS_INTERNAL_ERROR")
         if code == "file_too_large":
-            return T.DOWNLOAD_TOO_LARGE
+            return T.text("DOWNLOAD_TOO_LARGE")
         if retryable:
-            return T.DOWNLOAD_TRY_LATER
+            return T.text("DOWNLOAD_TRY_LATER")
         if code in {"unavailable", "authentication", "source_blocked", "source_http", "photo_metadata_missing"}:
-            return T.DOWNLOAD_UNAVAILABLE
-        return T.DOWNLOAD_FAILED
+            return T.text("DOWNLOAD_UNAVAILABLE")
+        return T.text("DOWNLOAD_FAILED")
 
     async def _process(self, job: Job, *, prepare_only: bool = False, bundle=None) -> None:
-        with log_context(
-            job=job.id,
-            chat=job.destination.chat_id,
-            message=job.destination.message_id,
-            business=bool(job.destination.business_id),
-            mode=job.mode,
-            attempt=job.attempts,
-            media=job.cache_key[:12],
+        with (
+            T.use_language(job.destination.language),
+            log_context(
+                job=job.id,
+                chat=job.destination.chat_id,
+                message=job.destination.message_id,
+                business=bool(job.destination.business_id),
+                mode=job.mode,
+                attempt=job.attempts,
+                media=job.cache_key[:12],
+            ),
         ):
             await self._run_job(job, prepare_only=prepare_only, bundle=bundle)
 
@@ -154,7 +160,7 @@ class JobQueue:
                 return
             async with asyncio.timeout(remaining):
                 if not self.delivery.permitted(job.destination):
-                    raise MediaError(T.SERVICES_JOBS_CHAT_DISABLED, code="permission_revoked")
+                    raise MediaError(T.text("SERVICES_JOBS_CHAT_DISABLED"), code="permission_revoked")
                 bundle = bundle or self.delivery.cached(job)
                 logger.info("download_start cache=%s progress=%s", "telegram" if bundle else "miss", job.progress)
                 if bundle is None:
@@ -205,7 +211,7 @@ class JobQueue:
             else:
                 self.database.status(job.id, "failed", "telegram_rate_limit")
                 self.database.offer_retry(job.id)
-                await self._notify(job, T.DOWNLOAD_TRY_LATER, retry=True)
+                await self._notify(job, T.text("DOWNLOAD_TRY_LATER"), retry=True)
         except (TelegramNetworkError, TelegramServerError) as error:
             cause = error.__cause__
             logger.warning(
@@ -222,15 +228,15 @@ class JobQueue:
                 else:
                     self.database.status(job.id, "failed", "telegram_connect")
                     self.database.offer_retry(job.id)
-                    await self._notify(job, T.DOWNLOAD_TRY_LATER, retry=True)
+                    await self._notify(job, T.text("DOWNLOAD_TRY_LATER"), retry=True)
             else:
                 self.database.status(job.id, "uncertain", "delivery_uncertain")
-                await self._notify(job, T.SERVICES_JOBS_SEND_UNCERTAIN)
+                await self._notify(job, T.text("SERVICES_JOBS_SEND_UNCERTAIN"))
         except (TelegramForbiddenError, TelegramBadRequest) as error:
             self.database.status(job.id, "failed", "telegram_rejected")
             logger.warning("job=%s Telegram rejected delivery type=%s", job.id, type(error).__name__)
             if not isinstance(error, TelegramForbiddenError):
-                await self._notify(job, T.SERVICES_JOBS_FILE_REJECTED)
+                await self._notify(job, T.text("SERVICES_JOBS_FILE_REJECTED"))
         except MediaError as error:
             if error.code == "business_standby":
                 self.database.status(job.id, "ready")
@@ -269,7 +275,7 @@ class JobQueue:
             if prepare_only:
                 self.database.status(job.id, "ready", "internal_error")
             else:
-                await self._notify(job, T.SERVICES_JOBS_INTERNAL_ERROR)
+                await self._notify(job, T.text("SERVICES_JOBS_INTERNAL_ERROR"))
         finally:
             for prepared_id in list(self.prepared):
                 row = self.database.get_job(prepared_id)
@@ -299,7 +305,7 @@ class JobQueue:
         if row["status"] == "sending":
             # A cancelled upload may already have been accepted by Telegram.
             self.database.status(job.id, "uncertain", "delivery_uncertain")
-            await self._notify(job, T.SERVICES_JOBS_SEND_UNCERTAIN)
+            await self._notify(job, T.text("SERVICES_JOBS_SEND_UNCERTAIN"))
         else:
             self.database.status(job.id, "failed", "request_expired")
             self.database.offer_retry(job.id)
@@ -307,7 +313,7 @@ class JobQueue:
                 self.database.status(job.id, "ready", "request_expired")
             else:
                 await self._notify(
-                    job, T.DOWNLOAD_TIME_LIMIT.format(seconds=int(self.settings.request_timeout)), retry=True
+                    job, T.text("DOWNLOAD_TIME_LIMIT").format(seconds=int(self.settings.request_timeout)), retry=True
                 )
         logger.info("download_deadline progress=%s", row["progress"])
 
@@ -318,7 +324,11 @@ class JobQueue:
         if retry:
             markup = InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [InlineKeyboardButton(text=T.SERVICES_JOBS_RETRY, callback_data=f"r:{job.id}:{job.attempts}")]
+                    [
+                        InlineKeyboardButton(
+                            text=T.text("SERVICES_JOBS_RETRY"), callback_data=f"r:{job.id}:{job.attempts}"
+                        )
+                    ]
                 ]
             )
         try:
