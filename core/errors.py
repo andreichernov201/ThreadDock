@@ -12,9 +12,9 @@ class MediaError(Exception):
 
 class MissingAsset(MediaError):
     def __init__(self):
-        super().__init__(T.CORE_ERRORS_CACHE_MISSING, code="cache_miss")
+        super().__init__(T.text("CORE_ERRORS_CACHE_MISSING"), code="cache_miss")
 
 
 class QueueFull(MediaError):
     def __init__(self):
-        super().__init__(T.CORE_ERRORS_QUEUE_FULL, code="queue_full")
+        super().__init__(T.text("CORE_ERRORS_QUEUE_FULL"), code="queue_full")
