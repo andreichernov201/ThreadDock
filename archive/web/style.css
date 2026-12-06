@@ -1582,6 +1582,20 @@ dialog::backdrop {
   border-radius: 14px;
   overflow: hidden;
 }
+.event-entry {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.event-entry + .event-entry::before {
+  content: "";
+  position: absolute;
+  left: 75px;
+  top: 0;
+  right: 0;
+  height: 1px;
+  background: var(--line);
+}
 .event-row {
   position: relative;
   display: flex;
@@ -1591,18 +1605,28 @@ dialog::backdrop {
   text-align: left;
   align-items: center;
   min-height: 74px;
+  flex: 1;
+  min-width: 0;
 }
 .event-row:hover {
   background: #ffffff04;
 }
-.event-row + .event-row::before {
-  content: "";
-  position: absolute;
-  left: 75px;
-  top: 0;
-  right: 0;
-  height: 1px;
-  background: var(--line);
+.event-delete {
+  width: 44px;
+  height: 44px;
+  margin-right: 7px;
+  flex: 0 0 44px;
+  color: var(--muted);
+}
+.event-delete:hover,
+.event-delete:focus-visible {
+  color: var(--red);
+}
+.record-delete-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .avatar {
   background: #677cff;

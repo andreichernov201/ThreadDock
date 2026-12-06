@@ -110,6 +110,23 @@ const assert = require("node:assert/strict");
         await screenshot("mobile-event");
         await page.locator('.record-toolbar [data-action="close-modal"]')
             .click();
+        await page.locator('.bottom-nav [data-view="gallery"]').click();
+        const deletedPreview = page.locator(`#preview-${"a".repeat(32)}`);
+        await deletedPreview.waitFor();
+        await page.locator('.bottom-nav [data-view="feed"]').click();
+        const deleteEvent = page.locator('[data-action="delete-event"][data-id="8"]');
+        await deleteEvent.click();
+        const deletion = page.locator('dialog[open] #delete-form[data-kind="event"]');
+        await deletion.waitFor();
+        await deletion.locator('[data-action="close-modal"]').click();
+        assert(await deleteEvent.isVisible());
+        await deleteEvent.click();
+        await screenshot("mobile-delete-event");
+        await deletion.locator('button[type="submit"]').click();
+        await deleteEvent.waitFor({ state: "detached" });
+        await page.locator('.bottom-nav [data-view="gallery"]').click();
+        await page.locator(".media-card").first().waitFor();
+        assert.equal(await deletedPreview.count(), 0);
         await page.locator('.bottom-nav [data-view="stats"]').click();
         await page.locator(".heatmap").waitFor();
         assert(await page.locator(".insight-metrics").isVisible());
@@ -125,6 +142,7 @@ const assert = require("node:assert/strict");
         await page.locator('.bottom-nav [data-view="feed"]').click();
         await page.setViewportSize({ width: 1200, height: 900 });
         await page.locator(".event-row").first().waitFor();
+        await screenshot("desktop-feed");
         assert(
             await page.evaluate(() =>
                 document.documentElement.scrollWidth <= innerWidth + 1

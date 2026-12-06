@@ -964,6 +964,20 @@ class ArchiveRepository:
         if not count:
             raise LookupError("Message not found")
 
+    def purge_event(self, owner_id: int, identifier: int) -> None:
+        """Remove the archived record behind an event, or a standalone event."""
+        with self.db:
+            event = self.db.execute(
+                f"SELECT message_id FROM archive_events WHERE owner_id=? AND id=? AND kind IN {FEED_KINDS}",
+                (owner_id, identifier),
+            ).fetchone()
+            if event is None:
+                raise LookupError("Event not found")
+            if event["message_id"] is not None:
+                self._clear_messages(owner_id, "m.id=?", (event["message_id"],))
+            else:
+                self._clear_chat_events(owner_id, "e.id=?", (identifier,))
+
     def media(self, owner_id: int, identifier: str) -> dict | None:
         return _dict(
             self.db.execute(

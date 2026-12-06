@@ -67,7 +67,7 @@ export function createDemoApi() {
     muted: 1,
     excluded: 0,
   }];
-  const messages = [{
+  let messages = [{
     id: 1,
     chat_id: 1,
     chat_title: COPY.CREATEDEMOAPI_TITLE,
@@ -166,7 +166,7 @@ export function createDemoApi() {
     media: [],
     versions: [],
   }];
-  const events = [{
+  let events = [{
     id: 8,
     kind: "edited",
     chat_id: 1,
@@ -227,7 +227,7 @@ export function createDemoApi() {
     occurred_at: now - 11000,
     payload: {},
   }];
-  const media = [{
+  let media = [{
     id: "a".repeat(32),
     kind: "photo",
     filename: COPY.CREATEDEMOAPI_FILENAME,
@@ -352,9 +352,32 @@ export function createDemoApi() {
         };
       }
       if (/^\/api\/messages\/\d+$/.test(route)) {
-        return messages.find((item) =>
+        const message = messages.find((item) =>
           item.id === Number(route.split("/")[3])
-        ) || messages[0];
+        );
+        if (!message) throw new Error(COPY.MEDIA_UNAVAILABLE);
+        return {
+          ...message,
+          media: media.filter((item) => item.message_id === message.id),
+        };
+      }
+      if (/^\/api\/(events|messages)\/\d+\/delete$/.test(route)) {
+        if (body.confirmation !== COPY.DELETE_CONFIRMATION) {
+          throw new Error(COPY.PERMANENT_DELETION);
+        }
+        const [, , collection, rawId] = route.split("/");
+        const id = Number(rawId);
+        const event = collection === "events" &&
+          events.find((item) => item.id === id);
+        const messageId = collection === "messages" ? id : event?.message_id;
+        if (messageId) {
+          messages = messages.filter((item) => item.id !== messageId);
+          events = events.filter((item) => item.message_id !== messageId);
+          media = media.filter((item) => item.message_id !== messageId);
+        } else {
+          events = events.filter((item) => item.id !== id);
+        }
+        return { ok: true, vault_pending: 0, vault_manual: 0 };
       }
       if (route === "/api/stats") {
         return {
