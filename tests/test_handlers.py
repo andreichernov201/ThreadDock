@@ -1,13 +1,29 @@
 import unittest
 from datetime import UTC, datetime
+from string import Formatter
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
-from aiogram.types import BusinessBotRights, BusinessConnection, Chat, Message, MessageEntity, User, Video
+from aiogram import Bot, Dispatcher
+from aiogram.types import (
+    BusinessBotRights,
+    BusinessConnection,
+    CallbackQuery,
+    Chat,
+    Message,
+    MessageEntity,
+    Update,
+    User,
+    Video,
+)
 
+from core import texts as T
+from handlers.archive import archive_command, archive_consent
 from handlers.callbacks import media_action
 from handlers.links import handle_links
+from handlers.start import handle_start
 from services.application import Application
+from services.telegram_setup import configure_telegram, localize_update
 from tests.support import DatabaseFixture
 
 
@@ -27,6 +43,102 @@ class HandlerTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         super().setUp()
         self.bot = SimpleNamespace(id=123, send_message=AsyncMock(), get_business_connection=AsyncMock())
         self.app = Application(self.settings, self.database, self.bot, None)
+
+    async def test_archive_on_asks_for_consent_and_checks_the_callback(self):
+        message = incoming("/archive_on", chat_id=10, sender=10)
+        repository = self.app.archive.repository
+        with patch.object(Message, "answer", new_callable=AsyncMock) as answer:
+            await archive_command(message, self.app)
+            buttons = answer.await_args.kwargs["reply_markup"].inline_keyboard[0]
+            self.assertFalse(repository.owner(10)["enabled"])
+        query = CallbackQuery(
+            id="fixture",
+            from_user=message.from_user,
+            chat_instance="fixture",
+            message=message,
+            data=buttons[0].callback_data,
+        )
+        with (
+            patch.object(CallbackQuery, "answer", new_callable=AsyncMock),
+            patch.object(Message, "edit_text", new_callable=AsyncMock),
+        ):
+            await archive_consent(query.model_copy(update={"data": "ac:on:arbitrary"}), self.app)
+            await archive_consent(query.model_copy(update={"data": buttons[1].callback_data}), self.app)
+            await archive_consent(query, self.app)
+            self.assertFalse(repository.owner(10)["enabled"])
+            with patch.object(Message, "answer", new_callable=AsyncMock) as answer:
+                await archive_command(message, self.app)
+                data = answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+            await archive_consent(query.model_copy(update={"data": data}), self.app)
+            self.assertTrue(repository.owner(10)["enabled"])
+        repository.update_owner(10, {"paused": True})
+        with patch.object(Message, "answer", new_callable=AsyncMock):
+            await archive_command(message, self.app)
+        self.assertFalse(repository.owner(10)["paused"])
+        self.assertIsNone(repository.owner(20))
+
+    async def test_telegram_command_menu_keeps_group_controls(self):
+        bot = SimpleNamespace(
+            set_my_commands=AsyncMock(),
+            set_my_description=AsyncMock(),
+            set_my_short_description=AsyncMock(),
+            set_chat_menu_button=AsyncMock(),
+        )
+        await configure_telegram(bot, self.app.archive.config)
+        calls = bot.set_my_commands.await_args_list
+        self.assertEqual(
+            [entry.command for entry in calls[0].args[0]], ["start", "settings", "archive", "status", "help"]
+        )
+        self.assertIn("enable", {entry.command for entry in calls[1].args[0]})
+        self.assertEqual([call.kwargs["language_code"] for call in calls], ["", "", "ru", "ru", "en", "en"])
+        self.assertEqual(calls[-2].args[0][0].description, "Start")
+        self.assertEqual(calls[-1].args[0][0].description, "Enable automatic downloads")
+        self.assertEqual(bot.set_my_short_description.await_count, 3)
+
+    def test_telegram_translations_preserve_template_parameters(self):
+        for key, english in T.TELEGRAM_EN.items():
+            with self.subTest(key=key):
+                russian = T.text(key, "ru")
+                self.assertEqual(
+                    sorted(field for _, field, _, _ in Formatter().parse(russian) if field),
+                    sorted(field for _, field, _, _ in Formatter().parse(english) if field),
+                )
+        self.assertNotEqual(T.text("HANDLERS_START_WELCOME", "en"), T.text("HANDLERS_START_WELCOME", "ru"))
+
+    async def test_update_locale_uses_only_the_current_private_owners_preference(self):
+        dispatcher = Dispatcher(app=self.app)
+        dispatcher.update.outer_middleware(localize_update)
+        dispatcher.message.register(handle_start)
+        bot = Bot(self.settings.token)
+        self.addAsyncCleanup(bot.session.close)
+        owner = self.app.archive.repository.ensure_owner(10, "ru")
+        self.assertEqual(owner["language"], "ru")
+        with patch.object(Message, "answer", new_callable=AsyncMock) as answer:
+            for index, (chat_id, sender, language, expected) in enumerate(
+                (
+                    (10, 10, "en-US", "ru"),
+                    (-25, 10, "en-US", "en"),
+                    (20, 20, "en-GB", "en"),
+                    (30, 30, "fr", "ru"),
+                )
+            ):
+                with self.subTest(chat=chat_id):
+                    message = incoming("/start", chat_id=chat_id, sender=sender)
+                    message = message.model_copy(
+                        update={"from_user": message.from_user.model_copy(update={"language_code": language})}
+                    )
+                    await dispatcher.feed_update(bot, Update(update_id=index, message=message))
+                    answer.assert_awaited_with(T.text("HANDLERS_START_WELCOME", expected))
+        self.assertIsNone(self.app.archive.repository.owner(20))
+        self.assertIsNone(self.app.archive.repository.owner(30))
+
+    async def test_download_job_keeps_language_for_later_delivery(self):
+        message = incoming(chat_id=20, sender=20)
+        message = message.model_copy(
+            update={"from_user": message.from_user.model_copy(update={"language_code": "en-GB"})}
+        )
+        await handle_links(message, self.app)
+        self.assertEqual(self.database.claim().destination.language, "en")
 
     async def test_private_message_queues_real_download(self):
         await handle_links(incoming(), self.app)

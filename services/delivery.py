@@ -64,7 +64,7 @@ class TelegramDelivery:
     def _check_deadline(self, job: Job) -> None:
         if self.database.request_remaining(job.id, self.settings.request_timeout) <= 0:
             raise MediaError(
-                T.DOWNLOAD_TIME_LIMIT.format(seconds=int(self.settings.request_timeout)), code="request_expired"
+                T.text("DOWNLOAD_TIME_LIMIT").format(seconds=int(self.settings.request_timeout)), code="request_expired"
             )
 
     def _input(self, job: Job, bundle: MediaBundle, asset: Asset, *, use_cache: bool = True):
@@ -75,7 +75,7 @@ class TelegramDelivery:
         if not path.is_file():
             raise MissingAsset()
         if path.stat().st_size > self.settings.max_upload_bytes:
-            raise MediaError(T.SERVICES_DELIVERY_FILE_TOO_LARGE, code="file_too_large")
+            raise MediaError(T.text("SERVICES_DELIVERY_FILE_TOO_LARGE"), code="file_too_large")
         return FSInputFile(path)
 
     @staticmethod
@@ -84,12 +84,14 @@ class TelegramDelivery:
         if bundle.originals and job.mode not in {"photos", "album"} and (bundle.video or bundle.media):
             buttons.append(
                 InlineKeyboardButton(
-                    text=T.SERVICES_DELIVERY_ORIGINAL_PHOTOS.format(value1=len(bundle.originals)),
+                    text=T.text("SERVICES_DELIVERY_ORIGINAL_PHOTOS").format(value1=len(bundle.originals)),
                     callback_data=f"m:{job.id}:photos",
                 )
             )
         if (bundle.audio or bundle.audio_source) and job.mode != "audio":
-            buttons.append(InlineKeyboardButton(text=T.SERVICES_DELIVERY_AUDIO, callback_data=f"m:{job.id}:audio"))
+            buttons.append(
+                InlineKeyboardButton(text=T.text("SERVICES_DELIVERY_AUDIO"), callback_data=f"m:{job.id}:audio")
+            )
         return InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else None
 
     async def _send_piece(self, job: Job, bundle: MediaBundle, assets: tuple[Asset, ...], use_cache: bool, caption=""):
@@ -146,10 +148,10 @@ class TelegramDelivery:
         if not self.database.business_delivery_allowed(job.id):
             raise MediaError("", code="business_standby")
         if not self.permitted(job.destination) or not await sender_permitted(self.bot, self.database, job.destination):
-            raise MediaError(T.SERVICES_DELIVERY_PERMISSION_REVOKED, code="permission_revoked")
+            raise MediaError(T.text("SERVICES_DELIVERY_PERMISSION_REVOKED"), code="permission_revoked")
         items = bundle.items(job.mode)
         if not items:
-            raise MediaError(T.SERVICES_DELIVERY_REQUESTED_MEDIA_MISSING, code="no_asset")
+            raise MediaError(T.text("SERVICES_DELIVERY_REQUESTED_MEDIA_MISSING"), code="no_asset")
         pieces = [items[index : index + 10] for index in range(0, len(items), 10)]
         # Preflight before the first API request; a stale disk cache can be refetched safely.
         for piece in pieces[job.progress :]:
@@ -162,7 +164,7 @@ class TelegramDelivery:
             if not self.permitted(job.destination) or not await sender_permitted(
                 self.bot, self.database, job.destination
             ):
-                raise MediaError(T.SERVICES_DELIVERY_SEND_PERMISSION_REVOKED, code="permission_revoked")
+                raise MediaError(T.text("SERVICES_DELIVERY_SEND_PERMISSION_REVOKED"), code="permission_revoked")
             self._check_deadline(job)
             self.database.status(job.id, "sending")
             try:
@@ -205,7 +207,7 @@ class TelegramDelivery:
                     )
                     await self.bot.send_message(
                         **options,
-                        text=T.SERVICES_DELIVERY_ALBUM_ACTIONS,
+                        text=T.text("SERVICES_DELIVERY_ALBUM_ACTIONS"),
                         reply_markup=self.keyboard(job, bundle),
                     )
                 except TelegramAPIError as error:

@@ -33,6 +33,10 @@ class Application:
         self.archive = ArchiveService(settings, database, bot)
         self.accepting = True
 
+    def telegram_language(self, user, *, private: bool = False) -> str:
+        owner = self.archive.repository.owner(user.id) if user and private else None
+        return T.normalize_language(owner["language"] if owner else getattr(user, "language_code", None))
+
     def connection_changed(self, connection: BusinessConnection) -> None:
         self.database.save_connection(
             connection.id,
@@ -78,6 +82,9 @@ class Application:
             message.message_thread_id,
             identifier,
             int(message.date.timestamp()),
+            T.normalize_language(message.from_user.language_code)
+            if identifier or message.chat.type != "private"
+            else self.telegram_language(message.from_user, private=True),
         )
         return destination if await sender_permitted(self.bot, self.database, destination) else None
 
@@ -100,7 +107,7 @@ class Application:
                 link = normalize_url(url)
             except LinkError as error:
                 # Unsupported links are ordinary chat content, not download requests.
-                if str(error) != T.SERVICES_LINKS_UNSUPPORTED_SITE:
+                if error.key != "SERVICES_LINKS_UNSUPPORTED_SITE":
                     errors.append(str(error))
                 continue
             if link.cache_key not in seen:
@@ -110,7 +117,7 @@ class Application:
                 )
                 requests.append((request_key, link.url, render.cache_key(link.cache_key)))
         if not self.accepting:
-            return 0, [T.SERVICES_APPLICATION_RESTARTING]
+            return 0, [T.text("SERVICES_APPLICATION_RESTARTING")]
         mode = "album" if prefs["mode"] == "photos" and not force_video else "video"
         event = ""
         if connection and destination.sent_at:

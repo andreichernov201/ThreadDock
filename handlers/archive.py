@@ -3,7 +3,15 @@ import time
 from aiogram import F, Router
 from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.filters import Command
-from aiogram.types import BusinessMessagesDeleted, CallbackQuery, Message, ReplyKeyboardRemove, Update
+from aiogram.types import (
+    BusinessMessagesDeleted,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    ReplyKeyboardRemove,
+    Update,
+)
 
 from archive.analytics import statistics_for
 from archive.exports import FORMATS
@@ -24,7 +32,7 @@ async def author_policy(message: Message, app: Application):
     for owner_id in owners:
         async with app.archive.owner_lock(owner_id):
             app.archive.cleanup_owner_blobs(owner_id)
-    await message.answer(T.ARCHIVE_AUTHOR_OPTOUT if excluded else T.ARCHIVE_AUTHOR_OPTIN)
+    await message.answer(T.text("ARCHIVE_AUTHOR_OPTOUT") if excluded else T.text("ARCHIVE_AUTHOR_OPTIN"))
 
 
 @router.business_message()
@@ -54,64 +62,115 @@ async def archive_command(message: Message, app: Application):
     arguments = (message.text or "").split()
     command = arguments[0].split("@")[0]
     if owner["pin_hash"] and command != "/archive":
-        await message.answer(T.HANDLERS_ARCHIVE_PIN_REQUIRED, reply_markup=app.archive.web_button())
+        await message.answer(T.text("HANDLERS_ARCHIVE_PIN_REQUIRED"), reply_markup=app.archive.web_button())
         return
     if command == "/archive_on":
+        if not owner["enabled"]:
+            nonce = app.archive.create_consent_prompt(owner)
+            await message.answer(
+                T.text("HANDLERS_ARCHIVE_CONSENT_PROMPT"),
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text=T.text("HANDLERS_ARCHIVE_CONSENT_ENABLE"), callback_data=f"ac:on:{nonce}"
+                            ),
+                            InlineKeyboardButton(
+                                text=T.text("HANDLERS_ARCHIVE_CONSENT_CANCEL"), callback_data=f"ac:cancel:{nonce}"
+                            ),
+                        ]
+                    ]
+                ),
+            )
+            return
         repository.update_owner(owner["owner_id"], {"enabled": True, "paused": False})
-        await message.answer(T.HANDLERS_ARCHIVE_ARCHIVE_ENABLED, reply_markup=app.archive.web_button())
+        await message.answer(T.text("HANDLERS_ARCHIVE_ARCHIVE_ENABLED"), reply_markup=app.archive.web_button())
     elif command == "/pause":
         repository.update_owner(owner["owner_id"], {"paused": not bool(owner["paused"])})
         await message.answer(
-            T.HANDLERS_ARCHIVE_ARCHIVE_RESUMED if owner["paused"] else T.HANDLERS_ARCHIVE_ARCHIVE_PAUSED,
+            T.text("HANDLERS_ARCHIVE_ARCHIVE_RESUMED")
+            if owner["paused"]
+            else T.text("HANDLERS_ARCHIVE_ARCHIVE_PAUSED"),
             reply_markup=app.archive.web_button(),
         )
     elif command == "/mute":
         repository.update_owner(owner["owner_id"], {"notify_enabled": not bool(owner["notify_enabled"])})
         await message.answer(
-            T.HANDLERS_ARCHIVE_NOTIFICATIONS_ENABLED
+            T.text("HANDLERS_ARCHIVE_NOTIFICATIONS_ENABLED")
             if not owner["notify_enabled"]
-            else T.HANDLERS_ARCHIVE_NOTIFICATIONS_DISABLED
+            else T.text("HANDLERS_ARCHIVE_NOTIFICATIONS_DISABLED")
         )
     elif command == "/stats":
         totals = statistics_for(repository, owner["owner_id"])["totals"]
         await message.answer(
-            T.HANDLERS_ARCHIVE_STATS_SUMMARY.format(
+            T.text("HANDLERS_ARCHIVE_STATS_SUMMARY").format(
                 chats=totals["chats"],
                 messages=totals["messages"],
                 deleted=totals["deleted"],
                 edited=totals["edited"],
                 favorites=totals["favorites"],
             ),
-            reply_markup=app.archive.web_button(T.HANDLERS_ARCHIVE_STATS_BUTTON),
+            reply_markup=app.archive.web_button(T.text("HANDLERS_ARCHIVE_STATS_BUTTON")),
         )
     elif command == "/export":
         format_name = arguments[1].lower() if len(arguments) > 1 else "json"
         if format_name not in FORMATS:
-            await message.answer(T.HANDLERS_ARCHIVE_EXPORT_FORMATS)
+            await message.answer(T.text("HANDLERS_ARCHIVE_EXPORT_FORMATS"))
             return
         repository.enqueue(owner["owner_id"], "export", {"format": format_name})
-        await message.answer(T.HANDLERS_ARCHIVE_EXPORT_QUEUED)
+        await message.answer(T.text("HANDLERS_ARCHIVE_EXPORT_QUEUED"))
     elif command == "/delete_me":
         await message.answer(
-            T.HANDLERS_ARCHIVE_DELETE_INSTRUCTIONS,
-            reply_markup=app.archive.web_button(T.HANDLERS_ARCHIVE_SETTINGS_BUTTON),
+            T.text("HANDLERS_ARCHIVE_DELETE_INSTRUCTIONS")
+            if app.archive.config.public_url
+            else T.text("HANDLERS_ARCHIVE_DELETE_NO_WEB"),
+            reply_markup=app.archive.web_button(T.text("HANDLERS_ARCHIVE_SETTINGS_BUTTON")),
         )
     else:
         state = (
-            T.HANDLERS_ARCHIVE_STATE_PAUSED
+            T.text("HANDLERS_ARCHIVE_STATE_PAUSED")
             if owner["paused"]
-            else T.HANDLERS_ARCHIVE_STATE_ENABLED
+            else T.text("HANDLERS_ARCHIVE_STATE_ENABLED")
             if owner["enabled"]
-            else T.HANDLERS_ARCHIVE_STATE_DISABLED
+            else T.text("HANDLERS_ARCHIVE_STATE_DISABLED")
         )
         connected = any(item["enabled"] for item in repository.connections(owner["owner_id"]))
-        text = T.HANDLERS_ARCHIVE_OVERVIEW.format(
+        text = T.text("HANDLERS_ARCHIVE_OVERVIEW").format(
             state=state,
-            connection=T.HANDLERS_ARCHIVE_CONNECTED if connected else T.HANDLERS_ARCHIVE_NOT_CONNECTED,
+            connection=T.text("HANDLERS_ARCHIVE_CONNECTED") if connected else T.text("HANDLERS_ARCHIVE_NOT_CONNECTED"),
         )
         if not app.archive.config.public_url:
-            text += "\n\n" + T.HANDLERS_ARCHIVE_ARCHIVE_NO_WEB
+            text += "\n\n" + T.text("HANDLERS_ARCHIVE_ARCHIVE_NO_WEB")
         await message.answer(text, reply_markup=app.archive.web_button())
+
+
+@router.callback_query(F.data.startswith("ac:"))
+async def archive_consent(query: CallbackQuery, app: Application):
+    user = query.from_user
+    if (
+        user.is_bot
+        or not isinstance(query.message, Message)
+        or query.message.chat.type != "private"
+        or query.message.chat.id != user.id
+    ):
+        await query.answer(T.text("HANDLERS_ARCHIVE_PRIVATE_ARCHIVE_REQUIRED"), show_alert=True)
+        return
+    _, _, choice = (query.data or "").partition(":")
+    action, _, nonce = choice.partition(":")
+    owner = app.archive.repository.owner(user.id)
+    if owner and owner["pin_hash"]:
+        await query.answer(T.text("HANDLERS_ARCHIVE_UNLOCK_REQUIRED"), show_alert=True)
+        return
+    if action not in {"on", "cancel"} or not owner or not app.archive.consume_consent_prompt(owner, nonce):
+        await query.answer(T.text("HANDLERS_ARCHIVE_CONSENT_EXPIRED"), show_alert=True)
+        return
+    if action == "on" and not owner["enabled"]:
+        app.archive.repository.update_owner(user.id, {"enabled": True, "paused": False})
+    await query.answer()
+    await query.message.edit_text(
+        T.text("HANDLERS_ARCHIVE_ARCHIVE_ENABLED") if action == "on" else T.text("HANDLERS_ARCHIVE_CONSENT_CANCELLED"),
+        reply_markup=app.archive.web_button() if action == "on" else None,
+    )
 
 
 @router.message(F.chat.type == "private", F.chat_shared)
@@ -123,7 +182,7 @@ async def vault_selected(message: Message, app: Application):
         "SELECT expires_at FROM archive_vault_requests WHERE owner_id=?", (message.from_user.id,)
     ).fetchone()
     if not pending or pending[0] < time.time():
-        await message.answer(T.HANDLERS_ARCHIVE_VAULT_REQUEST_REQUIRED, reply_markup=ReplyKeyboardRemove())
+        await message.answer(T.text("HANDLERS_ARCHIVE_VAULT_REQUEST_REQUIRED"), reply_markup=ReplyKeyboardRemove())
         return
     try:
         async with app.archive.owner_lock(message.from_user.id):
@@ -135,23 +194,23 @@ async def vault_selected(message: Message, app: Application):
     except ValueError as error:
         await message.answer(str(error), reply_markup=ReplyKeyboardRemove())
         return
-    await message.answer(T.HANDLERS_ARCHIVE_VAULT_BOUND, reply_markup=ReplyKeyboardRemove())
+    await message.answer(T.text("HANDLERS_ARCHIVE_VAULT_BOUND"), reply_markup=ReplyKeyboardRemove())
 
 
 @router.callback_query(F.data.startswith("a:"))
 async def archive_action(query: CallbackQuery, app: Application):
     if not isinstance(query.message, Message) or query.message.chat.id != query.from_user.id:
-        await query.answer(T.HANDLERS_ARCHIVE_PRIVATE_ARCHIVE_REQUIRED, show_alert=True)
+        await query.answer(T.text("HANDLERS_ARCHIVE_PRIVATE_ARCHIVE_REQUIRED"), show_alert=True)
         return
     parts = (query.data or "").split(":")
     if len(parts) != 3 or not parts[2].isdigit():
-        await query.answer(T.HANDLERS_ARCHIVE_INVALID_BUTTON)
+        await query.answer(T.text("HANDLERS_ARCHIVE_INVALID_BUTTON"))
         return
     owner, identifier = query.from_user.id, int(parts[2])
     repository = app.archive.repository
     profile = repository.owner(owner)
     if profile and profile["pin_hash"]:
-        await query.answer(T.HANDLERS_ARCHIVE_UNLOCK_REQUIRED, show_alert=True)
+        await query.answer(T.text("HANDLERS_ARCHIVE_UNLOCK_REQUIRED"), show_alert=True)
         return
     try:
         if parts[1] == "fav":
@@ -160,15 +219,19 @@ async def archive_action(query: CallbackQuery, app: Application):
                 raise LookupError()
             repository.favorite(owner, identifier, not bool(record["favorite"]))
             await query.answer(
-                T.HANDLERS_ARCHIVE_FAVORITE_REMOVED if record["favorite"] else T.HANDLERS_ARCHIVE_FAVORITE_ADDED
+                T.text("HANDLERS_ARCHIVE_FAVORITE_REMOVED")
+                if record["favorite"]
+                else T.text("HANDLERS_ARCHIVE_FAVORITE_ADDED")
             )
         elif parts[1] == "mute":
             chat = repository.chat(owner, identifier)
             if not chat:
                 raise LookupError()
             repository.update_chat(owner, identifier, {"muted": not bool(chat["muted"])})
-            await query.answer(T.HANDLERS_ARCHIVE_CHAT_UNMUTED if chat["muted"] else T.HANDLERS_ARCHIVE_CHAT_MUTED)
+            await query.answer(
+                T.text("HANDLERS_ARCHIVE_CHAT_UNMUTED") if chat["muted"] else T.text("HANDLERS_ARCHIVE_CHAT_MUTED")
+            )
         else:
-            await query.answer(T.HANDLERS_ARCHIVE_INVALID_BUTTON)
+            await query.answer(T.text("HANDLERS_ARCHIVE_INVALID_BUTTON"))
     except LookupError:
-        await query.answer(T.HANDLERS_ARCHIVE_RECORD_MISSING, show_alert=True)
+        await query.answer(T.text("HANDLERS_ARCHIVE_RECORD_MISSING"), show_alert=True)
