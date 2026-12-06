@@ -17,7 +17,7 @@ from handlers import archive, business, callbacks, commands, inline_video, links
 from services.application import Application
 from services.http import PublicHttp
 from services.runtime import check_configuration, validate_runtime
-from services.telegram_setup import configure_telegram
+from services.telegram_setup import configure_telegram, localize_update
 from storage.database import Database
 from storage.lock import InstanceLock
 
@@ -46,6 +46,8 @@ async def main() -> None:
                 app = Application(settings, database, bot, http)
                 app.archive.bot_username = identity.username or ""
                 dispatcher = Dispatcher(app=app)
+
+                dispatcher.update.outer_middleware(localize_update)
                 ingestion_failed = asyncio.get_running_loop().create_future()
                 dispatcher.include_routers(
                     inline_video.router,

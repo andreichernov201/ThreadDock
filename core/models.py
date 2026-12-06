@@ -32,6 +32,7 @@ class Destination:
     thread_id: int | None = None
     business_id: str = ""
     sent_at: int = 0
+    language: str = "ru"
 
 
 @dataclass(frozen=True)

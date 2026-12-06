@@ -13,7 +13,11 @@ from core import texts as T
 
 
 class LinkError(ValueError):
-    """Ссылку нельзя использовать для скачивания."""
+    """The link cannot be used for a download."""
+
+    def __init__(self, key: str):
+        self.key = key
+        super().__init__(T.text(key))
 
 
 class UrlEntity(Protocol):
@@ -157,9 +161,9 @@ def normalize_url(raw_url: str) -> VideoLink:
     """Разрешает известные платформы; DNS и адрес назначения проверяются при соединении."""
     url = raw_url.strip()
     if not url or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url):
-        raise LinkError(T.SERVICES_LINKS_INVALID_CHARACTERS)
+        raise LinkError("SERVICES_LINKS_INVALID_CHARACTERS")
     if "\\" in url or len(url) > 8192 or re.search(r"%(?:0[0-9a-f]|1[0-9a-f]|7f)", url, re.IGNORECASE):
-        raise LinkError(T.SERVICES_LINKS_INVALID_URL)
+        raise LinkError("SERVICES_LINKS_INVALID_URL")
     if "://" not in url:
         url = "https://" + url
     try:
@@ -167,18 +171,18 @@ def normalize_url(raw_url: str) -> VideoLink:
         host = (parts.hostname or "").lower()
         port = parts.port
     except ValueError as error:
-        raise LinkError(T.SERVICES_LINKS_INVALID_HOST) from error
+        raise LinkError("SERVICES_LINKS_INVALID_HOST") from error
     if parts.scheme.lower() not in {"http", "https"}:
-        raise LinkError(T.SERVICES_LINKS_WEB_URL_REQUIRED)
+        raise LinkError("SERVICES_LINKS_WEB_URL_REQUIRED")
     if parts.username is not None or parts.password is not None or port not in {None, 443}:
-        raise LinkError(T.SERVICES_LINKS_CREDENTIALS_OR_PORT)
+        raise LinkError("SERVICES_LINKS_CREDENTIALS_OR_PORT")
     platform = next((name for name, hosts in PLATFORM_HOSTS.items() if host in hosts), None)
     if platform is None:
-        raise LinkError(T.SERVICES_LINKS_UNSUPPORTED_SITE)
+        raise LinkError("SERVICES_LINKS_UNSUPPORTED_SITE")
     if not parts.path.strip("/"):
-        raise LinkError(T.SERVICES_LINKS_PUBLICATION_REQUIRED)
+        raise LinkError("SERVICES_LINKS_PUBLICATION_REQUIRED")
     if platform == "YouTube" and parts.path.rstrip("/") == "/playlist":
-        raise LinkError(T.SERVICES_LINKS_PLAYLIST_UNSUPPORTED)
+        raise LinkError("SERVICES_LINKS_PLAYLIST_UNSUPPORTED")
     query = [
         (key, value)
         for key, value in parse_qsl(parts.query, keep_blank_values=True)
@@ -187,7 +191,7 @@ def normalize_url(raw_url: str) -> VideoLink:
     if host in {"youtu.be", "www.youtu.be"}:
         video_id = parts.path.strip("/")
         if not re.fullmatch(r"[\w-]+", video_id, flags=re.ASCII):
-            raise LinkError(T.SERVICES_LINKS_INVALID_YOUTUBE_SHORT_URL)
+            raise LinkError("SERVICES_LINKS_INVALID_YOUTUBE_SHORT_URL")
         host, path = "www.youtube.com", "/watch"
         query = [("v", video_id)] + [(key, value) for key, value in query if key != "v"]
     else:
@@ -205,6 +209,6 @@ def normalize_url(raw_url: str) -> VideoLink:
         if post:
             host, path, query = "www.youtube.com", "/post/" + post[1], []
         elif path.startswith("/post/"):
-            raise LinkError(T.SERVICES_LINKS_INVALID_URL)
+            raise LinkError("SERVICES_LINKS_INVALID_URL")
     # Пользовательские HTTP-ссылки повышаем до HTTPS. Фрагмент серверу не нужен.
     return VideoLink(urlunsplit(("https", host, path, urlencode(query), "")), platform)
