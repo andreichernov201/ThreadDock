@@ -1,11 +1,27 @@
 from __future__ import annotations
 
+import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
 
-DeliveryMode = Literal["video", "photos", "audio"]
+DeliveryMode = Literal["video", "album", "photos", "audio"]
+
+
+@dataclass(frozen=True)
+class RenderOptions:
+    photo_seconds: int = 3
+    live_limit: int = 0
+
+    def __post_init__(self):
+        if self.photo_seconds not in {2, 3, 5, 10} or self.live_limit not in {0, 5, 10}:
+            raise ValueError("Invalid slideshow options")
+
+    def cache_key(self, base: str) -> str:
+        if self == RenderOptions():
+            return base
+        return hashlib.sha256(f"{base}:slides:{self.photo_seconds}:live:{self.live_limit}".encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -15,6 +31,8 @@ class Destination:
     requester_id: int
     thread_id: int | None = None
     business_id: str = ""
+    sent_at: int = 0
+    language: str = "ru"
 
 
 @dataclass(frozen=True)
@@ -26,15 +44,21 @@ class Job:
     mode: DeliveryMode
     attempts: int
     progress: int = 0
+    render: RenderOptions = RenderOptions()
 
 
 @dataclass(frozen=True)
 class Asset:
     filename: str
-    kind: Literal["video", "document", "audio"]
+    kind: Literal["video", "photo", "live_photo", "document", "audio"]
     duration: float = 0
     width: int = 0
     height: int = 0
+    photo_filename: str = ""
+
+    @property
+    def parts(self) -> tuple[Asset, ...]:
+        return (self, Asset(self.photo_filename, "photo")) if self.photo_filename else (self,)
 
     def path(self, directory: Path) -> Path:
         if Path(self.filename).name != self.filename or self.filename in {"", ".", ".."}:
@@ -51,17 +75,46 @@ class MediaBundle:
     source_url: str
     platform: str
     title: str
-    video: Asset
+    video: Asset | None
     originals: tuple[Asset, ...] = ()
     audio: Asset | None = None
     has_audio: bool = True
+    media: tuple[Asset, ...] = ()
+    motion_pending: bool = False
+    comment: str = ""
+
+    @property
+    def audio_source(self) -> Asset | None:
+        if not self.has_audio:
+            return None
+        if self.video:
+            return self.video
+        if len(self.media) == 1 and self.media[0].kind == "video":
+            return self.media[0]
+        return None
+
+    @property
+    def assets(self) -> tuple[Asset, ...]:
+        items = (
+            ((self.video,) if self.video else ()) + self.originals + self.media + ((self.audio,) if self.audio else ())
+        )
+        return tuple(dict.fromkeys(part for asset in items for part in asset.parts))
 
     def items(self, mode: DeliveryMode) -> tuple[Asset, ...]:
         if mode == "photos":
-            return self.originals
-        if mode == "audio":
-            return (self.audio,) if self.audio else ()
-        return (self.video,)
+            items = self.originals
+        elif mode == "audio":
+            items = (self.audio,) if self.audio else ()
+        elif mode == "album" and self.originals and not self.media:
+            items = self.originals
+        else:
+            items = self.media or ((self.video,) if self.video else self.originals)
+        # Some clients show native Live Photo messages as stills despite Telegram
+        # storing their moving track. Deliver that full track as a regular video;
+        # keep the original pair in the bundle for retention and serialization.
+        return tuple(
+            replace(asset, kind="video", photo_filename="") if asset.kind == "live_photo" else asset for asset in items
+        )
 
     def serialize(self, data_root: Path) -> str:
         data = asdict(self)
@@ -74,7 +127,8 @@ class MediaBundle:
         directory = (data_root / data.pop("directory")).resolve()
         if not directory.is_relative_to(data_root.resolve()) or directory == data_root.resolve():
             raise ValueError("Invalid cache directory")
-        data["video"] = Asset(**data["video"])
+        data["video"] = Asset(**data["video"]) if data["video"] else None
         data["originals"] = tuple(Asset(**item) for item in data["originals"])
         data["audio"] = Asset(**data["audio"]) if data["audio"] else None
+        data["media"] = tuple(Asset(**item) for item in data.get("media", ()))
         return cls(directory=directory, **data)
