@@ -4,12 +4,14 @@ import json
 import shutil
 import subprocess
 import unittest
-from unittest.mock import patch
+from dataclasses import replace
+from unittest.mock import AsyncMock, patch
 
 from services.links import normalize_url
 from services.media import MediaTools
+from services.pipeline import MediaPipeline
 from services.processes import ProcessResult
-from services.ytdlp import build_command
+from services.ytdlp import LIVE_MARKER, build_command
 from tests.support import DatabaseFixture
 
 
@@ -62,7 +64,100 @@ class FFmpegIntegrationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(info.duration, 3, delta=0.15)
         self.assertEqual(info.video_codec, "h264")
 
-    async def test_multiple_photos_follow_audio_duration(self):
+    async def test_audio_is_extracted_from_cached_video_only_when_requested(self):
+        source = self.root / "source.mp4"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:s=160x120:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-shortest",
+                str(source),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+        pipeline = MediaPipeline(self.settings, self.database, None)
+        pipeline.tools = self.tools
+        pipeline.tools.extract_audio = AsyncMock(wraps=self.tools.extract_audio)
+        pipeline.video.download = AsyncMock(return_value=(source, "Fixture"))
+        url = "https://youtu.be/fixture"
+        video = await pipeline.fetch(url)
+        pipeline.tools.extract_audio.assert_not_awaited()
+        self.assertTrue((await self.tools.probe(video.video.path(video.directory))).audio_codec)
+        audio = await pipeline.fetch(url, audio=True)
+        info = await self.tools.probe(audio.audio.path(audio.directory))
+        self.assertEqual(info.video_codec, "")
+        self.assertEqual(info.audio_codec, "aac")
+        self.assertAlmostEqual(info.duration, 1, delta=0.1)
+        pipeline.tools.extract_audio.assert_awaited_once()
+        pipeline.video.download.assert_awaited_once()
+        self.assertEqual(await pipeline.fetch(url, audio=True), audio)
+        self.assertEqual(pipeline.tools.extract_audio.await_count, 1)
+
+    async def test_webp_with_jpeg_extension_is_still_converted_for_telegram(self):
+        source = self.fixture("source.webp", "red")
+        disguised = self.root / "photo.jpg"
+        source.rename(disguised)
+        asset = await self.tools.photo(disguised, self.root)
+        self.assertNotEqual(asset.filename, disguised.name)
+        self.assertEqual((await self.tools.probe(asset.path(self.root))).video_codec, "mjpeg")
+
+    async def test_oversized_video_fits_in_one_encode_with_audio_and_full_duration(self):
+        source = self.root / "large.mp4"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=24:duration=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=10",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "0",
+                "-c:a",
+                "aac",
+                str(source),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        tools = MediaTools(replace(self.settings, max_upload_bytes=300000))
+        tools.ffmpeg = AsyncMock(wraps=tools.ffmpeg)
+        self.assertGreater(source.stat().st_size, 300000)
+        asset, audio = await tools.compatible_video(source, self.root)
+        self.assertTrue(audio)
+        self.assertAlmostEqual(asset.duration, 10, delta=0.15)
+        self.assertLessEqual(asset.path(self.root).stat().st_size, 300000)
+        encodes = [call for call in tools.ffmpeg.call_args_list if "libx264" in call.args[0]]
+        self.assertEqual(len(encodes), 1)
+
+    async def test_multiple_photos_have_three_seconds_each_with_continuous_audio(self):
         photos = [self.fixture("one.jpg", "red"), self.fixture("two.jpg", "blue")]
         music = self.root / "music.m4a"
         subprocess.run(
@@ -87,9 +182,9 @@ class FFmpegIntegrationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         asset, has_audio = await self.tools.slideshow(photos, music, self.root)
         info = await self.tools.probe(self.root / asset.filename)
         self.assertTrue(has_audio)
-        self.assertAlmostEqual(info.duration, 1.2, delta=0.15)
+        self.assertAlmostEqual(info.duration, 6, delta=0.15)
         self.assertEqual(info.audio_codec, "aac")
-        for second, expected in (("0.1", "red"), ("0.9", "blue")):
+        for second, expected in (("0.1", "red"), ("4.0", "blue")):
             result = subprocess.run(
                 [
                     "ffmpeg",
@@ -116,9 +211,373 @@ class FFmpegIntegrationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             red, blue = sum(result.stdout[0::3]), sum(result.stdout[2::3])
             self.assertGreater(red if expected == "red" else blue, blue if expected == "red" else red)
 
+    async def test_single_photo_has_three_seconds_and_short_audio_is_not_extended(self):
+        photo = self.fixture("one.jpg", "red")
+        for duration in (8, 1.2):
+            music = self.root / "music.m4a"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"sine=frequency=440:duration={duration}",
+                    "-c:a",
+                    "aac",
+                    str(music),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=20,
+            )
+            asset, has_audio = await self.tools.slideshow([photo], music, self.root)
+            self.assertTrue(has_audio)
+            self.assertLessEqual(asset.duration, 5.0)
+            self.assertAlmostEqual(asset.duration, min(3, duration), delta=0.1)
+
+    async def test_all_slides_follow_full_live_duration_and_preserve_motion(self):
+        photos = [self.fixture("one.jpg", "red"), self.fixture("two.jpg", "blue")]
+        clip = self.root / "motion.mp4"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:rate=15:duration=3.4",
+                "-c:v",
+                "libx264",
+                str(clip),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+        music = self.root / "music.m4a"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:a",
+                "aac",
+                str(music),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+        asset, has_audio = await self.tools.slideshow(photos, music, self.root, motion={1: clip})
+        self.assertAlmostEqual(asset.duration, 6.8, delta=0.1)
+        self.assertTrue(has_audio)
+        result = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-ss",
+                "3.4",
+                "-i",
+                str(asset.path(self.root)),
+                "-vf",
+                "fps=5,scale=64:64",
+                "-an",
+                "-f",
+                "framemd5",
+                "-",
+            ],
+            capture_output=True,
+            check=True,
+            timeout=20,
+        )
+        hashes = {line.split(",")[-1] for line in result.stdout.decode().splitlines() if not line.startswith("#")}
+        self.assertGreater(len(hashes), 3)
+
+    async def test_multiple_live_photos_use_longest_with_two_second_minimum(self):
+        photos = [self.fixture("one.jpg", "red"), self.fixture("two.jpg", "blue")]
+        clips = []
+        for index, duration in enumerate((1, 2.4)):
+            clip = self.root / f"motion-{index}.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"testsrc2=size=160x120:rate=15:duration={duration}",
+                    "-c:v",
+                    "libx264",
+                    str(clip),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=20,
+            )
+            clips.append(clip)
+        asset, _ = await self.tools.slideshow(photos, None, self.root, motion={0: clips[0], 1: clips[1]})
+        self.assertAlmostEqual(asset.duration, 4.8, delta=0.1)
+        asset, _ = await self.tools.slideshow(photos, None, self.root, motion={1: clips[0]})
+        self.assertAlmostEqual(asset.duration, 4, delta=0.1)
+
+    async def test_single_live_photo_is_not_cut_to_short_music(self):
+        photo = self.fixture("one.jpg", "red")
+        clip, music = self.root / "motion.mp4", self.root / "music.m4a"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x120:rate=15:duration=6.4",
+                "-c:v",
+                "libx264",
+                str(clip),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:a",
+                "aac",
+                str(music),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+        asset, has_audio = await self.tools.slideshow([photo], music, self.root, motion={0: clip})
+        self.assertAlmostEqual(asset.duration, 6.4, delta=0.1)
+        self.assertTrue(has_audio)
+        limited = MediaTools(replace(self.settings, live_photo_limit=5))
+        asset, _ = await limited.slideshow([photo], music, self.root, motion={0: clip})
+        self.assertAlmostEqual(asset.duration, 5, delta=0.1)
+
 
 @unittest.skipUnless(shutil.which("yt-dlp"), "yt-dlp is not installed")
 class ExtractorOptionsTests(DatabaseFixture, unittest.TestCase):
+    def test_real_cli_marks_and_skips_live_without_a_network_download(self):
+        for status in ("is_live", "is_upcoming", "post_live", "was_live", "not_live"):
+            with self.subTest(status=status):
+                metadata = self.root / "live.json"
+                metadata.write_text(
+                    json.dumps(
+                        {
+                            "id": "fixture",
+                            "title": "Live music",
+                            "extractor": "test",
+                            "extractor_key": "Test",
+                            "live_status": status,
+                            "is_live": status == "is_live",
+                            "is_upcoming": status == "is_upcoming",
+                            "formats": [
+                                {
+                                    "format_id": "ready",
+                                    "url": "https://cdn.example/video.mp4",
+                                    "ext": "mp4",
+                                    "protocol": "https",
+                                    "vcodec": "avc1",
+                                    "acodec": "mp4a",
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                command = build_command(
+                    self.settings, normalize_url("https://youtu.be/abc"), self.root, "http://127.0.0.1:1"
+                )
+                command = command[: command.index("--")] + [
+                    "--simulate",
+                    "--print",
+                    "after_filter:THREDDOCK_ACCEPTED:%(id)s",
+                    "--dump-single-json",
+                    "--load-info-json",
+                    str(metadata),
+                ]
+                result = subprocess.run(command, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+                self.assertIn(LIVE_MARKER.encode(), result.stdout)
+                self.assertEqual(b"THREDDOCK_ACCEPTED" in result.stdout, status in {"was_live", "not_live"})
+
+    def test_instagram_prefers_ready_hd_but_does_not_degrade_to_low_resolution(self):
+        formats = [
+            {
+                "format_id": "video-1080",
+                "url": "https://cdn.example/video.mp4",
+                "protocol": "https",
+                "ext": "mp4",
+                "width": 1080,
+                "height": 1920,
+                "vcodec": "vp9",
+                "acodec": "none",
+            },
+            {
+                "format_id": "audio",
+                "url": "https://cdn.example/audio.m4a",
+                "protocol": "https",
+                "ext": "m4a",
+                "vcodec": "none",
+                "acodec": "mp4a",
+            },
+            {
+                "format_id": "ready-480",
+                "url": "https://cdn.example/low.mp4",
+                "protocol": "https",
+                "ext": "mp4",
+                "width": 480,
+                "height": 854,
+                "vcodec": "h264",
+                "acodec": "aac",
+            },
+        ]
+        metadata = self.root / "ready-quality.json"
+        for addition, expected in (
+            (None, "video-1080+audio"),
+            (
+                {
+                    "format_id": "ready-720",
+                    "url": "https://cdn.example/hd.mp4",
+                    "protocol": "https",
+                    "ext": "mp4",
+                    "width": 720,
+                    "height": 1280,
+                    "vcodec": "h264",
+                    "acodec": "aac",
+                },
+                "ready-720",
+            ),
+            (
+                {
+                    "format_id": "ready-1080",
+                    "url": "https://cdn.example/fullhd.mp4",
+                    "protocol": "https",
+                    "ext": "mp4",
+                    "width": 1080,
+                    "height": 1920,
+                },
+                "ready-1080",
+            ),
+            (
+                {
+                    "format_id": "ready-vp9",
+                    "url": "https://cdn.example/vp9.mp4",
+                    "protocol": "https",
+                    "ext": "mp4",
+                    "width": 1080,
+                    "height": 1920,
+                    "vcodec": "vp9",
+                    "acodec": "aac",
+                },
+                "ready-1080",
+            ),
+        ):
+            if addition:
+                formats.append(addition)
+            metadata.write_text(
+                json.dumps(
+                    {
+                        "id": "fixture",
+                        "title": "Fixture",
+                        "extractor": "test",
+                        "extractor_key": "Test",
+                        "formats": formats,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            command = build_command(
+                self.settings, normalize_url("https://www.instagram.com/reel/example/"), self.root, "http://127.0.0.1:1"
+            )
+            command = command[: command.index("--")] + [
+                "--simulate",
+                "--dump-single-json",
+                "--load-info-json",
+                str(metadata),
+            ]
+            result = subprocess.run(command, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+            self.assertEqual(json.loads(result.stdout.splitlines()[-1])["format_id"], expected)
+
+    def test_instagram_prefers_fullhd_without_changing_other_sites(self):
+        metadata = self.root / "quality.json"
+        formats = [
+            {
+                "format_id": f"video-{resolution}",
+                "url": f"https://cdn.example/{resolution}.mp4",
+                "protocol": "https",
+                "ext": "mp4",
+                "width": resolution,
+                "height": resolution * 16 // 9,
+                "vcodec": "vp9",
+                "acodec": "none",
+            }
+            for resolution in (720, 1080, 1440)
+        ]
+        formats.append(
+            {
+                "format_id": "audio",
+                "url": "https://cdn.example/audio.m4a",
+                "protocol": "https",
+                "ext": "m4a",
+                "vcodec": "none",
+                "acodec": "mp4a",
+            }
+        )
+        metadata.write_text(
+            json.dumps(
+                {"id": "fixture", "title": "Fixture", "extractor": "test", "extractor_key": "Test", "formats": formats}
+            ),
+            encoding="utf-8",
+        )
+        for url, expected in (
+            ("https://www.instagram.com/reel/example/", "video-1080"),
+            ("https://youtu.be/example", "video-1440"),
+        ):
+            command = build_command(self.settings, normalize_url(url), self.root, "http://127.0.0.1:1")
+            command = command[: command.index("--")] + [
+                "--simulate",
+                "--dump-single-json",
+                "--load-info-json",
+                str(metadata),
+            ]
+            result = subprocess.run(command, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+            selected = json.loads(result.stdout.splitlines()[-1])
+            self.assertEqual([f["format_id"] for f in selected["requested_formats"]], [expected, "audio"])
+
     def test_real_cli_selects_separate_https_streams_without_network(self):
         metadata = self.root / "fixture.json"
         metadata.write_text(
@@ -169,5 +628,5 @@ class ExtractorOptionsTests(DatabaseFixture, unittest.TestCase):
         ]
         result = subprocess.run(command, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
-        selected = json.loads(result.stdout)
+        selected = json.loads(result.stdout.splitlines()[-1])
         self.assertEqual([item["format_id"] for item in selected["requested_formats"]], ["video", "audio"])

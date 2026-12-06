@@ -1,5 +1,7 @@
 """Composition of use cases. Telegram handlers only validate context and submit jobs."""
 
+import hashlib
+import json
 import logging
 
 from aiogram import Bot
@@ -8,9 +10,11 @@ from aiogram.types import BusinessConnection, Message
 from archive.service import ArchiveService
 from config import Settings
 from core import texts as T
-from core.models import Destination
+from core.models import Destination, RenderOptions
+from services.access import sender_permitted
 from services.delivery import TelegramDelivery
 from services.http import PublicHttp
+from services.inline_video import InlineVideos
 from services.jobs import JobQueue
 from services.links import LinkError, extract_urls, normalize_url
 from services.pipeline import MediaPipeline
@@ -24,9 +28,14 @@ class Application:
         self.settings, self.database, self.bot = settings, database, bot
         self.pipeline = MediaPipeline(settings, database, http)
         self.delivery = TelegramDelivery(bot, database, settings)
+        self.inline_videos = InlineVideos(settings, database, bot, self.pipeline)
         self.queue = JobQueue(settings, database, self.pipeline, self.delivery)
         self.archive = ArchiveService(settings, database, bot)
         self.accepting = True
+
+    def telegram_language(self, user, *, private: bool = False) -> str:
+        owner = self.archive.repository.owner(user.id) if user and private else None
+        return T.normalize_language(owner["language"] if owner else getattr(user, "language_code", None))
 
     def connection_changed(self, connection: BusinessConnection) -> None:
         self.database.save_connection(
@@ -66,20 +75,39 @@ class Application:
                 return None
         elif message.chat.type != "private":
             return None
-        return Destination(
-            message.chat.id, message.message_id, message.from_user.id, message.message_thread_id, identifier
+        destination = Destination(
+            message.chat.id,
+            message.message_id,
+            message.from_user.id,
+            message.message_thread_id,
+            identifier,
+            int(message.date.timestamp()),
+            T.normalize_language(message.from_user.language_code)
+            if identifier or message.chat.type != "private"
+            else self.telegram_language(message.from_user, private=True),
         )
+        return destination if await sender_permitted(self.bot, self.database, destination) else None
 
-    def submit(self, destination: Destination, text: str, entities=()) -> tuple[int, list[str]]:
+    def submit(
+        self, destination: Destination, text: str, entities=(), *, force_video: bool = False
+    ) -> tuple[int, list[str]]:
         errors: list[str] = []
         requests = []
         seen: set[str] = set()
+        connection = self.database.connection_info(destination.business_id) if destination.business_id else None
+        scope, subject = (
+            ("group", destination.chat_id)
+            if destination.chat_id < 0
+            else ("user", connection["owner_id"] if connection else destination.requester_id)
+        )
+        prefs = self.database.preferences(scope, subject)
+        render = RenderOptions(prefs["photo_seconds"], prefs["live_limit"])
         for url in extract_urls(text, entities):
             try:
                 link = normalize_url(url)
             except LinkError as error:
                 # Unsupported links are ordinary chat content, not download requests.
-                if str(error) != T.SERVICES_LINKS_UNSUPPORTED_SITE:
+                if error.key != "SERVICES_LINKS_UNSUPPORTED_SITE":
                     errors.append(str(error))
                 continue
             if link.cache_key not in seen:
@@ -87,10 +115,33 @@ class Application:
                 request_key = (
                     f"message:{destination.business_id}:{destination.chat_id}:{destination.message_id}:{link.cache_key}"
                 )
-                requests.append((request_key, link.url, link.cache_key))
+                requests.append((request_key, link.url, render.cache_key(link.cache_key)))
         if not self.accepting:
-            return 0, [T.SERVICES_APPLICATION_RESTARTING]
-        count = self.database.enqueue(requests, destination, "video", self.settings.queue_capacity) if requests else 0
+            return 0, [T.text("SERVICES_APPLICATION_RESTARTING")]
+        mode = "album" if prefs["mode"] == "photos" and not force_video else "video"
+        event = ""
+        if connection and destination.sent_at:
+            # The two Business accounts have different message IDs. Match the
+            # sender, Telegram timestamp and payload; store only a digest.
+            event = hashlib.sha256(
+                json.dumps(
+                    [destination.requester_id, destination.sent_at, text, [url for _, url, _ in requests]],
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
+        count = (
+            self.database.enqueue(
+                requests,
+                destination,
+                mode,
+                self.settings.queue_capacity,
+                render,
+                business_event=event,
+            )
+            if requests
+            else 0
+        )
         if requests:
             logger.info(
                 "download_submit chat=%s message=%s business=%s links=%s queued=%s suppressed=%s",

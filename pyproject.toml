@@ -9,17 +9,21 @@ dependencies = [
     "aiogram>=3,<4",
     "aiohttp>=3.14,<4",
     "python-dotenv>=1.2.4",
+    "tzdata>=2026.6",
 ]
 
 [project.optional-dependencies]
-media = ["yt-dlp[default,curl-cffi]==2026.10.26"]
+media = [
+    "gallery-dl==1.32.21",
+    "yt-dlp[default,curl-cffi]==2026.11.23",
+]
 
 [project.urls]
 Repository = "https://github.com/andreichernov201/ThreadDock"
 Issues = "https://github.com/andreichernov201/ThreadDock/issues"
 
 [dependency-groups]
-dev = ["ruff==0.16.7"]
+dev = ["ruff==0.17.6"]
 
 [tool.ruff]
 line-length = 120

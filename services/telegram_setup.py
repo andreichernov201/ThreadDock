@@ -4,6 +4,7 @@ from aiogram.types import (
     BotCommand,
     BotCommandScopeAllGroupChats,
     BotCommandScopeAllPrivateChats,
+    MenuButtonDefault,
     MenuButtonWebApp,
     WebAppInfo,
 )
@@ -11,38 +12,59 @@ from aiogram.types import (
 from core import texts as T
 
 
+async def localize_update(handler, event, data):
+    user, chat = data.get("event_from_user"), data.get("event_chat")
+    private = bool(
+        user
+        and chat
+        and chat.type == "private"
+        and chat.id == user.id
+        and not event.business_message
+        and not event.edited_business_message
+        and not event.guest_message
+    )
+    with T.use_language(data["app"].telegram_language(user, private=private)):
+        return await handler(event, data)
+
+
 async def configure_telegram(bot, archive_config):
     private = [
-        ("start", T.SERVICES_TELEGRAM_SETUP_COMMAND_START),
-        ("archive", T.SERVICES_TELEGRAM_SETUP_COMMAND_ARCHIVE),
-        ("archive_on", T.SERVICES_TELEGRAM_SETUP_COMMAND_ARCHIVE_ON),
-        ("status", T.SERVICES_TELEGRAM_SETUP_COMMAND_STATUS),
-        ("stats", T.SERVICES_TELEGRAM_SETUP_COMMAND_STATS),
-        ("export", T.SERVICES_TELEGRAM_SETUP_COMMAND_EXPORT),
-        ("pause", T.SERVICES_TELEGRAM_SETUP_COMMAND_PAUSE),
-        ("mute", T.SERVICES_TELEGRAM_SETUP_COMMAND_MUTE),
-        ("delete_me", T.SERVICES_TELEGRAM_SETUP_COMMAND_DELETE),
-        ("optout", T.ARCHIVE_AUTHOR_OPTOUT_COMMAND),
-        ("optin", T.ARCHIVE_AUTHOR_OPTIN_COMMAND),
-        ("help", T.SERVICES_TELEGRAM_SETUP_COMMAND_HELP),
+        ("start", "SERVICES_TELEGRAM_SETUP_COMMAND_START"),
+        ("settings", "PREF_COMMAND"),
+        ("archive", "SERVICES_TELEGRAM_SETUP_COMMAND_ARCHIVE"),
+        ("status", "SERVICES_TELEGRAM_SETUP_COMMAND_STATUS"),
+        ("help", "SERVICES_TELEGRAM_SETUP_COMMAND_HELP"),
     ]
     groups = [
-        ("enable", T.SERVICES_TELEGRAM_SETUP_COMMAND_ENABLE),
-        ("disable", T.SERVICES_TELEGRAM_SETUP_COMMAND_DISABLE),
-        ("status", T.SERVICES_TELEGRAM_SETUP_COMMAND_MY_TASKS),
-        ("help", T.SERVICES_TELEGRAM_SETUP_COMMAND_HELP),
+        ("enable", "SERVICES_TELEGRAM_SETUP_COMMAND_ENABLE"),
+        ("disable", "SERVICES_TELEGRAM_SETUP_COMMAND_DISABLE"),
+        ("settings", "PREF_COMMAND"),
+        ("allow", "PREF_ALLOW_COMMAND"),
+        ("deny", "PREF_DENY_COMMAND"),
+        ("photos", "GROUP_MODE_COMMAND_PHOTOS"),
+        ("slideshow", "GROUP_MODE_COMMAND_SLIDESHOW"),
+        ("status", "SERVICES_TELEGRAM_SETUP_COMMAND_MY_TASKS"),
+        ("help", "SERVICES_TELEGRAM_SETUP_COMMAND_HELP"),
     ]
-    await bot.set_my_commands(
-        [BotCommand(command=key, description=value) for key, value in private], scope=BotCommandScopeAllPrivateChats()
-    )
-    await bot.set_my_commands(
-        [BotCommand(command=key, description=value) for key, value in groups], scope=BotCommandScopeAllGroupChats()
-    )
-    await bot.set_my_description(T.SERVICES_TELEGRAM_SETUP_DESCRIPTION)
-    await bot.set_my_short_description(T.SERVICES_TELEGRAM_SETUP_SHORT_DESCRIPTION)
-    if archive_config.public_url:
-        await bot.set_chat_menu_button(
-            menu_button=MenuButtonWebApp(
-                text=T.SERVICES_TELEGRAM_SETUP_MENU_ARCHIVE, web_app=WebAppInfo(url=archive_config.public_url + "/")
+    for language_code in ("", "ru", "en"):
+        for scope, commands in (
+            (BotCommandScopeAllPrivateChats(), private),
+            (BotCommandScopeAllGroupChats(), groups),
+        ):
+            await bot.set_my_commands(
+                [BotCommand(command=key, description=T.text(value, language_code)) for key, value in commands],
+                scope=scope,
+                language_code=language_code,
             )
+        await bot.set_my_description(
+            T.text("SERVICES_TELEGRAM_SETUP_DESCRIPTION", language_code), language_code=language_code
         )
+        await bot.set_my_short_description(
+            T.text("SERVICES_TELEGRAM_SETUP_SHORT_DESCRIPTION", language_code), language_code=language_code
+        )
+    menu_button = (
+        MenuButtonWebApp(text="ThreadDock", web_app=WebAppInfo(url=archive_config.public_url + "/"))
+        if archive_config.public_url
+        else MenuButtonDefault()
+    )
+    await bot.set_chat_menu_button(menu_button=menu_button)
