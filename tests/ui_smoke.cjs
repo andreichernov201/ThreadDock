@@ -5,6 +5,7 @@ const path = require("node:path");
 const assert = require("node:assert/strict");
 
 (async () => {
+    const { createArchiveFixture } = await import("./archive_fixture.mjs");
     const root = path.resolve("archive/web");
     const types = {
         ".html": "text/html",
@@ -24,7 +25,6 @@ const assert = require("node:assert/strict");
                 "app.js",
                 "style.css",
                 "texts.js",
-                "demo.js",
                 "icon.svg",
             ].includes(file)
         ) {
@@ -51,7 +51,25 @@ const assert = require("node:assert/strict");
         const errors = [];
         page.on("pageerror", (error) => errors.push(error.message));
         await page.route("https://telegram.org/**", (route) => route.abort());
-        const url = "http://127.0.0.1:" + server.address().port + "/?demo=1";
+        const url = "http://127.0.0.1:" + server.address().port + "/";
+        const guest = await browser.newPage();
+        await guest.route("https://telegram.org/**", (route) => route.abort());
+        await guest.goto(url + "?demo=1");
+        await guest.getByRole("heading", { name: "ThreadDock" }).waitFor();
+        assert.equal(await guest.locator(".event-row").count(), 0);
+        assert.equal((await guest.request.get(url + "assets/demo.js")).status(), 404);
+        await guest.close();
+        const fixture = createArchiveFixture();
+        await page.addInitScript(() => {
+            window.Telegram = { WebApp: { initData: "fixture", ready() {}, expand() {}, onEvent() {} } };
+        });
+        await page.route("**/api/**", async (route) => {
+            const req = route.request();
+            if (new URL(req.url()).pathname.endsWith("/file")) {
+                return route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="gray"/></svg>' });
+            }
+            return route.fulfill({ json: await fixture.request(req.url(), { method: req.method(), body: req.postDataJSON() }) });
+        });
         async function screenshot(name) {
             const bytes = await page.screenshot();
             const directory = path.join(
@@ -118,10 +136,15 @@ const assert = require("node:assert/strict");
         await page.locator('.bottom-nav [data-view="settings"]').click();
         await page.locator('[data-action="delete-stats"]').click();
         await page.locator('dialog[open] #delete-form[data-kind="stats"]').waitFor();
-        await page.locator('dialog[open] [data-action="close-modal"]').click();
+        await page.getByRole("button", { name: "Отмена" }).click();
         await page.locator('[data-action="delete-history"]').click();
-        await page.locator('dialog[open] #delete-form[data-kind="history"]').waitFor();
-        await page.locator('dialog[open] [data-action="close-modal"]').click();
+        const deleteHistory = page.locator('dialog[open] #delete-form[data-kind="history"]');
+        await deleteHistory.waitFor();
+        assert.equal(await deleteHistory.locator('input[name="confirmation"]').count(), 0);
+        const deletion = page.waitForRequest((req) => req.url().endsWith("/api/history/delete"));
+        await deleteHistory.locator('button[type="submit"]').click();
+        assert.deepEqual((await deletion).postDataJSON(), { confirmation: "clear_history" });
+        await page.getByText("История архива очищена.", { exact: true }).waitFor();
         await page.locator('.bottom-nav [data-view="feed"]').click();
         await page.setViewportSize({ width: 1200, height: 900 });
         await page.locator(".event-row").first().waitFor();

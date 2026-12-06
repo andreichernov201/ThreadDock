@@ -699,17 +699,6 @@ small,
   margin-top: 4px;
   color: var(--muted);
 }
-.demo-banner {
-  font-size: 10px;
-  text-align: center;
-  background: #e6f1d9;
-  color: #56733a;
-  padding: 7px;
-  margin: -35px -44px 23px;
-}
-.demo-banner b {
-  font-weight: 650;
-}
 .gallery {
   display: grid;
   grid-template-columns: repeat(3,1fr);
@@ -1042,6 +1031,21 @@ meter::-webkit-meter-optimum-value {
     transform: rotate(360deg);
   }
 }
+#task-progress {
+  position: fixed;
+  inset-inline: 1rem;
+  bottom: calc(6rem + env(safe-area-inset-bottom));
+  width: fit-content;
+  max-width: calc(100% - 2rem);
+  margin-inline: auto;
+  padding: .5rem .85rem;
+  border-radius: .75rem;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  z-index: 20;
+}
+
 #toast {
   position: fixed;
   bottom: 30px;
@@ -1219,9 +1223,6 @@ dialog::backdrop {
   .search-global {
     max-width: 150px;
   }
-  .demo-banner {
-    margin: -30px -25px 22px;
-  }
   .gallery {
     grid-template-columns: repeat(2,1fr);
   }
@@ -1382,11 +1383,6 @@ dialog::backdrop {
     font-size: 8px;
     gap: 20px;
     padding-top: 19px;
-  }
-  .demo-banner {
-    margin: -26px -18px 20px;
-    font-size: 9px;
-    padding: 6px;
   }
   .connection-banner {
     padding: 14px;
@@ -1971,12 +1967,6 @@ a:focus-visible {
   }
 }
 
-.demo-banner {
-  margin: 0 0 16px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  border-radius: 8px;
-}
 .filters {
   flex-wrap: nowrap;
 }

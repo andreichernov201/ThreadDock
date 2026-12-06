@@ -1,8 +1,6 @@
-import { COPY, fill, translations } from "./texts.js";
-import { createDemoApi } from "./demo.js";
+import { catalogs, fill, messageCount, normalizeLanguage } from "./texts.js";
 
 const tg = window.Telegram?.WebApp;
-const demo = new URLSearchParams(location.search).get("demo") === "1";
 
 const icons = {
   filter: '<path d="M3 4h18l-7 8v7l-4-2v-5z"/>',
@@ -54,6 +52,7 @@ const e = (value) =>
       "'": "&#39;",
     }[c]),
   );
+let COPY;
 const S = {
   view: "feed",
   chat: 0,
@@ -84,7 +83,13 @@ const S = {
   showChatFilter: false,
   counts: {},
 };
-const t = (value) => S.lang === "en" ? (translations[value] || value) : value;
+function setLanguage(language) {
+  S.lang = normalizeLanguage(language);
+  COPY = catalogs[S.lang];
+  document.documentElement.lang = S.lang;
+  document.title = COPY.PAGE_TITLE;
+  showTaskProgress();
+}
 const fmt = (number) =>
   new Intl.NumberFormat(S.lang === "en" ? "en-US" : "ru-RU").format(
     number || 0,
@@ -114,13 +119,53 @@ const root = document.querySelector("#app");
 const modal = document.querySelector("#modal");
 let toastTimer, searchTimer;
 
-class Client {
-  constructor() {
-    this.demo = demo ? createDemoApi() : null;
+class UserError extends Error {
+  constructor(message, supportCode = "") {
+    super(message);
+    this.supportCode = supportCode;
   }
+}
+
+function apiError(response, payload) {
+  const keys = {
+    authentication: "SIGN_IN_AGAIN",
+    401: "SIGN_IN_AGAIN",
+    403: "ACCESS_DENIED",
+    404: "ITEM_NOT_FOUND",
+    429: "TRY_LATER",
+    locked: "YOUR_ARCHIVE_IS_LOCKED",
+    not_found: "ITEM_NOT_FOUND",
+    internal: "ACTION_FAILED",
+    pin_incorrect: "PIN_INCORRECT",
+    pin_length: "PIN_LENGTH",
+    protected_media: "PROTECTED_FILE",
+    remote_media: "REMOTE_MEDIA",
+    ephemeral_copy_missing: "EPHEMERAL_COPY_MISSING",
+    invalid_query: "INVALID_DETAILS",
+    invalid_body: "INVALID_DETAILS",
+    confirmation_required: "ACTION_FAILED",
+    consent_required: "CONSENT_REQUIRED",
+    export_format: "INVALID_DETAILS",
+    retry_confirmation: "CHECK_TELEGRAM_FIRST",
+    invalid_request: "INVALID_DETAILS",
+  };
+  const key = Object.hasOwn(keys, payload.message_key)
+    ? keys[payload.message_key]
+    : Object.hasOwn(keys, payload.code)
+    ? keys[payload.code]
+    : undefined;
+  const operation = payload.operation_id ||
+    response.headers.get("X-Operation-Id") || "";
+  const supportCode = /^[a-f0-9]{32}$/.test(operation) ? operation : "";
+  return new UserError(
+    Object.hasOwn(COPY, key) ? COPY[key] : COPY.ACTION_FAILED,
+    supportCode,
+  );
+}
+
+class Client {
   async request(path, options = {}) {
     const epoch = S.epoch;
-    if (this.demo) return this.demo.request(path, options);
     const headers = {
       Authorization: `Bearer ${S.token}`,
       "X-CSRF-Token": S.csrf,
@@ -137,8 +182,9 @@ class Client {
       body,
       credentials: "omit",
       cache: "no-store",
+      signal: options.signal,
     });
-    const data = await response.json();
+    const data = await response.json().catch(() => ({}));
     if (epoch !== S.epoch) {
       throw new DOMException("Stale response", "AbortError");
     }
@@ -148,29 +194,28 @@ class Client {
         clearPrivate();
         showLogin();
       }
-      const detail = data.operation_id
-        ? " · " + fill(t(COPY.OPERATION_ID), data.operation_id)
-        : "";
-      throw new Error((data.error || "Request failed") + detail);
+      throw apiError(response, data);
     }
     return data;
   }
   async blob(media) {
     const epoch = S.epoch;
-    if (demo) {
-      return new Blob([
-        '<svg xmlns="http://www.w3.org/2000/svg" width="900" height="600"><rect width="900" height="600" fill="#e3e2fb"/><circle cx="680" cy="160" r="75" fill="#fff0c4"/><path d="M0 500 250 240 480 470 700 300 900 510V600H0" fill="#aaa5df"/><path d="m0 540 380-180 360 240H0" fill="#7d79b8"/></svg>',
-      ], { type: "image/svg+xml" });
-    }
     const response = await fetch(`/api/media/${media.id}/file`, {
       headers: { Authorization: `Bearer ${S.token}` },
       cache: "no-store",
       credentials: "omit",
     });
     if (!response.ok) {
-      const result = await response.json();
+      const result = await response.json().catch(() => ({}));
+      if (epoch !== S.epoch) {
+        throw new DOMException("Stale response", "AbortError");
+      }
       if (response.status === 423) showLock();
-      throw new Error(result.error);
+      if (response.status === 401) {
+        clearPrivate();
+        showLogin();
+      }
+      throw apiError(response, result);
     }
     const blob = await response.blob();
     if (epoch !== S.epoch) {
@@ -180,9 +225,10 @@ class Client {
   }
 }
 const api = new Client();
-function toast(text) {
+function toast(text, supportCode = "") {
   const box = document.querySelector("#toast");
-  box.textContent = t(text);
+  box.textContent = text;
+  box.title = supportCode ? fill(COPY.OPERATION_ID, supportCode) : "";
   box.classList.add("show");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => box.classList.remove("show"), 4000);
@@ -194,6 +240,12 @@ function theme() {
 }
 function clearPrivate() {
   S.epoch++;
+  taskActions.clear();
+  showTaskProgress();
+  clearTimeout(toastTimer);
+  const notice = document.querySelector("#toast");
+  notice.textContent = "";
+  notice.classList.remove("show");
   for (const url of S.urls.values()) URL.revokeObjectURL(url);
   S.urls.clear();
   S.items = [];
@@ -210,12 +262,10 @@ function showLogin(
 ) {
   root.innerHTML =
     `<div class="boot"><div class="lock-card panel"><div class="brand-symbol">t<span>·</span></div><h1>ThreadDock</h1><p>${
-      e(t(message))
+      e(message)
     }</p><p class="subtitle">${
-      e(t(COPY.SECURE_TELEGRAM_SIGN_IN))
-    }</p><a class="button subtle" href="?demo=1">${
-      e(t(COPY.VIEW_DEMO))
-    }</a></div></div>`;
+      e(COPY.SECURE_TELEGRAM_SIGN_IN)
+    }</p></div></div>`;
 }
 function showLock() {
   S.locked = true;
@@ -223,14 +273,14 @@ function showLock() {
   root.innerHTML =
     `<div class="boot"><form id="unlock-form" class="lock-card panel"><div class="empty-icon">${
       icon("lock")
-    }</div><h1>${e(t(COPY.YOUR_ARCHIVE_IS_LOCKED))}</h1><p class="subtitle">${
-      e(t(COPY.ENTER_YOUR_PIN_TO_CONTINUE))
+    }</div><h1>${e(COPY.YOUR_ARCHIVE_IS_LOCKED)}</h1><p class="subtitle">${
+      e(COPY.ENTER_YOUR_PIN_TO_CONTINUE)
     }</p><div class="field"><label for="unlock-pin">PIN</label><input id="unlock-pin" name="pin" type="password" inputmode="numeric" autocomplete="off" pattern="[0-9]{6,12}" minlength="6" maxlength="12" required></div><button class="button primary" type="submit">${
-      e(t(COPY.UNLOCK))
+      e(COPY.UNLOCK)
     }</button>${
       tg?.BiometricManager
         ? `<button type="button" class="button subtle" data-action="unlock-bio">${
-          e(t(COPY.USE_BIOMETRICS))
+          e(COPY.USE_BIOMETRICS)
         }</button>`
         : ""
     }</form></div>`;
@@ -243,7 +293,7 @@ async function bootstrap() {
   }
   S.locked = false;
   S.owner = S.meta.owner;
-  S.lang = S.owner.language;
+  setLanguage(S.owner.language);
   S.lastActivity = Date.now();
   S.chats = (await api.request("/api/chats")).items;
   await load(false);
@@ -254,9 +304,14 @@ async function bootstrap() {
   }
 }
 async function boot() {
+  setLanguage(tg?.initDataUnsafe?.user?.language_code || navigator.language);
   theme();
   tg?.ready();
   tg?.expand();
+  if (!tg?.initData) {
+    showLogin();
+    return;
+  }
   try {
     const auth = await api.request("/api/auth", {
       method: "POST",
@@ -265,7 +320,7 @@ async function boot() {
     S.token = auth.token;
     S.csrf = auth.csrf;
     S.user = auth.user;
-    S.lang = auth.language || "ru";
+    setLanguage(auth.language || S.lang);
     S.locked = auth.locked;
     const initial = Number(new URLSearchParams(location.search).get("chat"));
     if (Number.isSafeInteger(initial) && initial > 0) {
@@ -278,7 +333,7 @@ async function boot() {
       : 0;
     await bootstrap();
   } catch (error) {
-    showLogin(error.message);
+    showLogin(error instanceof UserError ? error.message : COPY.ACTION_FAILED);
   }
 }
 function navButtons() {
@@ -291,7 +346,7 @@ function navButtons() {
   ], ["settings", COPY.SETTINGS]].map(([key, label]) =>
     `<button data-action="nav" data-view="${key}" class="${
       S.view === key ? "active" : ""
-    }">${icon(key)}<span>${e(t(label))}</span></button>`
+    }">${icon(key)}<span>${e(label)}</span></button>`
   ).join("");
 }
 function shell(content) {
@@ -307,28 +362,28 @@ function shell(content) {
     <div class="brand">${icon("feed")}<span>ThreadDock</span></div>
     <nav class="nav">${navButtons()}</nav>
     <button class="side-lock text-button" data-action="lock">${icon("lock")}${
-    e(t(COPY.LOCK_APP))
+    e(COPY.LOCK_APP)
   }</button>
-    </aside><main class="main">${demo ? COPY.DEMO_BANNER : ""}
-    <header class="topbar"><h1>${e(t(title))}</h1><div class="top-actions">${
+    </aside><main class="main">
+    <header class="topbar"><h1>${e(title)}</h1><div class="top-actions">${
     S.view === "feed"
       ? `<button class="icon-button round ${
         S.showChatFilter ? "on" : ""
       }" data-action="feed-filters" aria-label="${
-        e(t(COPY.FILTERS))
+        e(COPY.FILTERS)
       }" aria-expanded="${S.showChatFilter}">${
         icon("filter")
       }</button><button class="icon-button round ${
         S.showSearch ? "on" : ""
       }" data-action="feed-search" aria-label="${
-        e(t(COPY.SEARCH))
+        e(COPY.SEARCH)
       }" aria-expanded="${S.showSearch}">${icon("search")}</button>`
       : `<button class="icon-button" data-action="refresh" aria-label="${
-        e(t(COPY.REFRESH))
+        e(COPY.REFRESH)
       }">${
         icon("feed")
       }</button><button class="icon-button" data-action="export" aria-label="${
-        e(t(COPY.EXPORT))
+        e(COPY.EXPORT)
       }">${icon("download")}</button>`
   }</div></header>
     ${S.view !== "settings" ? statusBanner() : ""}${content}</main>
@@ -349,13 +404,13 @@ function statusBanner() {
   if (S.owner.enabled && !S.owner.paused) return "";
   const paused = S.owner.paused;
   return `<div class="connection-banner">${icon("shield")}<div><strong>${
-    e(t(paused ? COPY.ARCHIVE_PAUSED : COPY.CONNECT_YOUR_HISTORY))
+    e(paused ? COPY.ARCHIVE_PAUSED : COPY.CONNECT_YOUR_HISTORY)
   }</strong><p>${
     e(
       paused ? COPY.PAUSED_DESCRIPTION : COPY.ENABLE_DESCRIPTION,
     )
   }</p></div><button class="button primary" data-action="nav" data-view="settings">${
-    e(t(COPY.SET_UP))
+    e(COPY.SET_UP)
   }</button></div>`;
 }
 function statCards() {
@@ -366,7 +421,7 @@ function statCards() {
       a.edited,
       "edit",
     ], [COPY.FAVORITES, a.favorites, "star"]].map(([label, value, name]) =>
-      `<div class="stat"><div class="stat-head">${e(t(label))}${
+      `<div class="stat"><div class="stat-head">${e(label)}${
         icon(name)
       }</div><div class="stat-value">${
         fmt(value)
@@ -374,7 +429,7 @@ function statCards() {
         e(
           S.view === "stats" && S.stats?.period
             ? `${date(S.stats.period.start)} — ${date(S.stats.period.end)}`
-            : t(COPY.IN_THE_LAST_30_DAYS),
+            : COPY.IN_THE_LAST_30_DAYS,
         )
       }</div></div>`
     ).join("")
@@ -394,7 +449,7 @@ function filterBar() {
     labels.map(([key, label]) =>
       `<button class="filter ${
         S.mode === key ? "active" : ""
-      }" data-action="filter" data-mode="${key}">${e(t(label))}${
+      }" data-action="filter" data-mode="${key}">${e(label)}${
         S.counts[key] ? `<span>${fmt(S.counts[key])}</span>` : ""
       }</button>`
     ).join("")
@@ -405,12 +460,12 @@ function filterBar() {
     <div class="search-wrap search-global" ${!S.showSearch ? "hidden" : ""}>${
     icon("search")
   }<input id="global-search" value="${e(S.query)}" placeholder="${
-    e(t(COPY.SEARCH_YOUR_ARCHIVE))
-  }" aria-label="${e(t(COPY.SEARCH_YOUR_ARCHIVE))}"></div>
+    e(COPY.SEARCH_YOUR_ARCHIVE)
+  }" aria-label="${e(COPY.SEARCH_YOUR_ARCHIVE)}"></div>
     <select id="archive-chat" ${
     !S.showChatFilter && !S.chat ? "hidden" : ""
-  } aria-label="${e(t(COPY.CONVERSATION))}"><option value="0">${
-    e(t(COPY.ALL_CHATS))
+  } aria-label="${e(COPY.CONVERSATION)}"><option value="0">${
+    e(COPY.ALL_CHATS)
   }</option>${
     S.chats.map((chat) =>
       `<option value="${chat.id}" ${S.chat === chat.id ? "selected" : ""}>${
@@ -421,7 +476,7 @@ function filterBar() {
     ${
     S.chat
       ? `<button class="icon-button" data-action="chat-settings" aria-label="${
-        e(t(COPY.SETTINGS))
+        e(COPY.SETTINGS)
       }">${icon("settings")}</button>`
       : ""
   }
@@ -433,13 +488,13 @@ function empty(
     COPY.EVENTS_APPEAR_AFTER_THE_BOT_RECEIVES_MESSAGES_FROM_CONNECTED_CHATS,
 ) {
   return `<div class="empty"><div class="empty-icon">${icon("feed")}</div><h2>${
-    e(t(title))
-  }</h2><p>${e(t(description))}</p></div>`;
+    e(title)
+  }</h2><p>${e(description)}</p></div>`;
 }
 function more() {
   return S.cursor
     ? `<div class="load-more" id="more-sentinel"><button class="button subtle" data-action="more">${
-      e(t(COPY.LOAD_MORE))
+      e(COPY.LOAD_MORE)
     }</button></div>`
     : "";
 }
@@ -450,9 +505,9 @@ function eventFeed() {
     let divider = "";
     if (d !== last) {
       const label = d === date(Date.now() / 1000)
-        ? t(COPY.TODAY)
+        ? COPY.TODAY
         : d === date(Date.now() / 1000 - 86400)
-        ? t(COPY.YESTERDAY)
+        ? COPY.YESTERDAY
         : d;
       divider = `${opened ? "</div>" : ""}<div class="day-divider">${
         e(label)
@@ -493,10 +548,10 @@ function eventFeed() {
         : COPY.SERVICE_MESSAGE);
     return `${divider}<button class="event-row" data-action="${
       message ? "message" : "chat"
-    }" data-id="${id}" aria-label="${e(name)}: ${e(t(label))}">
+    }" data-id="${id}" aria-label="${e(name)}: ${e(label)}">
       <span class="event-avatar avatar c${(item.chat_id || 0) % 5}">${
       e(initials(name))
-    }<span class="event-mark ${e(kind)}" title="${e(t(label))}">${
+    }<span class="event-mark ${e(kind)}" title="${e(label)}">${
       icon(glyph)
     }</span></span>
       <span class="event-main"><span class="event-line"><strong>${
@@ -514,7 +569,7 @@ function renderFeed() {
     `${filterBar()}<section class="archive-feed">${
       S.newEvents
         ? `<button class="new-events" data-action="refresh">${
-          e(t(COPY.REFRESH))
+          e(COPY.REFRESH)
         } · ${fmt(S.newEvents)}</button>`
         : ""
     }
@@ -530,7 +585,7 @@ function renderGallery() {
   shell(
     fill(
       COPY.RENDERGALLERY_TEMPLATE,
-      e(t(COPY.MEDIA)),
+      e(COPY.MEDIA),
       S.items.map((media) =>
         `<article class="media-card"><button class="media-preview" data-action="media" data-id="${media.id}" aria-label="${
           e(media.filename)
@@ -551,12 +606,12 @@ function renderGallery() {
         }</small><span class="badge ${
           media.status === "ready" ? "green" : ""
         }">${
-          e(t(media.status === "ready" ? COPY.SAVED : COPY.IN_TELEGRAM))
+          e(media.status === "ready" ? COPY.SAVED : COPY.IN_TELEGRAM)
         }</span>${
           media.protected || (media.ephemeral && media.status !== "ready")
             ? ""
             : `<button class="text-button" data-action="send-media" data-id="${media.id}">${
-              e(t(COPY.SEND_TO_TELEGRAM))
+              e(COPY.SEND_TO_TELEGRAM)
             }</button>`
         }</div></article>`
       ).join(""),
@@ -589,27 +644,17 @@ function renderStats() {
   const heat = data.heatmap ||
     Array.from({ length: 7 }, () => Array(24).fill(0));
   const max = Math.max(...heat.flat(), 1);
-  const days = S.lang === "en"
-    ? ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-    : [
-      COPY.MONDAY,
-      COPY.TUESDAY,
-      COPY.WEDNESDAY,
-      COPY.THURSDAY,
-      COPY.FRIDAY,
-      COPY.SATURDAY,
-      COPY.SUNDAY,
-    ];
+  const days = COPY.INSIGHT_WEEKDAYS;
   shell(
     fill(
       COPY.RENDERSTATS_TEMPLATE,
       statCards(),
-      e(t(COPY.PERIOD)),
-      e(t(COPY.REFRESH)),
-      e(t(COPY.DAILY_ACTIVITY)),
+      e(COPY.PERIOD),
+      e(COPY.REFRESH),
+      e(COPY.DAILY_ACTIVITY),
       fmt(data.totals.messages),
       activityChart(),
-      e(t(COPY.TIME_BEFORE_DELETION)),
+      e(COPY.TIME_BEFORE_DELETION),
       [
         COPY.DELAY_MINUTE,
         COPY.DELAY_HOUR,
@@ -628,7 +673,7 @@ function renderStats() {
           Math.max(...data.deletion_delays, 1)
         }" value="${data.deletion_delays[i]}"></meter></div>`
       ).join(""),
-      e(t(COPY.ACTIVITY_HEATMAP)),
+      e(COPY.ACTIVITY_HEATMAP),
       Array.from(
         { length: 24 },
         (_, h) => `<span class="heat-day">${h % 3 === 0 ? h : ""}</span>`,
@@ -642,15 +687,15 @@ function renderStats() {
           ).join("")
         }`
       ).join(""),
-      e(t(COPY.MEDIAN_REPLY_TIME)),
+      e(COPY.MEDIAN_REPLY_TIME),
       data.reply_median_seconds
-        ? Math.round(data.reply_median_seconds / 60) + COPY.MINUTE_UNIT
+        ? fmt(Math.round(data.reply_median_seconds / 60)) + COPY.MINUTE_UNIT
         : "—",
       fmt(data.reply_sample),
       data.sample_is_partial
-        ? COPY.SAMPLE_NOTICE + fmt(data.sampled_messages) + COPY.MESSAGE_UNIT
+        ? COPY.SAMPLE_NOTICE + messageCount(S.lang, data.sampled_messages)
         : "",
-      e(t(COPY.FREQUENT_WORDS_IN_DELETED_MESSAGES)),
+      e(COPY.FREQUENT_WORDS_IN_DELETED_MESSAGES),
       (data.frequent_deleted_words || []).map((item) =>
         `<span class="word-chip">${e(item.word)}<small>${
           fmt(item.count)
@@ -661,7 +706,7 @@ function renderStats() {
         data.totals.outgoing,
       ]].map(([label, value]) =>
         `<div class="bar-row"><div class="bar-label"><span>${
-          e(t(label))
+          e(label)
         }</span><strong>${fmt(value)}</strong></div><meter min="0" max="${
           data.totals.messages || 1
         }" value="${value}"></meter></div>`
@@ -674,14 +719,14 @@ function renderStats() {
   );
   document.querySelector("#stats-days").insertAdjacentHTML(
     "beforeend",
-    `<option value="3660">${e(t(COPY.INSIGHT_TEN_YEARS))}</option>`,
+    `<option value="3660">${e(COPY.INSIGHT_TEN_YEARS)}</option>`,
   );
   document.querySelector("#stats-days").closest(".top-actions")
     .insertAdjacentHTML(
       "afterbegin",
       `<select id="stats-chat" aria-label="${
-        e(t(COPY.CONVERSATION))
-      }"><option value="0">${e(t(COPY.ALL_CHATS))}</option>${
+        e(COPY.CONVERSATION)
+      }"><option value="0">${e(COPY.ALL_CHATS)}</option>${
         S.chats.map((chat) =>
           `<option value="${chat.id}" ${S.chat === chat.id ? "selected" : ""}>${
             e(chat.title)
@@ -699,7 +744,7 @@ function extendedStats(data) {
   if (!a) return "";
   const card = (title, body) =>
     `<section class="panel"><div class="panel-header"><h2>${
-      e(t(title))
+      e(title)
     }</h2></div><div class="chart-wrap">${body}</div></section>`;
   const bars = (items, label, value) => {
     const max = Math.max(...items.map(value), 1);
@@ -718,7 +763,7 @@ function extendedStats(data) {
   const labels = COPY.INSIGHT_WEEKDAYS;
   const c = a.content;
   const duration = (value) =>
-    value == null ? "—" : `${Math.round(value / 60)} ${t(COPY.MINUTE_UNIT)}`;
+    value == null ? "—" : `${fmt(Math.round(value / 60))}${COPY.MINUTE_UNIT}`;
   const metrics = [
     [COPY.INSIGHT_ACTIVE_DAYS, c.active_days],
     [COPY.INSIGHT_STREAK, a.longest_active_streak],
@@ -730,10 +775,10 @@ function extendedStats(data) {
     [COPY.INSIGHT_LONGEST, c.longest_characters],
   ];
   return `<div class="insight-note">${
-    e(t(COPY.INSIGHT_SCOPE))
+    e(COPY.INSIGHT_SCOPE)
   }</div><div class="insight-metrics">${
     metrics.map(([label, value]) =>
-      `<div class="panel insight-metric"><small>${e(t(label))}</small><strong>${
+      `<div class="panel insight-metric"><small>${e(label)}</small><strong>${
         fmt(value)
       }</strong></div>`
     ).join("")
@@ -790,12 +835,12 @@ function extendedStats(data) {
     card(
       COPY.INSIGHT_RESPONSE,
       `<p class="muted">${
-        e(t(COPY.INSIGHT_RESPONSE_METHOD))
+        e(COPY.INSIGHT_RESPONSE_METHOD)
       }</p><dl class="record-details">${
         [["outgoing", COPY.OUTGOING], ["incoming", COPY.INCOMING]].map((
           [key, label],
         ) =>
-          `<div><dt>${e(t(label))}</dt><dd>${
+          `<div><dt>${e(label)}</dt><dd>${
             duration(a.responses[key].median_seconds)
           } · P90 ${duration(a.responses[key].p90_seconds)}<br><small>n=${
             fmt(a.responses[key].count)
@@ -803,17 +848,17 @@ function extendedStats(data) {
         ).join("")
       }</dl>${
         data.sample_is_partial
-          ? `<p>${e(t(COPY.SAMPLE_NOTICE))}${fmt(data.sampled_messages)}</p>`
+          ? `<p>${e(COPY.SAMPLE_NOTICE)}${fmt(data.sampled_messages)}</p>`
           : ""
       }`,
     )
-  }</div><p class="insight-note">${e(t(COPY.INSIGHT_COMPARISON))}: ${
+  }</div><p class="insight-note">${e(COPY.INSIGHT_COMPARISON)}: ${
     fmt(data.previous.messages)
   } → ${fmt(data.totals.messages)}</p>`;
 }
 const checked = (value) => value ? "checked" : "";
 function toggle(name, label, note = "") {
-  return `<label class="setting-row"><span>${e(t(label))}${
+  return `<label class="setting-row"><span>${e(label)}${
     note ? `<small>${e(note)}</small>` : ""
   }</span><input type="checkbox" name="${name}" ${
     checked(S.owner[name])
@@ -824,19 +869,15 @@ function renderSettings() {
   const connected = S.meta.connections.some((item) => item.enabled);
   const deletion = S.meta.deletion;
   shell(
-    `<section class="panel trigger-help"><h2>${
-      e(t(COPY.TRIGGERS_HELP))
-    }</h2><p>${e(t(COPY.TRIGGERS_DESCRIPTION))}</p><p>${
-      e(t(COPY.REPLY_MEDIA_HELP))
-    }</p><p>${e(t(COPY.MEDIA_POLICY))}</p></section>` + fill(
+    fill(
       COPY.RENDERSETTINGS_TEMPLATE_2,
-      e(t(COPY.ARCHIVING)),
+      e(COPY.ARCHIVING),
       connected ? "" : "off",
       connected ? COPY.CONNECTION_ACTIVE : COPY.CONNECTION_MISSING,
       toggle("enabled", COPY.ENABLE_ARCHIVE),
       toggle("paused", COPY.PAUSE),
       o.enabled ? "checked" : "",
-      e(t(COPY.RETENTION)),
+      e(COPY.RETENTION),
       [[0, COPY.FOREVER], [30, COPY["30_DAYS"]], [90, COPY["90_DAYS"]], [
         365,
         COPY.ONE_YEAR,
@@ -844,7 +885,7 @@ function renderSettings() {
         [v, label],
       ) =>
         `<option value="${v}" ${o.retention_days === v ? "selected" : ""}>${
-          e(t(label))
+          e(label)
         }</option>`
       ).join(""),
       toggle(
@@ -852,17 +893,17 @@ function renderSettings() {
         COPY.DELETE_AFTER_DISCONNECT,
         COPY.DISCONNECT_RETENTION,
       ),
-      e(t(COPY.MARK_MESSAGES_READ)),
+      e(COPY.MARK_MESSAGES_READ),
       [["none", COPY.DO_NOT_MARK_READ], ["all", COPY.ALL_CHATS], [
         "selected",
         COPY.SELECTED_CHATS,
       ]].map(([v, label]) =>
         `<option value="${v}" ${o.read_mode === v ? "selected" : ""}>${
-          e(t(label))
+          e(label)
         }</option>`
       ).join(""),
-      e(t(COPY.SAVE)),
-      e(t(COPY.NOTIFICATIONS)),
+      e(COPY.SAVE),
+      e(COPY.NOTIFICATIONS),
       toggle("notify_enabled", COPY.NOTIFICATIONS),
       toggle("notify_deletes", COPY.DELETIONS),
       toggle("notify_edits", COPY.EDITS),
@@ -879,25 +920,25 @@ function renderSettings() {
         }`
         : "",
       o.utc_offset,
-      e(t(COPY.SAVE)),
-      e(t(COPY.KEYWORDS)),
+      e(COPY.SAVE),
+      e(COPY.KEYWORDS),
       e(o.keywords.join(", ")),
       e(o.exclusions.join(", ")),
       toggle("whole_words", COPY.WHOLE_WORDS),
-      e(t(COPY.SAVE)),
-      e(t(COPY.PRIVACY_AND_SECURITY)),
-      e(t(COPY.LANGUAGE)),
+      e(COPY.SAVE),
+      e(COPY.PRIVACY_AND_SECURITY),
+      e(COPY.LANGUAGE),
       S.lang === "ru" ? "selected" : "",
       S.lang === "en" ? "selected" : "",
-      e(t(COPY.THEME)),
+      e(COPY.THEME),
       [["dark", COPY.DARK]].map((
         [v, label],
       ) =>
         `<option value="${v}" ${v === "dark" ? "selected" : ""}>${
-          e(t(label))
+          e(label)
         }</option>`
       ).join(""),
-      e(t(COPY.AUTO_LOCK)),
+      e(COPY.AUTO_LOCK),
       [60, 300, 900, 1800].map((v) =>
         fill(
           COPY.RENDERSETTINGS_TEMPLATE,
@@ -907,41 +948,46 @@ function renderSettings() {
         )
       ).join(""),
       icon("lock"),
-      e(t(o.has_pin ? COPY.CHANGE_PIN : COPY.SET_PIN)),
-      e(t(COPY.BIOMETRIC_UNLOCK)),
-      e(t(COPY.ARCHIVE_GROUP)),
+      e(o.has_pin ? COPY.CHANGE_PIN : COPY.SET_PIN),
+      e(COPY.BIOMETRIC_UNLOCK),
+      e(COPY.ARCHIVE_GROUP),
       o.vault_chat_id ? "" : "off",
       o.vault_chat_id
         ? COPY.VAULT_CONNECTED + e(o.vault_chat_id)
         : COPY.VAULT_MISSING,
-      e(t(COPY.CHOOSE_A_GROUP)),
-      e(t(COPY.YOUR_DATA)),
-      e(t(COPY.EXPORT)),
-      e(t(COPY.DELETE_ALL_ARCHIVE_DATA)),
+      e(COPY.CHOOSE_A_GROUP),
+      e(COPY.YOUR_DATA),
+      e(COPY.EXPORT),
+      e(COPY.DELETE_ALL_ARCHIVE_DATA),
       fill(
         COPY.STATISTICS_MANAGEMENT,
-        e(t(COPY.STATISTICS)),
-        e(t(COPY.STATISTICS_MANAGEMENT_HINT)),
-        e(t(COPY.RESET_STATISTICS)),
-      ) + (deletion?.vault_pending || deletion?.vault_manual
-        ? `<section class="panel setting-card"><h2>${
-          e(t(COPY.OPERATOR_CLEANUP))
-        }</h2><p>${
-          e(fill(
-            t(COPY.VAULT_DELETION_STATUS),
-            fmt(deletion.vault_pending),
-            fmt(deletion.vault_manual),
-          ))
-        }</p></section>`
-        : "") +
+        e(COPY.STATISTICS),
+        e(COPY.STATISTICS_MANAGEMENT_HINT),
+        e(COPY.RESET_STATISTICS),
+      ) +
+        (deletion?.vault_pending || deletion?.vault_manual
+          ? `<section class="panel setting-card"><h2>${
+            e(COPY.OPERATOR_CLEANUP)
+          }</h2><p>${
+            e(fill(
+              COPY.VAULT_DELETION_STATUS,
+              fmt(deletion.vault_pending),
+              fmt(deletion.vault_manual),
+            ))
+          }</p></section>`
+          : "") +
         (S.meta.operator ? COPY.OPERATOR_CARD : ""),
-      e(t(COPY.CLEAR_ARCHIVE_HISTORY)),
-    ),
+      e(COPY.CLEAR_ARCHIVE_HISTORY),
+    ) +
+      `<details class="panel trigger-help"><summary>${
+        e(COPY.TRIGGERS_HELP)
+      }</summary><p>${e(COPY.TRIGGERS_DESCRIPTION)}</p><p>${
+        e(COPY.REPLY_MEDIA_HELP)
+      }</p><p>${e(COPY.MEDIA_POLICY)}</p></details>`,
   );
 }
 function render() {
   if (S.locked) return;
-  document.documentElement.lang = S.lang;
   if (S.view === "settings") renderSettings();
   else if (S.view === "stats") renderStats();
   else if (S.view === "gallery") renderGallery();
@@ -1005,7 +1051,7 @@ async function navigate(view) {
 
 function statsPath() {
   if (Boolean(S.statsStart) !== Boolean(S.statsEnd)) {
-    throw new Error(COPY.INSIGHT_DATE_PAIR);
+    throw new UserError(COPY.INSIGHT_DATE_PAIR);
   }
   const offset = (S.owner?.utc_offset || 0) * 60;
   const period = S.statsStart && S.statsEnd
@@ -1018,11 +1064,12 @@ function statsPath() {
 function openModal(title, body, actions = "") {
   if (S.locked) return;
   modal.dataset.view = "";
+  modal.setAttribute("aria-label", title);
   document.querySelector("#modal-content").innerHTML =
     `<div class="modal-head"><h2>${
-      e(t(title))
+      e(title)
     }</h2><button class="icon-button" data-action="close-modal" aria-label="${
-      e(t(COPY.CLOSE))
+      e(COPY.CLOSE)
     }">${icon("close")}</button></div><div class="modal-body">${body}</div>${
       actions ? `<div class="modal-actions">${actions}</div>` : ""
     }`;
@@ -1041,12 +1088,12 @@ async function openMessage(id) {
   }[kind] || COPY.SERVICE_MESSAGE;
   const changes = (message.versions || []).filter((version) => version.edited);
   const history = changes.map((version, index) =>
-    `<section class="version"><small>${e(t(COPY.VERSION_PREFIX))}${
-      index + 1
-    } · ${time(version.changed_at, true)}</small>${
+    `<section class="version"><small>${e(COPY.VERSION_PREFIX)}${index + 1} · ${
+      time(version.changed_at, true)
+    }</small>${
       version.has_previous
         ? ""
-        : `<p class="muted">${e(t(COPY.PREVIOUS_UNAVAILABLE))}</p>`
+        : `<p class="muted">${e(COPY.PREVIOUS_UNAVAILABLE)}</p>`
     }<pre>${
       version.has_previous && version.diff?.length
         ? version.diff.map((part) => {
@@ -1074,23 +1121,23 @@ async function openMessage(id) {
           : "file",
       )
     }<span>${e(media.filename)}<small>${
-      e(t(
+      e(
         media.status === "ready"
           ? COPY.SAVED
           : media.protected
           ? COPY.PROTECTED_FILE
           : COPY.IN_TELEGRAM,
-      ))
+      )
     }</small></span>${icon("arrow")}</button>`
   ).join("");
   document.querySelector("#modal-content").innerHTML =
     `<div class="record-toolbar"><button class="icon-button round" data-action="close-modal" aria-label="${
-      e(t(COPY.CLOSE))
+      e(COPY.CLOSE)
     }">${icon("back")}</button><button class="icon-button round favorite ${
       message.favorite ? "on" : ""
     }" data-action="favorite" data-id="${id}" data-value="${
       message.favorite ? "0" : "1"
-    }" aria-label="${e(t(COPY.FAVORITES))}">${icon("star")}</button></div>
+    }" aria-label="${e(COPY.FAVORITES)}">${icon("star")}</button></div>
   <div class="record-header"><div class="avatar c${message.chat_id % 5}">${
       e(initials(message.chat_title))
     }</div><div><h2>${e(message.chat_title)}</h2><p>${
@@ -1101,47 +1148,47 @@ async function openMessage(id) {
         { deleted: "trash", unknown_deleted: "trash", edited: "edit" }[kind] ||
           "file",
       )
-    }${e(t(label))}</span>
+    }${e(label)}</span>
   <div class="record-content">${
       message.body
         ? `<pre>${e(message.body)}</pre>`
         : attachments
         ? ""
-        : `<p class="muted">${e(t(COPY.UNKNOWN_MESSAGE))}</p>`
+        : `<p class="muted">${e(COPY.UNKNOWN_MESSAGE)}</p>`
     }${attachments}</div>
   ${
       history
         ? `<h3 class="section-label">${
-          e(t(COPY.EDIT_HISTORY))
+          e(COPY.EDIT_HISTORY)
         } · ${changes.length}</h3>${history}<p class="diff-legend"><del>${
-          e(t(COPY.BEFORE))
-        }</del> → <ins>${e(t(COPY.AFTER))}</ins></p>`
+          e(COPY.BEFORE)
+        }</del> → <ins>${e(COPY.AFTER)}</ins></p>`
         : ""
     }
   <h3 class="section-label">${
-      e(t(COPY.DETAILS))
-    }</h3><dl class="record-details"><div><dt>${e(t(COPY.RECEIVED))}</dt><dd>${
+      e(COPY.DETAILS)
+    }</h3><dl class="record-details"><div><dt>${e(COPY.RECEIVED)}</dt><dd>${
       time(message.sent_at, true)
     }</dd></div>${
       message.edited_at
-        ? `<div><dt>${e(t(COPY.LAST_EDIT))}</dt><dd>${
+        ? `<div><dt>${e(COPY.LAST_EDIT)}</dt><dd>${
           time(message.edited_at, true)
         }</dd></div>`
         : ""
     }${
       message.deleted_at
-        ? `<div><dt>${e(t(COPY.DELETED_AT))}</dt><dd>${
+        ? `<div><dt>${e(COPY.DELETED_AT)}</dt><dd>${
           time(message.deleted_at, true)
         }</dd></div>`
         : ""
     }</dl>
   <div class="record-actions"><button data-action="chat" data-id="${message.chat_id}">${
       icon("chats")
-    }${e(t(COPY.OPEN_CHAT))}${icon("arrow")}</button></div>
+    }${e(COPY.OPEN_CHAT)}${icon("arrow")}</button></div>
   <div class="record-actions"><button class="danger" data-action="delete-message" data-id="${id}">${
       icon("trash")
-    }${e(t(COPY.DELETE_RECORD))}</button></div><p class="record-note">${
-      e(t(COPY.ARCHIVE_COPY_NOTE))
+    }${e(COPY.DELETE_RECORD)}</button></div><p class="record-note">${
+      e(COPY.ARCHIVE_COPY_NOTE)
     }</p>`;
   modal.dataset.view = "record";
   modal.setAttribute("aria-label", message.chat_title);
@@ -1152,15 +1199,15 @@ function exportModal() {
     COPY.EXPORT,
     fill(
       COPY.EXPORTMODAL_TEMPLATE,
-      e(t(COPY.THE_FILE_WILL_ARRIVE_IN_YOUR_PRIVATE_BOT_CHAT)),
-      e(t(COPY.FORMAT)),
-      e(t(COPY.CONVERSATION)),
+      e(COPY.THE_FILE_WILL_ARRIVE_IN_YOUR_PRIVATE_BOT_CHAT),
+      e(COPY.FORMAT),
+      e(COPY.CONVERSATION),
       S.chats.map((chat) =>
         `<option value="${chat.id}" ${S.chat === chat.id ? "selected" : ""}>${
           e(chat.title)
         }</option>`
       ).join(""),
-      e(t(COPY.EXPORT)),
+      e(COPY.EXPORT),
     ),
   );
 }
@@ -1172,31 +1219,51 @@ function pinModal() {
       S.owner.has_pin ? COPY.CURRENT_PIN_FIELD : "",
       S.owner.has_pin ? "" : "required",
       S.owner.has_pin ? COPY.REMOVE_PIN_HINT : "",
-      e(t(COPY.SAVE)),
+      e(COPY.SAVE),
     ),
   );
 }
 function deleteModal(kind, id = 0) {
-  const hints = {
-    all: COPY.DELETE_ACCOUNT_HINT,
-    history: COPY.CLEAR_HISTORY_HINT,
-    stats: COPY.RESET_STATISTICS_HINT,
-    message: COPY.DELETE_MESSAGE_HINT,
-    chat: COPY.DELETE_CHAT_HINT,
+  const actions = {
+    all: [COPY.DELETE_ACCOUNT_HINT, COPY.DELETE_ARCHIVE, COPY.ARCHIVE_DELETED],
+    history: [
+      COPY.CLEAR_HISTORY_HINT,
+      COPY.CLEAR_ARCHIVE_HISTORY,
+      COPY.HISTORY_CLEARED,
+    ],
+    stats: [
+      COPY.RESET_STATISTICS_HINT,
+      COPY.RESET_STATISTICS,
+      COPY.STATISTICS_RESET_DONE,
+    ],
+    message: [
+      COPY.DELETE_MESSAGE_HINT,
+      COPY.DELETE_RECORD,
+      COPY.RECORD_DELETED,
+    ],
+    chat: [
+      COPY.DELETE_CHAT_HINT,
+      COPY.DELETE_CHAT_HISTORY,
+      COPY.CHAT_HISTORY_DELETED,
+    ],
   };
+  const [hint, title, outcome] = actions[kind];
   openModal(
-    COPY.PERMANENT_DELETION,
+    title,
     fill(
       COPY.DELETEMODAL_TEMPLATE,
       kind,
-      id,
-      e(t(hints[kind])),
+      kind === "chat" ? S.chat : id,
+      e(hint),
       kind === "chat" ? COPY.DELETE_CHAT_OPTIONS : "",
-      e(t(COPY.CONTINUE)),
-      kind === "stats" ? "" : `<p>${e(t(COPY.VAULT_DELETION_HINT))}</p>`,
+      e(title),
+      kind === "stats" ? "" : `<p>${e(COPY.VAULT_DELETION_HINT)}</p>`,
+      e(COPY.CANCEL),
     ),
   );
+  modal.querySelector("#delete-form").outcome = outcome;
 }
+
 function chatSettings() {
   const c = S.chats.find((v) => v.id === S.chat);
   openModal(
@@ -1207,7 +1274,7 @@ function chatSettings() {
       checked(c.muted),
       checked(c.mark_read),
       c.excluded ? COPY.REINCLUDE_CHAT : "",
-      e(t(COPY.SAVE)),
+      e(COPY.SAVE),
     ),
     fill(COPY.CHATSETTINGS_TEMPLATE_2),
   );
@@ -1228,7 +1295,7 @@ async function previewMedia(id) {
       S.urls.set(id, url);
     }
     const type = media.mime_type || "";
-    let element = (media.kind === "photo" || demo)
+    let element = media.kind === "photo"
       ? `<img class="full-media" src="${url}" alt="${e(media.filename)}">`
       : type.startsWith("video/")
       ? `<video class="full-media" src="${url}" controls playsinline></video>`
@@ -1241,7 +1308,7 @@ async function previewMedia(id) {
       media.protected
         ? ""
         : `<button class="button primary" data-action="send-media" data-id="${id}">${
-          e(t(COPY.SEND_TO_TELEGRAM))
+          e(COPY.SEND_TO_TELEGRAM)
         }</button>`,
     );
   } catch (error) {
@@ -1251,15 +1318,15 @@ async function previewMedia(id) {
       `<p>${
         e(
           media.ephemeral && !media.protected
-            ? t(COPY.EPHEMERAL_COPY_MISSING)
+            ? COPY.EPHEMERAL_COPY_MISSING
             : error.message,
         )
       }</p>`,
       media.protected
         ? ""
         : media.ephemeral
-        ? fill(COPY.RETRY_MEDIA_SAVE, id, e(t(COPY.RETRY_SAVING)))
-        : fill(COPY.PREVIEWMEDIA_TEMPLATE, id, e(t(COPY.SEND_TO_TELEGRAM)), id),
+        ? fill(COPY.RETRY_MEDIA_SAVE, id, e(COPY.RETRY_SAVING))
+        : fill(COPY.PREVIEWMEDIA_TEMPLATE, id, e(COPY.SEND_TO_TELEGRAM), id),
     );
   }
 }
@@ -1287,42 +1354,80 @@ async function loadThumbnails() {
     } catch { /* A remote-only or expired preview remains a file card. */ }
   }
 }
-async function trackTask(id, promptRetry = false) {
-  if (!id) return;
-  for (let index = 0; index < 60 && !S.locked; index++) {
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-    try {
-      const job = await api.request(`/api/tasks/${id}`);
-      if (job.status === "superseded") return;
+const taskActions = new Map();
+
+function showTaskProgress() {
+  const box = document.querySelector("#task-progress");
+  const latest = [...taskActions.values()].find((action) => action.waiting);
+  box.hidden = !latest;
+  box.textContent = latest ? COPY[latest.label] : "";
+}
+
+async function trackTask(
+  path,
+  label,
+  body = {},
+  onDone,
+  confirmUncertain = false,
+) {
+  const key = path.replace(/\/confirm$/, "");
+  if (taskActions.has(key)) return;
+  const epoch = S.epoch;
+  const action = { label };
+  taskActions.set(key, action);
+  const indicator = setTimeout(() => {
+    if (epoch !== S.epoch) return;
+    action.waiting = true;
+    showTaskProgress();
+  }, 900);
+  let accepted = false;
+  try {
+    const response = await api.request(path, { method: "POST", body });
+    accepted = true;
+    for (let index = 0; index < 60 && epoch === S.epoch; index++) {
+      const job = await api.request(`/api/tasks/${response.task_id}`, {
+        signal: AbortSignal.timeout(8000),
+      });
       if (job.status === "done") {
-        toast(COPY.DONE);
+        await onDone?.(job);
         return;
       }
-      if (["failed", "uncertain"].includes(job.status)) {
-        if (promptRetry && job.status === "uncertain") return job;
-        toast(
-          job.status === "uncertain"
-            ? COPY.DELIVERY_IS_UNCERTAIN_CHECK_THE_CHAT_BEFORE_RETRYING
-            : COPY.TASK_FAILED,
-        );
+      if (job.status === "uncertain" && confirmUncertain) return job;
+      const notice = {
+        failed: job.error_code === "export_incomplete"
+          ? COPY.EXPORT_PARTIAL
+          : label === "PREPARING_EXPORT"
+          ? COPY.EXPORT_FAILED
+          : COPY.TASK_FAILED,
+        uncertain: COPY.TASK_DELIVERY_UNCERTAIN,
+        superseded: COPY.TASK_SUPERSEDED,
+      }[job.status];
+      if (notice) {
+        toast(notice);
         return;
       }
-    } catch {
-      return;
+      await new Promise((resolve) => setTimeout(resolve, 2000));
     }
+    if (epoch === S.epoch) toast(COPY.TASK_STATUS_UNKNOWN);
+  } catch (error) {
+    if (epoch !== S.epoch) return;
+    if (accepted || error instanceof TypeError) toast(COPY.TASK_STATUS_UNKNOWN);
+    else throw error;
+  } finally {
+    clearTimeout(indicator);
+    if (taskActions.get(key) === action) taskActions.delete(key);
+    showTaskProgress();
   }
 }
+
 async function sendArchiveMedia(mediaId, previous = null) {
-  const response = await api.request(
+  const uncertain = await trackTask(
     `/api/media/${mediaId}/send${previous ? "/confirm" : ""}`,
-    {
-      method: "POST",
-      body: previous ? { ...previous, checked_chat: true } : {},
-    },
+    "SENDING_FILE",
+    previous ? { ...previous, checked_chat: true } : {},
+    undefined,
+    true,
   );
-  if (previous && modal.open) modal.close();
-  if (response.status !== "uncertain") toast(COPY.ADDED_TO_THE_QUEUE);
-  const uncertain = await trackTask(response.task_id, true);
   if (uncertain && !S.locked) {
     openModal(
       COPY.SEND_RETRY_TITLE,
@@ -1333,29 +1438,46 @@ async function sendArchiveMedia(mediaId, previous = null) {
         uncertain.created_at,
         S.meta.bot_username
           ? `<button type="button" class="button subtle" data-action="open-bot-chat">${
-            e(t(COPY.OPEN_BOT_CHAT))
+            e(COPY.OPEN_BOT_CHAT)
           }</button>`
           : "",
       ),
     );
   }
 }
-async function queue(path, body = {}, wait = false) {
-  const result = await api.request(path, { method: "POST", body });
-  toast(COPY.ADDED_TO_THE_QUEUE);
-  if (wait) await trackTask(result.task_id);
-  else trackTask(result.task_id);
-  return result;
+async function retryArchiveMedia(id) {
+  await trackTask(
+    `/api/media/${id}/retry`,
+    "SAVING_FILE",
+    {},
+    async () => {
+      const epoch = S.epoch;
+      const previous = S.urls.get(id);
+      if (previous) URL.revokeObjectURL(previous);
+      S.urls.delete(id);
+      try {
+        const blob = await api.blob({ id });
+        S.urls.set(id, URL.createObjectURL(blob));
+      } catch {
+        if (epoch === S.epoch) toast(COPY.MEDIA_COPY_UNAVAILABLE);
+        return;
+      }
+      await load();
+      if (epoch === S.epoch) await previewMedia(id);
+    },
+  );
 }
+
 function fail(error) {
   if (error.name === "AbortError") return;
-  toast(error.message || COPY.ACTION_FAILED);
+  if (error instanceof UserError) toast(error.message, error.supportCode);
+  else toast(COPY.ACTION_FAILED);
 }
 function biometricManager() {
   return new Promise((resolve, reject) => {
     if (!tg?.BiometricManager) {
       reject(
-        new Error(
+        new UserError(
           COPY.BIOMETRIC_CLIENT_REQUIRED,
         ),
       );
@@ -1371,7 +1493,7 @@ async function enrollBiometric() {
   }
   const manager = await biometricManager();
   if (!manager.isBiometricAvailable) {
-    throw new Error(COPY.BIOMETRIC_UNAVAILABLE);
+    throw new UserError(COPY.BIOMETRIC_UNAVAILABLE);
   }
   const credential = await api.request("/api/biometric", {
     method: "POST",
@@ -1474,16 +1596,27 @@ document.addEventListener("click", async (event) => {
     } else if (action === "retry-media") {
       button.disabled = true;
       try {
-        await queue(`/api/media/${button.dataset.id}/retry`, {}, true);
+        await retryArchiveMedia(button.dataset.id);
       } finally {
         button.disabled = false;
       }
     } else if (action === "open-bot-chat" && S.meta.bot_username) {
       tg?.openTelegramLink(`https://t.me/${S.meta.bot_username}`);
     } else if (action === "vault-request") {
-      await queue("/api/vault/request");
-      if (S.meta.bot_username) {
-        tg?.openTelegramLink(`https://t.me/${S.meta.bot_username}`);
+      button.disabled = true;
+      try {
+        await trackTask(
+          "/api/vault/request",
+          "PREPARING_GROUP_PICKER",
+          {},
+          () => {
+            if (S.meta.bot_username) {
+              tg?.openTelegramLink(`https://t.me/${S.meta.bot_username}`);
+            }
+          },
+        );
+      } finally {
+        button.disabled = false;
       }
     } else if (action === "vault-id") {
       openModal(
@@ -1519,8 +1652,8 @@ document.addEventListener("click", async (event) => {
           }</tr>`
         ).join("");
       const table = (title, headings, body) =>
-        `<h3>${e(t(title))}</h3><table class="data-table"><thead><tr>${
-          headings.map((label) => `<th>${e(t(label))}</th>`).join("")
+        `<h3>${e(title)}</h3><table class="data-table"><thead><tr>${
+          headings.map((label) => `<th>${e(label)}</th>`).join("")
         }</tr></thead><tbody>${body}</tbody></table>`;
       openModal(
         COPY.OPERATOR,
@@ -1564,6 +1697,7 @@ document.addEventListener("submit", async (event) => {
   event.preventDefault();
   const data = new FormData(form);
   const button = form.querySelector("button[type=submit],button:not([type])");
+  if (button?.disabled) return;
   if (button) button.disabled = true;
   try {
     if (form.id === "unlock-form") {
@@ -1573,14 +1707,15 @@ document.addEventListener("submit", async (event) => {
       });
       await bootstrap();
     } else if (form.id === "export-form") {
-      await queue("/api/export", {
+      const body = {
         format: data.get("format"),
         chat_id: Number(data.get("chat_id")),
-      });
+      };
       modal.close();
+      await trackTask("/api/export", "PREPARING_EXPORT", body);
     } else if (form.id === "pin-form") {
       if (data.get("new_pin") !== data.get("confirm_pin")) {
-        throw new Error(COPY.PIN_MISMATCH);
+        throw new UserError(COPY.PIN_MISMATCH);
       }
       await api.request("/api/pin", {
         method: "POST",
@@ -1602,7 +1737,7 @@ document.addEventListener("submit", async (event) => {
       };
       if (body.enabled && !S.owner.enabled) {
         if (!data.has("consent")) {
-          throw new Error(COPY.CONSENT_REQUIRED);
+          throw new UserError(COPY.CONSENT_REQUIRED);
         }
         body.consent = "archive-permitted-chats";
       }
@@ -1659,6 +1794,7 @@ document.addEventListener("submit", async (event) => {
           task_id: Number(form.dataset.task),
           created_at: Number(form.dataset.created),
         });
+        if (modal.contains(form)) modal.close();
       }
     } else if (form.id === "vault-form") {
       await api.request("/api/vault", {
@@ -1675,38 +1811,47 @@ document.addEventListener("submit", async (event) => {
         history: "/api/history/delete",
         stats: "/api/stats/delete",
         message: `/api/messages/${Number(form.dataset.message)}/delete`,
-        chat: `/api/chats/${S.chat}/delete`,
+        chat: `/api/chats/${Number(form.dataset.message)}/delete`,
       }[kind];
-      const result = await api.request(path, {
-        method: "POST",
-        body: {
-          confirmation: data.get("confirmation"),
-          days: Number(data.get("days") || 0),
-          exclude: data.has("exclude"),
-        },
-      });
-      modal.close();
-      if (kind === "stats") {
-        S.stats = null;
-        await load();
-        toast(COPY.STATISTICS_RESET_DONE);
-        return;
+      const confirmation = {
+        all: "delete_archive",
+        history: "clear_history",
+        stats: "reset_statistics",
+        message: "delete_message",
+        chat: "delete_chat_history",
+      }[kind];
+      const body = { confirmation };
+      if (kind === "chat") {
+        body.days = Number(data.get("days") || 0);
+        body.exclude = data.has("exclude");
       }
-      const status = fill(
-        COPY.VAULT_DELETION_STATUS,
-        fmt(result.vault_pending || 0),
-        fmt(result.vault_manual || 0),
-      );
+      const result = await api.request(path, { method: "POST", body });
+      if (modal.contains(form)) modal.close();
+      const cleanup = result.vault_pending || result.vault_manual
+        ? fill(
+          COPY.VAULT_DELETION_STATUS,
+          fmt(result.vault_pending),
+          fmt(result.vault_manual),
+        )
+        : "";
       if (kind === "all") {
         S.token = "";
         S.csrf = "";
         clearPrivate();
-        showLogin(COPY.ARCHIVE_DELETED);
-        toast(status);
+        showLogin([form.outcome, cleanup].filter(Boolean).join(" "));
       } else {
-        S.chats = (await api.request("/api/chats")).items;
-        await load();
-        toast(status);
+        const epoch = S.epoch;
+        S.stats = null;
+        try {
+          S.chats = (await api.request("/api/chats")).items;
+          await load();
+        } catch (error) {
+          if (epoch === S.epoch) toast(COPY.DELETION_REFRESH_FAILED);
+          return;
+        }
+        if (epoch === S.epoch) {
+          toast([form.outcome, cleanup].filter(Boolean).join(" "));
+        }
       }
     }
   } catch (error) {
@@ -1751,7 +1896,7 @@ document.addEventListener("change", async (event) => {
         method: "PATCH",
         body: { language: event.target.value },
       });
-      S.lang = S.owner.language;
+      setLanguage(S.owner.language);
       render();
     } else if (event.target.id === "auto-lock") {
       S.owner = await api.request("/api/settings", {
@@ -1821,6 +1966,3 @@ setInterval(async () => {
 tg?.onEvent("themeChanged", theme);
 tg?.BackButton?.onClick(() => navigate("feed").catch(fail));
 boot();
-
-document.title = COPY.PAGE_TITLE;
-document.querySelector("#modal").setAttribute("aria-label", COPY.DETAILS);

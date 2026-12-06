@@ -14,7 +14,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.methods import SendMessage
 from aiogram.types import Message, Update
-from aiohttp.test_utils import make_mocked_request
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from archive.auth import AuthenticationError, hash_pin, validate_init_data, verify_pin
 from archive.config import ArchiveSettings
@@ -516,13 +516,17 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         cleared = self.ingest(media=[self.photo("cleared")], archived=True)
         foreign = self.ingest(owner=20, archived=True)
         self.assertEqual((await self.request("POST", "/api/history/delete", {"confirmation": "wrong"})).status, 400)
-        self.assertEqual((await self.request("POST", "/api/history/delete", {"confirmation": "УДАЛИТЬ"})).status, 200)
+        self.assertEqual(
+            (await self.request("POST", "/api/history/delete", {"confirmation": "clear_history"})).status, 200
+        )
         self.assertIsNone(self.repo.message(10, cleared))
         self.assertIsNotNone(self.repo.message(20, foreign))
         preserved = self.ingest(telegram_id=2, media=[self.photo("saved")], archived=True)
         before = json.loads((await self.request("GET", "/api/stats")).body)
         self.assertEqual(before["totals"]["messages"], 2)
-        self.assertEqual((await self.request("POST", "/api/stats/delete", {"confirmation": "УДАЛИТЬ"})).status, 200)
+        self.assertEqual(
+            (await self.request("POST", "/api/stats/delete", {"confirmation": "reset_statistics"})).status, 200
+        )
         self.assertEqual(json.loads((await self.request("GET", "/api/stats")).body)["totals"]["messages"], 0)
         self.assertIsNotNone(self.repo.message(10, preserved))
 
@@ -664,9 +668,65 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             )
         route = f"/api/messages/{identifier}/delete"
         self.assertEqual((await self.request("POST", route, {})).status, 400)
-        self.assertEqual((await self.request("POST", route, {"confirmation": "УДАЛИТЬ"})).status, 200)
+        self.assertEqual((await self.request("POST", route, {"confirmation": "delete_message"})).status, 200)
         self.assertFalse(path.exists())
         self.assertIsNone(self.repo.message(10, identifier))
+
+    async def test_delete_actions_require_route_specific_confirmation(self):
+        record = self.ingest(media=[self.photo()], archived=True)
+        other = self.ingest(owner=20, archived=True)
+        chat = self.repo.message(10, record)["chat_id"]
+        other_chat = self.repo.message(20, other)["chat_id"]
+        routes = {
+            f"/api/messages/{record}/delete": "delete_message",
+            f"/api/chats/{chat}/delete": "delete_chat_history",
+            "/api/history/delete": "clear_history",
+            "/api/stats/delete": "reset_statistics",
+            "/api/delete-me": "delete_archive",
+        }
+        for route, action in routes.items():
+            for payload in ({}, {"confirmation": True}, {"confirmation": action + "_wrong"}):
+                self.assertEqual((await self.request("POST", route, payload)).status, 400)
+            self.assertEqual((await self.request("POST", route, {"confirmation": action}, csrf=False)).status, 403)
+        for route, action in (
+            (f"/api/messages/{other}/delete", "delete_message"),
+            (f"/api/chats/{other_chat}/delete", "delete_chat_history"),
+        ):
+            self.assertEqual((await self.request("POST", route, {"confirmation": action})).status, 404)
+        for invalid in ({"days": True}, {"days": 7}, {"exclude": "true"}):
+            self.assertEqual(
+                (
+                    await self.request(
+                        "POST", f"/api/chats/{chat}/delete", {"confirmation": "delete_chat_history", **invalid}
+                    )
+                ).status,
+                400,
+            )
+        self.assertIsNotNone(self.repo.message(10, record))
+        self.assertIsNotNone(self.repo.message(20, other))
+        self.assertEqual(
+            (
+                await self.request(
+                    "POST",
+                    f"/api/chats/{chat}/delete",
+                    {"confirmation": "delete_chat_history", "days": 3, "exclude": True},
+                )
+            ).status,
+            200,
+        )
+        self.assertTrue(self.repo.chat(10, chat)["excluded"])
+        self.assertIsNone(self.repo.message(10, record))
+        self.assertEqual((await self.request("POST", "/api/delete-me", {"confirmation": "delete_archive"})).status, 200)
+        self.assertEqual((await self.request("GET", "/api/session")).status, 401)
+        self.assertIsNotNone(self.repo.message(20, other))
+
+    async def test_old_demo_address_serves_only_production_assets(self):
+        async with TestClient(TestServer(self.app)) as client:
+            response = await client.get("/?demo=1")
+            self.assertEqual(response.status, 200)
+            self.assertNotIn("demo.js", await response.text())
+            self.assertEqual((await client.get("/assets/demo.js")).status, 404)
+            self.assertEqual((await client.get("/api/session")).status, 401)
 
 
 class ServiceTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):

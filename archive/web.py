@@ -41,6 +41,11 @@ async def body_json(request) -> dict:
         raise ValueError(T.ARCHIVE_WEB_JSON_OBJECT_REQUIRED) from error
 
 
+def confirm_deletion(body: dict, action: str) -> None:
+    if body.get("confirmation") not in (action, T.ARCHIVE_WEB_DELETE_CONFIRMATION):
+        raise ValueError(T.ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED)
+
+
 def create_web_app(service) -> web.Application:
     repository, config = service.repository, service.config
     auth_attempts: dict[str, tuple[float, int]] = {}
@@ -138,7 +143,7 @@ def create_web_app(service) -> web.Application:
     @routes.get("/assets/{name}")
     async def asset(request):
         name = request.match_info["name"]
-        if name not in {"app.js", "style.css", "demo.js", "texts.js", "icon.svg", "inline-video.jpg"}:
+        if name not in {"app.js", "style.css", "texts.js", "icon.svg", "inline-video.jpg"}:
             raise web.HTTPNotFound()
         return web.FileResponse(ASSETS / name)
 
@@ -389,8 +394,7 @@ def create_web_app(service) -> web.Application:
     @routes.post("/api/messages/{id:[0-9]+}/delete")
     async def delete_message(request):
         body = await body_json(request)
-        if body.get("confirmation") != T.ARCHIVE_WEB_DELETE_CONFIRMATION:
-            raise ValueError(T.ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED)
+        confirm_deletion(body, "delete_message")
         owner = request["owner"]["owner_id"]
         async with service.owner_lock(owner):
             repository.purge_message(owner, int(request.match_info["id"]))
@@ -409,21 +413,17 @@ def create_web_app(service) -> web.Application:
     @routes.post("/api/chats/{id:[0-9]+}/delete")
     async def delete_chat(request):
         body = await body_json(request)
-        if (
-            body.get("confirmation") != T.ARCHIVE_WEB_DELETE_CONFIRMATION
-            or type(body.get("days", 0)) is not int
-            or body.get("days", 0) not in {0, 1, 3}
-        ):
-            raise ValueError(T.ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED)
+        confirm_deletion(body, "delete_chat_history")
+        days, exclude = body.get("days", 0), body.get("exclude", False)
+        if type(days) is not int or days not in {0, 1, 3} or type(exclude) is not bool:
+            raise ValueError(T.ARCHIVE_WEB_INVALID_QUERY)
         owner, chat_id = request["owner"]["owner_id"], int(request.match_info["id"])
-        if body.get("exclude"):
-            repository.update_chat(owner, chat_id, {"excluded": True})
         async with service.owner_lock(owner):
             repository.purge_chat(
                 owner,
                 chat_id,
-                since=time.time() - body["days"] * 86400 if body.get("days") else 0,
-                exclude=bool(body.get("exclude")),
+                since=time.time() - days * 86400 if days else 0,
+                exclude=exclude,
             )
             service.cleanup_owner_blobs(owner)
         return web.json_response({"ok": True, **repository.deletion_status(owner)})
@@ -525,16 +525,14 @@ def create_web_app(service) -> web.Application:
     @routes.post("/api/stats/delete")
     async def delete_stats(request):
         body = await body_json(request)
-        if body.get("confirmation") != T.ARCHIVE_WEB_DELETE_CONFIRMATION:
-            raise ValueError(T.ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED)
+        confirm_deletion(body, "reset_statistics")
         repository.reset_statistics(request["owner"]["owner_id"])
         return web.json_response({"ok": True})
 
     @routes.post("/api/history/delete")
     async def clear_history(request):
         body = await body_json(request)
-        if body.get("confirmation") != T.ARCHIVE_WEB_DELETE_CONFIRMATION:
-            raise ValueError(T.ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED)
+        confirm_deletion(body, "clear_history")
         owner = request["owner"]["owner_id"]
         async with service.owner_lock(owner):
             repository.clear_history(owner)
@@ -589,8 +587,7 @@ def create_web_app(service) -> web.Application:
     @routes.post("/api/delete-me")
     async def delete_me(request):
         body = await body_json(request)
-        if body.get("confirmation") != T.ARCHIVE_WEB_DELETE_CONFIRMATION:
-            raise ValueError(T.ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED)
+        confirm_deletion(body, "delete_archive")
         owner = request["owner"]["owner_id"]
         repository.update_owner(owner, {"enabled": False})
         async with service.owner_lock(owner):
