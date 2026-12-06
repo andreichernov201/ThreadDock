@@ -43,9 +43,13 @@ async def handle_inline(query: InlineQuery, app: Application) -> None:
         await query.answer([result], cache_time=0, is_personal=True)
         return
     if app.settings.inline_cache_chat_id:
+        public_url = app.archive.config.public_url
         pending = InlineQueryResultArticle(
             id=pending_result_id(link),
             title=T.INLINE_SEND_VIDEO,
+            thumbnail_url=f"{public_url}/assets/inline-video.jpg" if public_url else None,
+            thumbnail_width=128 if public_url else None,
+            thumbnail_height=128 if public_url else None,
             input_message_content=InputTextMessageContent(message_text=T.INLINE_LOADING),
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[[InlineKeyboardButton(text=T.INLINE_STATUS, callback_data="inline:video:status")]]
@@ -73,7 +77,7 @@ async def handle_inline_choice(choice: ChosenInlineResult, app: Application) -> 
 
 @router.callback_query(F.inline_message_id, F.data == "inline:video:status")
 async def show_inline_status(query: CallbackQuery) -> None:
-    await query.answer(T.INLINE_STATUS_HINT)
+    await query.answer()
 
 
 @router.message(CommandStart(deep_link=True, magic=F.args.startswith("iv_")), F.chat.type == "private")

@@ -108,6 +108,7 @@ class InlineVideos:
 
     async def _finish_inline(self, message_id: str, user_id: int, link: VideoLink, deadline: float) -> None:
         try:
+            await self._remove_inline_keyboard(message_id)
             async with self.reply_lock:
                 result = await self._reply_result(link, user_id, deadline, T.INLINE_VIDEO_UNAVAILABLE)
                 await self._edit_inline(message_id, result)
@@ -115,6 +116,13 @@ class InlineVideos:
             logger.warning("inline_delivery_failed type=%s", type(error).__name__)
         finally:
             self.inline_tasks.pop(message_id, None)
+
+    async def _remove_inline_keyboard(self, message_id: str) -> None:
+        # Telegram supplies the editable message ID only if the result has a keyboard.
+        try:
+            await self.bot.edit_message_reply_markup(inline_message_id=message_id, request_timeout=3)
+        except TelegramAPIError as error:
+            logger.warning("inline_keyboard_remove_failed type=%s", type(error).__name__)
 
     async def _edit_inline(self, message_id: str, result: InlineQueryResultCachedVideo | str) -> None:
         try:

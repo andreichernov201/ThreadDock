@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from aiogram import Bot, Dispatcher
-from aiogram.methods import AnswerInlineQuery, EditMessageMedia
+from aiogram.methods import AnswerInlineQuery, EditMessageMedia, EditMessageReplyMarkup
 from aiogram.types import InlineQueryResultArticle, Update
 
 from core import texts as T
@@ -65,7 +65,9 @@ class InlineSelectionTests(unittest.IsolatedAsyncioTestCase):
 
         async with Bot("123:test").context() as bot:
             videos = InlineVideos(settings, database, bot, Mock())
-            dispatcher = Dispatcher(app=SimpleNamespace(accepting=True, settings=settings, inline_videos=videos))
+            archive = SimpleNamespace(config=SimpleNamespace(public_url="https://archive.example.org"))
+            app = SimpleNamespace(accepting=True, settings=settings, inline_videos=videos, archive=archive)
+            dispatcher = Dispatcher(app=app)
             dispatcher.include_router(deepcopy(inline_video.router))
             self.assertIn("chosen_inline_result", dispatcher.resolve_used_update_types())
             prepare = AsyncMock(side_effect=cache_prepared_video)
@@ -87,6 +89,8 @@ class InlineSelectionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsInstance(answer, AnswerInlineQuery)
                     result = answer.results[0]
                     self.assertIsInstance(result, InlineQueryResultArticle)
+                    self.assertEqual(result.title, T.INLINE_SEND_VIDEO)
+                    self.assertEqual(result.thumbnail_url, "https://archive.example.org/assets/inline-video.jpg")
                     self.assertEqual(result.input_message_content.message_text, T.INLINE_LOADING)
                     self.assertTrue(result.reply_markup.inline_keyboard)
                     self.assertIsNone(videos.task)
@@ -108,11 +112,13 @@ class InlineSelectionTests(unittest.IsolatedAsyncioTestCase):
                     )
                     await videos.inline_tasks["selected-message"]
                     prepare.assert_awaited_once()
-                    edit = telegram.await_args.args[0]
+                    _, clear_keyboard, edit = (call.args[0] for call in telegram.await_args_list)
+                    self.assertIsInstance(clear_keyboard, EditMessageReplyMarkup)
+                    self.assertEqual(clear_keyboard.inline_message_id, "selected-message")
+                    self.assertIsNone(clear_keyboard.reply_markup)
                     self.assertIsInstance(edit, EditMessageMedia)
                     self.assertEqual(edit.inline_message_id, "selected-message")
                     self.assertEqual(edit.media.media, "telegram-video")
-                    self.assertEqual(telegram.await_count, 2)
                 finally:
                     await videos.close()
 
