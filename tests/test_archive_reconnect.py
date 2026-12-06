@@ -13,14 +13,14 @@ class ArchiveReconnectTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         return self.repo.ingest(
             owner_id=10,
             connection_id=connection,
-            source_chat_id=30,
+            source_chat_id=options.get("peer", 30),
             title=options.get("title", "Test chat"),
-            username="test",
+            username=options.get("username", "test"),
             telegram_id=identifier,
             sent_at=sent,
             changed_at=options.get("changed", sent),
             outgoing=False,
-            sender_id=30,
+            sender_id=options.get("peer", 30),
             media_group=None,
             payload={
                 "body": options.get("body", "Original text"),
@@ -57,6 +57,52 @@ class ArchiveReconnectTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message["id"], first)
         self.assertEqual(message["body"], "A")
         self.assertEqual([version["body"] for version in message["versions"]], ["Original text", "A", "B", "A"])
+
+    def test_legacy_merge_keeps_shared_last_edit_after_an_intermediate_edit(self):
+        sent = time.time() - 100
+        self.repo.db.execute("DROP INDEX archive_chats_owner_telegram")
+        with patch.object(self.repo, "_capture_chat", side_effect=self.legacy_capture_chat):
+            first = self.capture(1, at=sent, update_id=1)
+            for update_id, body in enumerate(("A", "C"), 2):
+                self.capture(1, at=sent, changed=sent + 1, body=body, update_id=update_id)
+            second = self.capture(1, connection="connection-new", at=sent, update_id=4)
+            for update_id, body in enumerate(("A", "B", "C"), 5):
+                self.capture(1, connection="connection-new", at=sent, changed=sent + 1, body=body, update_id=update_id)
+
+        self.repo = ArchiveRepository(self.database)
+        message = self.repo.message(10, second)
+        self.assertEqual(message["id"], first)
+        self.assertEqual(message["body"], "C")
+        self.assertEqual([version["body"] for version in message["versions"]], ["Original text", "A", "B", "C"])
+        latest = message["versions"][-1]
+        self.assertEqual(self.repo.previous_version(10, first, latest["id"])["body"], "B")
+        self.assertEqual(self.repo.delete_messages(10, "connection-new", 30, [1], "Test chat"), 1)
+        self.assertEqual(self.repo.events(10, kind="deleted")["items"][0]["body"], "C")
+
+    def test_chat_profile_uses_the_latest_update_for_the_same_telegram_id(self):
+        sent = time.time() - 100
+        first = self.capture(1, at=sent, title="Original name", username="original", update_id=21)
+        chat_id = self.repo.message(10, first)["chat_id"]
+        second = self.capture(
+            2, connection="connection-new", at=sent + 1, title="New name", username="new_handle", update_id=24
+        )
+        self.capture(3, at=sent + 1, title="Original name", username="original", update_id=23)
+        self.capture(4, at=sent - 1, title="Original name", username="original", update_id=22)
+        other = self.capture(1, peer=40, at=sent + 2, title="New name", username="another_handle")
+        other_chat_id = self.repo.message(10, other)["chat_id"]
+        self.assertEqual(self.repo.message(10, second)["chat_id"], chat_id)
+        self.assertEqual(self.repo.message(10, first)["chat_title"], "New name")
+        self.assertEqual(self.repo.message(10, first)["chat_username"], "new_handle")
+        self.assertEqual([row["id"] for row in self.repo.chats(10, query="new_handle")], [chat_id])
+        self.assertEqual(self.repo.chats(10, query="original"), [])
+        self.assertEqual(len(self.repo.chats(10)), 2)
+        stats = statistics_for(self.repo, 10)["insights"]["top_chats"]
+        self.assertEqual(
+            [(row["chat_id"], row["title"], row["username"], row["messages"]) for row in stats],
+            [(chat_id, "New name", "new_handle", 4), (other_chat_id, "New name", "another_handle", 1)],
+        )
+        self.capture(5, at=sent + 3, title="New name", username="", update_id=25)
+        self.assertEqual(self.repo.chat(10, chat_id)["username"], "")
 
     async def test_switch_preserves_chat_policy_and_routes_reads_to_current_connection(self):
         first = self.capture(1)
@@ -135,6 +181,9 @@ class ArchiveReconnectTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             for table in ("archive_current_connections", "archive_chat_aliases", "archive_message_aliases"):
                 self.repo.db.execute(f"DROP TABLE {table}")
             self.repo.db.execute("ALTER TABLE archive_connection_details DROP COLUMN connected_at")
+            self.repo.db.execute("ALTER TABLE archive_versions DROP COLUMN sequence")
+            self.repo.db.execute("ALTER TABLE archive_chats DROP COLUMN profile_at")
+            self.repo.db.execute("ALTER TABLE archive_chats DROP COLUMN profile_update_id")
 
         for _ in range(2):
             self.repo = ArchiveRepository(self.database)

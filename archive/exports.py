@@ -11,6 +11,7 @@ from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile
 
 from archive.content import clean_filename
+from archive.reconnect import version_order
 from archive.repository import RETAINED_MESSAGE
 from core import texts as T
 
@@ -52,7 +53,7 @@ def _render(record: dict, format_name: str) -> str:
         return buffer.getvalue()
     date = datetime.fromtimestamp(record["changed_at"] or record["sent_at"], UTC).isoformat()
     direction = "→" if record["outgoing"] else "←"
-    state = " · DELETED" if record["deleted_at"] else ""
+    state = " · " + T.text("ARCHIVE_EXPORTS_DELETED") if record["deleted_at"] else ""
     if format_name == "md":
         title = str(record["chat"]).replace("\n", " ").replace("#", "\\#")
         quoted = "\n".join("> " + line for line in record["text"].splitlines())
@@ -90,8 +91,8 @@ async def write_export(
         for index, message in enumerate(messages):
             chat = repository.chat(owner_id, message["chat_id"])
             versions = repository.db.execute(
-                """SELECT changed_at,body,payload FROM archive_versions WHERE owner_id=? AND message_id=?
-                ORDER BY changed_at,coalesce(json_extract(payload,'$.archive_edit'),1),id""",
+                f"""SELECT changed_at,body,payload FROM archive_versions WHERE owner_id=? AND message_id=?
+                ORDER BY {version_order()}""",
                 (owner_id, message["id"]),
             ).fetchall() or [None]
             media = {
@@ -114,7 +115,7 @@ async def write_export(
                         '{"format":"ThreadDock archive v1","records":['
                         if format_name == "json"
                         else (
-                            '<!doctype html><meta charset="utf-8"><title>ThreadDock archive</title><style>body{font:15px system-ui;background:#f2f4f8;margin:40px;color:#182237}main{max-width:900px;margin:auto}article{background:white;padding:20px;border-radius:16px;margin:12px 0}header{color:#607089}pre{white-space:pre-wrap;font:inherit}</style><main>'
+                            f'<!doctype html><meta charset="utf-8"><title>{html.escape(T.text("ARCHIVE_EXPORTS_TITLE"))}</title><style>body{{font:15px system-ui;background:#f2f4f8;margin:40px;color:#182237}}main{{max-width:900px;margin:auto}}article{{background:white;padding:20px;border-radius:16px;margin:12px 0}}header{{color:#607089}}pre{{white-space:pre-wrap;font:inherit}}</style><main>'
                             if format_name == "html"
                             else ""
                         )

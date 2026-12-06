@@ -1,8 +1,6 @@
-import { COPY, fill, translations } from "./texts.js";
-import { createDemoApi } from "./demo.js";
+import { catalogs, fill, messageCount, normalizeLanguage } from "./texts.js";
 
 const tg = window.Telegram?.WebApp;
-const demo = new URLSearchParams(location.search).get("demo") === "1";
 
 const icons = {
   filter: '<path d="M3 4h18l-7 8v7l-4-2v-5z"/>',
@@ -54,6 +52,7 @@ const e = (value) =>
       "'": "&#39;",
     }[c]),
   );
+let COPY;
 const S = {
   view: "feed",
   chat: 0,
@@ -84,7 +83,15 @@ const S = {
   showChatFilter: false,
   counts: {},
 };
-const t = (value) => S.lang === "en" ? (translations[value] || value) : value;
+function setLanguage(language) {
+  const locale = normalizeLanguage(language);
+  if (COPY && locale !== S.lang) clearToast();
+  S.lang = locale;
+  COPY = catalogs[S.lang];
+  document.documentElement.lang = S.lang;
+  document.title = COPY.PAGE_TITLE;
+  showTaskProgress();
+}
 const fmt = (number) =>
   new Intl.NumberFormat(S.lang === "en" ? "en-US" : "ru-RU").format(
     number || 0,
@@ -103,27 +110,81 @@ const date = (stamp) =>
     day: "numeric",
     month: "long",
   }).format(new Date(stamp * 1000));
+const chatLabel = (title, username) =>
+  username ? `${title} · @${username}` : title;
 const initials = (name) =>
   String(name || "?").trim().split(/\s+/).slice(0, 2).map((word) => word[0])
     .join("").toUpperCase();
-const size = (bytes) =>
-  bytes >= 1e6
-    ? `${(bytes / 1e6).toFixed(1)} MB`
-    : `${Math.ceil(bytes / 1000)} KB`;
+const size = (bytes) => {
+  const large = bytes >= 1e6;
+  return new Intl.NumberFormat(S.lang, {
+    style: "unit",
+    unit: large ? "megabyte" : "kilobyte",
+    unitDisplay: "short",
+    maximumFractionDigits: large ? 1 : 0,
+  }).format(large ? bytes / 1e6 : Math.ceil(bytes / 1000));
+};
 const root = document.querySelector("#app");
 const modal = document.querySelector("#modal");
 let toastTimer, searchTimer;
 
-class Client {
-  constructor() {
-    this.demo = demo ? createDemoApi() : null;
+class UserError extends Error {
+  constructor(message, supportCode = "") {
+    super(message);
+    this.supportCode = supportCode;
   }
+}
+
+function apiError(response, payload) {
+  const keys = {
+    authentication: "SIGN_IN_AGAIN",
+    401: "SIGN_IN_AGAIN",
+    403: "ACCESS_DENIED",
+    404: "ITEM_NOT_FOUND",
+    429: "TRY_LATER",
+    locked: "YOUR_ARCHIVE_IS_LOCKED",
+    not_found: "ITEM_NOT_FOUND",
+    internal: "ACTION_FAILED",
+    pin_incorrect: "PIN_INCORRECT",
+    biometric_invalid: "BIOMETRIC_FAILED",
+    pin_length: "PIN_LENGTH",
+    protected_media: "PROTECTED_FILE",
+    remote_media: "REMOTE_MEDIA",
+    ephemeral_copy_missing: "EPHEMERAL_COPY_MISSING",
+    invalid_query: "INVALID_DETAILS",
+    invalid_body: "INVALID_DETAILS",
+    confirmation_required: "ACTION_FAILED",
+    consent_required: "CONSENT_REQUIRED",
+    export_format: "INVALID_DETAILS",
+    retry_confirmation: "CHECK_TELEGRAM_FIRST",
+    retry_stale: "CHECK_TELEGRAM_FIRST",
+    vault_not_private: "VAULT_NOT_PRIVATE",
+    vault_requirements: "VAULT_REQUIREMENTS",
+    invalid_details: "INVALID_DETAILS",
+    timezone_invalid: "TIMEZONE_INVALID",
+    invalid_request: "INVALID_DETAILS",
+  };
+  const key = Object.hasOwn(keys, payload.message_key)
+    ? keys[payload.message_key]
+    : Object.hasOwn(keys, payload.code)
+    ? keys[payload.code]
+    : undefined;
+  const operation = payload.operation_id ||
+    response.headers.get("X-Operation-Id") || "";
+  const supportCode = /^[a-f0-9]{32}$/.test(operation) ? operation : "";
+  return new UserError(
+    Object.hasOwn(COPY, key) ? COPY[key] : COPY.ACTION_FAILED,
+    supportCode,
+  );
+}
+
+class Client {
   async request(path, options = {}) {
     const epoch = S.epoch;
-    if (this.demo) return this.demo.request(path, options);
     const headers = {
       Authorization: `Bearer ${S.token}`,
       "X-CSRF-Token": S.csrf,
+      "Accept-Language": S.lang,
       ...options.headers,
     };
     let body = options.body;
@@ -137,40 +198,45 @@ class Client {
       body,
       credentials: "omit",
       cache: "no-store",
+      signal: options.signal,
     });
-    const data = await response.json();
+    const data = await response.json().catch(() => null);
     if (epoch !== S.epoch) {
       throw new DOMException("Stale response", "AbortError");
     }
     if (!response.ok) {
       if (response.status === 423) showLock();
       if (response.status === 401) {
+        S.token = "";
+        S.csrf = "";
         clearPrivate();
         showLogin();
       }
-      const detail = data.operation_id
-        ? " · " + fill(t(COPY.OPERATION_ID), data.operation_id)
-        : "";
-      throw new Error((data.error || "Request failed") + detail);
+      throw apiError(response, data || {});
     }
+    if (!data) throw new UserError(COPY.ACTION_FAILED);
     return data;
   }
   async blob(media) {
     const epoch = S.epoch;
-    if (demo) {
-      return new Blob([
-        '<svg xmlns="http://www.w3.org/2000/svg" width="900" height="600"><rect width="900" height="600" fill="#e3e2fb"/><circle cx="680" cy="160" r="75" fill="#fff0c4"/><path d="M0 500 250 240 480 470 700 300 900 510V600H0" fill="#aaa5df"/><path d="m0 540 380-180 360 240H0" fill="#7d79b8"/></svg>',
-      ], { type: "image/svg+xml" });
-    }
     const response = await fetch(`/api/media/${media.id}/file`, {
       headers: { Authorization: `Bearer ${S.token}` },
       cache: "no-store",
       credentials: "omit",
     });
     if (!response.ok) {
-      const result = await response.json();
+      const result = await response.json().catch(() => ({}));
+      if (epoch !== S.epoch) {
+        throw new DOMException("Stale response", "AbortError");
+      }
       if (response.status === 423) showLock();
-      throw new Error(result.error);
+      if (response.status === 401) {
+        S.token = "";
+        S.csrf = "";
+        clearPrivate();
+        showLogin();
+      }
+      throw apiError(response, result);
     }
     const blob = await response.blob();
     if (epoch !== S.epoch) {
@@ -180,20 +246,34 @@ class Client {
   }
 }
 const api = new Client();
-function toast(text) {
-  const box = document.querySelector("#toast");
-  box.textContent = t(text);
-  box.classList.add("show");
+function clearToast() {
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => box.classList.remove("show"), 4000);
+  for (const selector of ["#toast", "#modal-toast"]) {
+    const box = document.querySelector(selector);
+    box.textContent = "";
+    box.title = "";
+    box.classList.remove("show");
+  }
 }
-function theme() {
-  document.documentElement.dataset.theme = "dark";
+
+function toast(text, supportCode = "") {
+  clearToast();
+  const box = document.querySelector(modal.open ? "#modal-toast" : "#toast");
+  box.textContent = text;
+  box.title = supportCode ? fill(COPY.OPERATION_ID, supportCode) : "";
+  box.classList.add("show");
+  toastTimer = setTimeout(clearToast, 4000);
+}
+
+function telegramColors() {
   tg?.setHeaderColor?.("#151517");
   tg?.setBackgroundColor?.("#151517");
 }
 function clearPrivate() {
   S.epoch++;
+  taskActions.clear();
+  showTaskProgress();
+  clearToast();
   for (const url of S.urls.values()) URL.revokeObjectURL(url);
   S.urls.clear();
   S.items = [];
@@ -210,12 +290,8 @@ function showLogin(
 ) {
   root.innerHTML =
     `<div class="boot"><div class="lock-card panel"><div class="brand-symbol">t<span>·</span></div><h1>ThreadDock</h1><p>${
-      e(t(message))
-    }</p><p class="subtitle">${
-      e(t(COPY.SECURE_TELEGRAM_SIGN_IN))
-    }</p><a class="button subtle" href="?demo=1">${
-      e(t(COPY.VIEW_DEMO))
-    }</a></div></div>`;
+      e(message)
+    }</p></div></div>`;
 }
 function showLock() {
   S.locked = true;
@@ -223,14 +299,14 @@ function showLock() {
   root.innerHTML =
     `<div class="boot"><form id="unlock-form" class="lock-card panel"><div class="empty-icon">${
       icon("lock")
-    }</div><h1>${e(t(COPY.YOUR_ARCHIVE_IS_LOCKED))}</h1><p class="subtitle">${
-      e(t(COPY.ENTER_YOUR_PIN_TO_CONTINUE))
+    }</div><h1>${e(COPY.YOUR_ARCHIVE_IS_LOCKED)}</h1><p class="subtitle">${
+      e(COPY.ENTER_YOUR_PIN_TO_CONTINUE)
     }</p><div class="field"><label for="unlock-pin">PIN</label><input id="unlock-pin" name="pin" type="password" inputmode="numeric" autocomplete="off" pattern="[0-9]{6,12}" minlength="6" maxlength="12" required></div><button class="button primary" type="submit">${
-      e(t(COPY.UNLOCK))
+      e(COPY.UNLOCK)
     }</button>${
       tg?.BiometricManager
         ? `<button type="button" class="button subtle" data-action="unlock-bio">${
-          e(t(COPY.USE_BIOMETRICS))
+          e(COPY.USE_BIOMETRICS)
         }</button>`
         : ""
     }</form></div>`;
@@ -243,7 +319,10 @@ async function bootstrap() {
   }
   S.locked = false;
   S.owner = S.meta.owner;
-  S.lang = S.owner.language;
+  setLanguage(S.owner.language);
+  const epoch = S.epoch;
+  await syncTimezone();
+  if (epoch !== S.epoch) return;
   S.lastActivity = Date.now();
   const chats = await api.request(
     S.chat ? `/api/chats?chat=${S.chat}` : "/api/chats",
@@ -258,9 +337,14 @@ async function bootstrap() {
   }
 }
 async function boot() {
-  theme();
+  setLanguage(tg?.initDataUnsafe?.user?.language_code || navigator.language);
+  telegramColors();
   tg?.ready();
   tg?.expand();
+  if (!tg?.initData) {
+    showLogin();
+    return;
+  }
   try {
     const auth = await api.request("/api/auth", {
       method: "POST",
@@ -269,7 +353,7 @@ async function boot() {
     S.token = auth.token;
     S.csrf = auth.csrf;
     S.user = auth.user;
-    S.lang = auth.language || "ru";
+    setLanguage(auth.language || S.lang);
     S.locked = auth.locked;
     const initial = Number(new URLSearchParams(location.search).get("chat"));
     if (Number.isSafeInteger(initial) && initial > 0) {
@@ -282,7 +366,7 @@ async function boot() {
       : 0;
     await bootstrap();
   } catch (error) {
-    showLogin(error.message);
+    showLogin(error instanceof UserError ? error.message : COPY.ACTION_FAILED);
   }
 }
 function navButtons() {
@@ -295,7 +379,7 @@ function navButtons() {
   ], ["settings", COPY.SETTINGS]].map(([key, label]) =>
     `<button data-action="nav" data-view="${key}" class="${
       S.view === key ? "active" : ""
-    }">${icon(key)}<span>${e(t(label))}</span></button>`
+    }">${icon(key)}<span>${e(label)}</span></button>`
   ).join("");
 }
 function shell(content) {
@@ -311,28 +395,28 @@ function shell(content) {
     <div class="brand">${icon("feed")}<span>ThreadDock</span></div>
     <nav class="nav">${navButtons()}</nav>
     <button class="side-lock text-button" data-action="lock">${icon("lock")}${
-    e(t(COPY.LOCK_APP))
+    e(COPY.LOCK_APP)
   }</button>
-    </aside><main class="main">${demo ? COPY.DEMO_BANNER : ""}
-    <header class="topbar"><h1>${e(t(title))}</h1><div class="top-actions">${
+    </aside><main class="main">
+    <header class="topbar"><h1>${e(title)}</h1><div class="top-actions">${
     S.view === "feed"
       ? `<button class="icon-button round ${
         S.showChatFilter ? "on" : ""
       }" data-action="feed-filters" aria-label="${
-        e(t(COPY.FILTERS))
+        e(COPY.FILTERS)
       }" aria-expanded="${S.showChatFilter}">${
         icon("filter")
       }</button><button class="icon-button round ${
         S.showSearch ? "on" : ""
       }" data-action="feed-search" aria-label="${
-        e(t(COPY.SEARCH))
+        e(COPY.SEARCH)
       }" aria-expanded="${S.showSearch}">${icon("search")}</button>`
       : `<button class="icon-button" data-action="refresh" aria-label="${
-        e(t(COPY.REFRESH))
+        e(COPY.REFRESH)
       }">${
         icon("feed")
       }</button><button class="icon-button" data-action="export" aria-label="${
-        e(t(COPY.EXPORT))
+        e(COPY.EXPORT)
       }">${icon("download")}</button>`
   }</div></header>
     ${S.view !== "settings" ? statusBanner() : ""}${content}</main>
@@ -353,13 +437,13 @@ function statusBanner() {
   if (S.owner.enabled && !S.owner.paused) return "";
   const paused = S.owner.paused;
   return `<div class="connection-banner">${icon("shield")}<div><strong>${
-    e(t(paused ? COPY.ARCHIVE_PAUSED : COPY.CONNECT_YOUR_HISTORY))
+    e(paused ? COPY.ARCHIVE_PAUSED : COPY.CONNECT_YOUR_HISTORY)
   }</strong><p>${
     e(
       paused ? COPY.PAUSED_DESCRIPTION : COPY.ENABLE_DESCRIPTION,
     )
   }</p></div><button class="button primary" data-action="nav" data-view="settings">${
-    e(t(COPY.SET_UP))
+    e(COPY.SET_UP)
   }</button></div>`;
 }
 function statCards() {
@@ -370,17 +454,9 @@ function statCards() {
       a.edited,
       "edit",
     ], [COPY.FAVORITES, a.favorites, "star"]].map(([label, value, name]) =>
-      `<div class="stat"><div class="stat-head">${e(t(label))}${
+      `<div class="stat"><div class="stat-head">${e(label)}${
         icon(name)
-      }</div><div class="stat-value">${
-        fmt(value)
-      }</div><div class="stat-foot">${
-        e(
-          S.view === "stats" && S.stats?.period
-            ? `${date(S.stats.period.start)} — ${date(S.stats.period.end)}`
-            : t(COPY.IN_THE_LAST_30_DAYS),
-        )
-      }</div></div>`
+      }</div><div class="stat-value">${fmt(value)}</div></div>`
     ).join("")
   }</div>`;
 }
@@ -398,7 +474,7 @@ function filterBar() {
     labels.map(([key, label]) =>
       `<button class="filter ${
         S.mode === key ? "active" : ""
-      }" data-action="filter" data-mode="${key}">${e(t(label))}${
+      }" data-action="filter" data-mode="${key}">${e(label)}${
         S.counts[key] ? `<span>${fmt(S.counts[key])}</span>` : ""
       }</button>`
     ).join("")
@@ -409,23 +485,23 @@ function filterBar() {
     <div class="search-wrap search-global" ${!S.showSearch ? "hidden" : ""}>${
     icon("search")
   }<input id="global-search" value="${e(S.query)}" placeholder="${
-    e(t(COPY.SEARCH_YOUR_ARCHIVE))
-  }" aria-label="${e(t(COPY.SEARCH_YOUR_ARCHIVE))}"></div>
+    e(COPY.SEARCH_YOUR_ARCHIVE)
+  }" aria-label="${e(COPY.SEARCH_YOUR_ARCHIVE)}"></div>
     <select id="archive-chat" ${
     !S.showChatFilter && !S.chat ? "hidden" : ""
-  } aria-label="${e(t(COPY.CONVERSATION))}"><option value="0">${
-    e(t(COPY.ALL_CHATS))
+  } aria-label="${e(COPY.CONVERSATION)}"><option value="0">${
+    e(COPY.ALL_CHATS)
   }</option>${
     S.chats.map((chat) =>
       `<option value="${chat.id}" ${S.chat === chat.id ? "selected" : ""}>${
-        e(chat.title)
+        e(chatLabel(chat.title, chat.username))
       }</option>`
     ).join("")
   }</select>
     ${
     S.chat
       ? `<button class="icon-button" data-action="chat-settings" aria-label="${
-        e(t(COPY.SETTINGS))
+        e(COPY.SETTINGS)
       }">${icon("settings")}</button>`
       : ""
   }
@@ -437,13 +513,13 @@ function empty(
     COPY.EVENTS_APPEAR_AFTER_THE_BOT_RECEIVES_MESSAGES_FROM_CONNECTED_CHATS,
 ) {
   return `<div class="empty"><div class="empty-icon">${icon("feed")}</div><h2>${
-    e(t(title))
-  }</h2><p>${e(t(description))}</p></div>`;
+    e(title)
+  }</h2><p>${e(description)}</p></div>`;
 }
 function more() {
   return S.cursor
     ? `<div class="load-more" id="more-sentinel"><button class="button subtle" data-action="more">${
-      e(t(COPY.LOAD_MORE))
+      e(COPY.LOAD_MORE)
     }</button></div>`
     : "";
 }
@@ -454,9 +530,9 @@ function eventFeed() {
     let divider = "";
     if (d !== last) {
       const label = d === date(Date.now() / 1000)
-        ? t(COPY.TODAY)
+        ? COPY.TODAY
         : d === date(Date.now() / 1000 - 86400)
-        ? t(COPY.YESTERDAY)
+        ? COPY.YESTERDAY
         : d;
       divider = `${opened ? "</div>" : ""}<div class="day-divider">${
         e(label)
@@ -482,9 +558,11 @@ function eventFeed() {
       reply_media: "file",
       protected_media: "file",
     }[kind] || "chats";
-    const name = item.chat_title || S.chats.find((c) =>
-      c.id === item.chat_id
-    )?.title || COPY.CONVERSATION;
+    const chat = S.chats.find((c) => c.id === item.chat_id);
+    const name = chatLabel(
+      item.chat_title || chat?.title || COPY.CONVERSATION,
+      item.username ?? chat?.username,
+    );
     const message = item.message_id || kind === "search";
     const id = message ? (item.message_id || item.id) : item.chat_id;
     const body =
@@ -497,10 +575,10 @@ function eventFeed() {
         : COPY.SERVICE_MESSAGE);
     return `${divider}<div class="event-entry"><button class="event-row" data-action="${
       message ? "message" : "chat"
-    }" data-id="${id}" aria-label="${e(name)}: ${e(t(label))}">
+    }" data-id="${id}" aria-label="${e(name)}: ${e(label)}">
       <span class="event-avatar avatar c${(item.chat_id || 0) % 5}">${
       e(initials(name))
-    }<span class="event-mark ${e(kind)}" title="${e(t(label))}">${
+    }<span class="event-mark ${e(kind)}" title="${e(label)}">${
       icon(glyph)
     }</span></span>
       <span class="event-main"><span class="event-line"><strong>${
@@ -512,8 +590,8 @@ function eventFeed() {
     </button><button class="icon-button event-delete" data-action="${
       kind === "search" ? "delete-message" : "delete-event"
     }" data-id="${item.id}" data-record="${message ? "1" : "0"}" aria-label="${
-      e(t(COPY.DELETE_RECORD))
-    }" title="${e(t(COPY.DELETE_RECORD))}">${icon("trash")}</button></div>`;
+      e(COPY.DELETE_RECORD)
+    }" title="${e(COPY.DELETE_RECORD)}">${icon("trash")}</button></div>`;
   }).join("");
   return result + (opened ? "</div>" : "");
 }
@@ -522,7 +600,7 @@ function renderFeed() {
     `${filterBar()}<section class="archive-feed">${
       S.newEvents
         ? `<button class="new-events" data-action="refresh">${
-          e(t(COPY.REFRESH))
+          e(COPY.REFRESH)
         } · ${fmt(S.newEvents)}</button>`
         : ""
     }
@@ -538,7 +616,7 @@ function renderGallery() {
   shell(
     fill(
       COPY.RENDERGALLERY_TEMPLATE,
-      e(t(COPY.MEDIA)),
+      e(COPY.MEDIA),
       S.items.map((media) =>
         `<article class="media-card"><button class="media-preview" data-action="media" data-id="${media.id}" aria-label="${
           e(media.filename)
@@ -559,12 +637,12 @@ function renderGallery() {
         }</small><span class="badge ${
           media.status === "ready" ? "green" : ""
         }">${
-          e(t(media.status === "ready" ? COPY.SAVED : COPY.IN_TELEGRAM))
+          e(media.status === "ready" ? COPY.SAVED : COPY.IN_TELEGRAM)
         }</span>${
           media.protected || (media.ephemeral && media.status !== "ready")
             ? ""
             : `<button class="text-button" data-action="send-media" data-id="${media.id}">${
-              e(t(COPY.SEND_TO_TELEGRAM))
+              e(COPY.SEND_TO_TELEGRAM)
             }</button>`
         }</div></article>`
       ).join(""),
@@ -575,6 +653,22 @@ function renderGallery() {
       more(),
     ),
   );
+}
+function statsDate(stamp) {
+  const name = S.owner.timezone_name;
+  const offset = name ? 0 : S.owner.utc_offset * 60;
+  return new Intl.DateTimeFormat(S.lang, {
+    day: "numeric",
+    month: "long",
+    timeZone: name || "UTC",
+  }).format(new Date((stamp + offset) * 1000));
+}
+function activityDay(value) {
+  return new Intl.DateTimeFormat(S.lang, {
+    day: "numeric",
+    month: "short",
+    timeZone: "UTC",
+  }).format(new Date(value + "T12:00:00Z"));
 }
 function activityChart() {
   const items = S.stats.activity || [];
@@ -588,263 +682,417 @@ function activityChart() {
   return fill(
     COPY.ACTIVITYCHART_TEMPLATE,
     points,
-    e(items[0].day),
-    e(items.at(-1).day),
+    e(activityDay(items[0].day)),
+    e(activityDay(items.at(-1).day)),
   );
 }
-function renderStats() {
-  const data = S.stats;
-  const heat = data.heatmap ||
-    Array.from({ length: 7 }, () => Array(24).fill(0));
-  const max = Math.max(...heat.flat(), 1);
-  const days = S.lang === "en"
-    ? ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-    : [
-      COPY.MONDAY,
-      COPY.TUESDAY,
-      COPY.WEDNESDAY,
-      COPY.THURSDAY,
-      COPY.FRIDAY,
-      COPY.SATURDAY,
-      COPY.SUNDAY,
-    ];
-  shell(
-    fill(
-      COPY.RENDERSTATS_TEMPLATE,
-      statCards(),
-      e(t(COPY.PERIOD)),
-      e(t(COPY.REFRESH)),
-      e(t(COPY.DAILY_ACTIVITY)),
-      fmt(data.totals.messages),
-      activityChart(),
-      e(t(COPY.TIME_BEFORE_DELETION)),
-      [
-        COPY.DELAY_MINUTE,
-        COPY.DELAY_HOUR,
-        COPY.DELAY_DAY,
-        COPY.DELAY_WEEK,
-        COPY.DELAY_LONGER,
-      ].map((
-        label,
-        i,
-      ) =>
-        `<div class="bar-row"><div class="bar-label"><span>${
-          e(label)
-        }</span><span>${
-          data.deletion_delays[i]
-        }</span></div><meter min="0" max="${
-          Math.max(...data.deletion_delays, 1)
-        }" value="${data.deletion_delays[i]}"></meter></div>`
-      ).join(""),
-      e(t(COPY.ACTIVITY_HEATMAP)),
-      Array.from(
-        { length: 24 },
-        (_, h) => `<span class="heat-day">${h % 3 === 0 ? h : ""}</span>`,
-      ).join(""),
-      heat.map((row, d) =>
-        `<span class="heat-day">${days[d]}</span>${
-          row.map((value, h) =>
-            `<span class="heat-cell l${
-              value ? Math.max(1, Math.ceil(value / max * 5)) : 0
-            }" title="${days[d]} ${h}:00 · ${value}"></span>`
-          ).join("")
-        }`
-      ).join(""),
-      e(t(COPY.MEDIAN_REPLY_TIME)),
-      data.reply_median_seconds
-        ? Math.round(data.reply_median_seconds / 60) + COPY.MINUTE_UNIT
-        : "—",
-      fmt(data.reply_sample),
-      data.sample_is_partial
-        ? COPY.SAMPLE_NOTICE + fmt(data.sampled_messages) + COPY.MESSAGE_UNIT
-        : "",
-      e(t(COPY.FREQUENT_WORDS_IN_DELETED_MESSAGES)),
-      (data.frequent_deleted_words || []).map((item) =>
-        `<span class="word-chip">${e(item.word)}<small>${
-          fmt(item.count)
-        }</small></span>`
-      ).join("") || COPY.INSUFFICIENT_DATA,
-      [[COPY.INCOMING, data.totals.messages - data.totals.outgoing], [
-        COPY.OUTGOING,
-        data.totals.outgoing,
-      ]].map(([label, value]) =>
-        `<div class="bar-row"><div class="bar-label"><span>${
-          e(t(label))
-        }</span><strong>${fmt(value)}</strong></div><meter min="0" max="${
-          data.totals.messages || 1
-        }" value="${value}"></meter></div>`
-      ).join(""),
-    ),
-  );
-  document.querySelector(".main").insertAdjacentHTML(
-    "beforeend",
-    extendedStats(data),
-  );
-  document.querySelector("#stats-days").insertAdjacentHTML(
-    "beforeend",
-    `<option value="3660">${e(t(COPY.INSIGHT_TEN_YEARS))}</option>`,
-  );
-  document.querySelector("#stats-days").closest(".top-actions")
-    .insertAdjacentHTML(
-      "afterbegin",
-      `<select id="stats-chat" aria-label="${
-        e(t(COPY.CONVERSATION))
-      }"><option value="0">${e(t(COPY.ALL_CHATS))}</option>${
-        S.chats.map((chat) =>
-          `<option value="${chat.id}" ${S.chat === chat.id ? "selected" : ""}>${
-            e(chat.title)
-          }</option>`
-        ).join("")
-      }</select>`,
-    );
-  document.querySelector("#stats-days").value = S.statsDays;
-  document.querySelector("#stats-start").value = S.statsStart;
-  document.querySelector("#stats-end").value = S.statsEnd;
+function statsDateText(value) {
+  return value
+    ? new Intl.DateTimeFormat(S.lang === "en" ? "en-GB" : "ru-RU", {
+      dateStyle: "short",
+      timeZone: "UTC",
+    }).format(new Date(value + "T12:00:00Z"))
+    : COPY.STATS_DATE_PLACEHOLDER;
 }
 
-function extendedStats(data) {
-  const a = data.insights;
-  if (!a) return "";
-  const card = (title, body) =>
-    `<section class="panel"><div class="panel-header"><h2>${
-      e(t(title))
-    }</h2></div><div class="chart-wrap">${body}</div></section>`;
-  const bars = (items, label, value) => {
-    const max = Math.max(...items.map(value), 1);
-    return `<div class="bar-list">${
-      items.map((item) =>
-        `<div class="bar-row"><div class="bar-label"><span>${
-          e(label(item))
-        }</span><strong>${
-          fmt(value(item))
-        }</strong></div><meter min="0" max="${max}" value="${
-          value(item)
-        }"></meter></div>`
-      ).join("")
-    }</div>`;
-  };
-  const labels = COPY.INSIGHT_WEEKDAYS;
-  const c = a.content;
-  const duration = (value) =>
-    value == null ? "—" : `${Math.round(value / 60)} ${t(COPY.MINUTE_UNIT)}`;
-  const metrics = [
-    [COPY.INSIGHT_ACTIVE_DAYS, c.active_days],
-    [COPY.INSIGHT_STREAK, a.longest_active_streak],
-    [COPY.INSIGHT_CHARACTERS, c.characters],
-    [COPY.INSIGHT_MEAN_LENGTH, Math.round(c.mean_characters)],
-    [COPY.INSIGHT_LINKS, c.messages_with_links],
-    [COPY.INSIGHT_REPLIES, c.replies],
-    [COPY.INSIGHT_EDIT_EVENTS, a.edit_events],
-    [COPY.INSIGHT_LONGEST, c.longest_characters],
+function statsDateField(label, id, value) {
+  return `<label class="field">${e(label)}<span class="stats-date-field">
+    <input type="date" id="${id}" lang="${S.lang}" value="${e(value)}">
+    <span aria-hidden="true">${e(statsDateText(value))}</span>
+  </span></label>`;
+}
+
+function statsControls() {
+  const conversations = [
+    [0, COPY.ALL_CHATS],
+    ...S.chats.map((chat) => [chat.id, chatLabel(chat.title, chat.username)]),
   ];
-  return `<div class="insight-note">${
-    e(t(COPY.INSIGHT_SCOPE))
-  }</div><div class="insight-metrics">${
-    metrics.map(([label, value]) =>
-      `<div class="panel insight-metric"><small>${e(t(label))}</small><strong>${
-        fmt(value)
+  const periods = [
+    ["7", COPY.STATS_7_DAYS],
+    ["30", COPY["30_DAYS"]],
+    ["90", COPY["90_DAYS"]],
+    ["365", COPY.STATS_365_DAYS],
+    ["3660", COPY.INSIGHT_TEN_YEARS],
+  ];
+  const options = (values, selected) =>
+    values.map(([value, name]) =>
+      `<option value="${value}" ${value === selected ? "selected" : ""}>${
+        e(name)
+      }</option>`
+    ).join("");
+  return `<div class="panel stats-controls">
+    <label class="field">${e(COPY.CONVERSATION)}<select id="stats-chat">${
+    options(conversations, S.chat)
+  }</select></label>
+    <label class="field">${e(COPY.PERIOD)}<select id="stats-days">${
+    options(periods, S.statsDays)
+  }</select></label>
+    ${statsDateField(COPY.STATS_FROM, "stats-start", S.statsStart)}
+    ${statsDateField(COPY.STATS_TO, "stats-end", S.statsEnd)}
+    <button class="button" type="button" data-action="stats-period">${
+    e(COPY.STATS_APPLY)
+  }</button>
+  </div>`;
+}
+
+function statsCard(title, body) {
+  return `<section class="panel"><div class="panel-header"><h3>${
+    e(title)
+  }</h3></div>
+    <div class="chart-wrap">${
+    body || `<p class="muted">${e(COPY.STATS_NO_DATA)}</p>`
+  }</div></section>`;
+}
+
+function statsBars(rows) {
+  if (!rows.length) return "";
+  const max = Math.max(1, ...rows.map(([, value]) => value));
+  return `<div class="bar-list">${
+    rows.map(([name, value]) =>
+      `<div class="bar-row"><div class="bar-label"><span>${
+        e(name)
+      }</span><strong>${fmt(value)}</strong></div>
+      <meter min="0" max="${max}" value="${value}"></meter></div>`
+    ).join("")
+  }</div>`;
+}
+
+function statsMetrics(rows) {
+  return `<div class="insight-metrics">${
+    rows.map(([name, value]) =>
+      `<div class="panel insight-metric"><small>${e(name)}</small><strong>${
+        value == null ? "—" : fmt(value)
       }</strong></div>`
     ).join("")
-  }</div><div class="analytics-grid">${
-    card(
-      COPY.INSIGHT_HOURS,
-      bars(
-        Array.from(
-          { length: 24 },
-          (_, hour) => ({
-            hour,
-            messages: a.hourly.find((x) => x.hour === hour)?.messages || 0,
-          }),
+  }</div>`;
+}
+
+function statsHeatmap(heat) {
+  const max = Math.max(...heat.flat(), 0);
+  if (!max) return "";
+  const days = COPY.INSIGHT_WEEKDAYS;
+  const hours = Array.from(
+    { length: 24 },
+    (_, hour) => `<span class="heat-day">${hour % 3 === 0 ? hour : ""}</span>`,
+  ).join("");
+  const cells = heat.map((row, weekday) =>
+    `<span class="heat-day">${days[weekday]}</span>${
+      row.map((count, hour) =>
+        `<span class="heat-cell l${Math.ceil(count / max * 5)}"
+        title="${e(days[weekday])} ${hour}:00 · ${fmt(count)}"></span>`
+      ).join("")
+    }`
+  ).join("");
+  return `<div class="heatmap"><span></span>${hours}${cells}</div>
+    <p class="chart-note">${e(timezoneLabel(S.owner))}</p>`;
+}
+
+function statsDuration(value) {
+  if (value == null) return "—";
+  return value < 60
+    ? fmt(Math.round(value)) + COPY.STATS_SECONDS
+    : fmt(Math.round(value / 60)) + COPY.MINUTE_UNIT;
+}
+
+function renderStats() {
+  const data = S.stats;
+  const a = data.insights;
+  const c = a.content;
+  const section = (title, body) =>
+    `<section class="statistics-section"><h2>${e(title)}</h2>${body}</section>`;
+  const cards = (...panels) =>
+    `<div class="analytics-grid">${panels.join("")}</div>`;
+  const activitySeries = (items, size, key, label) =>
+    items.length
+      ? Array.from(
+        { length: size },
+        (_, index) => [
+          label(index),
+          items.find((item) => item[key] === index)?.messages || 0,
+        ],
+      )
+      : [];
+
+  const overview = section(
+    COPY.STATS_OVERVIEW,
+    (data.period
+      ? `<p class="insight-note">${e(statsDate(data.period.start))} — ${
+        e(statsDate(data.period.end - 1))
+      }</p>`
+      : "") +
+      statCards() + statsMetrics([
+        [COPY.INSIGHT_ACTIVE_DAYS, c.active_days],
+        [COPY.INSIGHT_STREAK, a.longest_active_streak],
+      ]) +
+      `<p class="insight-note">${e(COPY.INSIGHT_COMPARISON)} · ${
+        fmt(data.previous.messages)
+      } → ${fmt(data.totals.messages)}</p>`,
+  );
+  const activity = section(
+    COPY.STATS_ACTIVITY,
+    cards(
+      statsCard(
+        COPY.DAILY_ACTIVITY,
+        data.activity.length ? activityChart() : "",
+      ),
+      statsCard(COPY.ACTIVITY_HEATMAP, statsHeatmap(data.heatmap)),
+      statsCard(
+        COPY.INSIGHT_HOURS,
+        statsBars(activitySeries(a.hourly, 24, "hour", (hour) => `${hour}:00`)),
+      ),
+      statsCard(
+        COPY.INSIGHT_DAYS,
+        statsBars(
+          activitySeries(
+            a.weekdays,
+            7,
+            "weekday",
+            (day) => COPY.INSIGHT_WEEKDAYS[day],
+          ),
         ),
-        (x) => `${x.hour}:00`,
-        (x) => x.messages,
       ),
-    ) +
-    card(
-      COPY.INSIGHT_DAYS,
-      bars(
-        Array.from(
-          { length: 7 },
-          (_, weekday) => ({
-            weekday,
-            messages: a.weekdays.find((x) => x.weekday === weekday)?.messages ||
-              0,
-          }),
+    ),
+  );
+  const conversations = section(
+    COPY.STATS_CONVERSATIONS,
+    cards(
+      statsCard(
+        COPY.INSIGHT_CHATS,
+        statsBars(
+          a.top_chats.map((chat) => [
+            chatLabel(chat.title, chat.username),
+            chat.messages,
+          ]),
         ),
-        (x) => labels[x.weekday],
-        (x) => x.messages,
       ),
-    ) +
-    card(
-      COPY.INSIGHT_CHATS,
-      bars(a.top_chats, (x) => x.title, (x) => x.messages),
-    ) +
-    card(
-      COPY.INSIGHT_MEDIA,
-      bars(
-        a.media_types,
-        (x) => COPY.INSIGHT_MEDIA_NAMES[x.kind] || x.kind,
-        (x) => x.files,
+      statsCard(
+        COPY.STATS_MESSAGES_DIRECTION,
+        statsBars(
+          data.totals.messages
+            ? [
+              [COPY.INCOMING, data.totals.messages - data.totals.outgoing],
+              [COPY.OUTGOING, data.totals.outgoing],
+            ]
+            : [],
+        ),
       ),
-    ) +
-    card(
-      COPY.INSIGHT_EVENTS,
-      bars(
-        a.event_counts,
-        (x) => COPY.INSIGHT_EVENT_NAMES[x.kind] || x.kind,
-        (x) => x.count,
+    ),
+  );
+
+  const limits = [
+    COPY.DELAY_MINUTE,
+    COPY.DELAY_HOUR,
+    COPY.DELAY_DAY,
+    COPY.DELAY_WEEK,
+    COPY.DELAY_LONGER,
+  ];
+  const words = data.frequent_deleted_words.map(({ word, count }) =>
+    `<span class="word-chip">${e(word)}<small>${fmt(count)}</small></span>`
+  ).join("");
+  const events = a.event_counts.map((
+    { kind, count },
+  ) => [COPY.INSIGHT_EVENT_NAMES[kind] || kind, count]);
+  if (!a.event_counts.some(({ kind }) => kind === "edited")) {
+    events.unshift([COPY.INSIGHT_EDIT_EVENTS, a.edit_events]);
+  }
+  const contents = section(
+    COPY.STATS_CONTENT,
+    statsMetrics([
+      [COPY.INSIGHT_CHARACTERS, c.characters],
+      [
+        COPY.INSIGHT_MEAN_LENGTH,
+        data.totals.messages ? Math.round(c.mean_characters) : null,
+      ],
+      [
+        COPY.INSIGHT_LONGEST,
+        data.totals.messages ? c.longest_characters : null,
+      ],
+      [COPY.INSIGHT_LINKS, c.messages_with_links],
+      [COPY.INSIGHT_REPLIES, c.replies],
+    ]) + cards(
+      statsCard(
+        COPY.INSIGHT_MEDIA,
+        statsBars(
+          a.media_types.map((
+            { kind, files },
+          ) => [COPY.INSIGHT_MEDIA_NAMES[kind] || kind, files]),
+        ),
       ),
-    ) +
-    card(
+      statsCard(COPY.INSIGHT_EVENTS, statsBars(events)),
+      statsCard(
+        COPY.TIME_BEFORE_DELETION,
+        statsBars(
+          data.deletion_delays.some(Boolean)
+            ? limits.map((name, index) => [name, data.deletion_delays[index]])
+            : [],
+        ),
+      ),
+      statsCard(
+        COPY.FREQUENT_WORDS_IN_DELETED_MESSAGES,
+        words ? `<div class="word-cloud">${words}</div>` : "",
+      ),
+    ),
+  );
+
+  const replyRows = [["outgoing", COPY.OUTGOING], ["incoming", COPY.INCOMING]]
+    .map(([key, title]) => {
+      const row = a.responses[key];
+      return `<div><dt>${e(title)}</dt><dd>${
+        statsDuration(row.median_seconds)
+      } · P90 ${statsDuration(row.p90_seconds)}
+      <br><small>${e(COPY.STATS_REPLY_SAMPLE)} · ${
+        fmt(row.count)
+      }</small></dd></div>`;
+    }).join("");
+  const replies = section(
+    COPY.STATS_REPLIES,
+    statsCard(
       COPY.INSIGHT_RESPONSE,
-      `<p class="muted">${
-        e(t(COPY.INSIGHT_RESPONSE_METHOD))
-      }</p><dl class="record-details">${
-        [["outgoing", COPY.OUTGOING], ["incoming", COPY.INCOMING]].map((
-          [key, label],
-        ) =>
-          `<div><dt>${e(t(label))}</dt><dd>${
-            duration(a.responses[key].median_seconds)
-          } · P90 ${duration(a.responses[key].p90_seconds)}<br><small>n=${
-            fmt(a.responses[key].count)
-          }</small></dd></div>`
-        ).join("")
-      }</dl>${
+      `<p>${e(COPY.MEDIAN_REPLY_TIME)} · <strong>${
+        statsDuration(data.reply_median_seconds)
+      }</strong></p>
+    <p>${e(COPY.STATS_REPLY_SAMPLE)} · ${fmt(data.reply_sample)}</p>
+    <dl class="record-details">${replyRows}</dl>
+    ${
         data.sample_is_partial
-          ? `<p>${e(t(COPY.SAMPLE_NOTICE))}${fmt(data.sampled_messages)}</p>`
+          ? `<p class="insight-note">${
+            e(fill(
+              COPY.STATS_SAMPLE,
+              messageCount(S.lang, data.sampled_messages),
+            ))
+          }</p>`
           : ""
       }`,
-    )
-  }</div><p class="insight-note">${e(t(COPY.INSIGHT_COMPARISON))}: ${
-    fmt(data.previous.messages)
-  } → ${fmt(data.totals.messages)}</p>`;
+    ),
+  );
+
+  shell(
+    statsControls() + overview + activity + conversations + contents + replies +
+      `<details class="panel trigger-help stats-method"><summary>${
+        e(COPY.STATS_METHOD)
+      }</summary>
+      <p>${e(COPY.INSIGHT_SCOPE)}</p><p>${
+        e(COPY.INSIGHT_RESPONSE_METHOD)
+      }</p></details>`,
+  );
 }
+
 const checked = (value) => value ? "checked" : "";
 function toggle(name, label, note = "") {
-  return `<label class="setting-row"><span>${e(t(label))}${
+  return `<label class="setting-row"><span>${e(label)}${
     note ? `<small>${e(note)}</small>` : ""
   }</span><input type="checkbox" name="${name}" ${
     checked(S.owner[name])
   }></label>`;
 }
+function deviceTimezone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  } catch {
+    return "";
+  }
+}
+
+function timezoneLabel(owner) {
+  if (owner.timezone_name) {
+    try {
+      const parts = new Intl.DateTimeFormat(S.lang, {
+        timeZone: owner.timezone_name,
+        timeZoneName: "longGeneric",
+      }).formatToParts();
+      return parts.find((part) => part.type === "timeZoneName")?.value ||
+        owner.timezone_name.replaceAll("_", " ");
+    } catch {
+      return owner.timezone_name.replaceAll("_", " ");
+    }
+  }
+  const offset = owner.utc_offset;
+  const hours = String(Math.floor(Math.abs(offset) / 60)).padStart(2, "0");
+  const minutes = String(Math.abs(offset) % 60).padStart(2, "0");
+  return `UTC${offset < 0 ? "−" : "+"}${hours}:${minutes}`;
+}
+
+async function syncTimezone() {
+  if (!S.owner.timezone_auto) return;
+  const timezone = deviceTimezone();
+  if (!timezone || timezone === S.owner.timezone_name) return;
+  try {
+    S.owner = await api.request("/api/settings", {
+      method: "PATCH",
+      body: { timezone_name: timezone, timezone_auto: true },
+    });
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    // Keep using the saved time zone if this client cannot update it.
+  }
+}
+
+function timezoneFields(owner) {
+  const mode = owner.timezone_auto
+    ? "auto"
+    : owner.timezone_name
+    ? "manual"
+    : "fixed";
+  const automatic = deviceTimezone();
+  let zones = [];
+  try {
+    zones = Intl.supportedValuesOf?.("timeZone") || [];
+  } catch {
+    // The timezone field can still accept an IANA name directly.
+  }
+  const manual = mode === "manual";
+  return `
+    <label class="field">${e(COPY.TIMEZONE)}
+      <select id="timezone-mode" name="timezone_mode">
+        <option value="auto" ${mode === "auto" ? "selected" : ""}>${
+    e(COPY.TIMEZONE_AUTO)
+  }</option>
+        ${
+    mode === "fixed"
+      ? `<option value="fixed" selected>${e(timezoneLabel(owner))}</option>`
+      : ""
+  }
+        <option value="manual" ${manual ? "selected" : ""}>${
+    e(COPY.TIMEZONE_MANUAL)
+  }</option>
+      </select>
+    </label>
+    <label class="field" id="timezone-manual" ${manual ? "" : "hidden"}>
+      ${e(COPY.TIMEZONE_MANUAL)}
+      <input name="timezone_name" list="timezone-list" value="${
+    e(owner.timezone_name || automatic)
+  }"
+        placeholder="Europe/Moscow" autocomplete="off" ${
+    manual ? "required" : ""
+  }>
+      <datalist id="timezone-list">
+        ${
+    [...new Set(["UTC", ...zones])].map((zone) =>
+      `<option value="${e(zone)}"></option>`
+    ).join("")
+  }
+      </datalist>
+    </label>
+    <p class="description">${
+    e(fill(COPY.TIMEZONE_CURRENT, timezoneLabel(owner)))
+  }</p>
+  `;
+}
+
 function renderSettings() {
   const o = S.owner;
   const connected = S.meta.connections.some((item) => item.enabled);
   const deletion = S.meta.deletion;
   shell(
-    `<section class="panel trigger-help"><h2>${
-      e(t(COPY.TRIGGERS_HELP))
-    }</h2><p>${e(t(COPY.TRIGGERS_DESCRIPTION))}</p><p>${
-      e(t(COPY.REPLY_MEDIA_HELP))
-    }</p><p>${e(t(COPY.MEDIA_POLICY))}</p></section>` + fill(
+    fill(
       COPY.RENDERSETTINGS_TEMPLATE_2,
-      e(t(COPY.ARCHIVING)),
+      e(COPY.ARCHIVING),
       connected ? "" : "off",
       connected ? COPY.CONNECTION_ACTIVE : COPY.CONNECTION_MISSING,
       toggle("enabled", COPY.ENABLE_ARCHIVE),
       toggle("paused", COPY.PAUSE),
       o.enabled ? "checked" : "",
-      e(t(COPY.RETENTION)),
+      e(COPY.RETENTION),
       [[0, COPY.FOREVER], [30, COPY["30_DAYS"]], [90, COPY["90_DAYS"]], [
         365,
         COPY.ONE_YEAR,
@@ -852,7 +1100,7 @@ function renderSettings() {
         [v, label],
       ) =>
         `<option value="${v}" ${o.retention_days === v ? "selected" : ""}>${
-          e(t(label))
+          e(label)
         }</option>`
       ).join(""),
       toggle(
@@ -860,21 +1108,21 @@ function renderSettings() {
         COPY.DELETE_AFTER_DISCONNECT,
         COPY.DISCONNECT_RETENTION,
       ),
-      e(t(COPY.MARK_MESSAGES_READ)),
+      e(COPY.MARK_MESSAGES_READ),
       [["none", COPY.DO_NOT_MARK_READ], ["all", COPY.ALL_CHATS], [
         "selected",
         COPY.SELECTED_CHATS,
       ]].map(([v, label]) =>
         `<option value="${v}" ${o.read_mode === v ? "selected" : ""}>${
-          e(t(label))
+          e(label)
         }</option>`
       ).join(""),
-      e(t(COPY.SAVE)),
-      e(t(COPY.NOTIFICATIONS)),
+      e(COPY.SAVE),
+      e(COPY.NOTIFICATIONS),
       toggle("notify_enabled", COPY.NOTIFICATIONS),
-      toggle("notify_deletes", COPY.DELETIONS),
-      toggle("notify_edits", COPY.EDITS),
-      toggle("notify_keywords", COPY.KEYWORDS),
+      toggle("notify_deletes", COPY.NOTIFY_DELETIONS),
+      toggle("notify_edits", COPY.NOTIFY_EDITS),
+      toggle("notify_keywords", COPY.NOTIFY_KEYWORDS),
       toggle("hide_content", COPY.HIDE_MESSAGE_TEXT_IN_NOTIFICATIONS),
       o.quiet_start >= 0
         ? `${String(Math.floor(o.quiet_start / 60)).padStart(2, "0")}:${
@@ -886,26 +1134,18 @@ function renderSettings() {
           String(o.quiet_end % 60).padStart(2, "0")
         }`
         : "",
-      o.utc_offset,
-      e(t(COPY.SAVE)),
-      e(t(COPY.KEYWORDS)),
+      timezoneFields(o),
+      e(COPY.SAVE),
+      e(COPY.KEYWORDS),
       e(o.keywords.join(", ")),
       e(o.exclusions.join(", ")),
       toggle("whole_words", COPY.WHOLE_WORDS),
-      e(t(COPY.SAVE)),
-      e(t(COPY.PRIVACY_AND_SECURITY)),
-      e(t(COPY.LANGUAGE)),
+      e(COPY.SAVE),
+      e(COPY.PRIVACY_AND_SECURITY),
+      e(COPY.LANGUAGE),
       S.lang === "ru" ? "selected" : "",
       S.lang === "en" ? "selected" : "",
-      e(t(COPY.THEME)),
-      [["dark", COPY.DARK]].map((
-        [v, label],
-      ) =>
-        `<option value="${v}" ${v === "dark" ? "selected" : ""}>${
-          e(t(label))
-        }</option>`
-      ).join(""),
-      e(t(COPY.AUTO_LOCK)),
+      e(COPY.AUTO_LOCK),
       [60, 300, 900, 1800].map((v) =>
         fill(
           COPY.RENDERSETTINGS_TEMPLATE,
@@ -915,41 +1155,46 @@ function renderSettings() {
         )
       ).join(""),
       icon("lock"),
-      e(t(o.has_pin ? COPY.CHANGE_PIN : COPY.SET_PIN)),
-      e(t(COPY.BIOMETRIC_UNLOCK)),
-      e(t(COPY.ARCHIVE_GROUP)),
+      e(o.has_pin ? COPY.CHANGE_PIN : COPY.SET_PIN),
+      e(COPY.BIOMETRIC_UNLOCK),
+      e(COPY.ARCHIVE_GROUP),
       o.vault_chat_id ? "" : "off",
       o.vault_chat_id
         ? COPY.VAULT_CONNECTED + e(o.vault_chat_id)
         : COPY.VAULT_MISSING,
-      e(t(COPY.CHOOSE_A_GROUP)),
-      e(t(COPY.YOUR_DATA)),
-      e(t(COPY.EXPORT)),
-      e(t(COPY.DELETE_ALL_ARCHIVE_DATA)),
+      e(COPY.CHOOSE_A_GROUP),
+      e(COPY.YOUR_DATA),
+      e(COPY.EXPORT),
+      e(COPY.DELETE_ALL_ARCHIVE_DATA),
       fill(
         COPY.STATISTICS_MANAGEMENT,
-        e(t(COPY.STATISTICS)),
-        e(t(COPY.STATISTICS_MANAGEMENT_HINT)),
-        e(t(COPY.RESET_STATISTICS)),
-      ) + (deletion?.vault_pending || deletion?.vault_manual
-        ? `<section class="panel setting-card"><h2>${
-          e(t(COPY.OPERATOR_CLEANUP))
-        }</h2><p>${
-          e(fill(
-            t(COPY.VAULT_DELETION_STATUS),
-            fmt(deletion.vault_pending),
-            fmt(deletion.vault_manual),
-          ))
-        }</p></section>`
-        : "") +
+        e(COPY.STATISTICS),
+        e(COPY.STATISTICS_MANAGEMENT_HINT),
+        e(COPY.RESET_STATISTICS),
+      ) +
+        (deletion?.vault_pending || deletion?.vault_manual
+          ? `<section class="panel setting-card"><h2>${
+            e(COPY.OPERATOR_CLEANUP)
+          }</h2><p>${
+            e(fill(
+              COPY.VAULT_DELETION_STATUS,
+              fmt(deletion.vault_pending),
+              fmt(deletion.vault_manual),
+            ))
+          }</p></section>`
+          : "") +
         (S.meta.operator ? COPY.OPERATOR_CARD : ""),
-      e(t(COPY.CLEAR_ARCHIVE_HISTORY)),
-    ),
+      e(COPY.CLEAR_ARCHIVE_HISTORY),
+    ) +
+      `<details class="panel trigger-help"><summary>${
+        e(COPY.TRIGGERS_HELP)
+      }</summary><p>${e(COPY.TRIGGERS_DESCRIPTION)}</p><p>${
+        e(COPY.REPLY_MEDIA_HELP)
+      }</p><p>${e(COPY.MEDIA_POLICY)}</p></details>`,
   );
 }
 function render() {
   if (S.locked) return;
-  document.documentElement.lang = S.lang;
   if (S.view === "settings") renderSettings();
   else if (S.view === "stats") renderStats();
   else if (S.view === "gallery") renderGallery();
@@ -1011,33 +1256,42 @@ async function navigate(view) {
   await load();
 }
 
-function statsPath() {
-  if (Boolean(S.statsStart) !== Boolean(S.statsEnd)) {
-    throw new Error(COPY.INSIGHT_DATE_PAIR);
+function statsPath({
+  chat = S.chat,
+  days = S.statsDays,
+  start = S.statsStart,
+  end = S.statsEnd,
+} = {}) {
+  if (Boolean(start) !== Boolean(end) || (start && start > end)) {
+    throw new UserError(COPY.INSIGHT_DATE_PAIR);
   }
-  const offset = (S.owner?.utc_offset || 0) * 60;
-  const period = S.statsStart && S.statsEnd
-    ? `start=${Date.parse(S.statsStart + "T00:00:00Z") / 1000 - offset}&end=${
-      Date.parse(S.statsEnd + "T00:00:00Z") / 1000 - offset + 86400
-    }`
-    : `days=${S.statsDays}`;
-  return `/api/stats?${period}&chat=${S.chat || 0}`;
+  const query = new URLSearchParams({ chat });
+  if (start) {
+    query.set("date_start", start);
+    query.set("date_end", end);
+  } else {
+    query.set("days", days);
+  }
+  return `/api/stats?${query}`;
 }
 function openModal(title, body, actions = "") {
   if (S.locked) return;
   modal.dataset.view = "";
+  modal.setAttribute("aria-label", title);
   document.querySelector("#modal-content").innerHTML =
     `<div class="modal-head"><h2>${
-      e(t(title))
+      e(title)
     }</h2><button class="icon-button" data-action="close-modal" aria-label="${
-      e(t(COPY.CLOSE))
+      e(COPY.CLOSE)
     }">${icon("close")}</button></div><div class="modal-body">${body}</div>${
       actions ? `<div class="modal-actions">${actions}</div>` : ""
     }`;
   if (!modal.open) modal.showModal();
+  showTaskProgress();
 }
 async function openMessage(id) {
   const message = await api.request(`/api/messages/${id}`);
+  const name = chatLabel(message.chat_title, message.chat_username);
   S.openMessage = message;
   const kind = message.kind;
   const label = {
@@ -1049,12 +1303,12 @@ async function openMessage(id) {
   }[kind] || COPY.SERVICE_MESSAGE;
   const changes = (message.versions || []).filter((version) => version.edited);
   const history = changes.map((version, index) =>
-    `<section class="version"><small>${e(t(COPY.VERSION_PREFIX))}${
-      index + 1
-    } · ${time(version.changed_at, true)}</small>${
+    `<section class="version"><small>${e(COPY.VERSION_PREFIX)}${index + 1} · ${
+      time(version.changed_at, true)
+    }</small>${
       version.has_previous
         ? ""
-        : `<p class="muted">${e(t(COPY.PREVIOUS_UNAVAILABLE))}</p>`
+        : `<p class="muted">${e(COPY.PREVIOUS_UNAVAILABLE)}</p>`
     }<pre>${
       version.has_previous && version.diff?.length
         ? version.diff.map((part) => {
@@ -1082,26 +1336,26 @@ async function openMessage(id) {
           : "file",
       )
     }<span>${e(media.filename)}<small>${
-      e(t(
+      e(
         media.status === "ready"
           ? COPY.SAVED
           : media.protected
           ? COPY.PROTECTED_FILE
           : COPY.IN_TELEGRAM,
-      ))
+      )
     }</small></span>${icon("arrow")}</button>`
   ).join("");
   document.querySelector("#modal-content").innerHTML =
     `<div class="record-toolbar"><button class="icon-button round" data-action="close-modal" aria-label="${
-      e(t(COPY.CLOSE))
+      e(COPY.CLOSE)
     }">${icon("back")}</button><button class="icon-button round favorite ${
       message.favorite ? "on" : ""
     }" data-action="favorite" data-id="${id}" data-value="${
       message.favorite ? "0" : "1"
-    }" aria-label="${e(t(COPY.FAVORITES))}">${icon("star")}</button></div>
+    }" aria-label="${e(COPY.FAVORITES)}">${icon("star")}</button></div>
   <div class="record-header"><div class="avatar c${message.chat_id % 5}">${
       e(initials(message.chat_title))
-    }</div><div><h2>${e(message.chat_title)}</h2><p>${
+    }</div><div><h2>${e(name)}</h2><p>${
       time(message.sent_at, true)
     }</p></div></div>
   <span class="record-state ${kind}">${
@@ -1109,66 +1363,67 @@ async function openMessage(id) {
         { deleted: "trash", unknown_deleted: "trash", edited: "edit" }[kind] ||
           "file",
       )
-    }${e(t(label))}</span>
+    }${e(label)}</span>
   <div class="record-content">${
       message.body
         ? `<pre>${e(message.body)}</pre>`
         : attachments
         ? ""
-        : `<p class="muted">${e(t(COPY.UNKNOWN_MESSAGE))}</p>`
+        : `<p class="muted">${e(COPY.UNKNOWN_MESSAGE)}</p>`
     }${attachments}</div>
   ${
       history
         ? `<h3 class="section-label">${
-          e(t(COPY.EDIT_HISTORY))
+          e(COPY.EDIT_HISTORY)
         } · ${changes.length}</h3>${history}<p class="diff-legend"><del>${
-          e(t(COPY.BEFORE))
-        }</del> → <ins>${e(t(COPY.AFTER))}</ins></p>`
+          e(COPY.BEFORE)
+        }</del> → <ins>${e(COPY.AFTER)}</ins></p>`
         : ""
     }
   <h3 class="section-label">${
-      e(t(COPY.DETAILS))
-    }</h3><dl class="record-details"><div><dt>${e(t(COPY.RECEIVED))}</dt><dd>${
+      e(COPY.DETAILS)
+    }</h3><dl class="record-details"><div><dt>${e(COPY.RECEIVED)}</dt><dd>${
       time(message.sent_at, true)
     }</dd></div>${
       message.edited_at
-        ? `<div><dt>${e(t(COPY.LAST_EDIT))}</dt><dd>${
+        ? `<div><dt>${e(COPY.LAST_EDIT)}</dt><dd>${
           time(message.edited_at, true)
         }</dd></div>`
         : ""
     }${
       message.deleted_at
-        ? `<div><dt>${e(t(COPY.DELETED_AT))}</dt><dd>${
+        ? `<div><dt>${e(COPY.DELETED_AT)}</dt><dd>${
           time(message.deleted_at, true)
         }</dd></div>`
         : ""
     }</dl>
   <div class="record-actions"><button data-action="chat" data-id="${message.chat_id}">${
       icon("chats")
-    }${e(t(COPY.OPEN_CHAT))}${icon("arrow")}</button></div>
+    }${e(COPY.OPEN_CHAT)}${icon("arrow")}</button></div>
   <div class="record-actions"><button class="danger" data-action="delete-message" data-id="${id}">${
       icon("trash")
-    }${e(t(COPY.DELETE_RECORD))}</button></div><p class="record-note">${
-      e(t(COPY.ARCHIVE_COPY_NOTE))
+    }${e(COPY.DELETE_RECORD)}</button></div><p class="record-note">${
+      e(COPY.ARCHIVE_COPY_NOTE)
     }</p>`;
   modal.dataset.view = "record";
-  modal.setAttribute("aria-label", message.chat_title);
+  modal.setAttribute("aria-label", name);
   if (!modal.open) modal.showModal();
+  showTaskProgress();
 }
 function exportModal() {
   openModal(
     COPY.EXPORT,
     fill(
       COPY.EXPORTMODAL_TEMPLATE,
-      e(t(COPY.THE_FILE_WILL_ARRIVE_IN_YOUR_PRIVATE_BOT_CHAT)),
-      e(t(COPY.FORMAT)),
-      e(t(COPY.CONVERSATION)),
+      e(COPY.THE_FILE_WILL_ARRIVE_IN_YOUR_PRIVATE_BOT_CHAT),
+      e(COPY.FORMAT),
+      e(COPY.CONVERSATION),
       S.chats.map((chat) =>
         `<option value="${chat.id}" ${S.chat === chat.id ? "selected" : ""}>${
-          e(chat.title)
+          e(chatLabel(chat.title, chat.username))
         }</option>`
       ).join(""),
-      e(t(COPY.EXPORT)),
+      e(COPY.EXPORT),
     ),
   );
 }
@@ -1180,47 +1435,58 @@ function pinModal() {
       S.owner.has_pin ? COPY.CURRENT_PIN_FIELD : "",
       S.owner.has_pin ? "" : "required",
       S.owner.has_pin ? COPY.REMOVE_PIN_HINT : "",
-      e(t(COPY.SAVE)),
+      e(COPY.SAVE),
     ),
   );
 }
-function deleteModal(kind, id = 0) {
-  const hints = {
-    all: COPY.DELETE_ACCOUNT_HINT,
-    history: COPY.CLEAR_HISTORY_HINT,
-    stats: COPY.RESET_STATISTICS_HINT,
-    chat: COPY.DELETE_CHAT_HINT,
+function deleteModal(kind, id = 0, hasMessage = true) {
+  const actions = {
+    all: [COPY.DELETE_ACCOUNT_HINT, COPY.DELETE_ARCHIVE, COPY.ARCHIVE_DELETED],
+    history: [
+      COPY.CLEAR_HISTORY_HINT,
+      COPY.CLEAR_ARCHIVE_HISTORY,
+      COPY.HISTORY_CLEARED,
+    ],
+    stats: [
+      COPY.RESET_STATISTICS_HINT,
+      COPY.RESET_STATISTICS,
+      COPY.STATISTICS_RESET_DONE,
+    ],
+    message: [
+      COPY.DELETE_MESSAGE_HINT,
+      COPY.DELETE_RECORD,
+      COPY.RECORD_DELETED,
+    ],
+    event: [
+      hasMessage ? COPY.DELETE_MESSAGE_HINT : COPY.DELETE_EVENT_HINT,
+      COPY.DELETE_RECORD,
+      COPY.RECORD_DELETED,
+    ],
+    chat: [
+      COPY.DELETE_CHAT_HINT,
+      COPY.DELETE_CHAT_HISTORY,
+      COPY.CHAT_HISTORY_DELETED,
+    ],
   };
+  const [hint, title, outcome] = actions[kind];
   openModal(
-    COPY.PERMANENT_DELETION,
+    title,
     fill(
       COPY.DELETEMODAL_TEMPLATE,
       kind,
-      id,
-      e(t(hints[kind])),
+      kind === "chat" ? S.chat : id,
+      e(hint),
       kind === "chat" ? COPY.DELETE_CHAT_OPTIONS : "",
-      e(t(COPY.CONTINUE)),
-      kind === "stats" ? "" : `<p>${e(t(COPY.VAULT_DELETION_HINT))}</p>`,
+      e(title),
+      kind === "stats" || !hasMessage
+        ? ""
+        : `<p>${e(COPY.VAULT_DELETION_HINT)}</p>`,
+      e(COPY.CANCEL),
     ),
   );
+  modal.querySelector("#delete-form").outcome = outcome;
 }
-function deleteRecordModal(kind, id, hasMessage = true) {
-  openModal(
-    COPY.DELETE_RECORD,
-    `<p>${
-      e(t(hasMessage ? COPY.DELETE_MESSAGE_HINT : COPY.DELETE_EVENT_HINT))
-    }</p><form id="delete-form" data-kind="${kind}" data-message="${id}">
-      <div class="record-delete-actions">
-        <button class="button" type="button" data-action="close-modal">${
-      e(t(COPY.CANCEL))
-    }</button>
-        <button class="button danger" type="submit">${
-      e(t(COPY.DELETE_RECORD))
-    }</button>
-      </div>
-    </form>`,
-  );
-}
+
 function chatSettings() {
   const c = S.chats.find((v) => v.id === S.chat);
   openModal(
@@ -1231,7 +1497,7 @@ function chatSettings() {
       checked(c.muted),
       checked(c.mark_read),
       c.excluded ? COPY.REINCLUDE_CHAT : "",
-      e(t(COPY.SAVE)),
+      e(COPY.SAVE),
     ),
     fill(COPY.CHATSETTINGS_TEMPLATE_2),
   );
@@ -1252,7 +1518,7 @@ async function previewMedia(id) {
       S.urls.set(id, url);
     }
     const type = media.mime_type || "";
-    let element = (media.kind === "photo" || demo)
+    let element = media.kind === "photo"
       ? `<img class="full-media" src="${url}" alt="${e(media.filename)}">`
       : type.startsWith("video/")
       ? `<video class="full-media" src="${url}" controls playsinline></video>`
@@ -1265,7 +1531,7 @@ async function previewMedia(id) {
       media.protected
         ? ""
         : `<button class="button primary" data-action="send-media" data-id="${id}">${
-          e(t(COPY.SEND_TO_TELEGRAM))
+          e(COPY.SEND_TO_TELEGRAM)
         }</button>`,
     );
   } catch (error) {
@@ -1275,15 +1541,15 @@ async function previewMedia(id) {
       `<p>${
         e(
           media.ephemeral && !media.protected
-            ? t(COPY.EPHEMERAL_COPY_MISSING)
+            ? COPY.EPHEMERAL_COPY_MISSING
             : error.message,
         )
       }</p>`,
       media.protected
         ? ""
         : media.ephemeral
-        ? fill(COPY.RETRY_MEDIA_SAVE, id, e(t(COPY.RETRY_SAVING)))
-        : fill(COPY.PREVIEWMEDIA_TEMPLATE, id, e(t(COPY.SEND_TO_TELEGRAM)), id),
+        ? fill(COPY.RETRY_MEDIA_SAVE, id, e(COPY.RETRY_SAVING))
+        : fill(COPY.PREVIEWMEDIA_TEMPLATE, id, e(COPY.SEND_TO_TELEGRAM), id),
     );
   }
 }
@@ -1315,42 +1581,83 @@ async function loadThumbnails() {
     } catch { /* A remote-only or expired preview remains a file card. */ }
   }
 }
-async function trackTask(id, promptRetry = false) {
-  if (!id) return;
-  for (let index = 0; index < 60 && !S.locked; index++) {
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-    try {
-      const job = await api.request(`/api/tasks/${id}`);
-      if (job.status === "superseded") return;
+const taskActions = new Map();
+
+function showTaskProgress() {
+  const pageIndicator = document.querySelector("#task-progress");
+  const modalIndicator = document.querySelector("#modal-progress");
+  const latest = [...taskActions.values()].find((action) => action.waiting);
+  pageIndicator.hidden = !latest || modal.open;
+  modalIndicator.hidden = !latest || !modal.open;
+  pageIndicator.textContent = pageIndicator.hidden ? "" : COPY[latest.label];
+  modalIndicator.textContent = modalIndicator.hidden ? "" : COPY[latest.label];
+}
+
+async function trackTask(
+  path,
+  label,
+  body = {},
+  onDone,
+  confirmUncertain = false,
+) {
+  const key = path.replace(/\/confirm$/, "");
+  if (taskActions.has(key)) return;
+  const epoch = S.epoch;
+  const action = { label };
+  taskActions.set(key, action);
+  const indicator = setTimeout(() => {
+    if (epoch !== S.epoch) return;
+    action.waiting = true;
+    showTaskProgress();
+  }, 900);
+  let accepted = false;
+  try {
+    const response = await api.request(path, { method: "POST", body });
+    accepted = true;
+    for (let index = 0; index < 60 && epoch === S.epoch; index++) {
+      const job = await api.request(`/api/tasks/${response.task_id}`, {
+        signal: AbortSignal.timeout(8000),
+      });
       if (job.status === "done") {
-        toast(COPY.DONE);
+        await onDone?.(job);
         return;
       }
-      if (["failed", "uncertain"].includes(job.status)) {
-        if (promptRetry && job.status === "uncertain") return job;
-        toast(
-          job.status === "uncertain"
-            ? COPY.DELIVERY_IS_UNCERTAIN_CHECK_THE_CHAT_BEFORE_RETRYING
-            : COPY.TASK_FAILED,
-        );
+      if (job.status === "uncertain" && confirmUncertain) return job;
+      const notice = {
+        failed: job.error_code === "export_incomplete"
+          ? COPY.EXPORT_PARTIAL
+          : label === "PREPARING_EXPORT"
+          ? COPY.EXPORT_FAILED
+          : COPY.TASK_FAILED,
+        uncertain: COPY.TASK_DELIVERY_UNCERTAIN,
+        superseded: COPY.TASK_SUPERSEDED,
+      }[job.status];
+      if (notice) {
+        toast(notice);
         return;
       }
-    } catch {
-      return;
+      await new Promise((resolve) => setTimeout(resolve, 2000));
     }
+    if (epoch === S.epoch) toast(COPY.TASK_STATUS_UNKNOWN);
+  } catch (error) {
+    if (epoch !== S.epoch) return;
+    if (accepted || error instanceof TypeError) toast(COPY.TASK_STATUS_UNKNOWN);
+    else throw error;
+  } finally {
+    clearTimeout(indicator);
+    if (taskActions.get(key) === action) taskActions.delete(key);
+    showTaskProgress();
   }
 }
+
 async function sendArchiveMedia(mediaId, previous = null) {
-  const response = await api.request(
+  const uncertain = await trackTask(
     `/api/media/${mediaId}/send${previous ? "/confirm" : ""}`,
-    {
-      method: "POST",
-      body: previous ? { ...previous, checked_chat: true } : {},
-    },
+    "SENDING_FILE",
+    previous ? { ...previous, checked_chat: true } : {},
+    undefined,
+    true,
   );
-  if (previous && modal.open) modal.close();
-  if (response.status !== "uncertain") toast(COPY.ADDED_TO_THE_QUEUE);
-  const uncertain = await trackTask(response.task_id, true);
   if (uncertain && !S.locked) {
     openModal(
       COPY.SEND_RETRY_TITLE,
@@ -1361,29 +1668,49 @@ async function sendArchiveMedia(mediaId, previous = null) {
         uncertain.created_at,
         S.meta.bot_username
           ? `<button type="button" class="button subtle" data-action="open-bot-chat">${
-            e(t(COPY.OPEN_BOT_CHAT))
+            e(COPY.OPEN_BOT_CHAT)
           }</button>`
           : "",
       ),
     );
   }
 }
-async function queue(path, body = {}, wait = false) {
-  const result = await api.request(path, { method: "POST", body });
-  toast(COPY.ADDED_TO_THE_QUEUE);
-  if (wait) await trackTask(result.task_id);
-  else trackTask(result.task_id);
-  return result;
+async function retryArchiveMedia(button) {
+  const id = button.dataset.id;
+  await trackTask(
+    `/api/media/${id}/retry`,
+    "SAVING_FILE",
+    {},
+    async () => {
+      const epoch = S.epoch;
+      const previous = S.urls.get(id);
+      if (previous) URL.revokeObjectURL(previous);
+      S.urls.delete(id);
+      try {
+        const blob = await api.blob({ id });
+        S.urls.set(id, URL.createObjectURL(blob));
+      } catch {
+        if (epoch === S.epoch) toast(COPY.MEDIA_COPY_UNAVAILABLE);
+        return;
+      }
+      await load();
+      if (epoch === S.epoch && modal.contains(button) && modal.open) {
+        await previewMedia(id);
+      }
+    },
+  );
 }
+
 function fail(error) {
   if (error.name === "AbortError") return;
-  toast(error.message || COPY.ACTION_FAILED);
+  if (error instanceof UserError) toast(error.message, error.supportCode);
+  else toast(COPY.ACTION_FAILED);
 }
 function biometricManager() {
   return new Promise((resolve, reject) => {
     if (!tg?.BiometricManager) {
       reject(
-        new Error(
+        new UserError(
           COPY.BIOMETRIC_CLIENT_REQUIRED,
         ),
       );
@@ -1399,7 +1726,7 @@ async function enrollBiometric() {
   }
   const manager = await biometricManager();
   if (!manager.isBiometricAvailable) {
-    throw new Error(COPY.BIOMETRIC_UNAVAILABLE);
+    throw new UserError(COPY.BIOMETRIC_UNAVAILABLE);
   }
   const credential = await api.request("/api/biometric", {
     method: "POST",
@@ -1490,9 +1817,9 @@ document.addEventListener("click", async (event) => {
     else if (action === "delete-stats") deleteModal("stats");
     else if (action === "delete-chat") deleteModal("chat");
     else if (action === "delete-message") {
-      deleteRecordModal("message", Number(button.dataset.id));
+      deleteModal("message", Number(button.dataset.id));
     } else if (action === "delete-event") {
-      deleteRecordModal(
+      deleteModal(
         "event",
         Number(button.dataset.id),
         button.dataset.record === "1",
@@ -1508,16 +1835,27 @@ document.addEventListener("click", async (event) => {
     } else if (action === "retry-media") {
       button.disabled = true;
       try {
-        await queue(`/api/media/${button.dataset.id}/retry`, {}, true);
+        await retryArchiveMedia(button);
       } finally {
         button.disabled = false;
       }
     } else if (action === "open-bot-chat" && S.meta.bot_username) {
       tg?.openTelegramLink(`https://t.me/${S.meta.bot_username}`);
     } else if (action === "vault-request") {
-      await queue("/api/vault/request");
-      if (S.meta.bot_username) {
-        tg?.openTelegramLink(`https://t.me/${S.meta.bot_username}`);
+      button.disabled = true;
+      try {
+        await trackTask(
+          "/api/vault/request",
+          "PREPARING_GROUP_PICKER",
+          {},
+          () => {
+            if (S.meta.bot_username) {
+              tg?.openTelegramLink(`https://t.me/${S.meta.bot_username}`);
+            }
+          },
+        );
+      } finally {
+        button.disabled = false;
       }
     } else if (action === "vault-id") {
       openModal(
@@ -1530,18 +1868,23 @@ document.addEventListener("click", async (event) => {
         showLock();
       } else pinModal();
     } else if (action === "stats-period") {
-      const start = document.querySelector("#stats-start").value,
-        end = document.querySelector("#stats-end").value,
-        days = document.querySelector("#stats-days").value;
-      S.statsDays = days;
-      S.statsStart = start;
-      S.statsEnd = end;
-      S.chat = Number(document.querySelector("#stats-chat").value);
-      S.stats = await api.request(statsPath());
-      renderStats();
-      document.querySelector("#stats-days").value = days;
-      document.querySelector("#stats-start").value = start;
-      document.querySelector("#stats-end").value = end;
+      const start = document.querySelector("#stats-start").value;
+      const end = document.querySelector("#stats-end").value;
+      const days = document.querySelector("#stats-days").value;
+      const chat = Number(document.querySelector("#stats-chat").value);
+      button.disabled = true;
+      try {
+        S.stats = await api.request(statsPath({ chat, days, start, end }));
+        Object.assign(S, {
+          chat,
+          statsDays: days,
+          statsStart: start,
+          statsEnd: end,
+        });
+        renderStats();
+      } finally {
+        button.disabled = false;
+      }
     } else if (action === "operator") {
       const data = await api.request("/api/operator");
       const rows = (items, fields) =>
@@ -1553,8 +1896,8 @@ document.addEventListener("click", async (event) => {
           }</tr>`
         ).join("");
       const table = (title, headings, body) =>
-        `<h3>${e(t(title))}</h3><table class="data-table"><thead><tr>${
-          headings.map((label) => `<th>${e(t(label))}</th>`).join("")
+        `<h3>${e(title)}</h3><table class="data-table"><thead><tr>${
+          headings.map((label) => `<th>${e(label)}</th>`).join("")
         }</tr></thead><tbody>${body}</tbody></table>`;
       openModal(
         COPY.OPERATOR,
@@ -1598,6 +1941,7 @@ document.addEventListener("submit", async (event) => {
   event.preventDefault();
   const data = new FormData(form);
   const button = form.querySelector("button[type=submit],button:not([type])");
+  if (button?.disabled) return;
   if (button) button.disabled = true;
   try {
     if (form.id === "unlock-form") {
@@ -1607,14 +1951,15 @@ document.addEventListener("submit", async (event) => {
       });
       await bootstrap();
     } else if (form.id === "export-form") {
-      await queue("/api/export", {
+      const body = {
         format: data.get("format"),
         chat_id: Number(data.get("chat_id")),
-      });
+      };
       modal.close();
+      await trackTask("/api/export", "PREPARING_EXPORT", body);
     } else if (form.id === "pin-form") {
       if (data.get("new_pin") !== data.get("confirm_pin")) {
-        throw new Error(COPY.PIN_MISMATCH);
+        throw new UserError(COPY.PIN_MISMATCH);
       }
       await api.request("/api/pin", {
         method: "POST",
@@ -1636,7 +1981,7 @@ document.addEventListener("submit", async (event) => {
       };
       if (body.enabled && !S.owner.enabled) {
         if (!data.has("consent")) {
-          throw new Error(COPY.CONSENT_REQUIRED);
+          throw new UserError(COPY.CONSENT_REQUIRED);
         }
         body.consent = "archive-permitted-chats";
       }
@@ -1660,9 +2005,23 @@ document.addEventListener("submit", async (event) => {
       Object.assign(body, {
         quiet_start: minutes(data.get("quiet_start")),
         quiet_end: minutes(data.get("quiet_end")),
-        utc_offset: Number(data.get("utc_offset")),
       });
+      const timezoneMode = data.get("timezone_mode");
+      if (timezoneMode === "manual") {
+        body.timezone_name = String(data.get("timezone_name")).trim();
+        if (!body.timezone_name) throw new UserError(COPY.TIMEZONE_INVALID);
+        body.timezone_auto = false;
+      } else if (timezoneMode === "auto") {
+        const timezone = deviceTimezone() ||
+          (S.owner.timezone_auto ? S.owner.timezone_name : "");
+        if (!timezone && !S.owner.timezone_auto) {
+          throw new UserError(COPY.TIMEZONE_DEVICE_UNAVAILABLE);
+        }
+        if (timezone) body.timezone_name = timezone;
+        body.timezone_auto = true;
+      }
       S.owner = await api.request("/api/settings", { method: "PATCH", body });
+      renderSettings();
       toast(COPY.SETTINGS_SAVED);
     } else if (form.id === "keyword-form") {
       S.owner = await api.request("/api/settings", {
@@ -1693,6 +2052,7 @@ document.addEventListener("submit", async (event) => {
           task_id: Number(form.dataset.task),
           created_at: Number(form.dataset.created),
         });
+        if (modal.contains(form)) modal.close();
       }
     } else if (form.id === "vault-form") {
       await api.request("/api/vault", {
@@ -1710,51 +2070,57 @@ document.addEventListener("submit", async (event) => {
         stats: "/api/stats/delete",
         message: `/api/messages/${Number(form.dataset.message)}/delete`,
         event: `/api/events/${Number(form.dataset.message)}/delete`,
-        chat: `/api/chats/${S.chat}/delete`,
+        chat: `/api/chats/${Number(form.dataset.message)}/delete`,
       }[kind];
-      const result = await api.request(path, {
-        method: "POST",
-        body: {
-          confirmation: ["message", "event"].includes(kind)
-            ? COPY.DELETE_CONFIRMATION
-            : data.get("confirmation"),
-          days: Number(data.get("days") || 0),
-          exclude: data.has("exclude"),
-        },
-      });
-      modal.close();
-      if (kind === "stats") {
-        S.stats = null;
-        await load();
-        toast(COPY.STATISTICS_RESET_DONE);
-        return;
+      const confirmation = {
+        all: "delete_archive",
+        history: "clear_history",
+        stats: "reset_statistics",
+        message: "delete_message",
+        event: "delete_event",
+        chat: "delete_chat_history",
+      }[kind];
+      const body = { confirmation };
+      if (kind === "chat") {
+        body.days = Number(data.get("days") || 0);
+        body.exclude = data.has("exclude");
       }
-      const status = fill(
-        COPY.VAULT_DELETION_STATUS,
-        fmt(result.vault_pending || 0),
-        fmt(result.vault_manual || 0),
-      );
+      const session = S.token;
+      const result = await api.request(path, { method: "POST", body });
+      if (session !== S.token) return;
+      if (modal.contains(form)) modal.close();
+      const cleanup = result.vault_pending || result.vault_manual
+        ? fill(
+          COPY.VAULT_DELETION_STATUS,
+          fmt(result.vault_pending),
+          fmt(result.vault_manual),
+        )
+        : "";
       if (kind === "all") {
         S.token = "";
         S.csrf = "";
         clearPrivate();
-        showLogin(COPY.ARCHIVE_DELETED);
-        toast(status);
+        showLogin([form.outcome, cleanup].filter(Boolean).join(" "));
       } else {
-        S.epoch++;
         for (const url of S.urls.values()) URL.revokeObjectURL(url);
         S.urls.clear();
-        S.openMessage = null;
-        document.querySelector("#modal-content").textContent = "";
+        if (!modal.open) {
+          S.openMessage = null;
+          document.querySelector("#modal-content").textContent = "";
+        }
         S.meta.deletion = result;
-        S.chats = (await api.request("/api/chats")).items;
-        await load();
-        toast(
-          ["message", "event"].includes(kind) && !result.vault_pending &&
-            !result.vault_manual
-            ? COPY.RECORD_DELETED
-            : status,
-        );
+        const epoch = ++S.epoch;
+        S.stats = null;
+        try {
+          S.chats = (await api.request("/api/chats")).items;
+          await load();
+        } catch (error) {
+          if (epoch === S.epoch) toast(COPY.DELETION_REFRESH_FAILED);
+          return;
+        }
+        if (epoch === S.epoch) {
+          toast([form.outcome, cleanup].filter(Boolean).join(" "));
+        }
       }
     }
   } catch (error) {
@@ -1765,6 +2131,11 @@ document.addEventListener("submit", async (event) => {
 });
 
 document.addEventListener("input", (event) => {
+  if (event.target.matches(".stats-date-field input")) {
+    event.target.nextElementSibling.textContent = statsDateText(
+      event.target.value,
+    );
+  }
   if (event.target.id === "global-search") {
     clearTimeout(searchTimer);
     const value = event.target.value;
@@ -1791,15 +2162,22 @@ document.addEventListener("change", async (event) => {
   }
 
   try {
-    if (event.target.id === "theme") {
-      localStorage.setItem("threaddock-theme", event.target.value);
-      theme();
+    if (event.target.id === "timezone-mode") {
+      const field = document.querySelector("#timezone-manual");
+      field.hidden = event.target.value !== "manual";
+      field.querySelector("input").required = !field.hidden;
+    } else if (event.target.id === "stats-days") {
+      for (const id of ["#stats-start", "#stats-end"]) {
+        const input = document.querySelector(id);
+        input.value = "";
+        input.nextElementSibling.textContent = COPY.STATS_DATE_PLACEHOLDER;
+      }
     } else if (event.target.id === "language") {
       S.owner = await api.request("/api/settings", {
         method: "PATCH",
         body: { language: event.target.value },
       });
-      S.lang = S.owner.language;
+      setLanguage(S.owner.language);
       render();
     } else if (event.target.id === "auto-lock") {
       S.owner = await api.request("/api/settings", {
@@ -1866,9 +2244,7 @@ setInterval(async () => {
     } catch {}
   }
 }, 10000);
-tg?.onEvent("themeChanged", theme);
+modal.addEventListener("close", showTaskProgress);
+tg?.onEvent("themeChanged", telegramColors);
 tg?.BackButton?.onClick(() => navigate("feed").catch(fail));
 boot();
-
-document.title = COPY.PAGE_TITLE;
-document.querySelector("#modal").setAttribute("aria-label", COPY.DETAILS);

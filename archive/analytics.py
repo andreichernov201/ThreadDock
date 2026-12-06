@@ -6,6 +6,7 @@ import time
 from collections import Counter, defaultdict
 
 from archive.insights import insights
+from archive.timezones import local_sql
 from core import texts as T
 
 
@@ -37,22 +38,22 @@ def statistics_for(
     current = totals(start, end)
     previous = totals(start - (end - start), start)
     owner = repository.owner(owner_id)
-    offset = owner["utc_offset"] * 60
+    local_time, adjustment = local_sql(owner, "sent_at")
     activity = [
         dict(row)
         for row in db.execute(
-            f"""SELECT strftime('%Y-%m-%d',sent_at+?,'unixepoch') AS day,
+            f"""SELECT strftime('%Y-%m-%d',{local_time},'unixepoch') AS day,
         count(*) AS messages,sum(deleted_at IS NOT NULL) AS deleted FROM archive_message_statistics
         WHERE {route} AND sent_at>=? AND sent_at<? GROUP BY day ORDER BY day""",
-            (offset, *values, start, end),
+            (adjustment, *values, start, end),
         )
     ]
     heatmap = [[0] * 24 for _ in range(7)]
     for row in db.execute(
-        f"""SELECT strftime('%w',sent_at+?,'unixepoch') AS weekday,
-        strftime('%H',sent_at+?,'unixepoch') AS hour,count(*) AS n FROM archive_message_statistics
+        f"""SELECT strftime('%w',{local_time},'unixepoch') AS weekday,
+        strftime('%H',{local_time},'unixepoch') AS hour,count(*) AS n FROM archive_message_statistics
         WHERE {route} AND sent_at>=? AND sent_at<? GROUP BY weekday,hour""",
-        (offset, offset, *values, start, end),
+        (adjustment, adjustment, *values, start, end),
     ):
         heatmap[(int(row[0]) + 6) % 7][int(row[1])] = row[2]
     delays = [0] * 5
@@ -82,7 +83,7 @@ def statistics_for(
         (*values, start, end),
     ).fetchone()
     return {
-        "insights": insights(repository, owner_id, start, end, chat_id, offset, sample),
+        "insights": insights(repository, owner_id, start, end, chat_id, owner, sample),
         "totals": current,
         "previous": previous,
         "activity": activity,

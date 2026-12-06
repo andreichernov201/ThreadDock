@@ -14,7 +14,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.methods import SendMessage
 from aiogram.types import Message, Update
-from aiohttp.test_utils import make_mocked_request
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from archive.auth import AuthenticationError, hash_pin, validate_init_data, verify_pin
 from archive.config import ArchiveSettings
@@ -516,13 +516,17 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         cleared = self.ingest(media=[self.photo("cleared")], archived=True)
         foreign = self.ingest(owner=20, archived=True)
         self.assertEqual((await self.request("POST", "/api/history/delete", {"confirmation": "wrong"})).status, 400)
-        self.assertEqual((await self.request("POST", "/api/history/delete", {"confirmation": "УДАЛИТЬ"})).status, 200)
+        self.assertEqual(
+            (await self.request("POST", "/api/history/delete", {"confirmation": "clear_history"})).status, 200
+        )
         self.assertIsNone(self.repo.message(10, cleared))
         self.assertIsNotNone(self.repo.message(20, foreign))
         preserved = self.ingest(telegram_id=2, media=[self.photo("saved")], archived=True)
         before = json.loads((await self.request("GET", "/api/stats")).body)
         self.assertEqual(before["totals"]["messages"], 2)
-        self.assertEqual((await self.request("POST", "/api/stats/delete", {"confirmation": "УДАЛИТЬ"})).status, 200)
+        self.assertEqual(
+            (await self.request("POST", "/api/stats/delete", {"confirmation": "reset_statistics"})).status, 200
+        )
         self.assertEqual(json.loads((await self.request("GET", "/api/stats")).body)["totals"]["messages"], 0)
         self.assertIsNotNone(self.repo.message(10, preserved))
 
@@ -607,6 +611,22 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         response = await self.request("PATCH", "/api/settings", {"enabled": True, "consent": "archive-permitted-chats"})
         self.assertEqual(response.status, 200)
 
+    async def test_localized_api_errors_have_stable_keys_and_hide_details(self):
+        self.repo.update_owner(10, {"language": "en", "enabled": False})
+        response = await self.request("PATCH", "/api/settings", {"enabled": True})
+        expected = json.loads(response.body)
+        self.assertEqual(response.status, 400)
+        self.assertEqual(expected["code"], "invalid_request")
+        self.assertEqual(expected["message_key"], "consent_required")
+        self.assertIn("Confirm", expected["error"])
+        token, _ = self.repo.create_session(20, 3600)
+        foreign = await self.request("GET", "/api/stats?days=invalid", token=token)
+        data = json.loads(foreign.body)
+        self.assertEqual(data["message_key"], "invalid_query")
+        self.assertNotEqual(data["error"], expected["error"])
+        unauthorized = await self.request("GET", "/api/session", token="not-a-session")
+        self.assertEqual(json.loads(unauthorized.body)["message_key"], "401")
+
     async def test_csrf_origin_and_foreign_object_denied(self):
         foreign = self.ingest(owner=20, media=[self.photo()], archived=True)
         media = self.repo.message(20, foreign)["media"][0]["id"]
@@ -676,7 +696,7 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             )
         route = f"/api/messages/{identifier}/delete"
         self.assertEqual((await self.request("POST", route, {})).status, 400)
-        self.assertEqual((await self.request("POST", route, {"confirmation": "УДАЛИТЬ"})).status, 200)
+        self.assertEqual((await self.request("POST", route, {"confirmation": "delete_message"})).status, 200)
         self.assertFalse(path.exists())
         self.assertIsNone(self.repo.message(10, identifier))
 
@@ -708,7 +728,8 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
                     (owner, media_id, -owner, 1),
                 )
         route = f"/api/events/{event['id']}/delete"
-        confirmation = {"confirmation": "УДАЛИТЬ"}
+        confirmation = {"confirmation": "delete_event"}
+        self.assertEqual((await self.request("POST", route, {"confirmation": "delete_message"})).status, 400)
         self.assertEqual((await self.request("POST", route, {})).status, 400)
         self.assertEqual((await self.request("POST", route, confirmation, csrf=False)).status, 403)
         self.assertEqual(
@@ -738,10 +759,83 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         with self.repo.db:
             event = self.repo._event(10, chat, None, "profile", time.time(), "fixture-profile")
         route = f"/api/events/{event}/delete"
-        self.assertEqual((await self.request("POST", route, {"confirmation": "УДАЛИТЬ"})).status, 200)
+        self.assertEqual((await self.request("POST", route, {"confirmation": "delete_event"})).status, 200)
         self.assertEqual(self.repo.events(10, kind="profile")["items"], [])
         self.assertIsNotNone(self.repo.message(10, identifier))
         self.assertIsNotNone(self.repo.chat(10, chat))
+
+    async def test_delete_actions_require_route_specific_confirmation(self):
+        record = self.ingest(media=[self.photo()], archived=True)
+        other = self.ingest(owner=20, archived=True)
+        chat = self.repo.message(10, record)["chat_id"]
+        other_chat = self.repo.message(20, other)["chat_id"]
+        routes = {
+            f"/api/messages/{record}/delete": "delete_message",
+            f"/api/chats/{chat}/delete": "delete_chat_history",
+            "/api/history/delete": "clear_history",
+            "/api/stats/delete": "reset_statistics",
+            "/api/delete-me": "delete_archive",
+        }
+        for route, action in routes.items():
+            for payload in ({}, {"confirmation": True}, {"confirmation": action + "_wrong"}):
+                self.assertEqual((await self.request("POST", route, payload)).status, 400)
+            self.assertEqual((await self.request("POST", route, {"confirmation": action}, csrf=False)).status, 403)
+        for route, action in (
+            (f"/api/messages/{other}/delete", "delete_message"),
+            (f"/api/chats/{other_chat}/delete", "delete_chat_history"),
+        ):
+            self.assertEqual((await self.request("POST", route, {"confirmation": action})).status, 404)
+        for invalid in ({"days": True}, {"days": 7}, {"exclude": "true"}):
+            self.assertEqual(
+                (
+                    await self.request(
+                        "POST", f"/api/chats/{chat}/delete", {"confirmation": "delete_chat_history", **invalid}
+                    )
+                ).status,
+                400,
+            )
+        self.assertIsNotNone(self.repo.message(10, record))
+        self.assertIsNotNone(self.repo.message(20, other))
+        self.assertEqual(
+            (
+                await self.request(
+                    "POST",
+                    f"/api/chats/{chat}/delete",
+                    {"confirmation": "delete_chat_history", "days": 3, "exclude": True},
+                )
+            ).status,
+            200,
+        )
+        self.assertTrue(self.repo.chat(10, chat)["excluded"])
+        self.assertIsNone(self.repo.message(10, record))
+        self.assertEqual((await self.request("POST", "/api/delete-me", {"confirmation": "delete_archive"})).status, 200)
+        self.assertEqual((await self.request("GET", "/api/session")).status, 401)
+        self.assertIsNotNone(self.repo.message(20, other))
+
+    async def test_timezone_settings_and_calendar_filter_are_owner_scoped(self):
+        self.repo.update_owner(20, {"timezone_name": "Europe/Berlin", "timezone_auto": False})
+        invalid = await self.request("PATCH", "/api/settings", {"timezone_name": "Archive/Invalid"})
+        self.assertEqual(invalid.status, 400)
+        self.assertEqual(json.loads(invalid.body)["message_key"], "timezone_invalid")
+        saved = await self.request(
+            "PATCH", "/api/settings", {"timezone_name": "America/New_York", "timezone_auto": False}
+        )
+        self.assertEqual(saved.status, 200)
+        self.assertEqual(json.loads(saved.body)["timezone_name"], "America/New_York")
+        self.assertEqual(self.repo.owner(20)["timezone_name"], "Europe/Berlin")
+        response = await self.request("GET", "/api/stats?date_start=2026-03-08&date_end=2026-03-08")
+        self.assertEqual(response.status, 200)
+        period = json.loads(response.body)["period"]
+        self.assertEqual(period["end"] - period["start"], 23 * 3600)
+        self.assertEqual((await self.request("GET", "/api/stats?date_start=2026-03-08")).status, 400)
+
+    async def test_old_demo_address_serves_only_production_assets(self):
+        async with TestClient(TestServer(self.app)) as client:
+            response = await client.get("/?demo=1")
+            self.assertEqual(response.status, 200)
+            self.assertNotIn("demo.js", await response.text())
+            self.assertEqual((await client.get("/assets/demo.js")).status, 404)
+            self.assertEqual((await client.get("/api/session")).status, 401)
 
 
 class ServiceTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
