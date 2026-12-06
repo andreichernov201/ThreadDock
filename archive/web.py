@@ -21,6 +21,11 @@ OPEN_WHEN_LOCKED = {"/api/session", "/api/unlock", "/api/unlock-biometric", "/ap
 logger = logging.getLogger(__name__)
 
 
+def confirm_deletion(body: dict, action: str) -> None:
+    if body.get("confirmation") not in (action, T.ARCHIVE_WEB_DELETE_CONFIRMATION):
+        raise ValueError(T.ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED)
+
+
 def number(request, key, default=0, maximum=10**16):
     try:
         value = int(request.query.get(key, default))
@@ -39,11 +44,6 @@ async def body_json(request) -> dict:
         return body
     except (ValueError, TypeError) as error:
         raise ValueError(T.ARCHIVE_WEB_JSON_OBJECT_REQUIRED) from error
-
-
-def confirm_deletion(body: dict, action: str) -> None:
-    if body.get("confirmation") not in (action, T.ARCHIVE_WEB_DELETE_CONFIRMATION):
-        raise ValueError(T.ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED)
 
 
 def create_web_app(service) -> web.Application:

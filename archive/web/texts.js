@@ -1,6 +1,9 @@
 // User-facing Mini App copy and HTML templates.
 // {{0}}, {{1}}, ... are already escaped values supplied by the rendering code.
 const RU = {
+  "VAULT_NOT_PRIVATE": "В группе-хранилище могут быть только ты и бот.",
+  "VAULT_REQUIREMENTS": "Выбери закрытую группу с темами для себя и бота.",
+
   "SIGN_IN_AGAIN": "Открой архив заново из Telegram.",
   "ACCESS_DENIED": "Действие недоступно.",
   "ITEM_NOT_FOUND": "Запись или файл недоступны.",
@@ -167,7 +170,7 @@ const RU = {
   "CONVERSATION": "Переписка",
   "UNKNOWN_MESSAGE": "Бот не успел получить содержимое сообщения.",
   "PROFILE_UPDATE": "Обновлены имя или username собеседника.",
-  "SERVICE_MESSAGE": "Без текста или подписи",
+  "SERVICE_MESSAGE": "Сообщение",
   "OPEN_CHAT": "Открыть переписку",
   "VERSION_HISTORY": "История версий",
   "EVENT_FEED": "Лента",
@@ -263,7 +266,7 @@ const RU = {
   "OPERATOR_CARD":
     '<section class="panel setting-card"><h2>Оператор</h2><p class="description">Состояние служб и коды ошибок, без чужих переписок.</p><button class="button" data-action="operator">Состояние инстанса</button></section>',
   "RENDERSETTINGS_TEMPLATE_2":
-    '<div class="settings-grid"><form class="panel setting-card" id="storage-form"><h2>{{0}}</h2><p class="description">Сохраняются разрешённые переписки, которые бот получает после подключения. История до подключения недоступна.</p><div class="status-line"><span class="status-light {{1}}"></span>{{2}}</div>{{3}}{{4}}<label class="consent"><input type="checkbox" name="consent" {{5}}>Подтверждаю сохранение доступных боту переписок на сервере ThreadDock. Каждый пользователь видит только свои данные.</label><label class="setting-row"><span>{{6}}<small>Избранное не удаляется автоматически. Статистика сохраняется после очистки.</small></span><select name="retention_days">{{7}}</select></label>{{8}}<label class="setting-row"><span>{{9}}<small>Нужно отдельное право Telegram.</small></span><select name="read_mode">{{10}}</select></label><div class="setting-footer"><button class="button primary">{{11}}</button></div></form><form class="panel setting-card" id="notification-form"><h2>{{12}}</h2><p class="description">Бот сообщает о событиях в личном чате. Серии удалений объединяются, текст по умолчанию скрыт.</p>{{13}}{{14}}{{15}}{{16}}{{17}}<div class="two-fields"><label class="field">Тишина с<input type="time" name="quiet_start" value="{{18}}"></label><label class="field">До<input type="time" name="quiet_end" value="{{19}}"></label></div><label class="field">Смещение часового пояса, минут<input type="number" min="-840" max="840" name="utc_offset" value="{{20}}"></label><div class="setting-footer"><button class="button primary">{{21}}</button></div></form><form class="panel setting-card" id="keyword-form"><h2>{{22}}</h2><p class="description">Пиши слова через запятую. Исключение отменяет срабатывание для всего сообщения.</p><label class="field">Отслеживать<textarea name="keywords">{{23}}</textarea></label><label class="field">Слова-исключения<textarea name="exclusions">{{24}}</textarea></label>{{25}}<div class="setting-footer"><button class="button primary">{{26}}</button></div></form><section class="panel setting-card"><h2>{{27}}</h2><p class="description">PIN блокирует приложение и API. Биометрия хранит ключ в защищённом хранилище Telegram. Это не сквозное шифрование базы.</p><label class="setting-row"><span>{{28}}</span><select id="language"><option value="ru" {{29}}>Русский</option><option value="en" {{30}}>English</option></select></label><label class="setting-row"><span>{{31}}</span><select id="theme">{{32}}</select></label><label class="setting-row"><span>{{33}}</span><select id="auto-lock">{{34}}</select></label><div class="setting-footer"><button class="button" data-action="pin">{{35}}{{36}}</button><button class="button subtle" data-action="enroll-bio">{{37}}</button></div></section><section class="panel setting-card"><h2>{{38}}</h2><p class="description">Личная закрытая группа с темами: только ты и бот. Здесь сохраняются файлы, в том числе слишком большие для просмотра в приложении. У каждого собеседника своя тема.</p><div class="status-line"><span class="status-light {{39}}"></span>{{40}}</div><div class="setting-footer"><button class="button" data-action="vault-request">{{41}}</button><button class="button subtle" data-action="vault-id">По ID</button></div></section><section class="panel setting-card danger-card"><h2>{{42}}</h2><p class="description">Экспорт ZIP содержит записи, сохранённые вложения и манифест.</p><div class="setting-footer"><button class="button" data-action="export">{{43}}</button><button class="button" data-action="delete-history">{{46}}</button><button class="button danger" data-action="delete-all">{{44}}</button></div></section>{{45}}</div>',
+    '<div class="settings-grid"><form class="panel setting-card" id="storage-form"><h2>{{0}}</h2><p class="description">Сохраняются разрешённые переписки, которые бот получает после подключения. История до подключения недоступна.</p><div class="status-line"><span class="status-light {{1}}"></span>{{2}}</div>{{3}}{{4}}<label class="consent"><input type="checkbox" name="consent" {{5}}>Подтверждаю сохранение доступных боту переписок на сервере ThreadDock. Каждый пользователь видит только свои данные.</label><label class="setting-row"><span>{{6}}<small>Избранное не удаляется автоматически. Статистика сохраняется после очистки.</small></span><select name="retention_days">{{7}}</select></label>{{8}}<label class="setting-row"><span>{{9}}<small>Нужно отдельное право Telegram.</small></span><select name="read_mode">{{10}}</select></label><div class="setting-footer"><button class="button primary">{{11}}</button></div></form><form class="panel setting-card" id="notification-form"><h2>{{12}}</h2><p class="description">Бот сообщает о событиях в личном чате. Серии удалений объединяются, текст по умолчанию скрыт.</p>{{13}}{{14}}{{15}}{{16}}{{17}}<div class="two-fields"><label class="field">Тишина с<input type="time" name="quiet_start" value="{{18}}"></label><label class="field">До<input type="time" name="quiet_end" value="{{19}}"></label></div><label class="field">Смещение часового пояса, минут<input type="number" min="-840" max="840" name="utc_offset" value="{{20}}"></label><div class="setting-footer"><button class="button primary">{{21}}</button></div></form><form class="panel setting-card" id="keyword-form"><h2>{{22}}</h2><p class="description">Пиши слова через запятую. Исключение отменяет срабатывание для всего сообщения.</p><label class="field">Отслеживать<textarea name="keywords">{{23}}</textarea></label><label class="field">Слова-исключения<textarea name="exclusions">{{24}}</textarea></label>{{25}}<div class="setting-footer"><button class="button primary">{{26}}</button></div></form><section class="panel setting-card"><h2>{{27}}</h2><p class="description">PIN блокирует приложение и API. Биометрия хранит ключ в защищённом хранилище Telegram. Это не сквозное шифрование базы.</p><label class="setting-row"><span>{{28}}</span><select id="language"><option value="ru" {{29}}>Русский</option><option value="en" {{30}}>Английский</option></select></label><label class="setting-row"><span>{{31}}</span><select id="theme">{{32}}</select></label><label class="setting-row"><span>{{33}}</span><select id="auto-lock">{{34}}</select></label><div class="setting-footer"><button class="button" data-action="pin">{{35}}{{36}}</button><button class="button subtle" data-action="enroll-bio">{{37}}</button></div></section><section class="panel setting-card"><h2>{{38}}</h2><p class="description">Личная закрытая группа с темами: только ты и бот. Здесь сохраняются файлы, в том числе слишком большие для просмотра в приложении. У каждого собеседника своя тема.</p><div class="status-line"><span class="status-light {{39}}"></span>{{40}}</div><div class="setting-footer"><button class="button" data-action="vault-request">{{41}}</button><button class="button subtle" data-action="vault-id">По ID</button></div></section><section class="panel setting-card danger-card"><h2>{{42}}</h2><p class="description">Экспорт ZIP содержит записи, сохранённые вложения и манифест.</p><div class="setting-footer"><button class="button" data-action="export">{{43}}</button><button class="button" data-action="delete-history">{{46}}</button><button class="button danger" data-action="delete-all">{{44}}</button></div></section>{{45}}</div>',
   "CLOSE": "Закрыть",
   "ORIGINAL": "Оригинал",
   "VERSION_PREFIX": "Версия ",
@@ -341,6 +344,10 @@ const RU = {
 };
 
 const EN = {
+  "VAULT_NOT_PRIVATE": "The storage group must contain only you and the bot.",
+  "VAULT_REQUIREMENTS":
+    "Choose a private group with topics for you and the bot.",
+
   "SIGN_IN_AGAIN": "Reopen the archive from Telegram.",
   "ACCESS_DENIED": "You don’t have access to this action.",
   "ITEM_NOT_FOUND": "The record or attachment is unavailable.",
@@ -515,7 +522,7 @@ const EN = {
   "CONVERSATION": "Conversation",
   "UNKNOWN_MESSAGE": "Telegram did not provide the message content.",
   "PROFILE_UPDATE": "The contact changed their name or username.",
-  "SERVICE_MESSAGE": "No text or caption",
+  "SERVICE_MESSAGE": "Message",
   "OPEN_CHAT": "Open conversation",
   "VERSION_HISTORY": "Version history",
   "EVENT_FEED": "Activity",
@@ -694,6 +701,15 @@ const EN = {
 export const catalogs = { ru: RU, en: EN };
 
 export function fill(template, ...values) {
+  const slots = [...template.matchAll(/\{\{(\d+)\}\}/g)].map((match) =>
+    Number(match[1])
+  );
+  if (
+    new Set(slots).size !== values.length ||
+    slots.some((index) => index >= values.length)
+  ) {
+    throw new TypeError("Template arguments do not match its placeholders");
+  }
   return template.replace(
     /\{\{(\d+)\}\}/g,
     (_, i) => String(values[Number(i)] ?? ""),

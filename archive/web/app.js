@@ -84,7 +84,9 @@ const S = {
   counts: {},
 };
 function setLanguage(language) {
-  S.lang = normalizeLanguage(language);
+  const locale = normalizeLanguage(language);
+  if (COPY && locale !== S.lang) clearToast();
+  S.lang = locale;
   COPY = catalogs[S.lang];
   document.documentElement.lang = S.lang;
   document.title = COPY.PAGE_TITLE;
@@ -111,10 +113,15 @@ const date = (stamp) =>
 const initials = (name) =>
   String(name || "?").trim().split(/\s+/).slice(0, 2).map((word) => word[0])
     .join("").toUpperCase();
-const size = (bytes) =>
-  bytes >= 1e6
-    ? `${(bytes / 1e6).toFixed(1)} MB`
-    : `${Math.ceil(bytes / 1000)} KB`;
+const size = (bytes) => {
+  const large = bytes >= 1e6;
+  return new Intl.NumberFormat(S.lang, {
+    style: "unit",
+    unit: large ? "megabyte" : "kilobyte",
+    unitDisplay: "short",
+    maximumFractionDigits: large ? 1 : 0,
+  }).format(large ? bytes / 1e6 : Math.ceil(bytes / 1000));
+};
 const root = document.querySelector("#app");
 const modal = document.querySelector("#modal");
 let toastTimer, searchTimer;
@@ -137,6 +144,7 @@ function apiError(response, payload) {
     not_found: "ITEM_NOT_FOUND",
     internal: "ACTION_FAILED",
     pin_incorrect: "PIN_INCORRECT",
+    biometric_invalid: "BIOMETRIC_FAILED",
     pin_length: "PIN_LENGTH",
     protected_media: "PROTECTED_FILE",
     remote_media: "REMOTE_MEDIA",
@@ -147,6 +155,10 @@ function apiError(response, payload) {
     consent_required: "CONSENT_REQUIRED",
     export_format: "INVALID_DETAILS",
     retry_confirmation: "CHECK_TELEGRAM_FIRST",
+    retry_stale: "CHECK_TELEGRAM_FIRST",
+    vault_not_private: "VAULT_NOT_PRIVATE",
+    vault_requirements: "VAULT_REQUIREMENTS",
+    invalid_details: "INVALID_DETAILS",
     invalid_request: "INVALID_DETAILS",
   };
   const key = Object.hasOwn(keys, payload.message_key)
@@ -169,6 +181,7 @@ class Client {
     const headers = {
       Authorization: `Bearer ${S.token}`,
       "X-CSRF-Token": S.csrf,
+      "Accept-Language": S.lang,
       ...options.headers,
     };
     let body = options.body;
@@ -184,18 +197,21 @@ class Client {
       cache: "no-store",
       signal: options.signal,
     });
-    const data = await response.json().catch(() => ({}));
+    const data = await response.json().catch(() => null);
     if (epoch !== S.epoch) {
       throw new DOMException("Stale response", "AbortError");
     }
     if (!response.ok) {
       if (response.status === 423) showLock();
       if (response.status === 401) {
+        S.token = "";
+        S.csrf = "";
         clearPrivate();
         showLogin();
       }
-      throw apiError(response, data);
+      throw apiError(response, data || {});
     }
+    if (!data) throw new UserError(COPY.ACTION_FAILED);
     return data;
   }
   async blob(media) {
@@ -212,6 +228,8 @@ class Client {
       }
       if (response.status === 423) showLock();
       if (response.status === 401) {
+        S.token = "";
+        S.csrf = "";
         clearPrivate();
         showLogin();
       }
@@ -225,14 +243,25 @@ class Client {
   }
 }
 const api = new Client();
+function clearToast() {
+  clearTimeout(toastTimer);
+  for (const selector of ["#toast", "#modal-toast"]) {
+    const box = document.querySelector(selector);
+    box.textContent = "";
+    box.title = "";
+    box.classList.remove("show");
+  }
+}
+
 function toast(text, supportCode = "") {
-  const box = document.querySelector("#toast");
+  clearToast();
+  const box = document.querySelector(modal.open ? "#modal-toast" : "#toast");
   box.textContent = text;
   box.title = supportCode ? fill(COPY.OPERATION_ID, supportCode) : "";
   box.classList.add("show");
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => box.classList.remove("show"), 4000);
+  toastTimer = setTimeout(clearToast, 4000);
 }
+
 function theme() {
   document.documentElement.dataset.theme = "dark";
   tg?.setHeaderColor?.("#151517");
@@ -242,10 +271,7 @@ function clearPrivate() {
   S.epoch++;
   taskActions.clear();
   showTaskProgress();
-  clearTimeout(toastTimer);
-  const notice = document.querySelector("#toast");
-  notice.textContent = "";
-  notice.classList.remove("show");
+  clearToast();
   for (const url of S.urls.values()) URL.revokeObjectURL(url);
   S.urls.clear();
   S.items = [];
@@ -623,6 +649,13 @@ function renderGallery() {
     ),
   );
 }
+function activityDay(value) {
+  return new Intl.DateTimeFormat(S.lang, {
+    day: "numeric",
+    month: "short",
+    timeZone: "UTC",
+  }).format(new Date(value + "T12:00:00Z"));
+}
 function activityChart() {
   const items = S.stats.activity || [];
   if (!items.length) return empty();
@@ -635,8 +668,8 @@ function activityChart() {
   return fill(
     COPY.ACTIVITYCHART_TEMPLATE,
     points,
-    e(items[0].day),
-    e(items.at(-1).day),
+    e(activityDay(items[0].day)),
+    e(activityDay(items.at(-1).day)),
   );
 }
 function renderStats() {
@@ -1074,6 +1107,7 @@ function openModal(title, body, actions = "") {
       actions ? `<div class="modal-actions">${actions}</div>` : ""
     }`;
   if (!modal.open) modal.showModal();
+  showTaskProgress();
 }
 async function openMessage(id) {
   const message = await api.request(`/api/messages/${id}`);
@@ -1193,6 +1227,7 @@ async function openMessage(id) {
   modal.dataset.view = "record";
   modal.setAttribute("aria-label", message.chat_title);
   if (!modal.open) modal.showModal();
+  showTaskProgress();
 }
 function exportModal() {
   openModal(
@@ -1357,10 +1392,13 @@ async function loadThumbnails() {
 const taskActions = new Map();
 
 function showTaskProgress() {
-  const box = document.querySelector("#task-progress");
+  const pageIndicator = document.querySelector("#task-progress");
+  const modalIndicator = document.querySelector("#modal-progress");
   const latest = [...taskActions.values()].find((action) => action.waiting);
-  box.hidden = !latest;
-  box.textContent = latest ? COPY[latest.label] : "";
+  pageIndicator.hidden = !latest || modal.open;
+  modalIndicator.hidden = !latest || !modal.open;
+  pageIndicator.textContent = pageIndicator.hidden ? "" : COPY[latest.label];
+  modalIndicator.textContent = modalIndicator.hidden ? "" : COPY[latest.label];
 }
 
 async function trackTask(
@@ -1445,7 +1483,8 @@ async function sendArchiveMedia(mediaId, previous = null) {
     );
   }
 }
-async function retryArchiveMedia(id) {
+async function retryArchiveMedia(button) {
+  const id = button.dataset.id;
   await trackTask(
     `/api/media/${id}/retry`,
     "SAVING_FILE",
@@ -1463,7 +1502,9 @@ async function retryArchiveMedia(id) {
         return;
       }
       await load();
-      if (epoch === S.epoch) await previewMedia(id);
+      if (epoch === S.epoch && modal.contains(button) && modal.open) {
+        await previewMedia(id);
+      }
     },
   );
 }
@@ -1596,7 +1637,7 @@ document.addEventListener("click", async (event) => {
     } else if (action === "retry-media") {
       button.disabled = true;
       try {
-        await retryArchiveMedia(button.dataset.id);
+        await retryArchiveMedia(button);
       } finally {
         button.disabled = false;
       }
@@ -1963,6 +2004,7 @@ setInterval(async () => {
     } catch {}
   }
 }, 10000);
+modal.addEventListener("close", showTaskProgress);
 tg?.onEvent("themeChanged", theme);
 tg?.BackButton?.onClick(() => navigate("feed").catch(fail));
 boot();

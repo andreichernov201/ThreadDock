@@ -93,7 +93,7 @@ const assert = require("node:assert/strict");
                 );
             }
         }
-        await page.goto(url);
+        await page.goto(url + "?demo=1");
         await page.locator(".event-row").first().waitFor();
         assert(await page.locator(".feed-day").count() > 0);
         assert.equal(await page.locator(".sidebar").isVisible(), false);
@@ -146,13 +146,122 @@ const assert = require("node:assert/strict");
         assert.deepEqual((await deletion).postDataJSON(), { confirmation: "clear_history" });
         await page.getByText("История архива очищена.", { exact: true }).waitFor();
         await page.locator('.bottom-nav [data-view="feed"]').click();
+        await page.getByText("Нет событий", { exact: true }).waitFor();
         await page.setViewportSize({ width: 1200, height: 900 });
-        await page.locator(".event-row").first().waitFor();
         assert(
             await page.evaluate(() =>
                 document.documentElement.scrollWidth <= innerWidth + 1
             ),
         );
+        await page.locator('button[data-view="settings"]:visible').first().click();
+        await page.locator("#language").selectOption("en");
+        await page.getByText("How the archive works", { exact: true }).waitFor();
+        assert.equal(await page.locator("html").getAttribute("lang"), "en");
+        assert.equal(await page.title(), "ThreadDock Archive");
+        assert.equal(await page.locator("#toast.show").count(), 0);
+        await page.getByText("How the archive works", { exact: true }).click();
+        assert(await page.locator("details.trigger-help").evaluate((el) => el.open));
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await screenshot("desktop-settings-en");
+        await page.reload();
+        await page.locator('button[data-view="settings"]:visible').first().click();
+        await page.getByText("How the archive works", { exact: true }).waitFor();
+        const exportButton = page.locator('.danger-card [data-action="export"]');
+        let exportStatus = "done";
+        let submits = 0;
+        await page.route("**/api/export", async (route) => {
+            submits++;
+            await route.fulfill({ json: { task_id: 16 } });
+        });
+        await page.route("**/api/tasks/16", async (route) => {
+            if (exportStatus === "pending") {
+                exportStatus = "failed";
+                return route.fulfill({ json: { status: "running" } });
+            }
+            return route.fulfill({
+                json: { status: exportStatus, error_code: exportStatus === "failed" ? "export_incomplete" : null },
+            });
+        });
+        async function sendExport() {
+            await exportButton.click();
+            await page.locator("#export-form button[type=submit]").click();
+        }
+        const completed = page.waitForResponse((response) => response.url().endsWith("/api/tasks/16"));
+        await sendExport();
+        await completed;
+        assert.equal(await page.locator("#toast.show").count(), 0);
+        exportStatus = "pending";
+        await sendExport();
+        await page.getByText("Preparing export…", { exact: true }).waitFor();
+        await page.getByText("Only part of the export was sent. Check your private chat with the bot.", { exact: true }).waitFor();
+        assert.equal(submits, 2);
+        await page.setViewportSize({ width: 390, height: 844 });
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await screenshot("mobile-settings-en");
+        for (const [width, language] of [[390, "ru"], [1200, "en"]]) {
+            const deletionPage = await browser.newPage({ viewport: { width, height: 900 } });
+            deletionPage.on("pageerror", (error) => errors.push(error.message));
+            await deletionPage.route("https://telegram.org/**", (route) => route.abort());
+            await deletionPage.addInitScript(() => {
+                window.Telegram = { WebApp: { initData: "fixture", ready() {}, expand() {}, onEvent() {} } };
+            });
+            const api = createArchiveFixture();
+            await api.request("/api/settings", { body: { language } });
+            const requests = [];
+            let failNext = false;
+            await deletionPage.route("**/api/**", async (route) => {
+                const request = route.request();
+                const path = new URL(request.url()).pathname;
+                const body = request.postDataJSON();
+                if (path.endsWith("/delete") || path === "/api/delete-me") {
+                    requests.push(body);
+                    if (failNext) {
+                        failNext = false;
+                        return route.fulfill({ status: 400, json: { code: "invalid_request", message_key: "invalid_details", error: "private diagnostic" } });
+                    }
+                }
+                return route.fulfill({ json: await api.request(request.url(), { method: request.method(), body }) });
+            });
+            await deletionPage.goto(url);
+            async function confirm(kind, confirmation, options = {}) {
+                const form = deletionPage.locator(`#delete-form[data-kind="${kind}"]`);
+                await form.waitFor();
+                assert.equal(await form.locator('input[name="confirmation"]').count(), 0);
+                assert.equal(/[А-Яа-яЁё]/u.test(await form.innerText()), language === "ru");
+                if (kind === "chat") {
+                    await form.locator('select[name="days"]').selectOption(String(options.days));
+                    await form.locator('input[name="exclude"]').check();
+                }
+                const before = requests.length;
+                await form.locator("button[type=submit]").click();
+                await form.waitFor({ state: "hidden" });
+                assert.equal(requests.length, before + 1);
+                assert.deepEqual(requests.at(-1), { confirmation, ...options });
+            }
+            await deletionPage.locator(".event-row").first().click();
+            await deletionPage.locator('[data-action="delete-message"]').click();
+            failNext = true;
+            await deletionPage.locator("#delete-form button[type=submit]").click();
+            await deletionPage.locator("#modal-toast.show").waitFor();
+            assert(!((await deletionPage.locator("#modal-toast").innerText()).includes("private diagnostic")));
+            assert(await deletionPage.locator("#delete-form").isVisible());
+            await confirm("message", "delete_message");
+            await deletionPage.locator('[data-action="feed-filters"]').click();
+            await deletionPage.locator("#archive-chat").selectOption("1");
+            await deletionPage.locator('[data-action="chat-settings"]').click();
+            await deletionPage.locator('[data-action="delete-chat"]').click();
+            await confirm("chat", "delete_chat_history", { days: 3, exclude: true });
+            await deletionPage.locator('button[data-view="settings"]:visible').first().click();
+            await deletionPage.locator('[data-action="delete-stats"]').click();
+            await confirm("stats", "reset_statistics");
+            await deletionPage.locator('[data-action="delete-history"]').click();
+            await confirm("history", "clear_history");
+            await deletionPage.locator('[data-action="delete-all"]').click();
+            await confirm("all", "delete_archive");
+            await deletionPage.getByRole("heading", { name: "ThreadDock" }).waitFor();
+            await deletionPage.close();
+        }
         const sendPage = await browser.newPage({ viewport: { width: 390, height: 844 } });
         sendPage.on("pageerror", (error) => errors.push(error.message));
         await sendPage.route("https://telegram.org/**", (route) => route.abort());
@@ -198,9 +307,7 @@ const assert = require("node:assert/strict");
         assert.equal(confirmations, 1);
         await sendPage.close();
         assert.deepEqual(errors, []);
-        console.log(
-            "UI_CHECK_PASSED mobile, desktop, event history, statistics and confirmed media retry",
-        );
+        console.log("UI_CHECK_PASSED login, mobile and desktop, RU/EN, all deletions, export progress, confirmed media retry");
     } finally {
         try {
             await browser?.close();

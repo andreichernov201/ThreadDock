@@ -535,6 +535,26 @@ export function createArchiveFixture() {
                 });
                 return { ok: true };
             }
+            if (route === "/api/history/delete" || route === "/api/delete-me") {
+                events.splice(0);
+                messages.splice(0);
+                return { ok: true, vault_pending: 0, vault_manual: 0 };
+            }
+            const deletion = route.match(
+                /^\/api\/(messages|chats)\/(\d+)\/delete$/,
+            );
+            if (deletion) {
+                const [, , id] = deletion;
+                const field = deletion[1] === "messages"
+                    ? "message_id"
+                    : "chat_id";
+                for (let index = events.length - 1; index >= 0; index--) {
+                    if (events[index][field] === Number(id)) {
+                        events.splice(index, 1);
+                    }
+                }
+                return { ok: true, vault_pending: 0, vault_manual: 0 };
+            }
             if (route.startsWith("/api/tasks/")) return { status: "done" };
             if (options.method && options.method !== "GET") {
                 return { ok: true, task_id: 1 };

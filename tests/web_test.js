@@ -24,6 +24,23 @@ Deno.test("Template interpolation never interprets values as placeholders", () =
   assert(fill("<p>{{0}}</p>{{1}}", "{{1}}", "safe") === "<p>{{1}}</p>safe");
 });
 
+Deno.test("Templates reject missing or extra arguments", () => {
+  for (
+    const [template, args] of [["{{0}}{{1}}", ["one"]], ["{{0}}", [
+      "one",
+      "extra",
+    ]]]
+  ) {
+    let mismatch = false;
+    try {
+      fill(template, ...args);
+    } catch (error) {
+      mismatch = error instanceof TypeError;
+    }
+    assert(mismatch, "Invalid template arguments were accepted");
+  }
+});
+
 Deno.test("Archive filters keep events within the selected conversation", async () => {
   const api = createArchiveFixture();
   const all = await api.request("/api/events?kind=all&chat=0");

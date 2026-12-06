@@ -1040,10 +1040,32 @@ meter::-webkit-meter-optimum-value {
   margin-inline: auto;
   padding: .5rem .85rem;
   border-radius: .75rem;
-  color: var(--text);
-  background: var(--panel);
-  border: 1px solid var(--border);
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
   z-index: 20;
+}
+
+#modal-toast:not(.show) {
+  display: none;
+}
+
+#modal-toast {
+  margin: 0 1rem 1rem;
+  padding: .5rem .75rem;
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  background: var(--soft);
+}
+
+#modal-progress {
+  margin: 0 1rem 1rem;
+  color: var(--muted);
+}
+
+.trigger-help summary {
+  cursor: pointer;
+  font-weight: 600;
 }
 
 #toast {
