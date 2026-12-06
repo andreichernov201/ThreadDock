@@ -607,6 +607,22 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         response = await self.request("PATCH", "/api/settings", {"enabled": True, "consent": "archive-permitted-chats"})
         self.assertEqual(response.status, 200)
 
+    async def test_localized_api_errors_have_stable_keys_and_hide_details(self):
+        self.repo.update_owner(10, {"language": "en", "enabled": False})
+        response = await self.request("PATCH", "/api/settings", {"enabled": True})
+        expected = json.loads(response.body)
+        self.assertEqual(response.status, 400)
+        self.assertEqual(expected["code"], "invalid_request")
+        self.assertEqual(expected["message_key"], "consent_required")
+        self.assertIn("Confirm", expected["error"])
+        token, _ = self.repo.create_session(20, 3600)
+        foreign = await self.request("GET", "/api/stats?days=invalid", token=token)
+        data = json.loads(foreign.body)
+        self.assertEqual(data["message_key"], "invalid_query")
+        self.assertNotEqual(data["error"], expected["error"])
+        unauthorized = await self.request("GET", "/api/session", token="not-a-session")
+        self.assertEqual(json.loads(unauthorized.body)["message_key"], "401")
+
     async def test_csrf_origin_and_foreign_object_denied(self):
         foreign = self.ingest(owner=20, media=[self.photo()], archived=True)
         media = self.repo.message(20, foreign)["media"][0]["id"]

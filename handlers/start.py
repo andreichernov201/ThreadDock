@@ -9,4 +9,4 @@ router = Router()
 
 @router.message(CommandStart())
 async def handle_start(message: Message) -> None:
-    await message.answer(T.HANDLERS_START_WELCOME)
+    await message.answer(T.text("HANDLERS_START_WELCOME"))

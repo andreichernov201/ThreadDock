@@ -41,6 +41,48 @@ async def body_json(request) -> dict:
         raise ValueError(T.ARCHIVE_WEB_JSON_OBJECT_REQUIRED) from error
 
 
+VALIDATION_MESSAGES = {
+    T.ARCHIVE_AUTH_PIN_LENGTH: "pin_length",
+    T.ARCHIVE_WEB_INVALID_QUERY: "invalid_query",
+    T.ARCHIVE_WEB_JSON_OBJECT_REQUIRED: "invalid_body",
+    T.ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED: "confirmation_required",
+    T.ARCHIVE_WEB_ARCHIVE_CONSENT_REQUIRED: "consent_required",
+    T.ARCHIVE_WEB_EXPORT_FORMAT_REQUIRED: "export_format",
+    T.ARCHIVE_WEB_SEND_RETRY_CHECK_CHAT: "retry_confirmation",
+    T.ARCHIVE_WEB_SEND_RETRY_STALE: "retry_stale",
+    T.ARCHIVE_SERVICE_VAULT_NOT_PRIVATE: "vault_not_private",
+    T.ARCHIVE_SERVICE_VAULT_REQUIREMENTS: "vault_requirements",
+    T.ARCHIVE_WEB_VAULT_ID_REQUIRED: "invalid_details",
+}
+SAFE_VALIDATION = {
+    *VALIDATION_MESSAGES,
+    *(value for key, value in vars(T).items() if key.startswith("ARCHIVE_REPOSITORY_") and isinstance(value, str)),
+    T.ARCHIVE_WEB_BOOLEAN_REQUIRED,
+    T.ARCHIVE_WEB_EXCLUDE_REQUIRES_CONFIRMATION,
+    T.ARCHIVE_WEB_INVALID_DEVICE_ID,
+    T.ARCHIVE_WEB_INVALID_DEVICE_KEY,
+    T.ARCHIVE_WEB_PIN_REQUIRED,
+}
+HTTP_MESSAGES = {
+    401: T.ARCHIVE_WEB_REOPEN_TELEGRAM,
+    403: T.ARCHIVE_WEB_FORBIDDEN,
+    429: T.ARCHIVE_WEB_TOO_MANY_ATTEMPTS,
+}
+
+
+def api_problem(request, status, code, message_key, fallback, *, headers=None, operation_id=None):
+    owner = request.get("owner")
+    requested = request.headers.get("Accept-Language", "").split(",", 1)[0].split(";", 1)[0].strip()
+    english = T.normalize_language(owner["language"] if owner else requested) == "en"
+    error = (
+        T.ARCHIVE_API_ERRORS_EN.get(message_key, T.ARCHIVE_API_ERRORS_EN["invalid_request"]) if english else fallback
+    )
+    payload = {"error": error, "code": code, "message_key": message_key}
+    if operation_id:
+        payload["operation_id"] = operation_id
+    return web.json_response(payload, status=status, headers=headers)
+
+
 def create_web_app(service) -> web.Application:
     repository, config = service.repository, service.config
     auth_attempts: dict[str, tuple[float, int]] = {}
@@ -78,28 +120,54 @@ def create_web_app(service) -> web.Application:
                     and session["unlocked_until"] <= time.time()
                     and request.path not in OPEN_WHEN_LOCKED
                 ):
-                    return web.json_response({"error": T.ARCHIVE_WEB_ARCHIVE_LOCKED, "code": "locked"}, status=423)
-            response = await handler(request)
+                    response = api_problem(request, 423, "locked", "locked", T.ARCHIVE_WEB_ARCHIVE_LOCKED)
+                else:
+                    response = await handler(request)
+            else:
+                response = await handler(request)
         except AuthenticationError as error:
-            response = web.json_response({"error": str(error), "code": "authentication"}, status=401)
+            fallback = (
+                T.ARCHIVE_AUTH_OPEN_FROM_TELEGRAM
+                if str(error) == T.ARCHIVE_AUTH_OPEN_FROM_TELEGRAM
+                else T.ARCHIVE_AUTH_INVALID_TELEGRAM_SESSION
+            )
+            response = api_problem(request, 401, "authentication", "authentication", fallback)
         except LookupError:
-            response = web.json_response({"error": T.ARCHIVE_WEB_OBJECT_NOT_FOUND, "code": "not_found"}, status=404)
-        except (ValueError, MediaError) as error:
-            response = web.json_response(
-                {"error": str(error), "code": getattr(error, "code", "invalid_request")}, status=400
+            response = api_problem(request, 404, "not_found", "not_found", T.ARCHIVE_WEB_OBJECT_NOT_FOUND)
+        except MediaError as error:
+            response = api_problem(
+                request,
+                400,
+                error.code,
+                error.code,
+                {
+                    "remote_media": T.ARCHIVE_WEB_REMOTE_MEDIA,
+                    "protected_media": T.ARCHIVE_WEB_PROTECTED_MEDIA,
+                    "ephemeral_copy_missing": T.ARCHIVE_WEB_EPHEMERAL_COPY_MISSING,
+                }.get(error.code, T.ARCHIVE_WEB_REQUEST_FAILED),
+            )
+        except ValueError as error:
+            message = str(error)
+            response = api_problem(
+                request,
+                400,
+                "invalid_request",
+                VALIDATION_MESSAGES.get(message, "invalid_request"),
+                message if message in SAFE_VALIDATION else T.ARCHIVE_WEB_REQUEST_FAILED,
             )
         except web.HTTPException as error:
-            response = web.json_response(
-                {
-                    "error": {
-                        401: T.ARCHIVE_WEB_REOPEN_TELEGRAM,
-                        403: T.ARCHIVE_WEB_FORBIDDEN,
-                        405: T.ARCHIVE_WEB_REQUEST_FAILED,
-                        429: T.ARCHIVE_WEB_TOO_MANY_ATTEMPTS,
-                    }.get(error.status, T.ARCHIVE_WEB_REQUEST_FAILED),
-                    "code": str(error.status),
-                },
-                status=error.status,
+            message_key = str(error.status)
+            if error.status == 403 and error.reason == "Invalid archive PIN":
+                message_key = "pin_incorrect"
+            elif error.status == 403 and error.reason == "Invalid biometric credential":
+                message_key = "biometric_invalid"
+            response = api_problem(
+                request,
+                error.status,
+                str(error.status),
+                message_key,
+                HTTP_MESSAGES.get(error.status, T.ARCHIVE_WEB_REQUEST_FAILED),
+                headers={key: error.headers[key] for key in ("Retry-After", "Allow") if key in error.headers},
             )
         except Exception as error:
             resource = request.match_info.route.resource
@@ -112,9 +180,8 @@ def create_web_app(service) -> web.Application:
                 repository.record_error(f"http:{code}")
             except Exception:
                 logger.error("archive_http operation=%s state=diagnostic_write_failed", operation)
-            response = web.json_response(
-                {"error": T.ARCHIVE_WEB_INTERNAL_ERROR, "code": "internal", "operation_id": operation},
-                status=500,
+            response = api_problem(
+                request, 500, "internal", "internal", T.ARCHIVE_WEB_INTERNAL_ERROR, operation_id=operation
             )
         response.headers.update(
             {
@@ -138,7 +205,7 @@ def create_web_app(service) -> web.Application:
     @routes.get("/assets/{name}")
     async def asset(request):
         name = request.match_info["name"]
-        if name not in {"app.js", "style.css", "demo.js", "texts.js", "icon.svg"}:
+        if name not in {"app.js", "style.css", "demo.js", "texts.js", "icon.svg", "inline-video.png"}:
             raise web.HTTPNotFound()
         return web.FileResponse(ASSETS / name)
 
@@ -201,7 +268,7 @@ def create_web_app(service) -> web.Application:
         if row and row[0] > time.time():
             raise web.HTTPTooManyRequests()
 
-    def unlock_result(owner_id, session_hash, valid):
+    def unlock_result(owner_id, session_hash, valid, *, biometric=False):
         if not valid:
             with repository.db:
                 repository.db.execute(
@@ -216,7 +283,7 @@ def create_web_app(service) -> web.Application:
                         "UPDATE archive_unlock_limits SET failures=0,blocked_until=? WHERE owner_id=?",
                         (time.time() + 300, owner_id),
                     )
-            raise web.HTTPForbidden()
+            raise web.HTTPForbidden(reason="Invalid biometric credential" if biometric else "Invalid archive PIN")
         with repository.db:
             repository.db.execute("DELETE FROM archive_unlock_limits WHERE owner_id=?", (owner_id,))
             owner = repository.owner(owner_id)
@@ -285,7 +352,7 @@ def create_web_app(service) -> web.Application:
             valid = await asyncio.to_thread(
                 verify_pin, body.get("current_pin", ""), owner["pin_hash"], owner["pin_salt"]
             )
-            unlock_result(owner["owner_id"], session["token_hash"], valid)
+            unlock_result(owner["owner_id"], session["token_hash"], valid, biometric=True)
         new_pin = body.get("new_pin", "")
         encoded, salt = await asyncio.to_thread(hash_pin, new_pin) if new_pin else (None, None)
         with repository.db:
@@ -442,13 +509,12 @@ def create_web_app(service) -> web.Application:
         if media is None:
             raise LookupError()
         if not media["local_path"]:
-            return web.json_response(
-                {
-                    "error": T.ARCHIVE_WEB_PROTECTED_MEDIA if media["protected"] else T.ARCHIVE_WEB_REMOTE_MEDIA,
-                    "code": "protected_media" if media["protected"] else "remote_media",
-                },
-                status=409,
+            key, fallback = (
+                ("protected_media", T.ARCHIVE_WEB_PROTECTED_MEDIA)
+                if media["protected"]
+                else ("remote_media", T.ARCHIVE_WEB_REMOTE_MEDIA)
             )
+            return api_problem(request, 409, key, key, fallback)
         path = service.safe_path(media["local_path"], service.blobs)
         if not path.is_file():
             raise LookupError()

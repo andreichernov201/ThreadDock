@@ -94,7 +94,7 @@ class ArchiveRepository:
         with self.db:
             self.db.execute(
                 "INSERT OR IGNORE INTO archive_owners(owner_id,language,created_at,media_types) VALUES (?,?,?,?)",
-                (owner_id, "ru" if language.startswith("ru") else "en", time.time(), DEFAULT_MEDIA_TYPES_JSON),
+                (owner_id, T.normalize_language(language), time.time(), DEFAULT_MEDIA_TYPES_JSON),
             )
         return self.owner(owner_id)
 
