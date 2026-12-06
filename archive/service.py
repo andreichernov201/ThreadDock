@@ -5,6 +5,7 @@ import html
 import json
 import logging
 import os
+import secrets
 import shutil
 import time
 import uuid
@@ -74,7 +75,25 @@ class ArchiveService:
         self._last_maintenance = 0.0
         self._reserved_bytes = 0
         self._media_in_flight: set[str] = set()
+        self._consent_prompts: dict[int, tuple[str, float, float]] = {}
         self._active_exports: dict[int, Event] = {}
+
+    def create_consent_prompt(self, owner: dict) -> str:
+        nonce = secrets.token_urlsafe(16)
+        owner_id = owner["owner_id"]
+        self._consent_prompts.pop(owner_id, None)
+        if len(self._consent_prompts) >= 1024:
+            del self._consent_prompts[next(iter(self._consent_prompts))]
+        self._consent_prompts[owner_id] = (nonce, time.monotonic() + 300, owner["created_at"])
+        return nonce
+
+    def consume_consent_prompt(self, owner: dict, nonce: str) -> bool:
+        owner_id = owner["owner_id"]
+        prompt = self._consent_prompts.get(owner_id)
+        if not prompt or prompt[0] != nonce:
+            return False
+        del self._consent_prompts[owner_id]
+        return prompt[1] >= time.monotonic() and prompt[2] == owner["created_at"]
 
     def owner_lock(self, owner_id: int) -> asyncio.Lock:
         return self._locks.setdefault(owner_id, asyncio.Lock())

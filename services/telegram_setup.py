@@ -14,17 +14,9 @@ from core import texts as T
 async def configure_telegram(bot, archive_config):
     private = [
         ("start", T.SERVICES_TELEGRAM_SETUP_COMMAND_START),
-        ("archive", T.SERVICES_TELEGRAM_SETUP_COMMAND_ARCHIVE),
-        ("archive_on", T.SERVICES_TELEGRAM_SETUP_COMMAND_ARCHIVE_ON),
-        ("status", T.SERVICES_TELEGRAM_SETUP_COMMAND_STATUS),
         ("settings", T.PREF_COMMAND),
-        ("stats", T.SERVICES_TELEGRAM_SETUP_COMMAND_STATS),
-        ("export", T.SERVICES_TELEGRAM_SETUP_COMMAND_EXPORT),
-        ("pause", T.SERVICES_TELEGRAM_SETUP_COMMAND_PAUSE),
-        ("mute", T.SERVICES_TELEGRAM_SETUP_COMMAND_MUTE),
-        ("delete_me", T.SERVICES_TELEGRAM_SETUP_COMMAND_DELETE),
-        ("optout", T.ARCHIVE_AUTHOR_OPTOUT_COMMAND),
-        ("optin", T.ARCHIVE_AUTHOR_OPTIN_COMMAND),
+        ("archive", T.SERVICES_TELEGRAM_SETUP_COMMAND_ARCHIVE),
+        ("status", T.SERVICES_TELEGRAM_SETUP_COMMAND_STATUS),
         ("help", T.SERVICES_TELEGRAM_SETUP_COMMAND_HELP),
     ]
     groups = [

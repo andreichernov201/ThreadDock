@@ -1,13 +1,24 @@
 import unittest
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
-from aiogram.types import BusinessBotRights, BusinessConnection, Chat, Message, MessageEntity, User, Video
+from aiogram.types import (
+    BusinessBotRights,
+    BusinessConnection,
+    CallbackQuery,
+    Chat,
+    Message,
+    MessageEntity,
+    User,
+    Video,
+)
 
+from handlers.archive import archive_command, archive_consent
 from handlers.callbacks import media_action
 from handlers.links import handle_links
 from services.application import Application
+from services.telegram_setup import configure_telegram
 from tests.support import DatabaseFixture
 
 
@@ -27,6 +38,53 @@ class HandlerTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         super().setUp()
         self.bot = SimpleNamespace(id=123, send_message=AsyncMock(), get_business_connection=AsyncMock())
         self.app = Application(self.settings, self.database, self.bot, None)
+
+    async def test_archive_on_asks_for_consent_and_checks_the_callback(self):
+        message = incoming("/archive_on", chat_id=10, sender=10)
+        repository = self.app.archive.repository
+        with patch.object(Message, "answer", new_callable=AsyncMock) as answer:
+            await archive_command(message, self.app)
+            buttons = answer.await_args.kwargs["reply_markup"].inline_keyboard[0]
+            self.assertFalse(repository.owner(10)["enabled"])
+        query = CallbackQuery(
+            id="fixture",
+            from_user=message.from_user,
+            chat_instance="fixture",
+            message=message,
+            data=buttons[0].callback_data,
+        )
+        with (
+            patch.object(CallbackQuery, "answer", new_callable=AsyncMock),
+            patch.object(Message, "edit_text", new_callable=AsyncMock),
+        ):
+            await archive_consent(query.model_copy(update={"data": "ac:on:arbitrary"}), self.app)
+            await archive_consent(query.model_copy(update={"data": buttons[1].callback_data}), self.app)
+            await archive_consent(query, self.app)
+            self.assertFalse(repository.owner(10)["enabled"])
+            with patch.object(Message, "answer", new_callable=AsyncMock) as answer:
+                await archive_command(message, self.app)
+                data = answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+            await archive_consent(query.model_copy(update={"data": data}), self.app)
+            self.assertTrue(repository.owner(10)["enabled"])
+        repository.update_owner(10, {"paused": True})
+        with patch.object(Message, "answer", new_callable=AsyncMock):
+            await archive_command(message, self.app)
+        self.assertFalse(repository.owner(10)["paused"])
+        self.assertIsNone(repository.owner(20))
+
+    async def test_telegram_command_menu_keeps_group_controls(self):
+        bot = SimpleNamespace(
+            set_my_commands=AsyncMock(),
+            set_my_description=AsyncMock(),
+            set_my_short_description=AsyncMock(),
+            set_chat_menu_button=AsyncMock(),
+        )
+        await configure_telegram(bot, self.app.archive.config)
+        calls = bot.set_my_commands.await_args_list
+        self.assertEqual(
+            [entry.command for entry in calls[0].args[0]], ["start", "settings", "archive", "status", "help"]
+        )
+        self.assertIn("enable", {entry.command for entry in calls[1].args[0]})
 
     async def test_private_message_queues_real_download(self):
         await handle_links(incoming(), self.app)

@@ -3,7 +3,15 @@ import time
 from aiogram import F, Router
 from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.filters import Command
-from aiogram.types import BusinessMessagesDeleted, CallbackQuery, Message, ReplyKeyboardRemove, Update
+from aiogram.types import (
+    BusinessMessagesDeleted,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    ReplyKeyboardRemove,
+    Update,
+)
 
 from archive.analytics import statistics_for
 from archive.exports import FORMATS
@@ -57,6 +65,24 @@ async def archive_command(message: Message, app: Application):
         await message.answer(T.HANDLERS_ARCHIVE_PIN_REQUIRED, reply_markup=app.archive.web_button())
         return
     if command == "/archive_on":
+        if not owner["enabled"]:
+            nonce = app.archive.create_consent_prompt(owner)
+            await message.answer(
+                T.HANDLERS_ARCHIVE_CONSENT_PROMPT,
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text=T.HANDLERS_ARCHIVE_CONSENT_ENABLE, callback_data=f"ac:on:{nonce}"
+                            ),
+                            InlineKeyboardButton(
+                                text=T.HANDLERS_ARCHIVE_CONSENT_CANCEL, callback_data=f"ac:cancel:{nonce}"
+                            ),
+                        ]
+                    ]
+                ),
+            )
+            return
         repository.update_owner(owner["owner_id"], {"enabled": True, "paused": False})
         await message.answer(T.HANDLERS_ARCHIVE_ARCHIVE_ENABLED, reply_markup=app.archive.web_button())
     elif command == "/pause":
@@ -112,6 +138,35 @@ async def archive_command(message: Message, app: Application):
         if not app.archive.config.public_url:
             text += "\n\n" + T.HANDLERS_ARCHIVE_ARCHIVE_NO_WEB
         await message.answer(text, reply_markup=app.archive.web_button())
+
+
+@router.callback_query(F.data.startswith("ac:"))
+async def archive_consent(query: CallbackQuery, app: Application):
+    user = query.from_user
+    if (
+        user.is_bot
+        or not isinstance(query.message, Message)
+        or query.message.chat.type != "private"
+        or query.message.chat.id != user.id
+    ):
+        await query.answer(T.HANDLERS_ARCHIVE_PRIVATE_ARCHIVE_REQUIRED, show_alert=True)
+        return
+    _, _, choice = (query.data or "").partition(":")
+    action, _, nonce = choice.partition(":")
+    owner = app.archive.repository.owner(user.id)
+    if owner and owner["pin_hash"]:
+        await query.answer(T.HANDLERS_ARCHIVE_UNLOCK_REQUIRED, show_alert=True)
+        return
+    if action not in {"on", "cancel"} or not owner or not app.archive.consume_consent_prompt(owner, nonce):
+        await query.answer(T.HANDLERS_ARCHIVE_CONSENT_EXPIRED, show_alert=True)
+        return
+    if action == "on" and not owner["enabled"]:
+        app.archive.repository.update_owner(user.id, {"enabled": True, "paused": False})
+    await query.answer()
+    await query.message.edit_text(
+        T.HANDLERS_ARCHIVE_ARCHIVE_ENABLED if action == "on" else T.HANDLERS_ARCHIVE_CONSENT_CANCELLED,
+        reply_markup=app.archive.web_button() if action == "on" else None,
+    )
 
 
 @router.message(F.chat.type == "private", F.chat_shared)
