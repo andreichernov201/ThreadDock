@@ -1,6 +1,17 @@
 """Message classification shared by ingestion and the downloader."""
 
-MEDIA_FIELDS = ("photo", "video", "animation", "document", "audio", "voice", "video_note", "sticker", "paid_media")
+MEDIA_FIELDS = (
+    "photo",
+    "live_photo",
+    "video",
+    "animation",
+    "document",
+    "audio",
+    "voice",
+    "video_note",
+    "sticker",
+    "paid_media",
+)
 
 
 def has_media(message) -> bool:
@@ -9,7 +20,10 @@ def has_media(message) -> bool:
 
 def is_disappearing(message) -> bool:
     # These flags are not present on every Bot API update. Spoilers do not imply TTL.
-    values = [message, *(getattr(message, field, None) for field in MEDIA_FIELDS)]
+    values = [message]
+    for field in MEDIA_FIELDS:
+        attachment = getattr(message, field, None)
+        values.extend(attachment if isinstance(attachment, list) else [attachment])
     return any(
         getattr(value, "ttl_seconds", 0) or getattr(value, "is_view_once", False)
         for value in values
