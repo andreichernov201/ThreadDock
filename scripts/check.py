@@ -28,7 +28,15 @@ def main() -> int:
     if arguments.full:
         commands.extend(
             [
-                ["deno", "fmt", "--check", "--no-config", "archive/web", "tests/web_test.js"],
+                [
+                    "deno",
+                    "fmt",
+                    "--check",
+                    "--no-config",
+                    "archive/web",
+                    "tests/web_test.js",
+                    "tests/archive_fixture.mjs",
+                ],
                 ["deno", "test", "--no-config", "--allow-read=archive/web", "tests/web_test.js"],
                 ["node", "tests/ui_smoke.cjs"],
             ]

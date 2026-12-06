@@ -34,6 +34,7 @@ ARCHIVE_REPOSITORY_UNKNOWN_SETTING = "Неизвестная настройка.
 ARCHIVE_REPOSITORY_BOOLEAN_SETTING_REQUIRED = "Настройка должна быть переключателем."
 ARCHIVE_REPOSITORY_INVALID_LIST = "Список должен содержать до 50 непустых значений длиной до 80 символов."
 ARCHIVE_REPOSITORY_UNKNOWN_MEDIA_TYPE = "Неизвестный тип медиа."
+ARCHIVE_REPOSITORY_INVALID_TIMEZONE = "Часовой пояс недоступен."
 ARCHIVE_REPOSITORY_UNKNOWN_LANGUAGE = "Неизвестный язык."
 ARCHIVE_REPOSITORY_INVALID_RETENTION = "Выбери срок хранения из списка."
 ARCHIVE_REPOSITORY_UNKNOWN_READ_MODE = "Неизвестный режим прочтения."
@@ -76,7 +77,7 @@ ARCHIVE_WEB_PIN_REQUIRED = "Сначала установи PIN."
 ARCHIVE_WEB_INVALID_DEVICE_ID = "Некорректный идентификатор устройства."
 ARCHIVE_WEB_BOOLEAN_REQUIRED = "Ожидается переключатель."
 ARCHIVE_WEB_DELETE_CONFIRMATION = "УДАЛИТЬ"
-ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED = "Для удаления введи УДАЛИТЬ."
+ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED = "Подтверди это действие и попробуй снова."
 ARCHIVE_WEB_EXCLUDE_REQUIRES_CONFIRMATION = "Используй действие «Исключить и удалить историю» с подтверждением."
 ARCHIVE_WEB_REMOTE_MEDIA = "Файл можно запросить у бота, если Telegram предоставляет к нему доступ."
 ARCHIVE_WEB_PROTECTED_MEDIA = "Защищённое медиа нельзя пересылать."
@@ -356,6 +357,7 @@ ARCHIVE_API_ERRORS_EN = {
     "invalid_body": "Check the details and try again.",
     "pin_incorrect": "Incorrect PIN.",
     "pin_length": "Use a PIN with 6–12 digits.",
+    "timezone_invalid": "Time zone unavailable.",
     "biometric_invalid": "Biometric verification failed.",
     "confirmation_required": "Confirm the action and try again.",
     "consent_required": "Confirm that ThreadDock can archive permitted conversations.",

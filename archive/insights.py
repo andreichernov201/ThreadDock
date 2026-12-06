@@ -2,8 +2,11 @@
 
 import statistics
 
+from archive.timezones import local_sql
 
-def insights(repository, owner_id, start, end, chat_id, offset, sample):
+
+def insights(repository, owner_id, start, end, chat_id, owner, sample):
+    local_time, adjustment = local_sql(owner, "m.sent_at")
     db = repository.db
     where = "m.owner_id=? AND (?=0 OR m.chat_id=?) AND m.sent_at>=? AND m.sent_at<?"
     args = (owner_id, chat_id, chat_id, start, end)
@@ -18,20 +21,20 @@ def insights(repository, owner_id, start, end, chat_id, offset, sample):
         sum(m.has_link) AS messages_with_links,
         sum(m.has_reply) AS replies,
         sum(m.without_text) AS without_text,
-        count(DISTINCT date(m.sent_at+?,'unixepoch')) AS active_days
+        count(DISTINCT date({local_time},'unixepoch')) AS active_days
         FROM archive_message_statistics m WHERE {where}""",
-        (offset, *args),
+        (adjustment, *args),
     )[0]
     hourly = rows(
-        f"""SELECT cast(strftime('%H',m.sent_at+?,'unixepoch') AS INTEGER) AS hour,
+        f"""SELECT cast(strftime('%H',{local_time},'unixepoch') AS INTEGER) AS hour,
         count(*) AS messages,sum(m.outgoing) AS outgoing FROM archive_message_statistics m
         WHERE {where} GROUP BY hour ORDER BY hour""",
-        (offset, *args),
+        (adjustment, *args),
     )
     weekdays = rows(
-        f"""SELECT (cast(strftime('%w',m.sent_at+?,'unixepoch') AS INTEGER)+6)%7 AS weekday,
+        f"""SELECT (cast(strftime('%w',{local_time},'unixepoch') AS INTEGER)+6)%7 AS weekday,
         count(*) AS messages FROM archive_message_statistics m WHERE {where} GROUP BY weekday ORDER BY weekday""",
-        (offset, *args),
+        (adjustment, *args),
     )
     chats = rows(f"""SELECT m.chat_id,c.title,count(*) AS messages,sum(m.outgoing) AS outgoing,
         sum(m.deleted_at IS NOT NULL) AS deleted,sum(m.edited) AS edited,
@@ -54,9 +57,9 @@ def insights(repository, owner_id, start, end, chat_id, offset, sample):
         args,
     )[0]["edits"]
     daily = rows(
-        f"""SELECT date(m.sent_at+?,'unixepoch') AS day,count(*) AS messages
+        f"""SELECT date({local_time},'unixepoch') AS day,count(*) AS messages
         FROM archive_message_statistics m WHERE {where} GROUP BY day ORDER BY day""",
-        (offset, *args),
+        (adjustment, *args),
     )
     from datetime import date
 

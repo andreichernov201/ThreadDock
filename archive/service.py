@@ -27,6 +27,7 @@ from archive.config import PREFETCH_TTL, ArchiveSettings
 from archive.content import message_payload
 from archive.exports import bundle_export, write_export
 from archive.repository import RETAINED_MESSAGE, ArchiveRepository
+from archive.timezones import zone_info, zoned_quiet_delay
 from core import texts as T
 from core.errors import MediaError
 from services.processes import remove_directory
@@ -53,6 +54,8 @@ def quiet_delay(owner: dict, now: float | None = None) -> float:
     start, end = owner["quiet_start"], owner["quiet_end"]
     if start < 0 or end < 0 or start == end:
         return 0
+    if name := owner.get("timezone_name"):
+        return zoned_quiet_delay(start, end, zone_info(name), now)
     minute = int((now + owner["utc_offset"] * 60) // 60) % 1440
     quiet = start <= minute < end if start < end else minute >= start or minute < end
     return ((end - minute) % 1440) * 60 + 1 if quiet else 0

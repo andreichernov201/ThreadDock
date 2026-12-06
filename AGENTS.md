@@ -54,7 +54,7 @@ uv run python scripts/check.py --full
 | Archive repository, schema or API | Upgrade a database with existing records. With two owners, exercise the changed operation and check that one owner cannot access or change the other's data. See [archive tests](tests/test_archive.py) and [lifecycle tests](tests/test_archive_lifecycle.py). |
 | Queues, retries or Business delivery | Cover restart recovery, delivery order or duplicate updates as applicable. Distinguish an explicit send failure from an uncertain result. See [queue tests](tests/test_ordered_queue.py) and [Business tests](tests/test_business_dedup.py). |
 | Media extraction, cache or rendering | Run `--full` and exercise the affected path with a fixture. Use the [release checklist](docs/release-checklist.md) for live checks on the affected source, server or Telegram route. |
-| Mini App | Run `--full`. For visual changes, inspect `/?demo=1` with fictional data at mobile and desktop widths. Check the altered interaction in [Playwright](tests/ui_smoke.cjs), including confirmation and the visible outcome for destructive actions. |
+| Mini App | Run `--full`. For visual changes, inspect the Playwright fixture at mobile and desktop widths. Check the altered interaction in [Playwright](tests/ui_smoke.cjs), including confirmation and the visible outcome for destructive actions. |
 
 ## Dependencies and delivery
 
