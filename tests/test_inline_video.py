@@ -1,5 +1,8 @@
+import tempfile
 import unittest
+from contextlib import nullcontext
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -8,12 +11,44 @@ from aiogram.methods import AnswerInlineQuery, EditMessageMedia
 from aiogram.types import InlineQueryResultArticle, Update
 
 from core import texts as T
-from core.models import Asset, RenderOptions
+from core.models import Asset, MediaBundle, RenderOptions
 from handlers import inline_video
 from services.inline_video import InlineVideos, inline_link
 
 
 class InlineSelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_video_with_pending_motion_is_returned_for_this_request_only(self):
+        link = inline_link("https://www.tiktok.com/@test/photo/123456789")
+        settings = SimpleNamespace(inline_cache_chat_id=-100123, request_timeout=5, max_upload_bytes=1000)
+        database = Mock()
+        database.get_delivery_cache.return_value = None
+        bot = SimpleNamespace(
+            id=123,
+            send_video=AsyncMock(
+                return_value=SimpleNamespace(video=SimpleNamespace(file_id="telegram-video"), message_id=1)
+            ),
+            delete_message=AsyncMock(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "video.mp4").write_bytes(b"synthetic fixture")
+            bundle = MediaBundle(
+                root, link.url, link.platform, "Test", Asset("video.mp4", "video"), motion_pending=True
+            )
+            pipeline = SimpleNamespace(fetch=AsyncMock(return_value=bundle), using=lambda _: nullcontext())
+            videos = InlineVideos(settings, database, bot, pipeline)
+            try:
+                render = RenderOptions()
+                for _ in range(2):
+                    result = await videos._prepared_result(link, render)
+                    self.assertEqual(result.video_file_id, "telegram-video")
+                self.assertEqual(pipeline.fetch.await_count, 2)
+                self.assertEqual(bot.delete_message.await_count, 2)
+                database.save_file_id.assert_not_called()
+                database.remember_delivery.assert_not_called()
+            finally:
+                await videos.close()
+
     async def test_query_waits_for_selection_then_edits_the_sent_message(self):
         settings = SimpleNamespace(inline_cache_chat_id=-100123, queue_capacity=4, request_timeout=5)
         database = Mock()

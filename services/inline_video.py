@@ -45,7 +45,7 @@ class InlineVideos:
     def __init__(self, settings, database, bot, pipeline):
         self.settings, self.database, self.bot, self.pipeline = settings, database, bot, pipeline
         self.pending: dict[str, tuple[int, str, float]] = {}
-        self.task: asyncio.Task | None = None
+        self.task: asyncio.Task[InlineQueryResultCachedVideo | None] | None = None
         self.last_attempt: tuple[str, float] = ("", 0)
         self.guest_tasks: dict[str, asyncio.Task] = {}
         self.inline_tasks: dict[str, asyncio.Task] = {}
@@ -143,13 +143,13 @@ class InlineVideos:
         result = self.result(link, render)
         while result is None and self.task is not None and not self.task.done():
             active_key = self.last_attempt[0]
-            await asyncio.shield(self.task)
+            prepared = await asyncio.shield(self.task)
             result = self.result(link, render)
             if active_key == key:
-                return result
+                return prepared or result
         if result is None and self.prepare(link, render):
-            await asyncio.shield(self.task)
-            result = self.result(link, render)
+            prepared = await asyncio.shield(self.task)
+            return prepared or self.result(link, render)
         return result
 
     async def _answer_guest(self, query_id: str, result: InlineQueryResultCachedVideo | str) -> None:
@@ -193,41 +193,51 @@ class InlineVideos:
         key = render.cache_key(link.cache_key)
         if self.task and not self.task.done():
             return self.last_attempt[0] == key
-        if self.last_attempt[0] == key and time.monotonic() - self.last_attempt[1] < 60:
+        if (
+            self.task
+            and not self.task.cancelled()
+            and self.last_attempt[0] == key
+            and time.monotonic() - self.last_attempt[1] < 60
+            and self.task.result() is None
+        ):
             return False
         self.last_attempt = (key, time.monotonic())
         self.task = asyncio.create_task(self._prepare(link, render, key), name="inline-video")
         return True
 
-    async def _prepare(self, link: VideoLink, render: RenderOptions, key: str) -> None:
+    async def _prepare(self, link: VideoLink, render: RenderOptions, key: str) -> InlineQueryResultCachedVideo | None:
         try:
             async with asyncio.timeout(self.settings.request_timeout):
-                if self.result(link, render):
-                    return
+                if cached := self.result(link, render):
+                    return cached
                 bundle = await self.pipeline.fetch(link.url, render=render)
                 assets = bundle.items("video")
                 if len(assets) != 1 or assets[0].kind != "video":
-                    return
+                    return None
                 asset = assets[0]
                 if not asset.path(bundle.directory).is_file():
                     bundle = await self.pipeline.fetch(link.url, render=render, force=True)
                     assets = bundle.items("video")
                     if len(assets) != 1 or assets[0].kind != "video":
-                        return
+                        return None
                     asset = assets[0]
                 with self.pipeline.using(bundle):
                     path = asset.path(bundle.directory)
                     if path.stat().st_size > self.settings.max_upload_bytes:
-                        return
+                        return None
                     message = await self.bot.send_video(
                         chat_id=self.settings.inline_cache_chat_id,
                         video=FSInputFile(path),
                         supports_streaming=True,
                     )
                     try:
-                        if message.video:
-                            self.database.save_file_id(self.bot.id, key, asset.filename, "video", message.video.file_id)
+                        if not message.video:
+                            return None
+                        file_id = message.video.file_id
+                        if not bundle.motion_pending:
+                            self.database.save_file_id(self.bot.id, key, asset.filename, "video", file_id)
                             self.database.remember_delivery(key, bundle)
+                        return InlineQueryResultCachedVideo(id=key, video_file_id=file_id, title=T.INLINE_SEND_VIDEO)
                     finally:
                         with suppress(TelegramAPIError):
                             await self.bot.delete_message(
@@ -235,6 +245,7 @@ class InlineVideos:
                             )
         except Exception as error:
             logger.warning("inline_prepare_failed type=%s", type(error).__name__)
+            return None
 
     async def close(self) -> None:
         replies = (*self.guest_tasks.values(), *self.inline_tasks.values())
