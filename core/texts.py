@@ -330,9 +330,8 @@ PREF_SAVED = "Сохранено. Новые ссылки будут обраб�
 INLINE_SEND_VIDEO = "Отправить видео"
 INLINE_HELP_BUTTON = "Как отправить видео"
 INLINE_HELP = (
-    "Выбери чат, добавь одну ссылку на видео после имени бота и выбери результат. "
-    "Если появится кнопка «{open_bot}», нажми её и дождись видео в личном чате с ботом. "
-    "Затем нажми «{return_to_chat}»."
+    "Вставь одну ссылку после имени бота и выбери видео в списке.\n\n"
+    "Если появится кнопка «{open_bot}», нажми её. Когда видео придёт, нажми «{return_to_chat}»."
 )
 INLINE_HELP_TRY = "Выбрать чат"
 INLINE_OPEN_BOT = "Загрузить видео в боте"
@@ -487,9 +486,8 @@ TELEGRAM_EN = {
     "INLINE_EXPIRED": "The request expired. Mention the bot again with @.",
     "INLINE_HELP_BUTTON": "How to send a video",
     "INLINE_HELP": (
-        "Choose a chat, add one video link after the bot’s username, and select the result. "
-        "If you see “{open_bot}”, tap it and wait for the video in your private chat with the bot. "
-        "Then tap “{return_to_chat}”."
+        "Paste one link after the bot’s username and select the video.\n\n"
+        "If you see “{open_bot}”, tap it. When the video arrives, tap “{return_to_chat}”."
     ),
     "INLINE_HELP_TRY": "Choose a chat",
     "INLINE_LOADING": "Preparing video…",
