@@ -938,9 +938,9 @@ function renderSettings() {
       e(COPY.SAVE),
       e(COPY.NOTIFICATIONS),
       toggle("notify_enabled", COPY.NOTIFICATIONS),
-      toggle("notify_deletes", COPY.DELETIONS),
-      toggle("notify_edits", COPY.EDITS),
-      toggle("notify_keywords", COPY.KEYWORDS),
+      toggle("notify_deletes", COPY.NOTIFY_DELETIONS),
+      toggle("notify_edits", COPY.NOTIFY_EDITS),
+      toggle("notify_keywords", COPY.NOTIFY_KEYWORDS),
       toggle("hide_content", COPY.HIDE_MESSAGE_TEXT_IN_NOTIFICATIONS),
       o.quiet_start >= 0
         ? `${String(Math.floor(o.quiet_start / 60)).padStart(2, "0")}:${

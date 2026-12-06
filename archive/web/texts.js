@@ -1,6 +1,10 @@
 // User-facing Mini App copy and HTML templates.
 // {{0}}, {{1}}, ... are already escaped values supplied by the rendering code.
 const RU = {
+  "NOTIFY_DELETIONS": "Об удалениях",
+  "NOTIFY_EDITS": "О правках",
+  "NOTIFY_KEYWORDS": "О ключевых словах",
+
   "VAULT_NOT_PRIVATE": "В группе-хранилище могут быть только ты и бот.",
   "VAULT_REQUIREMENTS": "Выбери закрытую группу с темами для себя и бота.",
 
@@ -344,6 +348,10 @@ const RU = {
 };
 
 const EN = {
+  "NOTIFY_DELETIONS": "Deletion notices",
+  "NOTIFY_EDITS": "Edit notices",
+  "NOTIFY_KEYWORDS": "Keyword notices",
+
   "VAULT_NOT_PRIVATE": "The storage group must contain only you and the bot.",
   "VAULT_REQUIREMENTS":
     "Choose a private group with topics for you and the bot.",

@@ -943,6 +943,11 @@ meter::-webkit-meter-optimum-value {
   max-width: 100%;
   min-width: 0;
 }
+.setting-row select {
+  flex-shrink: 0;
+  max-width: 62%;
+  padding-inline-end: 1.75rem;
+}
 .field textarea {
   min-height: 78px;
   resize: vertical;
@@ -1084,6 +1089,9 @@ meter::-webkit-meter-optimum-value {
   max-width: 90vw;
   box-shadow: var(--shadow);
   transition: .2s;
+}
+#toast:empty {
+  visibility: hidden;
 }
 #toast.show {
   opacity: 1;
