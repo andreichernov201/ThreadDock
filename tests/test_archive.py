@@ -700,6 +700,70 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(path.exists())
         self.assertIsNone(self.repo.message(10, identifier))
 
+    async def test_event_deletion_removes_record_and_media_for_one_owner(self):
+        at = time.time() - 200
+        video = self.photo("video", kind="video", filename="fixture.mp4", mime_type="video/mp4")
+        identifier = self.ingest(at=at, body="unique fixture", media=[video])
+        self.ingest(at=at, changed=at + 1, body="edited fixture", media=[video], archived=True)
+        other = self.ingest(telegram_id=2, archived=True)
+        foreign = self.ingest(owner=20, body="foreign fixture", media=[video], archived=True)
+        self.repo.favorite(10, identifier, True)
+        event = next(item for item in self.repo.events(10)["items"] if item["message_id"] == identifier)
+        foreign_event = self.repo.events(20)["items"][0]
+        media = self.repo.message(10, identifier)["media"][0]["id"]
+        foreign_media = self.repo.message(20, foreign)["media"][0]["id"]
+        paths = []
+        for owner, media_id in ((10, media), (20, foreign_media)):
+            path = self.service.blobs / str(owner) / media_id
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"fixture-video")
+            paths.append(path)
+            with self.repo.db:
+                self.repo.db.execute(
+                    "UPDATE archive_media SET local_path=?,status='ready' WHERE id=?",
+                    (path.relative_to(self.service.root).as_posix(), media_id),
+                )
+                self.repo.db.execute(
+                    "INSERT INTO archive_vault_copies(owner_id,media_id,chat_id,telegram_id) VALUES (?,?,?,?)",
+                    (owner, media_id, -owner, 1),
+                )
+        route = f"/api/events/{event['id']}/delete"
+        confirmation = {"confirmation": "delete_event"}
+        self.assertEqual((await self.request("POST", route, {"confirmation": "delete_message"})).status, 400)
+        self.assertEqual((await self.request("POST", route, {})).status, 400)
+        self.assertEqual((await self.request("POST", route, confirmation, csrf=False)).status, 403)
+        self.assertEqual(
+            (await self.request("POST", f"/api/events/{foreign_event['id']}/delete", confirmation)).status, 404
+        )
+        ArchiveRepository(self.database)  # Existing records remain valid after initialization.
+        self.assertEqual((await self.request("POST", route, confirmation)).status, 200)
+        self.assertEqual((await self.request("POST", route, confirmation)).status, 404)
+        self.assertIsNone(self.repo.message(10, identifier))
+        self.assertIsNotNone(self.repo.message(10, other))
+        self.assertIsNotNone(self.repo.message(20, foreign))
+        self.assertEqual(self.repo.gallery(10)["items"], [])
+        self.assertEqual([item["id"] for item in self.repo.gallery(20)["items"]], [foreign_media])
+        self.assertEqual(self.repo.events(10, kind="favorites")["items"], [])
+        self.assertEqual(self.repo.search(10, "unique fixture")["items"], [])
+        self.assertTrue(all(item["message_id"] != identifier for item in self.repo.events(10)["items"]))
+        self.assertEqual((await self.request("GET", f"/api/media/{media}/file")).status, 404)
+        self.assertFalse(paths[0].exists())
+        self.assertTrue(paths[1].exists())
+        self.assertEqual(self.repo.deletion_status(10)["vault_pending"], 1)
+        self.assertEqual(self.repo.deletion_status(20)["vault_pending"], 0)
+        self.assertIsNone(self.ingest(at=at, body="unique fixture", media=[video]))
+
+    async def test_delete_standalone_event_keeps_chat_and_other_records(self):
+        identifier = self.ingest(archived=True)
+        chat = self.repo.message(10, identifier)["chat_id"]
+        with self.repo.db:
+            event = self.repo._event(10, chat, None, "profile", time.time(), "fixture-profile")
+        route = f"/api/events/{event}/delete"
+        self.assertEqual((await self.request("POST", route, {"confirmation": "delete_event"})).status, 200)
+        self.assertEqual(self.repo.events(10, kind="profile")["items"], [])
+        self.assertIsNotNone(self.repo.message(10, identifier))
+        self.assertIsNotNone(self.repo.chat(10, chat))
+
     async def test_delete_actions_require_route_specific_confirmation(self):
         record = self.ingest(media=[self.photo()], archived=True)
         other = self.ingest(owner=20, archived=True)

@@ -72,8 +72,8 @@ const assert = require("node:assert/strict");
             }
             return route.fulfill({ json: await fixture.request(req.url(), { method: req.method(), body: req.postDataJSON() }) });
         });
-        async function screenshot(name) {
-            const bytes = await page.screenshot();
+        async function screenshot(name, target = page) {
+            const bytes = await target.screenshot();
             const directory = path.join(
                 process.env.RUNNER_TEMP || ".deploy-work",
                 "threaddock-ui",
@@ -134,6 +134,26 @@ const assert = require("node:assert/strict");
         await screenshot("mobile-event");
         await page.locator('.record-toolbar [data-action="close-modal"]')
             .click();
+        await page.locator('.bottom-nav [data-view="gallery"]').click();
+        const deletedPreview = page.locator(`#preview-${"a".repeat(32)}`);
+        await deletedPreview.waitFor();
+        await page.locator('.bottom-nav [data-view="feed"]').click();
+        const deleteEvent = page.locator('[data-action="delete-event"][data-id="8"]');
+        await deleteEvent.click();
+        const deleteEventForm = page.locator('dialog[open] #delete-form[data-kind="event"]');
+        await deleteEventForm.waitFor();
+        await deleteEventForm.locator('[data-action="close-modal"]').click();
+        assert(await deleteEvent.isVisible());
+        await deleteEvent.click();
+        await screenshot("mobile-delete-event");
+        const deletedEvent = page.waitForRequest((req) => req.url().endsWith("/api/events/8/delete"));
+        await deleteEventForm.locator('button[type="submit"]').click();
+        assert.deepEqual((await deletedEvent).postDataJSON(), { confirmation: "delete_event" });
+        await page.getByText("Запись удалена из архива.", { exact: true }).waitFor();
+        await deleteEvent.waitFor({ state: "detached" });
+        await page.locator('.bottom-nav [data-view="gallery"]').click();
+        await page.locator(".media-card").first().waitFor();
+        assert.equal(await deletedPreview.count(), 0);
         await page.locator('.bottom-nav [data-view="stats"]').click();
         await page.locator(".heatmap").waitFor();
         await screenshot("mobile-statistics-ru");
@@ -315,6 +335,13 @@ const assert = require("node:assert/strict");
             assert(!((await deletionPage.locator("#modal-toast").innerText()).includes("private diagnostic")));
             assert(await deletionPage.locator("#delete-form").isVisible());
             await confirm("message", "delete_message");
+            if (width === 1200) {
+                const event = deletionPage.locator('[data-action="delete-event"][data-id="4"]');
+                await event.click();
+                await screenshot("desktop-delete-event", deletionPage);
+                await confirm("event", "delete_event");
+                await event.waitFor({ state: "detached" });
+            }
             await deletionPage.locator('[data-action="feed-filters"]').click();
             await deletionPage.locator("#archive-chat").selectOption("1");
             await deletionPage.locator('[data-action="chat-settings"]').click();

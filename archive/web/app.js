@@ -540,7 +540,7 @@ function eventFeed() {
       opened = true;
       last = d;
     }
-    const kind = item.kind || "search";
+    const kind = S.query ? "search" : item.kind || "search";
     const label = {
       edited: COPY.MESSAGE_EDITED,
       deleted: COPY.MESSAGE_DELETED,
@@ -573,7 +573,7 @@ function eventFeed() {
         : kind === "profile"
         ? COPY.PROFILE_UPDATE
         : COPY.SERVICE_MESSAGE);
-    return `${divider}<button class="event-row" data-action="${
+    return `${divider}<div class="event-entry"><button class="event-row" data-action="${
       message ? "message" : "chat"
     }" data-id="${id}" aria-label="${e(name)}: ${e(label)}">
       <span class="event-avatar avatar c${(item.chat_id || 0) % 5}">${
@@ -587,7 +587,11 @@ function eventFeed() {
       e(body)
     }</span></span>
       ${item.favorite ? `<span class="event-star">${icon("star")}</span>` : ""}
-    </button>`;
+    </button><button class="icon-button event-delete" data-action="${
+      kind === "search" ? "delete-message" : "delete-event"
+    }" data-id="${item.id}" data-record="${message ? "1" : "0"}" aria-label="${
+      e(COPY.DELETE_RECORD)
+    }" title="${e(COPY.DELETE_RECORD)}">${icon("trash")}</button></div>`;
   }).join("");
   return result + (opened ? "</div>" : "");
 }
@@ -1435,7 +1439,7 @@ function pinModal() {
     ),
   );
 }
-function deleteModal(kind, id = 0) {
+function deleteModal(kind, id = 0, hasMessage = true) {
   const actions = {
     all: [COPY.DELETE_ACCOUNT_HINT, COPY.DELETE_ARCHIVE, COPY.ARCHIVE_DELETED],
     history: [
@@ -1450,6 +1454,11 @@ function deleteModal(kind, id = 0) {
     ],
     message: [
       COPY.DELETE_MESSAGE_HINT,
+      COPY.DELETE_RECORD,
+      COPY.RECORD_DELETED,
+    ],
+    event: [
+      hasMessage ? COPY.DELETE_MESSAGE_HINT : COPY.DELETE_EVENT_HINT,
       COPY.DELETE_RECORD,
       COPY.RECORD_DELETED,
     ],
@@ -1469,7 +1478,9 @@ function deleteModal(kind, id = 0) {
       e(hint),
       kind === "chat" ? COPY.DELETE_CHAT_OPTIONS : "",
       e(title),
-      kind === "stats" ? "" : `<p>${e(COPY.VAULT_DELETION_HINT)}</p>`,
+      kind === "stats" || !hasMessage
+        ? ""
+        : `<p>${e(COPY.VAULT_DELETION_HINT)}</p>`,
       e(COPY.CANCEL),
     ),
   );
@@ -1543,15 +1554,19 @@ async function previewMedia(id) {
   }
 }
 async function loadThumbnails() {
+  const epoch = S.epoch;
   for (
     const media of S.items.filter((item) =>
       item.kind === "photo" && item.status === "ready"
     ).slice(0, 30)
   ) {
+    if (epoch !== S.epoch) return;
     try {
       let url = S.urls.get(media.id);
       if (!url) {
-        url = URL.createObjectURL(await api.blob(media));
+        const blob = await api.blob(media);
+        if (epoch !== S.epoch) return;
+        url = URL.createObjectURL(blob);
         S.urls.set(media.id, url);
       }
       const container = document.querySelector(`#preview-${media.id}`);
@@ -1803,6 +1818,12 @@ document.addEventListener("click", async (event) => {
     else if (action === "delete-chat") deleteModal("chat");
     else if (action === "delete-message") {
       deleteModal("message", Number(button.dataset.id));
+    } else if (action === "delete-event") {
+      deleteModal(
+        "event",
+        Number(button.dataset.id),
+        button.dataset.record === "1",
+      );
     } else if (action === "media") await previewMedia(button.dataset.id);
     else if (action === "send-media") {
       button.disabled = true;
@@ -2048,6 +2069,7 @@ document.addEventListener("submit", async (event) => {
         history: "/api/history/delete",
         stats: "/api/stats/delete",
         message: `/api/messages/${Number(form.dataset.message)}/delete`,
+        event: `/api/events/${Number(form.dataset.message)}/delete`,
         chat: `/api/chats/${Number(form.dataset.message)}/delete`,
       }[kind];
       const confirmation = {
@@ -2055,6 +2077,7 @@ document.addEventListener("submit", async (event) => {
         history: "clear_history",
         stats: "reset_statistics",
         message: "delete_message",
+        event: "delete_event",
         chat: "delete_chat_history",
       }[kind];
       const body = { confirmation };
@@ -2062,7 +2085,9 @@ document.addEventListener("submit", async (event) => {
         body.days = Number(data.get("days") || 0);
         body.exclude = data.has("exclude");
       }
+      const session = S.token;
       const result = await api.request(path, { method: "POST", body });
+      if (session !== S.token) return;
       if (modal.contains(form)) modal.close();
       const cleanup = result.vault_pending || result.vault_manual
         ? fill(
@@ -2077,7 +2102,14 @@ document.addEventListener("submit", async (event) => {
         clearPrivate();
         showLogin([form.outcome, cleanup].filter(Boolean).join(" "));
       } else {
-        const epoch = S.epoch;
+        for (const url of S.urls.values()) URL.revokeObjectURL(url);
+        S.urls.clear();
+        if (!modal.open) {
+          S.openMessage = null;
+          document.querySelector("#modal-content").textContent = "";
+        }
+        S.meta.deletion = result;
+        const epoch = ++S.epoch;
         S.stats = null;
         try {
           S.chats = (await api.request("/api/chats")).items;

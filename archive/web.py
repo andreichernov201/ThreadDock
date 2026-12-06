@@ -433,6 +433,16 @@ def create_web_app(service) -> web.Application:
             )
         )
 
+    @routes.post("/api/events/{id:[0-9]+}/delete")
+    async def delete_event(request):
+        body = await body_json(request)
+        confirm_deletion(body, "delete_event")
+        owner = request["owner"]["owner_id"]
+        async with service.owner_lock(owner):
+            repository.purge_event(owner, int(request.match_info["id"]))
+            service.cleanup_owner_blobs(owner)
+        return web.json_response({"ok": True, **repository.deletion_status(owner)})
+
     @routes.get("/api/chats/{id:[0-9]+}/messages")
     async def messages(request):
         return web.json_response(

@@ -549,6 +549,29 @@ export function createArchiveFixture() {
                 messages.splice(0);
                 return { ok: true, vault_pending: 0, vault_manual: 0 };
             }
+            const eventDeletion = route.match(/^\/api\/events\/(\d+)\/delete$/);
+            if (eventDeletion) {
+                const event = events.find((item) =>
+                    item.id === Number(eventDeletion[1])
+                );
+                if (!event || body.confirmation !== "delete_event") {
+                    throw new Error("Invalid event deletion");
+                }
+                const messageId = event.message_id;
+                for (let index = events.length - 1; index >= 0; index--) {
+                    if (
+                        events[index] === event ||
+                        (messageId && events[index].message_id === messageId)
+                    ) {
+                        events.splice(index, 1);
+                    }
+                }
+                const index = messages.findIndex((item) =>
+                    item.id === messageId
+                );
+                if (index >= 0) messages.splice(index, 1);
+                return { ok: true, vault_pending: 0, vault_manual: 0 };
+            }
             const deletion = route.match(
                 /^\/api\/(messages|chats)\/(\d+)\/delete$/,
             );

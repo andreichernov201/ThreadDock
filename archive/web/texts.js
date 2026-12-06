@@ -313,8 +313,10 @@ const RU = {
   "PERMANENT_DELETION": "Удаление без восстановления",
   "DELETE_ACCOUNT_HINT":
     "Архив выключится. Записи, версии, локальные файлы, статистика, PIN и сессии будут удалены.",
+  "DELETE_EVENT_HINT":
+    "Событие будет удалено из архива. Статистика сохранится.",
   "DELETE_MESSAGE_HINT":
-    "Запись и её версии будут удалены из архива. Сообщение в Telegram и статистика сохранятся.",
+    "Запись, её правки и вложения будут удалены из архива. Сообщение в Telegram и статистика сохранятся.",
   "DELETE_CHAT_HINT":
     "История за выбранный период будет удалена из архива. Переписка в Telegram и статистика сохранятся.",
   "DELETE_CHAT_OPTIONS":
@@ -689,8 +691,10 @@ const EN = {
   "PERMANENT_DELETION": "Permanent deletion",
   "DELETE_ACCOUNT_HINT":
     "Your archived conversations, versions, events, local files, statistics, PIN and sessions will be deleted. Archiving will turn off.",
+  "DELETE_EVENT_HINT":
+    "The event will be deleted from the archive. Statistics are kept.",
   "DELETE_MESSAGE_HINT":
-    "The archive record and its versions will be deleted. Your Telegram message and statistics will stay.",
+    "The archive record, its edits and attachments will be deleted. Your Telegram message and statistics will stay.",
   "DELETE_CHAT_HINT":
     "The selected period will be deleted from the archive. Your Telegram conversation and statistics will stay.",
   "DELETE_CHAT_OPTIONS":
