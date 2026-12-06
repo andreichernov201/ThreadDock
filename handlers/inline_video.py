@@ -47,7 +47,7 @@ async def handle_inline(query: InlineQuery, app: Application) -> None:
         pending = InlineQueryResultArticle(
             id=pending_result_id(link),
             title=T.INLINE_SEND_VIDEO,
-            thumbnail_url=f"{public_url}/assets/inline-video.jpg" if public_url else None,
+            thumbnail_url=f"{public_url}/assets/inline-video.png" if public_url else None,
             thumbnail_width=128 if public_url else None,
             thumbnail_height=128 if public_url else None,
             input_message_content=InputTextMessageContent(message_text=T.INLINE_LOADING),
