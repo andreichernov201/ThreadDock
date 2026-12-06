@@ -18,6 +18,10 @@
 }
 :root,
 :root[data-theme=dark] {
+  --safe-top: max(env(safe-area-inset-top, 0px), calc(var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px)));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), calc(var(--tg-safe-area-inset-bottom, 0px) + var(--tg-content-safe-area-inset-bottom, 0px)));
+  --safe-left: max(env(safe-area-inset-left, 0px), calc(var(--tg-safe-area-inset-left, 0px) + var(--tg-content-safe-area-inset-left, 0px)));
+  --safe-right: max(env(safe-area-inset-right, 0px), calc(var(--tg-safe-area-inset-right, 0px) + var(--tg-content-safe-area-inset-right, 0px)));
   --bg: #171819;
   --surface: #202123;
   --soft: #292b2e;
@@ -2134,4 +2138,172 @@ a:focus-visible {
   inset-inline-start: .8rem;
   inset-block-start: 50%;
   transform: translateY(-50%);
+}
+
+.main {
+  --page-gutter: var(--space-5);
+  padding: calc(var(--space-5) + var(--safe-top))
+    calc(var(--page-gutter) + var(--safe-right))
+    calc(98px + var(--safe-bottom))
+    calc(var(--page-gutter) + var(--safe-left));
+}
+.boot {
+  padding: calc(var(--space-4) + var(--safe-top))
+    calc(var(--space-3) + var(--safe-right))
+    calc(var(--space-4) + var(--safe-bottom))
+    calc(var(--space-3) + var(--safe-left));
+  min-height: var(--visible-height, 100dvh);
+}
+.bottom-nav {
+  padding-inline: max(calc(var(--safe-left) + 8px), (100% - 860px) / 2)
+    max(calc(var(--safe-right) + 8px), (100% - 860px) / 2);
+  padding-bottom: calc(9px + var(--safe-bottom));
+}
+.bottom-nav button {
+  min-width: 0;
+  padding-inline: 3px;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+:root[data-keyboard] .bottom-nav {
+  visibility: hidden;
+}
+dialog[open] {
+  --dialog-gap: 12px;
+  inset: calc(var(--visible-top, 0px) + var(--safe-top) + var(--dialog-gap))
+    calc(var(--dialog-gap) + var(--safe-right))
+    max(calc(var(--safe-bottom) + var(--dialog-gap)),
+    calc(100dvh - var(--visible-height, 100dvh) - var(--visible-top, 0px) +
+    var(--dialog-gap)))
+    calc(var(--dialog-gap) + var(--safe-left));
+  max-inline-size: calc(100% - 2 * var(--dialog-gap) - var(--safe-left) -
+    var(--safe-right));
+  max-block-size: calc(var(--visible-height, 100dvh) - 2 * var(--dialog-gap) -
+    var(--safe-top) - var(--safe-bottom));
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: auto;
+}
+.setting-footer,
+.modal-actions,
+.modal-body form {
+  min-inline-size: 0;
+}
+.setting-footer,
+.modal-actions {
+  flex-wrap: wrap;
+}
+.setting-footer > *,
+.modal-actions > *,
+.record-header > div:last-child,
+.modal-head h2 {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+}
+.two-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.media-info,
+.media-card,
+.archive-search .search-wrap,
+.archive-search input {
+  min-inline-size: 0;
+}
+.event-media {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.event-media > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.event-media .icon {
+  width: 14px;
+  height: 14px;
+}
+.media-attachment.unavailable {
+  color: var(--muted);
+}
+.full-media.round-video {
+  border-radius: 50%;
+  max-inline-size: min(100%, 300px);
+  aspect-ratio: 1;
+  object-fit: cover;
+  margin-inline: auto;
+}
+.feed-day,
+.media-card,
+.statistics-section .panel {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 160px;
+}
+.skeleton {
+  display: grid;
+  gap: var(--space-3);
+}
+.skeleton i {
+  height: 64px;
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.skeleton-stats,
+.skeleton-gallery {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.skeleton-stats i,
+.skeleton-gallery i {
+  height: clamp(88px, 15vw, 150px);
+}
+.stats-controls + .skeleton {
+  margin-top: var(--space-4);
+}
+@media (max-width: 600px) {
+  .main {
+    --page-gutter: var(--space-4);
+  }
+  .field input,
+  .field select,
+  .field textarea,
+  .setting-row select,
+  .archive-search input,
+  .archive-search select {
+    font-size: 16px;
+  }
+  .modal-actions > *,
+  .setting-footer > * {
+    min-height: 44px;
+    white-space: normal;
+  }
+  .danger-card .setting-footer > * {
+    flex: 1 1 136px;
+  }
+  dialog[data-view=record] {
+    --dialog-gap: 0px;
+    inline-size: auto;
+    block-size: auto;
+    margin: 0;
+  }
+}
+@media (max-width: 360px) {
+  .main {
+    --page-gutter: var(--space-3);
+  }
+  .setting-card,
+  .modal-head,
+  .modal-body,
+  .modal-actions {
+    padding-inline: var(--space-4);
+  }
+  .setting-row {
+    column-gap: var(--space-2);
+  }
+  .two-fields {
+    gap: var(--space-2);
+  }
 }

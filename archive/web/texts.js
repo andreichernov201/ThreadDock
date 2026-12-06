@@ -1,6 +1,19 @@
 // User-facing Mini App copy and HTML templates.
 // {{0}}, {{1}}, ... are already escaped values supplied by the rendering code.
 const RU = {
+  "ATTACHMENT": "Вложение",
+  "ATTACHMENT_TYPES": {
+    "photo": "Фото",
+    "video": "Видео",
+    "live_photo": "Живое фото",
+    "animation": "Анимация",
+    "voice": "Голосовое",
+    "video_note": "Видеосообщение",
+    "audio": "Аудио",
+    "document": "Документ",
+    "sticker": "Стикер",
+  },
+  "DOWNLOAD_ATTACHMENT": "Скачать файл",
   "TIMEZONE": "Часовой пояс",
   "TIMEZONE_AUTO": "По устройству",
   "TIMEZONE_MANUAL": "Выбрать часовой пояс",
@@ -373,6 +386,19 @@ const RU = {
 };
 
 const EN = {
+  "ATTACHMENT": "Attachment",
+  "ATTACHMENT_TYPES": {
+    "photo": "Photo",
+    "video": "Video",
+    "live_photo": "Live photo",
+    "animation": "Animation",
+    "voice": "Voice message",
+    "video_note": "Video message",
+    "audio": "Audio",
+    "document": "Document",
+    "sticker": "Sticker",
+  },
+  "DOWNLOAD_ATTACHMENT": "Download file",
   "TIMEZONE": "Time zone",
   "TIMEZONE_AUTO": "From device",
   "TIMEZONE_MANUAL": "Choose a time zone",

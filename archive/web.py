@@ -190,9 +190,9 @@ def create_web_app(service) -> web.Application:
             response = api_problem(
                 request, 500, "internal", "internal", T.ARCHIVE_WEB_INTERNAL_ERROR, operation_id=operation
             )
+        response.headers.setdefault("Cache-Control", "no-store")
         response.headers.update(
             {
-                "Cache-Control": "no-store",
                 "X-Operation-Id": operation,
                 "X-Content-Type-Options": "nosniff",
                 "Referrer-Policy": "no-referrer",
@@ -216,13 +216,14 @@ def create_web_app(service) -> web.Application:
             "app.js",
             "style.css",
             "texts.js",
+            "statistics.js",
             "icon.svg",
             "inline-video.png",
             "onest-cyrillic.woff2",
             "onest-latin.woff2",
         }:
             raise web.HTTPNotFound()
-        return web.FileResponse(ASSETS / name)
+        return web.FileResponse(ASSETS / name, headers={"Cache-Control": "public, max-age=0, must-revalidate"})
 
     @routes.get("/healthz")
     async def health(request):
@@ -245,21 +246,19 @@ def create_web_app(service) -> web.Application:
                     del auth_attempts[old_key]
         owner = repository.ensure_owner(user["id"], user.get("language_code", "ru"))
         token, csrf = repository.create_session(user["id"], config.session_ttl)
-        return web.json_response(
-            {
-                "token": token,
-                "csrf": csrf,
-                "locked": bool(owner["pin_hash"]),
-                "has_pin": bool(owner["pin_hash"]),
-                "language": owner["language"],
-                "user": {"id": user["id"], "first_name": user.get("first_name", "")},
-            }
-        )
+        result = {
+            "token": token,
+            "csrf": csrf,
+            "locked": bool(owner["pin_hash"]),
+            "has_pin": bool(owner["pin_hash"]),
+            "language": owner["language"],
+            "user": {"id": user["id"], "first_name": user.get("first_name", "")},
+        }
+        if body.get("include_session") is True:
+            result["session"] = session_payload(owner, result["locked"])
+        return web.json_response(result)
 
-    @routes.get("/api/session")
-    async def session_info(request):
-        owner, session = request["owner"], request["session"]
-        locked = bool(owner["pin_hash"] and session["unlocked_until"] <= time.time())
+    def session_payload(owner, locked):
         result = {
             "locked": locked,
             "has_pin": bool(owner["pin_hash"]),
@@ -274,7 +273,13 @@ def create_web_app(service) -> web.Application:
                 operator=owner["owner_id"] in config.operators,
                 deletion=repository.deletion_status(owner["owner_id"]),
             )
-        return web.json_response(result)
+        return result
+
+    @routes.get("/api/session")
+    async def session_info(request):
+        owner, session = request["owner"], request["session"]
+        locked = bool(owner["pin_hash"] and session["unlocked_until"] <= time.time())
+        return web.json_response(session_payload(owner, locked))
 
     def check_unlock_limit(owner_id):
         row = repository.db.execute(
@@ -405,9 +410,11 @@ def create_web_app(service) -> web.Application:
     @routes.get("/api/chats")
     async def chats(request):
         owner_id = request["owner"]["owner_id"]
-        response = {"items": repository.chats(owner_id, query=request.query.get("q", ""))}
+        lookup = repository.chat_options if request.query.get("summary") == "1" else repository.chats
+        response = {"items": lookup(owner_id, query=request.query.get("q", ""))}
         if "chat" in request.query:
-            response["selected_chat"] = repository.chat_id_for(owner_id, number(request, "chat"))
+            selected = repository.chat(owner_id, number(request, "chat"))
+            response["selected_chat"] = selected["id"] if selected else 0
         return web.json_response(response)
 
     @routes.get("/api/events")
@@ -425,6 +432,8 @@ def create_web_app(service) -> web.Application:
                 before=before,
                 kind=request.query.get("kind", "all"),
                 chat_id=number(request, "chat"),
+                compact=request.query.get("compact") == "1",
+                include_counts=request.query.get("counts") != "0",
             )
         )
 

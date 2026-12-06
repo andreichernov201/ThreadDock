@@ -253,6 +253,80 @@ class ArchiveIsolationTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(auth["user"]["id"], owner)
             self.sessions[owner] = {"Authorization": "Bearer " + auth["token"], "X-CSRF-Token": auth["csrf"]}
 
+    async def test_bootstrap_filter_and_poll_data_stay_in_the_signed_in_archive(self):
+        messages = {
+            10: self.ingest(owner=10, title="Alpha contact", body="Alpha record", media=[self.photo()], archived=True),
+            20: self.ingest(owner=20, title="Bravo contact", body="Bravo record", archived=True),
+        }
+        self.ingest(owner=20, telegram_id=2, body="Bravo extra", archived=True)
+        for owner, foreign, own_marker, other_marker in ((10, 20, "Alpha", "Bravo"), (20, 10, "Bravo", "Alpha")):
+            headers = self.sessions[owner]
+            own_chat = self.repo.message(owner, messages[owner])["chat_id"]
+            foreign_chat = self.repo.message(foreign, messages[foreign])["chat_id"]
+            response = await self.client.post(
+                "/api/auth",
+                json={
+                    "init_data": signed_data(self.settings.token, user_id=owner),
+                    "include_session": True,
+                    "owner_id": foreign,
+                },
+            )
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            session = (await response.json())["session"]
+            self.assertEqual(session["owner"]["owner_id"], owner)
+            self.assertNotIn("pin_hash", session["owner"])
+            self.assertNotIn("pin_salt", session["owner"])
+
+            response = await self.client.get(f"/api/chats?summary=1&chat={foreign_chat}", headers=headers)
+            listing = await response.json()
+            self.assertEqual(listing["selected_chat"], 0)
+            self.assertEqual([chat["id"] for chat in listing["items"]], [own_chat])
+            self.assertNotIn("preview", listing["items"][0])
+
+            for path in (
+                f"/api/events?kind=deleted&chat={foreign_chat}",
+                f"/api/events?compact=1&chat={foreign_chat}",
+                f"/api/search?q={other_marker}&chat={foreign_chat}&kind=deleted",
+                f"/api/gallery?chat={foreign_chat}",
+            ):
+                response = await self.client.get(path, headers=headers)
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+                self.assertEqual((await response.json())["items"], [])
+            response = await self.client.get("/api/events?kind=deleted&compact=1", headers=headers)
+            own_events = self.repo.events(owner, kind="deleted")["items"]
+            self.assertEqual((await response.json())["items"], [{"id": event["id"]} for event in own_events])
+            response = await self.client.get("/api/search?kind=deleted&q=" + own_marker, headers=headers)
+            self.assertEqual(len((await response.json())["items"]), len(own_events))
+            response = await self.client.get(f"/api/stats?chat={own_chat}&owner_id={foreign}", headers=headers)
+            self.assertEqual((await response.json())["totals"]["messages"], len(own_events))
+            response = await self.client.get(f"/api/stats?chat={foreign_chat}", headers=headers)
+            self.assertEqual(response.status, 404)
+
+        response = await self.client.post("/api/pin", headers=self.sessions[10], json={"new_pin": "123456"})
+        self.assertEqual(response.status, 200)
+        response = await self.client.post(
+            "/api/auth",
+            json={"init_data": signed_data(self.settings.token, user_id=10), "include_session": True},
+        )
+        auth = await response.json()
+        self.assertTrue(auth["session"]["locked"])
+        self.assertNotIn("owner", auth["session"])
+        self.assertNotIn("connections", auth["session"])
+        response = await self.client.get("/api/events?compact=1", headers={"Authorization": "Bearer " + auth["token"]})
+        self.assertEqual(response.status, 423)
+
+    async def test_only_public_assets_are_cacheable(self):
+        asset = await self.client.get("/assets/statistics.js")
+        self.assertIn("public", asset.headers["Cache-Control"])
+        etag = asset.headers["ETag"]
+        await asset.read()
+        fresh = await self.client.get("/assets/statistics.js", headers={"If-None-Match": etag})
+        self.assertEqual(fresh.status, 304)
+        for url in ("/", "/api/session", "/api/chats?summary=1", "/api/events?compact=1", "/api/stats"):
+            response = await self.client.get(url, headers=self.sessions[10])
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            await response.read()
+
     async def test_two_signed_in_owners_have_independent_archives_and_deletion(self):
         self.bot.download.side_effect = lambda name, *, destination, **_: destination.write(name.encode())
         a = self.ingest(owner=10, body="Alpha record", media=[self.photo("AAAA")], archived=True)

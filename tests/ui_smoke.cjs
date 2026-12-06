@@ -26,6 +26,7 @@ const assert = require("node:assert/strict");
                 "app.js",
                 "style.css",
                 "texts.js",
+                "statistics.js",
                 "icon.svg",
                 "onest-cyrillic.woff2",
                 "onest-latin.woff2",
@@ -112,7 +113,8 @@ const assert = require("node:assert/strict");
         await page.goto(url + "?chat=99");
         const activation = page.locator("#activate-archive");
         await activation.waitFor();
-        assert.deepEqual(requests, ["/api/auth", "/api/session"]);
+        assert.deepEqual(requests, ["/api/auth"]);
+        assert.equal(await page.locator(".skeleton").count(), 0);
         assert.equal(await activation.locator("input").count(), 0);
         assert.equal(await page.evaluate(async () => (await document.fonts.load("14px Onest", "архив ThreadDock")).length), 2);
         await screenshot("mobile-activation");
@@ -465,8 +467,197 @@ const assert = require("node:assert/strict");
         await confirmation.waitFor({ state: "hidden" });
         assert.equal(confirmations, 1);
         await sendPage.close();
+
+        const layout = await browser.newPage({ viewport: { width: 320, height: 750 } });
+        layout.on("pageerror", (error) => errors.push(error.message));
+        await layout.route("https://telegram.org/**", (route) => route.abort());
+        await layout.addInitScript(() => {
+            window.Telegram = { WebApp: { initData: "owner-a", ready() {}, expand() {}, onEvent() {} } };
+            const revoke = URL.revokeObjectURL.bind(URL);
+            window.revoked = [];
+            URL.revokeObjectURL = (url) => {
+                window.revoked.push(url);
+                revoke(url);
+            };
+        });
+        const layoutApi = createArchiveFixture();
+        const longName = "VeryLongSyntheticConversationName".repeat(4);
+        const kinds = ["photo", "video", "voice", "video_note", "document"];
+        const types = ["image/jpeg", "video/mp4", "audio/ogg", "video/mp4", "application/pdf"];
+        const testMedia = kinds.map((kind, i) => ({
+            id: String(i).repeat(32), kind, mime_type: types[i], filename: kind + "-fixture." + ["jpg", "mp4", "ogg", "mp4", "pdf"][i],
+            size: 128, chat_title: longName, status: "ready",
+        }));
+        const expired = { ...testMedia[0], id: "f".repeat(32), filename: "expired-fixture.jpg", status: "remote", ephemeral: 1 };
+        const layoutRequests = [];
+        let holdStats, holdDetail, statsStarted, detailStarted;
+        const typedRecord = {
+            id: 501, chat_id: 1, chat_title: longName, body: "Synthetic alpha record",
+            sent_at: Math.floor(Date.now() / 1000), kind: "view_once", category: "view_once",
+            media: [...testMedia, expired], versions: [],
+        };
+        await layout.route("**/api/**", async (route) => {
+            const request = route.request();
+            const target = new URL(request.url());
+            const endpoint = target.pathname;
+            layoutRequests.push(endpoint);
+            const ownerB = request.headers().authorization === "Bearer owner-b";
+            if (endpoint === "/api/auth") {
+                const auth = await layoutApi.request(target, { body: request.postDataJSON() });
+                return route.fulfill({ json: { ...auth, token: request.postDataJSON().init_data } });
+            }
+            if (endpoint === "/api/events" && !target.searchParams.get("compact")) {
+                if (target.searchParams.get("kind") === "deleted") {
+                    const cursor = target.searchParams.get("cursor");
+                    if (cursor) assert.equal(target.searchParams.get("counts"), "0");
+                    const length = cursor ? 1 : 16;
+                    return route.fulfill({ json: {
+                        items: Array.from({ length }, (_, i) => ({
+                            ...typedRecord, id: cursor ? 884 : 900 - i, message_id: 501, kind: "deleted", category: "deleted",
+                            occurred_at: typedRecord.sent_at, body: cursor ? "Last page fixture" : "First page fixture " + i,
+                        })),
+                        counts: cursor ? {} : { deleted: 17 },
+                        next_cursor: cursor ? null : 885,
+                        next_before: typedRecord.sent_at,
+                    } });
+                }
+                return route.fulfill({ json: {
+                    items: [{ ...typedRecord, id: 701, message_id: 501, media_kinds: kinds, body: ownerB ? "Synthetic bravo record" : typedRecord.body }],
+                    counts: { view_once: 1 },
+                } });
+            }
+            if (endpoint === "/api/messages/501") {
+                if (holdDetail) {
+                    detailStarted();
+                    await holdDetail;
+                }
+                return route.fulfill({ json: typedRecord }).catch(() => {});
+            }
+            if (endpoint.endsWith("/file")) {
+                const file = testMedia.find(({ id }) => endpoint.includes(id));
+                return route.fulfill({ contentType: file?.mime_type || "application/octet-stream", body: "synthetic media" });
+            }
+            if (endpoint === "/api/stats" && holdStats) {
+                statsStarted();
+                await holdStats;
+            }
+            const result = await layoutApi.request(target, { method: request.method(), body: request.postDataJSON() });
+            if (endpoint === "/api/chats") result.items[0].title = longName;
+            return route.fulfill({ json: result }).catch(() => {});
+        });
+        await layout.goto(url);
+        await layout.getByText("Synthetic alpha record", { exact: true }).waitFor();
+        assert(!layoutRequests.includes("/api/session"));
+        assert(!layoutRequests.includes("/api/stats"));
+        assert.deepEqual(await layout.locator(".event-media [data-kind]").evaluateAll((nodes) => nodes.map((node) => node.dataset.kind)), kinds);
+        await layout.locator(".event-row").first().click();
+        await layout.locator('dialog[open] .record-state.view_once').waitFor();
+        assert.deepEqual(await layout.locator(".media-attachment[data-kind]").evaluateAll((nodes) => nodes.map((node) => node.dataset.kind)), [...kinds, "photo"]);
+        await screenshot("layout-typed-attachments-320", layout);
+        await layout.locator(`[data-id="${expired.id}"]`).click();
+        await layout.getByText("Для отправки нужна сохранённая копия.", { exact: true }).waitFor();
+        assert(!layoutRequests.includes(`/api/media/${expired.id}/file`));
+        await layout.locator('dialog button[data-action="close-modal"]').click();
+        const previewSelectors = ["img.full-media", "video.full-media", "audio.full-media", "video.round-video", "a[download]"];
+        for (const [i, file] of testMedia.entries()) {
+            await layout.locator(".event-row").first().click();
+            await layout.locator(`[data-id="${file.id}"]`).click();
+            await layout.locator("dialog " + previewSelectors[i]).waitFor();
+            await layout.locator('dialog button[data-action="close-modal"]').click();
+        }
+
+        let releaseStats;
+        holdStats = new Promise((resolve) => { releaseStats = resolve; });
+        const startingStats = new Promise((resolve) => { statsStarted = resolve; });
+        await layout.locator('.bottom-nav [data-view="stats"]').click();
+        await startingStats;
+        await layout.locator(".skeleton-stats").waitFor();
+        const cancelled = layout.waitForEvent("requestfailed", {
+            predicate: (request) => new URL(request.url()).pathname === "/api/stats",
+        });
+        await layout.locator('.bottom-nav [data-view="feed"]').click();
+        await cancelled;
+        releaseStats();
+        holdStats = null;
+        await layout.getByText("Synthetic alpha record", { exact: true }).waitFor();
+        assert.equal(await layout.locator(".statistics-section").count(), 0);
+
+        await layout.locator('.filter[data-mode="deleted"]').click();
+        await layout.getByText("First page fixture 0", { exact: true }).waitFor();
+        const firstRow = await layout.locator(".event-row").first().elementHandle();
+        await layout.locator("#more-sentinel").scrollIntoViewIfNeeded();
+        await layout.getByText("Last page fixture", { exact: true }).waitFor();
+        assert(await firstRow.evaluate((element) => element.isConnected));
+        assert.equal(await layout.locator(".feed-day").count(), 1);
+        assert.equal(await layout.locator(".filter[data-mode=deleted] span").innerText(), "17");
+        await layout.locator('.filter[data-mode="all"]').click();
+        await layout.getByText("Synthetic alpha record", { exact: true }).waitFor();
+
+        await layout.evaluate(() => {
+            document.documentElement.style.setProperty("--tg-safe-area-inset-top", "15px");
+            document.documentElement.style.setProperty("--tg-content-safe-area-inset-top", "22px");
+            document.documentElement.style.setProperty("--tg-content-safe-area-inset-bottom", "24px");
+        });
+        for (const width of [320, 360, 375, 390, 430, 768, 1024, 1200]) {
+            await layout.setViewportSize({ width, height: 750 });
+            for (const tab of ["settings", "gallery", "stats", "feed"]) {
+                await layout.locator(`.bottom-nav [data-view="${tab}"]`).click();
+                await layout.locator(".skeleton").waitFor({ state: "hidden" });
+                assert(await layout.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${tab} overflows at ${width}px`);
+                if (tab === "stats") assert.equal(await layout.locator(".statistics-section").count(), 5);
+                if (tab === "settings") {
+                    const controls = layout.locator(".danger-card .setting-footer > button");
+                    assert.equal(await controls.count(), 3);
+                    for (const button of await controls.all()) {
+                        assert(await button.evaluate((element) => {
+                            const rect = element.getBoundingClientRect();
+                            const card = element.closest(".danger-card").getBoundingClientRect();
+                            return rect.left >= card.left && rect.right <= card.right && rect.height >= 38;
+                        }), `data controls overflow at ${width}px`);
+                    }
+                    if ([320, 768, 1200].includes(width)) {
+                        await controls.last().scrollIntoViewIfNeeded();
+                        await screenshot("layout-settings-" + width, layout);
+                    }
+                }
+            }
+        }
+        await layout.setViewportSize({ width: 320, height: 750 });
+        await layout.locator('.bottom-nav [data-view="settings"]').click();
+        await layout.locator('[data-action="pin"]').click();
+        await layout.locator('input[name="new_pin"]').focus();
+        await layout.evaluate(() => {
+            Object.defineProperty(window.visualViewport, "height", { value: 355, configurable: true });
+            window.visualViewport.dispatchEvent(new Event("resize"));
+        });
+        assert(await layout.locator("dialog[open]").evaluate((element) => element.getBoundingClientRect().bottom <= 355));
+        assert.equal(await layout.locator(".bottom-nav").isVisible(), false);
+        await layout.locator('input[name="confirm_pin"]').scrollIntoViewIfNeeded();
+        await layout.keyboard.press("Escape");
+        await layout.evaluate(() => {
+            delete window.visualViewport.height;
+            window.visualViewport.dispatchEvent(new Event("resize"));
+        });
+        await layout.locator('.bottom-nav [data-view="feed"]').click();
+        await layout.getByText("Synthetic alpha record", { exact: true }).waitFor();
+        let releaseDetail;
+        holdDetail = new Promise((resolve) => { releaseDetail = resolve; });
+        const startingDetail = new Promise((resolve) => { detailStarted = resolve; });
+        await layout.locator(".event-row").first().click();
+        await startingDetail;
+        await layout.evaluate(() => {
+            window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+            window.Telegram.WebApp.initData = "owner-b";
+            window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        });
+        releaseDetail();
+        await layout.getByText("Synthetic bravo record", { exact: true }).waitFor();
+        assert.equal(await layout.getByText("Synthetic alpha record", { exact: true }).count(), 0);
+        assert.equal(await layout.locator("dialog[open]").count(), 0);
+        assert.equal(await layout.evaluate(() => window.revoked.length), kinds.length);
+        await layout.close();
         assert.deepEqual(errors, []);
-        console.log("UI_CHECK_PASSED login, mobile and desktop, RU/EN, all deletions, export progress, confirmed media retry");
+        console.log("UI_CHECK_PASSED 320–1200px, safe areas and keyboard, typed media, cancelled views, session isolation");
     } finally {
         try {
             await browser?.close();

@@ -313,6 +313,9 @@ export function createArchiveFixture() {
                     locked: false,
                     user: { id: 1, first_name: "Fixture User" },
                     language: "ru",
+                    ...(body.include_session
+                        ? { session: await this.request("/api/session") }
+                        : {}),
                 };
             }
             if (route === "/api/session") {
@@ -350,6 +353,9 @@ export function createArchiveFixture() {
                             : item.kind === kind
                     );
                 }
+                if (url.searchParams.get("compact") === "1") {
+                    return { items: items.map(({ id }) => ({ id })) };
+                }
                 const counts = {};
                 for (
                     const event of events.filter((item) =>
@@ -365,6 +371,13 @@ export function createArchiveFixture() {
                     items: items.map((item) => ({
                         ...item,
                         category: item.kind,
+                        media_kinds: [
+                            ...new Set(
+                                media.filter((file) =>
+                                    file.message_id === item.message_id
+                                ).map((file) => file.kind),
+                            ),
+                        ],
                     })),
                     next_cursor: null,
                     counts,
