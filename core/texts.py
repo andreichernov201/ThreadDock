@@ -322,7 +322,7 @@ PREF_ALLOWED = "Участник добавлен в список. Фильтр 
 PREF_DENIED = "Участник убран из списка."
 PREF_SAVED = "Сохранено. Новые ссылки будут обработаны с этими настройками."
 
-INLINE_SEND_VIDEO = "Видео в чат"
+INLINE_SEND_VIDEO = "Отправить видео"
 INLINE_OPEN_BOT = "Загрузить видео в боте"
 INLINE_LOADING = "Готовлю видео…"
 INLINE_STATUS = "Статус загрузки"

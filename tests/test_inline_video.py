@@ -90,7 +90,7 @@ class InlineSelectionTests(unittest.IsolatedAsyncioTestCase):
                     result = answer.results[0]
                     self.assertIsInstance(result, InlineQueryResultArticle)
                     self.assertEqual(result.title, T.INLINE_SEND_VIDEO)
-                    self.assertEqual(result.thumbnail_url, "https://archive.example.org/assets/inline-video.jpg")
+                    self.assertEqual(result.thumbnail_url, "https://archive.example.org/assets/inline-video.png")
                     self.assertEqual(result.input_message_content.message_text, T.INLINE_LOADING)
                     self.assertTrue(result.reply_markup.inline_keyboard)
                     self.assertIsNone(videos.task)
