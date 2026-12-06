@@ -47,6 +47,7 @@ const assert = require("node:assert/strict");
         });
         const page = await browser.newPage({
             viewport: { width: 390, height: 844 },
+            timezoneId: "America/Los_Angeles",
         });
         const errors = [];
         page.on("pageerror", (error) => errors.push(error.message));
@@ -60,6 +61,7 @@ const assert = require("node:assert/strict");
         assert.equal((await guest.request.get(url + "assets/demo.js")).status(), 404);
         await guest.close();
         const fixture = createArchiveFixture();
+        await fixture.request("/api/settings", { body: { timezone_auto: true } });
         await page.addInitScript(() => {
             window.Telegram = { WebApp: { initData: "fixture", ready() {}, expand() {}, onEvent() {} } };
         });
@@ -130,10 +132,53 @@ const assert = require("node:assert/strict");
             .click();
         await page.locator('.bottom-nav [data-view="stats"]').click();
         await page.locator(".heatmap").waitFor();
-        assert(await page.locator(".insight-metrics").isVisible());
+        await screenshot("mobile-statistics-ru");
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        assert.equal(await page.locator(".statistics-section").count(), 5);
+        assert.equal(await page.locator(".insight-metrics").count(), 2);
+        await page.locator("#stats-chat").selectOption("1");
+        await page.locator("#stats-days").selectOption("7");
+        const filteredStats = page.waitForRequest((req) => {
+            const target = new URL(req.url());
+            return target.pathname === "/api/stats" && target.searchParams.get("chat") === "1" &&
+                target.searchParams.get("days") === "7";
+        });
+        const filterButton = page.locator('[data-action="stats-period"]');
+        const previousButton = await filterButton.elementHandle();
+        await filterButton.click();
+        await filteredStats;
+        await page.waitForFunction((button) => !button.isConnected, previousButton);
+        await page.route("**/api/stats?**", async (route) => {
+            const req = route.request();
+            const query = new URL(req.url()).searchParams;
+            const data = await fixture.request(req.url());
+            if (query.has("date_start")) {
+                data.sample_is_partial = true;
+            } else if (query.get("days") === "90") {
+                data.totals = { messages: 0, deleted: 0, edited: 0, outgoing: 0, favorites: 0 };
+                data.activity = [];
+                data.heatmap = Array.from({ length: 7 }, () => Array(24).fill(0));
+            }
+            await route.fulfill({ json: data });
+        });
+        await page.locator("#stats-start").fill("2026-03-08");
+        await page.locator("#stats-end").fill("2026-03-08");
+        const dated = page.waitForRequest((req) => new URL(req.url()).searchParams.get("date_start") === "2026-03-08");
+        await page.locator('[data-action="stats-period"]').click();
+        await dated;
+        await page.getByText(/^Выборка/).waitFor();
+        await page.locator("#stats-days").selectOption("90");
+        assert.equal(await page.locator("#stats-start").inputValue(), "");
+        await page.locator('[data-action="stats-period"]').click();
+        await page.locator(".heatmap").waitFor({ state: "hidden" });
+        assert(await page.getByText("Недостаточно данных", { exact: true }).count() >= 1);
+        await page.locator("summary").filter({ hasText: "Как считаются показатели" }).click();
+        assert(await page.locator(".stats-method").evaluate((el) => el.open));
         assert(await page.locator("#stats-chat").isVisible());
         assert.equal(await page.locator(".stat").count(), 4);
         await page.locator('.bottom-nav [data-view="settings"]').click();
+        await page.getByText("Тихие часы по America/Los Angeles", { exact: true }).waitFor();
+        assert.equal(await page.locator("#timezone-mode").inputValue(), "auto");
         await page.locator('[data-action="delete-stats"]').click();
         await page.locator('dialog[open] #delete-form[data-kind="stats"]').waitFor();
         await page.getByRole("button", { name: "Отмена" }).click();
@@ -166,6 +211,22 @@ const assert = require("node:assert/strict");
         await page.reload();
         await page.locator('button[data-view="settings"]:visible').first().click();
         await page.getByText("How the archive works", { exact: true }).waitFor();
+        assert.equal(await page.locator("#theme").count(), 0);
+        await page.locator("#timezone-mode").selectOption("manual");
+        await page.locator('[name="timezone_name"]').fill("America/New_York");
+        const timezone = page.waitForRequest((req) => req.url().endsWith("/api/settings") && req.method() === "PATCH");
+        await page.locator('#notification-form button').click();
+        assert.equal((await timezone).postDataJSON().timezone_name, "America/New_York");
+        await page.getByText("Quiet hours in America/New York", { exact: true }).waitFor();
+        await page.reload();
+        await page.locator('button[data-view="settings"]:visible').first().click();
+        assert.equal(await page.locator('[name="timezone_name"]').inputValue(), "America/New_York");
+        await page.locator('button[data-view="stats"]:visible').first().click();
+        await page.getByRole("heading", { name: "Overview" }).waitFor();
+        assert.equal(await page.locator(".statistics-section").count(), 5);
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        await screenshot("desktop-statistics-en");
+        await page.locator('button[data-view="settings"]:visible').first().click();
         const exportButton = page.locator('.danger-card [data-action="export"]');
         let exportStatus = "done";
         let submits = 0;
@@ -262,6 +323,29 @@ const assert = require("node:assert/strict");
             await deletionPage.getByRole("heading", { name: "ThreadDock" }).waitFor();
             await deletionPage.close();
         }
+        const noDeviceTimezone = await browser.newPage();
+        await noDeviceTimezone.route("https://telegram.org/**", (route) => route.abort());
+        await noDeviceTimezone.addInitScript(() => {
+            window.Telegram = { WebApp: { initData: "fixture", ready() {}, expand() {}, onEvent() {} } };
+            const resolvedOptions = Intl.DateTimeFormat.prototype.resolvedOptions;
+            Intl.DateTimeFormat.prototype.resolvedOptions = function () {
+                const { timeZone, ...options } = resolvedOptions.call(this);
+                return options;
+            };
+        });
+        const fallbackAPI = createArchiveFixture();
+        await fallbackAPI.request("/api/settings", { body: { timezone_auto: true, timezone_name: "Europe/Moscow" } });
+        let automaticUpdates = 0;
+        await noDeviceTimezone.route("**/api/**", async (route) => {
+            const req = route.request();
+            if (req.method() === "PATCH") automaticUpdates++;
+            return route.fulfill({ json: await fallbackAPI.request(req.url(), { method: req.method(), body: req.postDataJSON() }) });
+        });
+        await noDeviceTimezone.goto(url);
+        await noDeviceTimezone.locator('button[data-view="settings"]:visible').first().click();
+        await noDeviceTimezone.getByText("Тихие часы по Europe/Moscow", { exact: true }).waitFor();
+        assert.equal(automaticUpdates, 0);
+        await noDeviceTimezone.close();
         const sendPage = await browser.newPage({ viewport: { width: 390, height: 844 } });
         sendPage.on("pageerror", (error) => errors.push(error.message));
         await sendPage.route("https://telegram.org/**", (route) => route.abort());

@@ -11,6 +11,7 @@ from archive.auth import new_token, token_hash
 from archive.config import PREFETCH_TTL
 from archive.content import keyword_matches, visible_content, word_diff
 from archive.schema import DEFAULT_MEDIA_TYPES, DEFAULT_MEDIA_TYPES_JSON, migrate
+from archive.timezones import local_timestamp, zone_info
 from core import texts as T
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,7 @@ class ArchiveRepository:
         self.database = database
         self.db = database.connection
         migrate(self.db)
+        self.db.create_function("archive_local_time", 2, local_timestamp, deterministic=True)
         if repaired := self.repair_legacy_edits():
             logger.info("archive_migration metadata_only_edits=%s", repaired)
 
@@ -93,7 +95,7 @@ class ArchiveRepository:
     def ensure_owner(self, owner_id: int, language: str = "ru") -> dict:
         with self.db:
             self.db.execute(
-                "INSERT OR IGNORE INTO archive_owners(owner_id,language,created_at,media_types) VALUES (?,?,?,?)",
+                "INSERT OR IGNORE INTO archive_owners(owner_id,language,created_at,media_types,timezone_auto) VALUES (?,?,?,?,1)",
                 (owner_id, "ru" if language.startswith("ru") else "en", time.time(), DEFAULT_MEDIA_TYPES_JSON),
             )
         return self.owner(owner_id)
@@ -141,7 +143,17 @@ class ArchiveRepository:
         allowed = (
             BOOLEAN_SETTINGS
             | JSON_SETTINGS
-            | {"language", "retention_days", "quiet_start", "quiet_end", "utc_offset", "auto_lock", "read_mode"}
+            | {
+                "language",
+                "retention_days",
+                "quiet_start",
+                "quiet_end",
+                "utc_offset",
+                "auto_lock",
+                "read_mode",
+                "timezone_name",
+                "timezone_auto",
+            }
         )
         if set(changes) - allowed:
             raise ValueError(T.ARCHIVE_REPOSITORY_UNKNOWN_SETTING)
@@ -166,6 +178,17 @@ class ArchiveRepository:
                 if value not in {"ru", "en"}:
                     raise ValueError(T.ARCHIVE_REPOSITORY_UNKNOWN_LANGUAGE)
                 encoded[key] = value
+            elif key == "timezone_name":
+                if value != "":
+                    try:
+                        zone_info(value)
+                    except ValueError as error:
+                        raise ValueError(T.ARCHIVE_REPOSITORY_INVALID_TIMEZONE) from error
+                encoded[key] = value
+            elif key == "timezone_auto":
+                if type(value) is not bool:
+                    raise ValueError(T.ARCHIVE_REPOSITORY_BOOLEAN_SETTING_REQUIRED)
+                encoded[key] = int(value)
             elif key == "retention_days":
                 if value not in {0, 30, 90, 365} or type(value) is not int:
                     raise ValueError(T.ARCHIVE_REPOSITORY_INVALID_RETENTION)

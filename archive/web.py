@@ -12,6 +12,7 @@ from aiohttp import web
 from archive.analytics import statistics_for
 from archive.auth import AuthenticationError, hash_pin, new_token, token_hash, validate_init_data, verify_pin
 from archive.exports import FORMATS
+from archive.timezones import date_bounds
 from core import texts as T
 from core.errors import MediaError
 from services.processes import remove_directory
@@ -518,8 +519,15 @@ def create_web_app(service) -> web.Application:
     @routes.get("/api/stats")
     async def stats(request):
         options = {"days": number(request, "days", 30, 3660), "chat_id": number(request, "chat")}
-        if "start" in request.query or "end" in request.query:
-            options.update(start=float(request.query["start"]), end=float(request.query["end"]))
+        try:
+            if "date_start" in request.query or "date_end" in request.query:
+                options["start"], options["end"] = date_bounds(
+                    request["owner"], request.query["date_start"], request.query["date_end"]
+                )
+            elif "start" in request.query or "end" in request.query:
+                options.update(start=float(request.query["start"]), end=float(request.query["end"]))
+        except (KeyError, ValueError, OverflowError) as error:
+            raise ValueError(T.ARCHIVE_WEB_INVALID_QUERY) from error
         return web.json_response(statistics_for(repository, request["owner"]["owner_id"], **options))
 
     @routes.post("/api/stats/delete")
@@ -547,7 +555,12 @@ def create_web_app(service) -> web.Application:
                 raise ValueError(T.ARCHIVE_WEB_ARCHIVE_CONSENT_REQUIRED)
         else:
             body.pop("consent", None)
-        return web.json_response(repository.update_owner(request["owner"]["owner_id"], body))
+        try:
+            return web.json_response(repository.update_owner(request["owner"]["owner_id"], body))
+        except ValueError as error:
+            if str(error) == T.ARCHIVE_REPOSITORY_INVALID_TIMEZONE:
+                raise MediaError(T.ARCHIVE_REPOSITORY_INVALID_TIMEZONE, code="timezone_invalid") from error
+            raise
 
     @routes.post("/api/export")
     async def export(request):

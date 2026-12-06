@@ -31,6 +31,7 @@ ARCHIVE_REPOSITORY_UNKNOWN_SETTING = "Неизвестная настройка.
 ARCHIVE_REPOSITORY_BOOLEAN_SETTING_REQUIRED = "Настройка должна быть переключателем."
 ARCHIVE_REPOSITORY_INVALID_LIST = "Список должен содержать до 50 непустых значений длиной до 80 символов."
 ARCHIVE_REPOSITORY_UNKNOWN_MEDIA_TYPE = "Неизвестный тип медиа."
+ARCHIVE_REPOSITORY_INVALID_TIMEZONE = "Часовой пояс недоступен."
 ARCHIVE_REPOSITORY_UNKNOWN_LANGUAGE = "Неизвестный язык."
 ARCHIVE_REPOSITORY_INVALID_RETENTION = "Выбери срок хранения из списка."
 ARCHIVE_REPOSITORY_UNKNOWN_READ_MODE = "Неизвестный режим прочтения."

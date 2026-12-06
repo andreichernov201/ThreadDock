@@ -159,6 +159,7 @@ function apiError(response, payload) {
     vault_not_private: "VAULT_NOT_PRIVATE",
     vault_requirements: "VAULT_REQUIREMENTS",
     invalid_details: "INVALID_DETAILS",
+    timezone_invalid: "TIMEZONE_INVALID",
     invalid_request: "INVALID_DETAILS",
   };
   const key = Object.hasOwn(keys, payload.message_key)
@@ -262,8 +263,7 @@ function toast(text, supportCode = "") {
   toastTimer = setTimeout(clearToast, 4000);
 }
 
-function theme() {
-  document.documentElement.dataset.theme = "dark";
+function telegramColors() {
   tg?.setHeaderColor?.("#151517");
   tg?.setBackgroundColor?.("#151517");
 }
@@ -289,8 +289,6 @@ function showLogin(
   root.innerHTML =
     `<div class="boot"><div class="lock-card panel"><div class="brand-symbol">t<span>·</span></div><h1>ThreadDock</h1><p>${
       e(message)
-    }</p><p class="subtitle">${
-      e(COPY.SECURE_TELEGRAM_SIGN_IN)
     }</p></div></div>`;
 }
 function showLock() {
@@ -320,6 +318,9 @@ async function bootstrap() {
   S.locked = false;
   S.owner = S.meta.owner;
   setLanguage(S.owner.language);
+  const epoch = S.epoch;
+  await syncTimezone();
+  if (epoch !== S.epoch) return;
   S.lastActivity = Date.now();
   S.chats = (await api.request("/api/chats")).items;
   await load(false);
@@ -331,7 +332,7 @@ async function bootstrap() {
 }
 async function boot() {
   setLanguage(tg?.initDataUnsafe?.user?.language_code || navigator.language);
-  theme();
+  telegramColors();
   tg?.ready();
   tg?.expand();
   if (!tg?.initData) {
@@ -454,7 +455,9 @@ function statCards() {
       }</div><div class="stat-foot">${
         e(
           S.view === "stats" && S.stats?.period
-            ? `${date(S.stats.period.start)} — ${date(S.stats.period.end)}`
+            ? `${statsDate(S.stats.period.start)} — ${
+              statsDate(S.stats.period.end - 1)
+            }`
             : COPY.IN_THE_LAST_30_DAYS,
         )
       }</div></div>`
@@ -649,6 +652,15 @@ function renderGallery() {
     ),
   );
 }
+function statsDate(stamp) {
+  const name = S.owner.timezone_name;
+  const offset = name ? 0 : S.owner.utc_offset * 60;
+  return new Intl.DateTimeFormat(S.lang, {
+    day: "numeric",
+    month: "long",
+    timeZone: name || "UTC",
+  }).format(new Date((stamp + offset) * 1000));
+}
 function activityDay(value) {
   return new Intl.DateTimeFormat(S.lang, {
     day: "numeric",
@@ -672,223 +684,275 @@ function activityChart() {
     e(activityDay(items.at(-1).day)),
   );
 }
-function renderStats() {
-  const data = S.stats;
-  const heat = data.heatmap ||
-    Array.from({ length: 7 }, () => Array(24).fill(0));
-  const max = Math.max(...heat.flat(), 1);
-  const days = COPY.INSIGHT_WEEKDAYS;
-  shell(
-    fill(
-      COPY.RENDERSTATS_TEMPLATE,
-      statCards(),
-      e(COPY.PERIOD),
-      e(COPY.REFRESH),
-      e(COPY.DAILY_ACTIVITY),
-      fmt(data.totals.messages),
-      activityChart(),
-      e(COPY.TIME_BEFORE_DELETION),
-      [
-        COPY.DELAY_MINUTE,
-        COPY.DELAY_HOUR,
-        COPY.DELAY_DAY,
-        COPY.DELAY_WEEK,
-        COPY.DELAY_LONGER,
-      ].map((
-        label,
-        i,
-      ) =>
-        `<div class="bar-row"><div class="bar-label"><span>${
-          e(label)
-        }</span><span>${
-          data.deletion_delays[i]
-        }</span></div><meter min="0" max="${
-          Math.max(...data.deletion_delays, 1)
-        }" value="${data.deletion_delays[i]}"></meter></div>`
-      ).join(""),
-      e(COPY.ACTIVITY_HEATMAP),
-      Array.from(
-        { length: 24 },
-        (_, h) => `<span class="heat-day">${h % 3 === 0 ? h : ""}</span>`,
-      ).join(""),
-      heat.map((row, d) =>
-        `<span class="heat-day">${days[d]}</span>${
-          row.map((value, h) =>
-            `<span class="heat-cell l${
-              value ? Math.max(1, Math.ceil(value / max * 5)) : 0
-            }" title="${days[d]} ${h}:00 · ${value}"></span>`
-          ).join("")
-        }`
-      ).join(""),
-      e(COPY.MEDIAN_REPLY_TIME),
-      data.reply_median_seconds
-        ? fmt(Math.round(data.reply_median_seconds / 60)) + COPY.MINUTE_UNIT
-        : "—",
-      fmt(data.reply_sample),
-      data.sample_is_partial
-        ? COPY.SAMPLE_NOTICE + messageCount(S.lang, data.sampled_messages)
-        : "",
-      e(COPY.FREQUENT_WORDS_IN_DELETED_MESSAGES),
-      (data.frequent_deleted_words || []).map((item) =>
-        `<span class="word-chip">${e(item.word)}<small>${
-          fmt(item.count)
-        }</small></span>`
-      ).join("") || COPY.INSUFFICIENT_DATA,
-      [[COPY.INCOMING, data.totals.messages - data.totals.outgoing], [
-        COPY.OUTGOING,
-        data.totals.outgoing,
-      ]].map(([label, value]) =>
-        `<div class="bar-row"><div class="bar-label"><span>${
-          e(label)
-        }</span><strong>${fmt(value)}</strong></div><meter min="0" max="${
-          data.totals.messages || 1
-        }" value="${value}"></meter></div>`
-      ).join(""),
-    ),
-  );
-  document.querySelector(".main").insertAdjacentHTML(
-    "beforeend",
-    extendedStats(data),
-  );
-  document.querySelector("#stats-days").insertAdjacentHTML(
-    "beforeend",
-    `<option value="3660">${e(COPY.INSIGHT_TEN_YEARS)}</option>`,
-  );
-  document.querySelector("#stats-days").closest(".top-actions")
-    .insertAdjacentHTML(
-      "afterbegin",
-      `<select id="stats-chat" aria-label="${
-        e(COPY.CONVERSATION)
-      }"><option value="0">${e(COPY.ALL_CHATS)}</option>${
-        S.chats.map((chat) =>
-          `<option value="${chat.id}" ${S.chat === chat.id ? "selected" : ""}>${
-            e(chat.title)
-          }</option>`
-        ).join("")
-      }</select>`,
-    );
-  document.querySelector("#stats-days").value = S.statsDays;
-  document.querySelector("#stats-start").value = S.statsStart;
-  document.querySelector("#stats-end").value = S.statsEnd;
+function statsControls() {
+  const conversations = [
+    [0, COPY.ALL_CHATS],
+    ...S.chats.map((chat) => [chat.id, chat.title]),
+  ];
+  const periods = [
+    ["7", COPY.STATS_7_DAYS],
+    ["30", COPY["30_DAYS"]],
+    ["90", COPY["90_DAYS"]],
+    ["365", COPY.STATS_365_DAYS],
+    ["3660", COPY.INSIGHT_TEN_YEARS],
+  ];
+  const options = (values, selected) =>
+    values.map(([value, name]) =>
+      `<option value="${value}" ${value === selected ? "selected" : ""}>${
+        e(name)
+      }</option>`
+    ).join("");
+  return `<div class="panel stats-controls">
+    <label class="field">${e(COPY.CONVERSATION)}<select id="stats-chat">${
+    options(conversations, S.chat)
+  }</select></label>
+    <label class="field">${e(COPY.PERIOD)}<select id="stats-days">${
+    options(periods, S.statsDays)
+  }</select></label>
+    <label class="field">${
+    e(COPY.STATS_FROM)
+  }<input type="date" id="stats-start" value="${e(S.statsStart)}"></label>
+    <label class="field">${
+    e(COPY.STATS_TO)
+  }<input type="date" id="stats-end" value="${e(S.statsEnd)}"></label>
+    <button class="button" type="button" data-action="stats-period">${
+    e(COPY.STATS_APPLY)
+  }</button>
+  </div>`;
 }
 
-function extendedStats(data) {
-  const a = data.insights;
-  if (!a) return "";
-  const card = (title, body) =>
-    `<section class="panel"><div class="panel-header"><h2>${
-      e(title)
-    }</h2></div><div class="chart-wrap">${body}</div></section>`;
-  const bars = (items, label, value) => {
-    const max = Math.max(...items.map(value), 1);
-    return `<div class="bar-list">${
-      items.map((item) =>
-        `<div class="bar-row"><div class="bar-label"><span>${
-          e(label(item))
-        }</span><strong>${
-          fmt(value(item))
-        }</strong></div><meter min="0" max="${max}" value="${
-          value(item)
-        }"></meter></div>`
-      ).join("")
-    }</div>`;
-  };
-  const labels = COPY.INSIGHT_WEEKDAYS;
-  const c = a.content;
-  const duration = (value) =>
-    value == null ? "—" : `${fmt(Math.round(value / 60))}${COPY.MINUTE_UNIT}`;
-  const metrics = [
-    [COPY.INSIGHT_ACTIVE_DAYS, c.active_days],
-    [COPY.INSIGHT_STREAK, a.longest_active_streak],
-    [COPY.INSIGHT_CHARACTERS, c.characters],
-    [COPY.INSIGHT_MEAN_LENGTH, Math.round(c.mean_characters)],
-    [COPY.INSIGHT_LINKS, c.messages_with_links],
-    [COPY.INSIGHT_REPLIES, c.replies],
-    [COPY.INSIGHT_EDIT_EVENTS, a.edit_events],
-    [COPY.INSIGHT_LONGEST, c.longest_characters],
-  ];
-  return `<div class="insight-note">${
-    e(COPY.INSIGHT_SCOPE)
-  }</div><div class="insight-metrics">${
-    metrics.map(([label, value]) =>
-      `<div class="panel insight-metric"><small>${e(label)}</small><strong>${
-        fmt(value)
+function statsCard(title, body) {
+  return `<section class="panel"><div class="panel-header"><h3>${
+    e(title)
+  }</h3></div>
+    <div class="chart-wrap">${
+    body || `<p class="muted">${e(COPY.STATS_NO_DATA)}</p>`
+  }</div></section>`;
+}
+
+function statsBars(rows) {
+  if (!rows.length) return "";
+  const max = Math.max(1, ...rows.map(([, value]) => value));
+  return `<div class="bar-list">${
+    rows.map(([name, value]) =>
+      `<div class="bar-row"><div class="bar-label"><span>${
+        e(name)
+      }</span><strong>${fmt(value)}</strong></div>
+      <meter min="0" max="${max}" value="${value}"></meter></div>`
+    ).join("")
+  }</div>`;
+}
+
+function statsMetrics(rows) {
+  return `<div class="insight-metrics">${
+    rows.map(([name, value]) =>
+      `<div class="panel insight-metric"><small>${e(name)}</small><strong>${
+        value == null ? "—" : fmt(value)
       }</strong></div>`
     ).join("")
-  }</div><div class="analytics-grid">${
-    card(
-      COPY.INSIGHT_HOURS,
-      bars(
-        Array.from(
-          { length: 24 },
-          (_, hour) => ({
-            hour,
-            messages: a.hourly.find((x) => x.hour === hour)?.messages || 0,
-          }),
+  }</div>`;
+}
+
+function statsHeatmap(heat) {
+  const max = Math.max(...heat.flat(), 0);
+  if (!max) return "";
+  const days = COPY.INSIGHT_WEEKDAYS;
+  const hours = Array.from(
+    { length: 24 },
+    (_, hour) => `<span class="heat-day">${hour % 3 === 0 ? hour : ""}</span>`,
+  ).join("");
+  const cells = heat.map((row, weekday) =>
+    `<span class="heat-day">${days[weekday]}</span>${
+      row.map((count, hour) =>
+        `<span class="heat-cell l${Math.ceil(count / max * 5)}"
+        title="${e(days[weekday])} ${hour}:00 · ${fmt(count)}"></span>`
+      ).join("")
+    }`
+  ).join("");
+  return `<div class="heatmap"><span></span>${hours}${cells}</div>
+    <p class="chart-note">${e(timezoneLabel(S.owner))}</p>`;
+}
+
+function statsDuration(value) {
+  if (value == null) return "—";
+  return value < 60
+    ? fmt(Math.round(value)) + COPY.STATS_SECONDS
+    : fmt(Math.round(value / 60)) + COPY.MINUTE_UNIT;
+}
+
+function renderStats() {
+  const data = S.stats;
+  const a = data.insights;
+  const c = a.content;
+  const section = (title, body) =>
+    `<section class="statistics-section"><h2>${e(title)}</h2>${body}</section>`;
+  const cards = (...panels) =>
+    `<div class="analytics-grid">${panels.join("")}</div>`;
+  const activitySeries = (items, size, key, label) =>
+    items.length
+      ? Array.from(
+        { length: size },
+        (_, index) => [
+          label(index),
+          items.find((item) => item[key] === index)?.messages || 0,
+        ],
+      )
+      : [];
+
+  const overview = section(
+    COPY.STATS_OVERVIEW,
+    statCards() + statsMetrics([
+      [COPY.INSIGHT_ACTIVE_DAYS, c.active_days],
+      [COPY.INSIGHT_STREAK, a.longest_active_streak],
+    ]) +
+      `<p class="insight-note">${e(COPY.INSIGHT_COMPARISON)} · ${
+        fmt(data.previous.messages)
+      } → ${fmt(data.totals.messages)}</p>`,
+  );
+  const activity = section(
+    COPY.STATS_ACTIVITY,
+    cards(
+      statsCard(
+        COPY.DAILY_ACTIVITY,
+        data.activity.length ? activityChart() : "",
+      ),
+      statsCard(COPY.ACTIVITY_HEATMAP, statsHeatmap(data.heatmap)),
+      statsCard(
+        COPY.INSIGHT_HOURS,
+        statsBars(activitySeries(a.hourly, 24, "hour", (hour) => `${hour}:00`)),
+      ),
+      statsCard(
+        COPY.INSIGHT_DAYS,
+        statsBars(
+          activitySeries(
+            a.weekdays,
+            7,
+            "weekday",
+            (day) => COPY.INSIGHT_WEEKDAYS[day],
+          ),
         ),
-        (x) => `${x.hour}:00`,
-        (x) => x.messages,
       ),
-    ) +
-    card(
-      COPY.INSIGHT_DAYS,
-      bars(
-        Array.from(
-          { length: 7 },
-          (_, weekday) => ({
-            weekday,
-            messages: a.weekdays.find((x) => x.weekday === weekday)?.messages ||
-              0,
-          }),
+    ),
+  );
+  const conversations = section(
+    COPY.STATS_CONVERSATIONS,
+    cards(
+      statsCard(
+        COPY.INSIGHT_CHATS,
+        statsBars(a.top_chats.map((chat) => [chat.title, chat.messages])),
+      ),
+      statsCard(
+        COPY.STATS_MESSAGES_DIRECTION,
+        statsBars(
+          data.totals.messages
+            ? [
+              [COPY.INCOMING, data.totals.messages - data.totals.outgoing],
+              [COPY.OUTGOING, data.totals.outgoing],
+            ]
+            : [],
         ),
-        (x) => labels[x.weekday],
-        (x) => x.messages,
       ),
-    ) +
-    card(
-      COPY.INSIGHT_CHATS,
-      bars(a.top_chats, (x) => x.title, (x) => x.messages),
-    ) +
-    card(
-      COPY.INSIGHT_MEDIA,
-      bars(
-        a.media_types,
-        (x) => COPY.INSIGHT_MEDIA_NAMES[x.kind] || x.kind,
-        (x) => x.files,
+    ),
+  );
+
+  const limits = [
+    COPY.DELAY_MINUTE,
+    COPY.DELAY_HOUR,
+    COPY.DELAY_DAY,
+    COPY.DELAY_WEEK,
+    COPY.DELAY_LONGER,
+  ];
+  const words = data.frequent_deleted_words.map(({ word, count }) =>
+    `<span class="word-chip">${e(word)}<small>${fmt(count)}</small></span>`
+  ).join("");
+  const events = a.event_counts.map((
+    { kind, count },
+  ) => [COPY.INSIGHT_EVENT_NAMES[kind] || kind, count]);
+  if (!a.event_counts.some(({ kind }) => kind === "edited")) {
+    events.unshift([COPY.INSIGHT_EDIT_EVENTS, a.edit_events]);
+  }
+  const contents = section(
+    COPY.STATS_CONTENT,
+    statsMetrics([
+      [COPY.INSIGHT_CHARACTERS, c.characters],
+      [
+        COPY.INSIGHT_MEAN_LENGTH,
+        data.totals.messages ? Math.round(c.mean_characters) : null,
+      ],
+      [
+        COPY.INSIGHT_LONGEST,
+        data.totals.messages ? c.longest_characters : null,
+      ],
+      [COPY.INSIGHT_LINKS, c.messages_with_links],
+      [COPY.INSIGHT_REPLIES, c.replies],
+    ]) + cards(
+      statsCard(
+        COPY.INSIGHT_MEDIA,
+        statsBars(
+          a.media_types.map((
+            { kind, files },
+          ) => [COPY.INSIGHT_MEDIA_NAMES[kind] || kind, files]),
+        ),
       ),
-    ) +
-    card(
-      COPY.INSIGHT_EVENTS,
-      bars(
-        a.event_counts,
-        (x) => COPY.INSIGHT_EVENT_NAMES[x.kind] || x.kind,
-        (x) => x.count,
+      statsCard(COPY.INSIGHT_EVENTS, statsBars(events)),
+      statsCard(
+        COPY.TIME_BEFORE_DELETION,
+        statsBars(
+          data.deletion_delays.some(Boolean)
+            ? limits.map((name, index) => [name, data.deletion_delays[index]])
+            : [],
+        ),
       ),
-    ) +
-    card(
+      statsCard(
+        COPY.FREQUENT_WORDS_IN_DELETED_MESSAGES,
+        words ? `<div class="word-cloud">${words}</div>` : "",
+      ),
+    ),
+  );
+
+  const replyRows = [["outgoing", COPY.OUTGOING], ["incoming", COPY.INCOMING]]
+    .map(([key, title]) => {
+      const row = a.responses[key];
+      return `<div><dt>${e(title)}</dt><dd>${
+        statsDuration(row.median_seconds)
+      } · P90 ${statsDuration(row.p90_seconds)}
+      <br><small>${e(COPY.STATS_REPLY_SAMPLE)} · ${
+        fmt(row.count)
+      }</small></dd></div>`;
+    }).join("");
+  const replies = section(
+    COPY.STATS_REPLIES,
+    statsCard(
       COPY.INSIGHT_RESPONSE,
-      `<p class="muted">${
-        e(COPY.INSIGHT_RESPONSE_METHOD)
-      }</p><dl class="record-details">${
-        [["outgoing", COPY.OUTGOING], ["incoming", COPY.INCOMING]].map((
-          [key, label],
-        ) =>
-          `<div><dt>${e(label)}</dt><dd>${
-            duration(a.responses[key].median_seconds)
-          } · P90 ${duration(a.responses[key].p90_seconds)}<br><small>n=${
-            fmt(a.responses[key].count)
-          }</small></dd></div>`
-        ).join("")
-      }</dl>${
+      `<p>${e(COPY.MEDIAN_REPLY_TIME)} · <strong>${
+        statsDuration(data.reply_median_seconds)
+      }</strong></p>
+    <p>${e(COPY.STATS_REPLY_SAMPLE)} · ${fmt(data.reply_sample)}</p>
+    <dl class="record-details">${replyRows}</dl>
+    ${
         data.sample_is_partial
-          ? `<p>${e(COPY.SAMPLE_NOTICE)}${fmt(data.sampled_messages)}</p>`
+          ? `<p class="insight-note">${
+            e(fill(
+              COPY.STATS_SAMPLE,
+              messageCount(S.lang, data.sampled_messages),
+            ))
+          }</p>`
           : ""
       }`,
-    )
-  }</div><p class="insight-note">${e(COPY.INSIGHT_COMPARISON)}: ${
-    fmt(data.previous.messages)
-  } → ${fmt(data.totals.messages)}</p>`;
+    ),
+  );
+
+  shell(
+    statsControls() + overview + activity + conversations + contents + replies +
+      `<details class="panel trigger-help stats-method"><summary>${
+        e(COPY.STATS_METHOD)
+      }</summary>
+      <p>${e(COPY.INSIGHT_SCOPE)}</p><p>${
+        e(COPY.INSIGHT_RESPONSE_METHOD)
+      }</p></details>`,
+  );
 }
+
 const checked = (value) => value ? "checked" : "";
 function toggle(name, label, note = "") {
   return `<label class="setting-row"><span>${e(label)}${
@@ -897,6 +961,89 @@ function toggle(name, label, note = "") {
     checked(S.owner[name])
   }></label>`;
 }
+function deviceTimezone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  } catch {
+    return "";
+  }
+}
+
+function timezoneLabel(owner) {
+  if (owner.timezone_name) return owner.timezone_name.replaceAll("_", " ");
+  const offset = owner.utc_offset;
+  const hours = String(Math.floor(Math.abs(offset) / 60)).padStart(2, "0");
+  const minutes = String(Math.abs(offset) % 60).padStart(2, "0");
+  return `UTC${offset < 0 ? "−" : "+"}${hours}:${minutes}`;
+}
+
+async function syncTimezone() {
+  if (!S.owner.timezone_auto) return;
+  const timezone = deviceTimezone();
+  if (!timezone || timezone === S.owner.timezone_name) return;
+  try {
+    S.owner = await api.request("/api/settings", {
+      method: "PATCH",
+      body: { timezone_name: timezone, timezone_auto: true },
+    });
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    // Keep using the saved time zone if this client cannot update it.
+  }
+}
+
+function timezoneFields(owner) {
+  const mode = owner.timezone_auto
+    ? "auto"
+    : owner.timezone_name
+    ? "manual"
+    : "fixed";
+  const automatic = deviceTimezone();
+  let zones = [];
+  try {
+    zones = Intl.supportedValuesOf?.("timeZone") || [];
+  } catch {
+    // The timezone field can still accept an IANA name directly.
+  }
+  const manual = mode === "manual";
+  return `
+    <label class="field">${e(COPY.TIMEZONE)}
+      <select id="timezone-mode" name="timezone_mode">
+        <option value="auto" ${mode === "auto" ? "selected" : ""}>${
+    e(COPY.TIMEZONE_AUTO)
+  }</option>
+        ${
+    mode === "fixed"
+      ? `<option value="fixed" selected>${e(timezoneLabel(owner))}</option>`
+      : ""
+  }
+        <option value="manual" ${manual ? "selected" : ""}>${
+    e(COPY.TIMEZONE_MANUAL)
+  }</option>
+      </select>
+    </label>
+    <label class="field" id="timezone-manual" ${manual ? "" : "hidden"}>
+      ${e(COPY.TIMEZONE_MANUAL)}
+      <input name="timezone_name" list="timezone-list" value="${
+    e(owner.timezone_name || automatic)
+  }"
+        placeholder="Europe/Moscow" autocomplete="off" ${
+    manual ? "required" : ""
+  }>
+      <datalist id="timezone-list">
+        ${
+    [...new Set(["UTC", ...zones])].map((zone) =>
+      `<option value="${e(zone)}"></option>`
+    ).join("")
+  }
+      </datalist>
+    </label>
+    <p class="description">${
+    e(fill(COPY.TIMEZONE_CURRENT, timezoneLabel(owner)))
+  }</p>
+  `;
+}
+
 function renderSettings() {
   const o = S.owner;
   const connected = S.meta.connections.some((item) => item.enabled);
@@ -952,7 +1099,7 @@ function renderSettings() {
           String(o.quiet_end % 60).padStart(2, "0")
         }`
         : "",
-      o.utc_offset,
+      timezoneFields(o),
       e(COPY.SAVE),
       e(COPY.KEYWORDS),
       e(o.keywords.join(", ")),
@@ -963,14 +1110,6 @@ function renderSettings() {
       e(COPY.LANGUAGE),
       S.lang === "ru" ? "selected" : "",
       S.lang === "en" ? "selected" : "",
-      e(COPY.THEME),
-      [["dark", COPY.DARK]].map((
-        [v, label],
-      ) =>
-        `<option value="${v}" ${v === "dark" ? "selected" : ""}>${
-          e(label)
-        }</option>`
-      ).join(""),
       e(COPY.AUTO_LOCK),
       [60, 300, 900, 1800].map((v) =>
         fill(
@@ -1082,17 +1221,23 @@ async function navigate(view) {
   await load();
 }
 
-function statsPath() {
-  if (Boolean(S.statsStart) !== Boolean(S.statsEnd)) {
+function statsPath({
+  chat = S.chat,
+  days = S.statsDays,
+  start = S.statsStart,
+  end = S.statsEnd,
+} = {}) {
+  if (Boolean(start) !== Boolean(end) || (start && start > end)) {
     throw new UserError(COPY.INSIGHT_DATE_PAIR);
   }
-  const offset = (S.owner?.utc_offset || 0) * 60;
-  const period = S.statsStart && S.statsEnd
-    ? `start=${Date.parse(S.statsStart + "T00:00:00Z") / 1000 - offset}&end=${
-      Date.parse(S.statsEnd + "T00:00:00Z") / 1000 - offset + 86400
-    }`
-    : `days=${S.statsDays}`;
-  return `/api/stats?${period}&chat=${S.chat || 0}`;
+  const query = new URLSearchParams({ chat });
+  if (start) {
+    query.set("date_start", start);
+    query.set("date_end", end);
+  } else {
+    query.set("days", days);
+  }
+  return `/api/stats?${query}`;
 }
 function openModal(title, body, actions = "") {
   if (S.locked) return;
@@ -1670,18 +1815,23 @@ document.addEventListener("click", async (event) => {
         showLock();
       } else pinModal();
     } else if (action === "stats-period") {
-      const start = document.querySelector("#stats-start").value,
-        end = document.querySelector("#stats-end").value,
-        days = document.querySelector("#stats-days").value;
-      S.statsDays = days;
-      S.statsStart = start;
-      S.statsEnd = end;
-      S.chat = Number(document.querySelector("#stats-chat").value);
-      S.stats = await api.request(statsPath());
-      renderStats();
-      document.querySelector("#stats-days").value = days;
-      document.querySelector("#stats-start").value = start;
-      document.querySelector("#stats-end").value = end;
+      const start = document.querySelector("#stats-start").value;
+      const end = document.querySelector("#stats-end").value;
+      const days = document.querySelector("#stats-days").value;
+      const chat = Number(document.querySelector("#stats-chat").value);
+      button.disabled = true;
+      try {
+        S.stats = await api.request(statsPath({ chat, days, start, end }));
+        Object.assign(S, {
+          chat,
+          statsDays: days,
+          statsStart: start,
+          statsEnd: end,
+        });
+        renderStats();
+      } finally {
+        button.disabled = false;
+      }
     } else if (action === "operator") {
       const data = await api.request("/api/operator");
       const rows = (items, fields) =>
@@ -1802,9 +1952,23 @@ document.addEventListener("submit", async (event) => {
       Object.assign(body, {
         quiet_start: minutes(data.get("quiet_start")),
         quiet_end: minutes(data.get("quiet_end")),
-        utc_offset: Number(data.get("utc_offset")),
       });
+      const timezoneMode = data.get("timezone_mode");
+      if (timezoneMode === "manual") {
+        body.timezone_name = String(data.get("timezone_name")).trim();
+        if (!body.timezone_name) throw new UserError(COPY.TIMEZONE_INVALID);
+        body.timezone_auto = false;
+      } else if (timezoneMode === "auto") {
+        const timezone = deviceTimezone() ||
+          (S.owner.timezone_auto ? S.owner.timezone_name : "");
+        if (!timezone && !S.owner.timezone_auto) {
+          throw new UserError(COPY.TIMEZONE_DEVICE_UNAVAILABLE);
+        }
+        if (timezone) body.timezone_name = timezone;
+        body.timezone_auto = true;
+      }
       S.owner = await api.request("/api/settings", { method: "PATCH", body });
+      renderSettings();
       toast(COPY.SETTINGS_SAVED);
     } else if (form.id === "keyword-form") {
       S.owner = await api.request("/api/settings", {
@@ -1929,9 +2093,13 @@ document.addEventListener("change", async (event) => {
   }
 
   try {
-    if (event.target.id === "theme") {
-      localStorage.setItem("threaddock-theme", event.target.value);
-      theme();
+    if (event.target.id === "timezone-mode") {
+      const field = document.querySelector("#timezone-manual");
+      field.hidden = event.target.value !== "manual";
+      field.querySelector("input").required = !field.hidden;
+    } else if (event.target.id === "stats-days") {
+      document.querySelector("#stats-start").value = "";
+      document.querySelector("#stats-end").value = "";
     } else if (event.target.id === "language") {
       S.owner = await api.request("/api/settings", {
         method: "PATCH",
@@ -2005,6 +2173,6 @@ setInterval(async () => {
   }
 }, 10000);
 modal.addEventListener("close", showTaskProgress);
-tg?.onEvent("themeChanged", theme);
+tg?.onEvent("themeChanged", telegramColors);
 tg?.BackButton?.onClick(() => navigate("feed").catch(fail));
 boot();

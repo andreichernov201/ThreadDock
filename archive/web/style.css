@@ -2000,3 +2000,48 @@ a:focus-visible {
 .filters {
   flex-wrap: nowrap;
 }
+
+.stats-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(0, 1fr)) auto;
+  align-items: end;
+  gap: .75rem;
+  padding: 1rem;
+}
+.stats-controls .field {
+  margin: 0;
+  min-width: 0;
+}
+.statistics-section,
+.stats-method {
+  margin-top: 1.6rem;
+}
+.statistics-section > h2 {
+  margin-bottom: .65rem;
+}
+.statistics-section .analytics-grid {
+  margin-top: .75rem;
+}
+.statistics-section .panel-header h3 {
+  font-size: 1rem;
+}
+.statistics-section .panel {
+  min-width: 0;
+}
+.statistics-section .bar-label span {
+  overflow-wrap: anywhere;
+}
+#timezone-manual[hidden] {
+  display: none;
+}
+@media (max-width: 700px) {
+  .stats-controls {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .stats-controls .button {
+    grid-column: 1 / -1;
+  }
+  .statistics-section .analytics-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

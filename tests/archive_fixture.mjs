@@ -41,6 +41,8 @@ export function createArchiveFixture() {
         quiet_start: -1,
         quiet_end: -1,
         utc_offset: 180,
+        timezone_name: "",
+        timezone_auto: false,
         keywords: [COPY.CREATEDEMOAPI_KEYWORDS, COPY.CREATEDEMOAPI_KEYWORDS_2],
         exclusions: [],
         whole_words: 0,

@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS archive_owners (
  notify_deletes INTEGER NOT NULL DEFAULT 1, notify_keywords INTEGER NOT NULL DEFAULT 1,
  notify_profiles INTEGER NOT NULL DEFAULT 0, hide_content INTEGER NOT NULL DEFAULT 1,
  quiet_start INTEGER NOT NULL DEFAULT -1, quiet_end INTEGER NOT NULL DEFAULT -1,
- utc_offset INTEGER NOT NULL DEFAULT 180, keywords TEXT NOT NULL DEFAULT '[]',
+ utc_offset INTEGER NOT NULL DEFAULT 180, timezone_name TEXT NOT NULL DEFAULT '',
+ timezone_auto INTEGER NOT NULL DEFAULT 0, keywords TEXT NOT NULL DEFAULT '[]',
  exclusions TEXT NOT NULL DEFAULT '[]', whole_words INTEGER NOT NULL DEFAULT 0,
  read_mode TEXT NOT NULL DEFAULT 'none', vault_chat_id INTEGER UNIQUE,
  media_types TEXT NOT NULL DEFAULT '__DEFAULT_MEDIA_TYPES__',
@@ -185,6 +186,12 @@ PRAGMA user_version = 2;
 
 def migrate(connection) -> None:
     connection.executescript(SCHEMA.replace("__DEFAULT_MEDIA_TYPES__", DEFAULT_MEDIA_TYPES_JSON))
+    with connection:
+        owner_columns = {row[1] for row in connection.execute("PRAGMA table_info(archive_owners)")}
+        if "timezone_name" not in owner_columns:
+            connection.execute("ALTER TABLE archive_owners ADD COLUMN timezone_name TEXT NOT NULL DEFAULT ''")
+        if "timezone_auto" not in owner_columns:
+            connection.execute("ALTER TABLE archive_owners ADD COLUMN timezone_auto INTEGER NOT NULL DEFAULT 0")
     with connection:
         if connection.execute("SELECT 1 FROM state WHERE key='archive_media_flags_v1'").fetchone():
             return
