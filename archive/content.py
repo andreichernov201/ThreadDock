@@ -6,7 +6,7 @@ from pathlib import PurePath
 
 from aiogram.types import Message
 
-from core.messages import is_disappearing
+from core.messages import temporary_kind
 
 
 def clean_filename(name: str, fallback: str) -> str:
@@ -60,11 +60,13 @@ def message_payload(message: Message) -> dict:
         body = f"📍 {message.location.latitude}, {message.location.longitude}"
     if message.poll:
         body = message.poll.question + "\n" + "\n".join(option.text for option in message.poll.options)
+    temporary = temporary_kind(message)
     return {
         "body": body,
         "media": media,
         "protected": bool(message.has_protected_content),
-        "ephemeral": is_disappearing(message),
+        "ephemeral": temporary is not None,
+        "temporary_kind": temporary,
         "reply_to": message.reply_to_message.message_id if message.reply_to_message else None,
     }
 

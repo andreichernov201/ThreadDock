@@ -1,11 +1,88 @@
 import time
 import unittest
+from unittest.mock import patch
 
 from archive.analytics import statistics_for
+from archive.schema import migrate
+from archive.timezones import date_bounds
 from tests.test_archive import ArchiveFixture
 
 
 class InsightTests(ArchiveFixture, unittest.TestCase):
+    def test_activity_counts_received_messages_once_at_daylight_saving_date_bounds(self):
+        owner = self.repo.update_owner(10, {"timezone_name": "America/Los_Angeles"})
+        start, end = date_bounds(owner, "2026-03-08", "2026-03-08")
+        self.assertEqual(end - start, 23 * 3600)
+        self.ingest(telegram_id=1, at=start - 1)
+        self.ingest(telegram_id=2, at=start)
+        self.ingest(telegram_id=3, at=start + 7200, outgoing=True, sender_id=10)
+        self.ingest(telegram_id=4, at=end)
+        self.ingest(owner=20, at=start)
+        for _ in range(2):
+            self.ingest(telegram_id=2, at=start, changed=start + 1, body="Edited", update_id=501)
+            with patch("archive.repository.time.time", return_value=start + 7201):
+                self.repo.delete_messages(10, "connection-10", 30, [2, 5], "Test chat")
+        before = statistics_for(self.repo, 10, start=start, end=end)
+        self.assertEqual([before["totals"][key] for key in ("messages", "incoming", "outgoing")], [2, 1, 1])
+        self.assertEqual(before["activity"], [{"day": "2026-03-08", "messages": 2, "deleted": 1}])
+        self.assertEqual(before["heatmap"][6][0], 1)
+        self.assertEqual(before["heatmap"][6][3], 1)
+        self.assertEqual(
+            before["insights"]["event_counts"], [{"kind": "deleted", "count": 2}, {"kind": "edited", "count": 1}]
+        )
+        self.repo.clear_history(10)
+        after = statistics_for(self.repo, 10, start=start, end=end)
+        self.assertEqual(after["totals"], before["totals"])
+        self.assertEqual(after["insights"]["event_counts"], before["insights"]["event_counts"])
+        self.assertEqual(statistics_for(self.repo, 20, start=start, end=end)["totals"]["messages"], 1)
+
+    def test_event_categories_share_filters_and_totals(self):
+        now = time.time()
+        identifier = self.ingest(ephemeral=True, body="Temporary example")
+        self.ingest(ephemeral=True, temporary_kind="view_once", body="Temporary example", captured_from_reply=True)
+        self.ingest(telegram_id=2, ephemeral=True)
+        self.ingest(telegram_id=3, protected=True, media=[self.photo()])
+        feed = self.repo.events(10)
+        self.assertEqual(feed["counts"], {"deleted": 0, "view_once": 1, "disappearing": 1, "attachment": 1})
+        self.assertEqual(self.repo.events(10, kind="view_once")["items"][0]["message_id"], identifier)
+        self.assertEqual(self.repo.message(10, identifier)["category"], "view_once")
+        self.assertEqual(self.repo.search(10, "Temporary", mode="view_once")["items"][0]["id"], identifier)
+        self.assertEqual(self.repo.events(20, kind="view_once")["items"], [])
+        before = statistics_for(self.repo, 10, end=now + 10)
+        self.assertEqual(before["totals"]["messages"], 3)
+        self.assertEqual(
+            {row["kind"]: row["count"] for row in before["insights"]["event_counts"]},
+            {"view_once": 1, "disappearing": 1, "attachment": 1},
+        )
+        self.repo.clear_history(10)
+        self.assertEqual(
+            statistics_for(self.repo, 10, end=now + 10)["insights"]["event_counts"], before["insights"]["event_counts"]
+        )
+
+    def test_upgrade_preserves_deletion_only_rows_and_late_message_metadata(self):
+        now = time.time()
+        self.ingest(telegram_id=1, at=now - 100)
+        self.repo.delete_messages(10, "connection-10", 30, [2], "Test chat")
+        self.repo.clear_history(10)
+        db = self.repo.db
+        with db:
+            db.execute("DROP VIEW archive_message_statistics")
+            db.execute("DROP VIEW archive_event_statistics")
+            db.execute("ALTER TABLE archive_stat_messages DROP COLUMN received")
+            db.execute("DELETE FROM state WHERE key='archive_received_statistics_v1'")
+        migrate(db)
+        migrate(db)
+        options = {"start": now - 200, "end": now + 60}
+        before = statistics_for(self.repo, 10, **options)
+        self.assertEqual(before["totals"]["messages"], 1)
+        self.assertEqual(before["insights"]["event_counts"], [{"kind": "deleted", "count": 1}])
+        for _ in range(2):
+            self.assertIsNone(self.ingest(telegram_id=2, at=now - 50, sender_id=10, outgoing=True))
+        after = statistics_for(self.repo, 10, **options)
+        self.assertEqual([after["totals"][key] for key in ("messages", "incoming", "outgoing")], [2, 1, 1])
+        self.assertEqual(after["insights"]["event_counts"], before["insights"]["event_counts"])
+        self.assertEqual(self.repo.events(10)["items"], [])
+
     def test_all_aggregates_exclude_foreign_owner_and_chat(self):
         now = time.time()
         self.ingest(owner=10, body="our text", media=[self.photo()], archived=True)

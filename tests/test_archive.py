@@ -65,8 +65,8 @@ class ArchiveFixture(DatabaseFixture):
             telegram_id=telegram_id,
             sent_at=at,
             changed_at=at if changed is None else changed,
-            outgoing=False,
-            sender_id=30,
+            outgoing=kwargs.pop("outgoing", False),
+            sender_id=kwargs.pop("sender_id", 30),
             media_group=None,
             payload={
                 "body": body,
@@ -74,6 +74,7 @@ class ArchiveFixture(DatabaseFixture):
                 "protected": kwargs.pop("protected", False),
                 "reply_to": kwargs.pop("reply_to", None),
                 "ephemeral": kwargs.pop("ephemeral", False),
+                "temporary_kind": kwargs.pop("temporary_kind", None),
             },
             **kwargs,
         )
@@ -606,10 +607,14 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertFalse(self.repo.owner(40)["enabled"])
         self.repo.update_owner(10, {"enabled": False})
+        self.repo.update_owner(20, {"enabled": False})
         response = await self.request("PATCH", "/api/settings", {"enabled": True})
         self.assertEqual(response.status, 400)
         response = await self.request("PATCH", "/api/settings", {"enabled": True, "consent": "archive-permitted-chats"})
         self.assertEqual(response.status, 200)
+        self.assertTrue(json.loads(response.body)["enabled"])
+        self.assertFalse(self.repo.owner(20)["enabled"])
+        self.assertFalse(self.repo.owner(40)["enabled"])
 
     async def test_localized_api_errors_have_stable_keys_and_hide_details(self):
         self.repo.update_owner(10, {"language": "en", "enabled": False})
@@ -952,7 +957,7 @@ class ServiceTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(started.wait(), 3)
             await self.service.capture(message, update_id=1)
             event = self.repo.events(10)["items"][0]
-            self.assertEqual(event["kind"], "reply_media")
+            self.assertEqual(event["category"], "view_once")
             self.assertFalse(event["payload"]["from_reply"])
             await asyncio.wait_for(saved.wait(), 3)
             media = self.repo.message(10, event["message_id"])["media"][0]
@@ -1024,7 +1029,7 @@ class ServiceTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         }
         await self.service.capture(Message.model_validate(original | {"is_view_once": True}), update_id=1)
         event = self.repo.events(10)["items"][0]
-        self.assertEqual(event["kind"], "reply_media")
+        self.assertEqual(event["category"], "view_once")
         self.assertIsNone(self.repo.claim(lane="urgent"))
 
         def reply(file_id, message_id):

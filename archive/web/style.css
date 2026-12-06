@@ -1,3 +1,21 @@
+@font-face {
+  font-family: Onest;
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./onest-cyrillic.woff2") format("woff2");
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+@font-face {
+  font-family: Onest;
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./onest-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193,
+    U+2212, U+2215, U+FEFF, U+FFFD;
+}
 :root,
 :root[data-theme=dark] {
   --bg: #171819;
@@ -14,8 +32,13 @@
   --red-soft: #3e2c2e;
   --sidebar: #1c1d1f;
   --shadow: none;
-  --radius: 10px;
-  font: 14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  --radius: 12px;
+  --control-radius: 8px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  font: 14px/1.5 Onest, system-ui, sans-serif;
   color-scheme: dark;
 }
 * {
@@ -355,22 +378,25 @@ small,
 .stats-row {
   display: grid;
   grid-template-columns: repeat(4,1fr);
-  gap: 15px;
-  margin-bottom: 27px;
-}
-.stat {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  padding: 19px 21px;
-  box-shadow: var(--shadow);
+  overflow: hidden;
+  margin-bottom: var(--space-5);
+}
+.stat {
+  min-width: 0;
+  padding: var(--space-4);
+}
+.stat + .stat {
+  border-inline-start: 1px solid var(--line);
 }
 .stat-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 .stat-head .icon {
   width: 16px;
@@ -378,10 +404,10 @@ small,
   color: var(--accent);
 }
 .stat-value {
-  font-size: 28px;
-  letter-spacing: -1px;
-  font-weight: 650;
-  margin-top: 9px;
+  font-size: 24px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  margin-top: var(--space-2);
 }
 .stat-foot {
   font-size: 10px;
@@ -860,11 +886,12 @@ meter::-webkit-meter-optimum-value {
 }
 .settings-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 20px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-5);
+  align-items: start;
 }
 .setting-card {
-  padding: 23px;
+  padding: var(--space-5);
 }
 .setting-card h2 {
   margin-bottom: 6px;
@@ -872,9 +899,8 @@ meter::-webkit-meter-optimum-value {
 }
 .setting-card .description {
   color: var(--muted);
-  font-size: 11px;
-  line-height: 1.7;
-  margin-bottom: 20px;
+  font-size: 13px;
+  margin-bottom: var(--space-4);
 }
 .setting-row {
   display: flex;
@@ -934,12 +960,14 @@ meter::-webkit-meter-optimum-value {
 .field input,
 .field textarea,
 .field select,
-.setting-row select {
+.setting-row select,
+.archive-search select,
+.search-wrap {
   border: 1px solid var(--line);
-  background: var(--soft);
+  background: var(--bg);
   color: var(--ink);
-  padding: 10px 12px;
-  border-radius: 9px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--control-radius);
   max-width: 100%;
   min-width: 0;
 }
@@ -1021,6 +1049,42 @@ meter::-webkit-meter-optimum-value {
 .boot p {
   font-size: 12px;
   color: var(--muted);
+}
+.activation {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-4);
+  width: min(440px, calc(100% - 32px));
+  padding: clamp(24px, 6vw, 40px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.activation-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--muted);
+  font-weight: 600;
+}
+.activation-brand .icon {
+  color: var(--accent);
+}
+.activation h1 {
+  font-size: clamp(24px, 6vw, 30px);
+  font-weight: 650;
+  letter-spacing: -.025em;
+}
+.activation p {
+  font-size: 14px;
+}
+.activation .button {
+  width: 100%;
+  min-height: 44px;
+  margin-top: var(--space-2);
+}
+.activation .activation-error {
+  color: var(--red);
 }
 .loader {
   width: 22px;
@@ -1294,17 +1358,16 @@ dialog::backdrop {
     display: none;
   }
   .stats-row {
-    gap: 9px;
-    margin-bottom: 20px;
     grid-template-columns: repeat(2,1fr);
   }
   .stat {
-    padding: 14px 16px;
-    border-radius: 15px;
+    padding: var(--space-3) var(--space-4);
   }
-  .stat-value {
-    font-size: 25px;
-    margin-top: 6px;
+  .stat:nth-child(odd) {
+    border-inline-start: 0;
+  }
+  .stat:nth-child(n + 3) {
+    border-top: 1px solid var(--line);
   }
   .stat-foot {
     font-size: 9px;
@@ -1519,9 +1582,9 @@ dialog::backdrop {
   gap: 16px;
 }
 .topbar h1 {
-  font-size: 34px;
-  font-weight: 750;
-  letter-spacing: -1px;
+  font-size: 28px;
+  font-weight: 650;
+  letter-spacing: -.025em;
 }
 .top-actions {
   gap: 8px;
@@ -1560,10 +1623,10 @@ dialog::backdrop {
 }
 .filter.active {
   background: var(--accent);
-  color: white;
+  color: var(--bg);
 }
 .filter.active span {
-  color: #ffffffcc;
+  color: inherit;
 }
 .archive-search {
   display: flex;
@@ -1576,18 +1639,7 @@ dialog::backdrop {
   max-width: none;
 }
 .archive-search select {
-  max-width: 100%;
-  min-width: 120px;
-  border: 0;
-  border-radius: 10px;
-  padding: 8px 12px;
-  background: var(--surface);
-  color: var(--ink);
-}
-.search-wrap {
-  border-radius: 10px;
-  border: 0;
-  background: var(--surface);
+  min-width: min(120px, 100%);
 }
 .feed {
   padding: 0;
@@ -1605,7 +1657,7 @@ dialog::backdrop {
 }
 .feed-day {
   background: var(--surface);
-  border-radius: 14px;
+  border-radius: var(--radius);
   overflow: hidden;
 }
 .event-entry {
@@ -1789,7 +1841,7 @@ dialog::backdrop {
 }
 .button.primary {
   background: var(--accent);
-  color: white;
+  color: var(--bg);
 }
 dialog {
   border-radius: 16px;
@@ -1981,7 +2033,7 @@ a:focus-visible {
     padding: 18px 16px calc(94px + env(safe-area-inset-bottom));
   }
   .topbar h1 {
-    font-size: 32px;
+    font-size: 26px;
   }
   .topbar {
     margin-bottom: 20px;
@@ -1991,19 +2043,16 @@ a:focus-visible {
     gap: 12px;
   }
   .event-line {
-    font-size: 16px;
+    font-size: 14px;
   }
   .event-text {
-    font-size: 15px;
+    font-size: 14px;
   }
   .archive-search {
     flex-wrap: wrap;
   }
   .archive-search .search-wrap {
     min-width: 100%;
-  }
-  .stats-row {
-    grid-template-columns: repeat(2,1fr);
   }
   dialog[data-view=record] {
     width: 100%;

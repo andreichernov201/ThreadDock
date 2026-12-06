@@ -212,7 +212,15 @@ def create_web_app(service) -> web.Application:
     @routes.get("/assets/{name}")
     async def asset(request):
         name = request.match_info["name"]
-        if name not in {"app.js", "style.css", "texts.js", "icon.svg", "inline-video.png"}:
+        if name not in {
+            "app.js",
+            "style.css",
+            "texts.js",
+            "icon.svg",
+            "inline-video.png",
+            "onest-cyrillic.woff2",
+            "onest-latin.woff2",
+        }:
             raise web.HTTPNotFound()
         return web.FileResponse(ASSETS / name)
 

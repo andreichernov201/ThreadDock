@@ -257,6 +257,8 @@ SERVICES_YTDLP_BLOCKED = "Пост недоступен."
 SERVICES_YTDLP_FORMAT_UNAVAILABLE = "Сайт не предоставил подходящий видеоформат."
 ARCHIVE_SERVICE_EPHEMERAL = "Исчезающее вложение"
 ARCHIVE_SERVICE_EPHEMERAL_UNAVAILABLE = "Исчезающее вложение недоступно"
+ARCHIVE_SERVICE_VIEW_ONCE = "Одноразовое сообщение"
+ARCHIVE_SERVICE_VIEW_ONCE_UNAVAILABLE = "Одноразовое сообщение недоступно"
 ARCHIVE_SERVICE_PROTECTED_ATTACHMENT = "Защищённое вложение"
 ARCHIVE_SERVICE_PREVIOUS_MISSING = "Исходная версия недоступна"
 ARCHIVE_SERVICE_EDIT_COMPARISON = (
@@ -387,6 +389,8 @@ TELEGRAM_EN = {
     "ARCHIVE_SERVICE_EMPTY_PREVIEW": "No text or caption",
     "ARCHIVE_SERVICE_EPHEMERAL": "Disappearing attachment",
     "ARCHIVE_SERVICE_EPHEMERAL_UNAVAILABLE": "Disappearing attachment unavailable",
+    "ARCHIVE_SERVICE_VIEW_ONCE": "View-once message",
+    "ARCHIVE_SERVICE_VIEW_ONCE_UNAVAILABLE": "View-once message unavailable",
     "ARCHIVE_SERVICE_EXPORT_INCOMPLETE": "Telegram stopped the delivery after sending some of the archive.",
     "ARCHIVE_SERVICE_EXPORT_INVALIDATED": "Archive contents were removed during export.",
     "ARCHIVE_SERVICE_KEYWORD_MATCH": "Keyword match",

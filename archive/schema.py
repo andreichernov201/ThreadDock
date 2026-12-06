@@ -157,31 +157,6 @@ CREATE TABLE IF NOT EXISTS archive_stat_media (
  kind TEXT NOT NULL, files INTEGER NOT NULL, declared_bytes INTEGER NOT NULL,
  PRIMARY KEY(message_id,kind)
 );
-CREATE VIEW IF NOT EXISTS archive_message_statistics AS
- SELECT m.owner_id,m.chat_id,m.telegram_id,m.sent_at,m.deleted_at,m.edited_at IS NOT NULL AS edited,m.outgoing,
-        length(m.body) AS characters,(m.body LIKE '%http://%' OR m.body LIKE '%https://%') AS has_link,
-        m.reply_to IS NOT NULL AS has_reply,m.body='' AS without_text,m.favorite,m.body
- FROM archive_messages m LEFT JOIN archive_statistics_resets r ON r.owner_id=m.owner_id
- WHERE r.reset_at IS NULL OR m.sent_at>=r.reset_at
- UNION ALL
- SELECT owner_id,chat_id,telegram_id,sent_at,deleted_at,edited,outgoing,characters,has_link,has_reply,
-        without_text,0,NULL FROM archive_stat_messages;
-CREATE VIEW IF NOT EXISTS archive_event_statistics AS
- SELECT e.owner_id,e.chat_id,e.kind,e.occurred_at FROM archive_events e
- LEFT JOIN archive_messages m ON m.id=e.message_id
- LEFT JOIN archive_statistics_resets r ON r.owner_id=e.owner_id
- WHERE e.kind!='new' AND (r.reset_at IS NULL OR coalesce(m.sent_at,e.occurred_at)>=r.reset_at)
- UNION ALL
- SELECT owner_id,chat_id,kind,occurred_at FROM archive_stat_events;
-CREATE VIEW IF NOT EXISTS archive_media_statistics AS
- SELECT m.owner_id,m.chat_id,m.sent_at,a.kind,1 AS files,a.size AS declared_bytes,
-        a.status='ready' AS saved_files,CASE WHEN a.status='ready' THEN a.size ELSE 0 END AS saved_bytes
- FROM archive_media a JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id
- LEFT JOIN archive_statistics_resets r ON r.owner_id=m.owner_id
- WHERE r.reset_at IS NULL OR m.sent_at>=r.reset_at
- UNION ALL
- SELECT m.owner_id,m.chat_id,m.sent_at,a.kind,a.files,a.declared_bytes,0,0
- FROM archive_stat_media a JOIN archive_stat_messages m ON m.id=a.message_id;
 PRAGMA user_version = 2;
 """
 
@@ -189,7 +164,65 @@ PRAGMA user_version = 2;
 def migrate(connection) -> None:
     connection.executescript(SCHEMA.replace("__DEFAULT_MEDIA_TYPES__", DEFAULT_MEDIA_TYPES_JSON))
     _migrate_media_flags(connection)
+    _migrate_statistics(connection)
     migrate_chat_identity(connection)
+
+
+_STATISTICS_VIEWS = """
+CREATE VIEW archive_message_statistics AS
+ SELECT m.owner_id,m.chat_id,m.telegram_id,m.sent_at,m.deleted_at,m.edited_at IS NOT NULL AS edited,m.outgoing,
+        length(m.body) AS characters,(m.body LIKE '%http://%' OR m.body LIKE '%https://%') AS has_link,
+        m.reply_to IS NOT NULL AS has_reply,m.body='' AS without_text,m.favorite,m.body
+ FROM archive_messages m LEFT JOIN archive_statistics_resets r ON r.owner_id=m.owner_id
+ WHERE m.current_hash!='' AND (r.reset_at IS NULL OR m.sent_at>=r.reset_at)
+ UNION ALL
+ SELECT s.owner_id,s.chat_id,s.telegram_id,s.sent_at,s.deleted_at,s.edited,s.outgoing,s.characters,s.has_link,s.has_reply,
+        s.without_text,0,NULL FROM archive_stat_messages s
+ LEFT JOIN archive_statistics_resets r ON r.owner_id=s.owner_id
+ WHERE s.received=1 AND (r.reset_at IS NULL OR s.sent_at>=r.reset_at);
+CREATE VIEW archive_event_statistics AS
+ SELECT e.owner_id,e.chat_id,e.kind,e.occurred_at FROM archive_events e
+ LEFT JOIN archive_statistics_resets r ON r.owner_id=e.owner_id
+ WHERE e.kind!='new' AND (r.reset_at IS NULL OR e.occurred_at>=r.reset_at)
+ UNION ALL
+ SELECT s.owner_id,s.chat_id,s.kind,s.occurred_at FROM archive_stat_events s
+ LEFT JOIN archive_statistics_resets r ON r.owner_id=s.owner_id
+ WHERE r.reset_at IS NULL OR s.occurred_at>=r.reset_at;
+CREATE VIEW archive_media_statistics AS
+ SELECT m.owner_id,m.chat_id,m.sent_at,a.kind,1 AS files,a.size AS declared_bytes,
+        a.status='ready' AS saved_files,CASE WHEN a.status='ready' THEN a.size ELSE 0 END AS saved_bytes
+ FROM archive_media a JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id
+ LEFT JOIN archive_statistics_resets r ON r.owner_id=m.owner_id
+ WHERE r.reset_at IS NULL OR m.sent_at>=r.reset_at
+ UNION ALL
+ SELECT m.owner_id,m.chat_id,m.sent_at,a.kind,a.files,a.declared_bytes,0,0
+ FROM archive_stat_media a JOIN archive_stat_messages m ON m.id=a.message_id
+ LEFT JOIN archive_statistics_resets r ON r.owner_id=m.owner_id
+ WHERE r.reset_at IS NULL OR m.sent_at>=r.reset_at;
+"""
+
+
+def _migrate_statistics(connection) -> None:
+    with connection:
+        if connection.execute("SELECT 1 FROM state WHERE key='archive_received_statistics_v1'").fetchone():
+            return
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(archive_stat_messages)")}
+        if "received" not in columns:
+            connection.execute("ALTER TABLE archive_stat_messages ADD COLUMN received INTEGER NOT NULL DEFAULT 1")
+        # Old deletion-only rows were stored with the deletion time as their send
+        # time and all content metadata empty. The event provides a second check.
+        connection.execute(
+            """UPDATE archive_stat_messages AS m SET received=0
+            WHERE m.sent_at=m.deleted_at AND m.sender_id IS NULL AND m.outgoing=0 AND m.edited=0
+            AND m.characters=0 AND m.without_text=1 AND m.has_link=0 AND m.has_reply=0 AND EXISTS (
+                SELECT 1 FROM archive_stat_events e WHERE e.message_id=m.id AND e.kind='unknown_deleted'
+            )"""
+        )
+        for name in ("message", "event", "media"):
+            connection.execute(f"DROP VIEW IF EXISTS archive_{name}_statistics")
+        for statement in _STATISTICS_VIEWS.strip().rstrip(";").split(";"):
+            connection.execute(statement)
+        connection.execute("INSERT INTO state(key,value) VALUES ('archive_received_statistics_v1','1')")
 
 
 def _migrate_media_flags(connection) -> None:

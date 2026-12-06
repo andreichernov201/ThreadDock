@@ -165,6 +165,11 @@ def merge_messages(db, stable, old):
     merge_media(db, keep, remove)
     db.execute("UPDATE archive_events SET message_id=? WHERE message_id=?", (keep, remove))
     db.execute(
+        """UPDATE archive_events SET kind='view_once' WHERE message_id=? AND kind='reply_media'
+        AND EXISTS(SELECT 1 FROM archive_events WHERE message_id=? AND kind='view_once')""",
+        (keep, keep),
+    )
+    db.execute(
         """WITH ranked AS (
             SELECT e.id,row_number() OVER (
                 PARTITION BY CASE WHEN e.kind IN ('deleted','unknown_deleted') THEN 'deleted'
@@ -208,8 +213,8 @@ def merge_messages(db, stable, old):
             (latest["id"], deleted_at, keep),
         )
     db.execute(
-        """UPDATE archive_events SET dedupe=kind || ':' || message_id
-        WHERE message_id=? AND kind IN ('deleted','reply_media','protected_media')""",
+        """UPDATE archive_events SET dedupe=(CASE kind WHEN 'view_once' THEN 'reply_media' ELSE kind END) || ':' || message_id
+        WHERE message_id=? AND kind IN ('deleted','reply_media','view_once','protected_media')""",
         (keep,),
     )
     db.execute(
@@ -335,7 +340,7 @@ def merge_statistics(db, stats, records):
     # A previous history or retention cleanup must still apply to a duplicate capture.
     keep = stats[0]["id"]
     for row in stats[1:]:
-        combine_stat_fields(db, keep, row)
+        combine_stat_fields(db, keep, row, row["received"])
         db.execute("UPDATE archive_stat_events SET message_id=? WHERE message_id=?", (keep, row["id"]))
         combine_stat_media(
             db,
@@ -346,7 +351,16 @@ def merge_statistics(db, stats, records):
         )
         db.execute("DELETE FROM archive_stat_messages WHERE id=?", (row["id"],))
     for row in records:
-        combine_stat_fields(db, keep, dict(row) | {"edited": int(row["edited_at"] is not None)})
+        record = dict(row)
+        body = record["body"]
+        record.update(
+            edited=int(row["edited_at"] is not None),
+            characters=len(body),
+            without_text=int(not body),
+            has_link=int("https://" in body.lower() or "http://" in body.lower()),
+            has_reply=int(row["reply_to"] is not None),
+        )
+        combine_stat_fields(db, keep, record, int(bool(row["current_hash"])))
         db.execute(
             """INSERT INTO archive_stat_events(owner_id,chat_id,message_id,kind,occurred_at)
             SELECT owner_id,chat_id,?,kind,occurred_at FROM archive_events WHERE message_id=? AND kind!='new'""",
@@ -363,20 +377,32 @@ def merge_statistics(db, stats, records):
         )
         retire_message(db, row)
     db.execute(
+        """UPDATE archive_stat_events SET kind='view_once' WHERE message_id=? AND kind='reply_media'
+        AND EXISTS(SELECT 1 FROM archive_stat_events WHERE message_id=? AND kind='view_once')""",
+        (keep, keep),
+    )
+    db.execute(
         """DELETE FROM archive_stat_events WHERE message_id=? AND rowid NOT IN (
         SELECT min(rowid) FROM archive_stat_events WHERE message_id=? GROUP BY
         CASE WHEN kind IN ('deleted','unknown_deleted') THEN 'deleted' ELSE kind END,
-        CASE WHEN kind IN ('deleted','unknown_deleted','reply_media','protected_media') THEN 0 ELSE occurred_at END
+        CASE WHEN kind IN ('deleted','unknown_deleted','reply_media','view_once','protected_media') THEN 0 ELSE occurred_at END
     )""",
         (keep, keep),
     )
 
 
-def combine_stat_fields(db, keep, row):
+def combine_stat_fields(db, keep, row, received):
     db.execute(
-        """UPDATE archive_stat_messages SET sent_at=min(sent_at,?), sender_id=coalesce(sender_id,?),
-        deleted_at=coalesce(min(deleted_at,?),deleted_at,?),edited=max(edited,?) WHERE id=?""",
-        (row["sent_at"], row["sender_id"], row["deleted_at"], row["deleted_at"], row["edited"], keep),
+        """UPDATE archive_stat_messages SET
+        sent_at=CASE WHEN NOT :received THEN sent_at WHEN received THEN min(sent_at,:sent_at) ELSE :sent_at END,
+        sender_id=coalesce(sender_id,:sender_id), deleted_at=coalesce(min(deleted_at,:deleted_at),deleted_at,:deleted_at),
+        edited=max(edited,:edited), outgoing=CASE WHEN NOT received AND :received THEN :outgoing ELSE outgoing END,
+        characters=CASE WHEN NOT received AND :received THEN :characters ELSE characters END,
+        has_link=CASE WHEN NOT received AND :received THEN :has_link ELSE has_link END,
+        has_reply=CASE WHEN NOT received AND :received THEN :has_reply ELSE has_reply END,
+        without_text=CASE WHEN NOT received AND :received THEN :without_text ELSE without_text END,
+        received=max(received,:received) WHERE id=:keep""",
+        dict(row) | {"received": received, "keep": keep},
     )
 
 
