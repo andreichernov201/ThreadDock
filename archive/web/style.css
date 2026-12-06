@@ -2045,3 +2045,26 @@ a:focus-visible {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.stats-date-field {
+  position: relative;
+}
+.stats-date-field input {
+  width: 100%;
+}
+.stats-date-field input:not(:focus) {
+  color: transparent;
+}
+.stats-date-field input:not(:focus)::-webkit-datetime-edit {
+  color: transparent;
+}
+.stats-date-field input:focus + span {
+  display: none;
+}
+.stats-date-field > span {
+  position: absolute;
+  pointer-events: none;
+  inset-inline-start: .8rem;
+  inset-block-start: 50%;
+  transform: translateY(-50%);
+}

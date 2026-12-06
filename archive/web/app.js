@@ -674,6 +674,22 @@ function activityChart() {
     e(activityDay(items.at(-1).day)),
   );
 }
+function statsDateText(value) {
+  return value
+    ? new Intl.DateTimeFormat(S.lang === "en" ? "en-GB" : "ru-RU", {
+      dateStyle: "short",
+      timeZone: "UTC",
+    }).format(new Date(value + "T12:00:00Z"))
+    : COPY.STATS_DATE_PLACEHOLDER;
+}
+
+function statsDateField(label, id, value) {
+  return `<label class="field">${e(label)}<span class="stats-date-field">
+    <input type="date" id="${id}" lang="${S.lang}" value="${e(value)}">
+    <span aria-hidden="true">${e(statsDateText(value))}</span>
+  </span></label>`;
+}
+
 function statsControls() {
   const conversations = [
     [0, COPY.ALL_CHATS],
@@ -699,12 +715,8 @@ function statsControls() {
     <label class="field">${e(COPY.PERIOD)}<select id="stats-days">${
     options(periods, S.statsDays)
   }</select></label>
-    <label class="field">${
-    e(COPY.STATS_FROM)
-  }<input type="date" id="stats-start" value="${e(S.statsStart)}"></label>
-    <label class="field">${
-    e(COPY.STATS_TO)
-  }<input type="date" id="stats-end" value="${e(S.statsEnd)}"></label>
+    ${statsDateField(COPY.STATS_FROM, "stats-start", S.statsStart)}
+    ${statsDateField(COPY.STATS_TO, "stats-end", S.statsEnd)}
     <button class="button" type="button" data-action="stats-period">${
     e(COPY.STATS_APPLY)
   }</button>
@@ -2073,6 +2085,11 @@ document.addEventListener("submit", async (event) => {
 });
 
 document.addEventListener("input", (event) => {
+  if (event.target.matches(".stats-date-field input")) {
+    event.target.nextElementSibling.textContent = statsDateText(
+      event.target.value,
+    );
+  }
   if (event.target.id === "global-search") {
     clearTimeout(searchTimer);
     const value = event.target.value;
@@ -2104,8 +2121,11 @@ document.addEventListener("change", async (event) => {
       field.hidden = event.target.value !== "manual";
       field.querySelector("input").required = !field.hidden;
     } else if (event.target.id === "stats-days") {
-      document.querySelector("#stats-start").value = "";
-      document.querySelector("#stats-end").value = "";
+      for (const id of ["#stats-start", "#stats-end"]) {
+        const input = document.querySelector(id);
+        input.value = "";
+        input.nextElementSibling.textContent = COPY.STATS_DATE_PLACEHOLDER;
+      }
     } else if (event.target.id === "language") {
       S.owner = await api.request("/api/settings", {
         method: "PATCH",

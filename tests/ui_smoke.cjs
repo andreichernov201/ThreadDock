@@ -224,6 +224,7 @@ const assert = require("node:assert/strict");
         assert.equal(await page.locator('[name="timezone_name"]').inputValue(), "America/New_York");
         await page.locator('button[data-view="stats"]:visible').first().click();
         await page.getByRole("heading", { name: "Overview" }).waitFor();
+        assert.equal(await page.getByText("DD/MM/YYYY", { exact: true }).count(), 2);
         assert.equal(await page.locator(".statistics-section").count(), 5);
         assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
         await screenshot("desktop-statistics-en");
