@@ -450,17 +450,7 @@ function statCards() {
     ], [COPY.FAVORITES, a.favorites, "star"]].map(([label, value, name]) =>
       `<div class="stat"><div class="stat-head">${e(label)}${
         icon(name)
-      }</div><div class="stat-value">${
-        fmt(value)
-      }</div><div class="stat-foot">${
-        e(
-          S.view === "stats" && S.stats?.period
-            ? `${statsDate(S.stats.period.start)} — ${
-              statsDate(S.stats.period.end - 1)
-            }`
-            : COPY.IN_THE_LAST_30_DAYS,
-        )
-      }</div></div>`
+      }</div><div class="stat-value">${fmt(value)}</div></div>`
     ).join("")
   }</div>`;
 }
@@ -801,10 +791,15 @@ function renderStats() {
 
   const overview = section(
     COPY.STATS_OVERVIEW,
-    statCards() + statsMetrics([
-      [COPY.INSIGHT_ACTIVE_DAYS, c.active_days],
-      [COPY.INSIGHT_STREAK, a.longest_active_streak],
-    ]) +
+    (data.period
+      ? `<p class="insight-note">${e(statsDate(data.period.start))} — ${
+        e(statsDate(data.period.end - 1))
+      }</p>`
+      : "") +
+      statCards() + statsMetrics([
+        [COPY.INSIGHT_ACTIVE_DAYS, c.active_days],
+        [COPY.INSIGHT_STREAK, a.longest_active_streak],
+      ]) +
       `<p class="insight-note">${e(COPY.INSIGHT_COMPARISON)} · ${
         fmt(data.previous.messages)
       } → ${fmt(data.totals.messages)}</p>`,
@@ -970,7 +965,18 @@ function deviceTimezone() {
 }
 
 function timezoneLabel(owner) {
-  if (owner.timezone_name) return owner.timezone_name.replaceAll("_", " ");
+  if (owner.timezone_name) {
+    try {
+      const parts = new Intl.DateTimeFormat(S.lang, {
+        timeZone: owner.timezone_name,
+        timeZoneName: "longGeneric",
+      }).formatToParts();
+      return parts.find((part) => part.type === "timeZoneName")?.value ||
+        owner.timezone_name.replaceAll("_", " ");
+    } catch {
+      return owner.timezone_name.replaceAll("_", " ");
+    }
+  }
   const offset = owner.utc_offset;
   const hours = String(Math.floor(Math.abs(offset) / 60)).padStart(2, "0");
   const minutes = String(Math.abs(offset) % 60).padStart(2, "0");

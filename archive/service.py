@@ -5,6 +5,7 @@ import html
 import json
 import logging
 import os
+import secrets
 import shutil
 import time
 import uuid
@@ -41,7 +42,7 @@ class LimitedWriter:
     def write(self, data):
         self.written += len(data)
         if self.written > self.limit:
-            raise MediaError(T.ARCHIVE_SERVICE_MEDIA_PREVIEW_TOO_LARGE, code="archive_media_size")
+            raise MediaError(T.text("ARCHIVE_SERVICE_MEDIA_PREVIEW_TOO_LARGE"), code="archive_media_size")
         return self.file.write(data)
 
     def __getattr__(self, name):
@@ -77,7 +78,25 @@ class ArchiveService:
         self._last_maintenance = 0.0
         self._reserved_bytes = 0
         self._media_in_flight: set[str] = set()
+        self._consent_prompts: dict[int, tuple[str, float, float]] = {}
         self._active_exports: dict[int, Event] = {}
+
+    def create_consent_prompt(self, owner: dict) -> str:
+        nonce = secrets.token_urlsafe(16)
+        owner_id = owner["owner_id"]
+        self._consent_prompts.pop(owner_id, None)
+        if len(self._consent_prompts) >= 1024:
+            del self._consent_prompts[next(iter(self._consent_prompts))]
+        self._consent_prompts[owner_id] = (nonce, time.monotonic() + 300, owner["created_at"])
+        return nonce
+
+    def consume_consent_prompt(self, owner: dict, nonce: str) -> bool:
+        owner_id = owner["owner_id"]
+        prompt = self._consent_prompts.get(owner_id)
+        if not prompt or prompt[0] != nonce:
+            return False
+        del self._consent_prompts[owner_id]
+        return prompt[1] >= time.monotonic() and prompt[2] == owner["created_at"]
 
     def owner_lock(self, owner_id: int) -> asyncio.Lock:
         return self._locks.setdefault(owner_id, asyncio.Lock())
@@ -185,14 +204,14 @@ class ArchiveService:
                 event.chat.username or "",
             )
 
-    def web_button(self, text: str = T.ARCHIVE_SERVICE_OPEN_ARCHIVE, *, chat_id: int = 0, message_id: int = 0):
+    def web_button(self, text: str | None = None, *, chat_id: int = 0, message_id: int = 0):
         if not self.config.public_url:
             return None
         return InlineKeyboardMarkup(
             inline_keyboard=[
                 [
                     InlineKeyboardButton(
-                        text=text,
+                        text=text or T.text("ARCHIVE_SERVICE_OPEN_ARCHIVE"),
                         web_app=WebAppInfo(
                             url=self.config.public_url
                             + (
@@ -329,40 +348,41 @@ class ArchiveService:
                 self.repository.task_status(identifier, "done", code="paused")
                 return
             result = None
-            async with asyncio.timeout(180):
-                if task["kind"] == "notify":
-                    delay = quiet_delay(owner)
-                    if delay:
-                        self.repository.task_status(identifier, "pending", delay=delay)
+            with T.use_language(owner["language"]):
+                async with asyncio.timeout(180):
+                    if task["kind"] == "notify":
+                        delay = quiet_delay(owner)
+                        if delay:
+                            self.repository.task_status(identifier, "pending", delay=delay)
+                            return
+                        await self._notify(task, owner)
+                    elif task["kind"] in {"media", "prefetch"}:
+                        media_id = task["payload"]["media_id"]
+                        if media_id in self._media_in_flight:
+                            self.repository.task_status(identifier, "pending", delay=0.5)
+                            return
+                        self._media_in_flight.add(media_id)
+                        try:
+                            await self._save_media(task, owner)
+                        finally:
+                            self._media_in_flight.remove(media_id)
+                    elif task["kind"] == "sync_copies":
+                        await self._sync_copies(task, owner)
+                    elif task["kind"] == "read":
+                        await self._read(task, owner)
+                    elif task["kind"] == "send_media":
+                        await self._send_media(task, owner)
+                    elif task["kind"] == "export":
+                        result = await self._export(task, owner)
+                    elif task["kind"] == "reply":
+                        self.repository.task_status(identifier, "failed", code="reply_retired")
+                        if upload := task["payload"].get("upload"):
+                            self.safe_path(upload, self.uploads).unlink(missing_ok=True)
                         return
-                    await self._notify(task, owner)
-                elif task["kind"] in {"media", "prefetch"}:
-                    media_id = task["payload"]["media_id"]
-                    if media_id in self._media_in_flight:
-                        self.repository.task_status(identifier, "pending", delay=0.5)
-                        return
-                    self._media_in_flight.add(media_id)
-                    try:
-                        await self._save_media(task, owner)
-                    finally:
-                        self._media_in_flight.remove(media_id)
-                elif task["kind"] == "sync_copies":
-                    await self._sync_copies(task, owner)
-                elif task["kind"] == "read":
-                    await self._read(task, owner)
-                elif task["kind"] == "send_media":
-                    await self._send_media(task, owner)
-                elif task["kind"] == "export":
-                    result = await self._export(task, owner)
-                elif task["kind"] == "reply":
-                    self.repository.task_status(identifier, "failed", code="reply_retired")
-                    if upload := task["payload"].get("upload"):
-                        self.safe_path(upload, self.uploads).unlink(missing_ok=True)
-                    return
-                elif task["kind"] == "vault_prompt":
-                    await self._vault_prompt(task, owner)
-                else:
-                    raise ValueError("Unknown archive task")
+                    elif task["kind"] == "vault_prompt":
+                        await self._vault_prompt(task, owner)
+                    else:
+                        raise ValueError("Unknown archive task")
             self.repository.task_status(identifier, "done", result=result)
             logger.info(
                 "archive_task=%s kind=%s state=done elapsed_ms=%s",
@@ -411,12 +431,12 @@ class ArchiveService:
             for event in event_ids
         ]
         notices = {
-            "edited": ("notify_edits", T.ARCHIVE_SERVICE_MESSAGE_EDITED),
-            "deleted": ("notify_deletes", T.ARCHIVE_SERVICE_MESSAGE_DELETED),
-            "unknown_deleted": ("notify_deletes", T.ARCHIVE_SERVICE_UNKNOWN_DELETION),
-            "keyword": ("notify_keywords", T.ARCHIVE_SERVICE_KEYWORD_MATCH),
-            "reply_media": ("notify_enabled", T.ARCHIVE_SERVICE_EPHEMERAL),
-            "protected_media": ("notify_enabled", T.ARCHIVE_SERVICE_PROTECTED_ATTACHMENT),
+            "edited": ("notify_edits", T.text("ARCHIVE_SERVICE_MESSAGE_EDITED")),
+            "deleted": ("notify_deletes", T.text("ARCHIVE_SERVICE_MESSAGE_DELETED")),
+            "unknown_deleted": ("notify_deletes", T.text("ARCHIVE_SERVICE_UNKNOWN_DELETION")),
+            "keyword": ("notify_keywords", T.text("ARCHIVE_SERVICE_KEYWORD_MATCH")),
+            "reply_media": ("notify_enabled", T.text("ARCHIVE_SERVICE_EPHEMERAL")),
+            "protected_media": ("notify_enabled", T.text("ARCHIVE_SERVICE_PROTECTED_ATTACHMENT")),
         }
         rows = [
             row
@@ -450,7 +470,7 @@ class ArchiveService:
         kind = rows[0]["kind"]
         title = notices[kind][1]
         if len(rows) > 1:
-            title = T.ARCHIVE_SERVICE_DELETED_COUNT.format(value1=len(rows))
+            title = T.text("ARCHIVE_SERVICE_DELETED_COUNT").format(value1=len(rows))
         elif (
             kind == "reply_media"
             and not self.repository.db.execute(
@@ -458,8 +478,8 @@ class ArchiveService:
                 (owner["owner_id"], rows[0]["message_id"]),
             ).fetchone()
         ):
-            title = T.ARCHIVE_SERVICE_EPHEMERAL_UNAVAILABLE
-        text = T.ARCHIVE_SERVICE_NOTIFICATION_HEADER.format(
+            title = T.text("ARCHIVE_SERVICE_EPHEMERAL_UNAVAILABLE")
+        text = T.text("ARCHIVE_SERVICE_NOTIFICATION_HEADER").format(
             title=html.escape(title), chat=html.escape(rows[0]["title"])
         )
         if not owner["hide_content"]:
@@ -471,14 +491,14 @@ class ArchiveService:
                     text += "\n\n" + "\n\n".join(previews)
         if kind == "keyword":
             text += "\n" + html.escape(
-                T.ARCHIVE_REASON_MATCHES.format(words=", ".join(json.loads(rows[0]["payload"])["matches"]))
+                T.text("ARCHIVE_REASON_MATCHES").format(words=", ".join(json.loads(rows[0]["payload"])["matches"]))
             )
         buttons = []
         if self.config.public_url and kind != "keyword":
             buttons.append(
                 [
                     InlineKeyboardButton(
-                        text=T.ARCHIVE_SERVICE_OPEN_ARCHIVE,
+                        text=T.text("ARCHIVE_SERVICE_OPEN_ARCHIVE"),
                         web_app=WebAppInfo(
                             url=f"{self.config.public_url}/?chat={rows[0]['chat_id']}"
                             + (f"&message={rows[0]['message_id']}" if len(rows) == 1 and rows[0]["message_id"] else "")
@@ -523,10 +543,10 @@ class ArchiveService:
         start = max(0, prefix - 80)
         before_span = (prefix, len(before) - tail) if previous and before != after else (0, 0)
         after_span = (prefix, len(after) - tail) if previous and before != after else (0, 0)
-        return T.ARCHIVE_SERVICE_EDIT_COMPARISON.format(
+        return T.text("ARCHIVE_SERVICE_EDIT_COMPARISON").format(
             before=self._edit_preview(before, previous_payload, start, before_span)
             if previous
-            else html.escape(T.ARCHIVE_SERVICE_PREVIOUS_MISSING),
+            else html.escape(T.text("ARCHIVE_SERVICE_PREVIOUS_MISSING")),
             after=self._edit_preview(after, current_payload, start, after_span),
         )
 
@@ -548,7 +568,7 @@ class ArchiveService:
         if end < len(body):
             excerpt += "…"
         names = ", ".join(item["filename"] for item in payload.get("media", []))
-        return "\n".join(filter(None, (excerpt, html.escape(names[:120])))) or T.ARCHIVE_SERVICE_EMPTY_PREVIEW
+        return "\n".join(filter(None, (excerpt, html.escape(names[:120])))) or T.text("ARCHIVE_SERVICE_EMPTY_PREVIEW")
 
     async def _save_media(self, task: dict, owner: dict):
         prefetch = task["kind"] == "prefetch"
@@ -718,7 +738,7 @@ class ArchiveService:
             or member.status not in {"creator", "administrator"}
             or await self.bot.get_chat_member_count(owner["vault_chat_id"]) > 2
         ):
-            raise MediaError(T.ARCHIVE_SERVICE_VAULT_NOT_PRIVATE, code="vault_not_private")
+            raise MediaError(T.text("ARCHIVE_SERVICE_VAULT_NOT_PRIVATE"), code="vault_not_private")
         topic_id = media["topic_id"]
         if topic_id is None:
             topic = await self.bot.create_forum_topic(owner["vault_chat_id"], name=media["chat_title"][:128])
@@ -755,11 +775,11 @@ class ArchiveService:
     @staticmethod
     def _copy_caption(message: dict) -> str:
         label = (
-            T.ARCHIVE_SERVICE_COPY_DELETED
+            T.text("ARCHIVE_SERVICE_COPY_DELETED")
             if message["deleted_at"]
-            else T.ARCHIVE_SERVICE_COPY_EDITED
+            else T.text("ARCHIVE_SERVICE_COPY_EDITED")
             if message["edited_at"]
-            else T.ARCHIVE_SERVICE_COPY_SAVED
+            else T.text("ARCHIVE_SERVICE_COPY_SAVED")
         )
         return f"{label} · {message['chat_title']}\n{message['body']}"[:1000]
 
@@ -777,7 +797,7 @@ class ArchiveService:
         local = self.safe_path(media["local_path"], self.blobs) if media["local_path"] else None
         if kind == "live_photo":
             if not local or not local.is_file():
-                raise MediaError(T.ARCHIVE_WEB_REMOTE_MEDIA, code="live_photo_unavailable")
+                raise MediaError(T.text("ARCHIVE_WEB_REMOTE_MEDIA"), code="live_photo_unavailable")
             kind, value = "video", FSInputFile(local, filename=media["filename"])
         elif media["ephemeral"] and local is not None:
             value = FSInputFile(local, filename=media["filename"])
@@ -842,11 +862,11 @@ class ArchiveService:
 
     def check_media_send(self, media: dict) -> None:
         if media["protected"]:
-            raise MediaError(T.ARCHIVE_WEB_PROTECTED_MEDIA, code="protected_media")
+            raise MediaError(T.text("ARCHIVE_WEB_PROTECTED_MEDIA"), code="protected_media")
         if media["ephemeral"] and (
             not media["local_path"] or not self.safe_path(media["local_path"], self.blobs).is_file()
         ):
-            raise MediaError(T.ARCHIVE_WEB_EPHEMERAL_COPY_MISSING, code="ephemeral_copy_missing")
+            raise MediaError(T.text("ARCHIVE_WEB_EPHEMERAL_COPY_MISSING"), code="ephemeral_copy_missing")
 
     async def _export(self, task: dict, owner: dict) -> dict:
         owner_id = owner["owner_id"]
@@ -888,7 +908,7 @@ class ArchiveService:
                 raise
             for index, path in enumerate(files):
                 if stopped.is_set():
-                    raise MediaError(T.ARCHIVE_SERVICE_EXPORT_INVALIDATED, code="export_invalidated")
+                    raise MediaError(T.text("ARCHIVE_SERVICE_EXPORT_INVALIDATED"), code="export_invalidated")
                 self.repository.task_status(task["id"], "sending")
                 try:
                     await self.bot.send_document(
@@ -898,7 +918,9 @@ class ArchiveService:
                     )
                 except TelegramRetryAfter:
                     if index:
-                        raise MediaError(T.ARCHIVE_SERVICE_EXPORT_INCOMPLETE, code="export_incomplete") from None
+                        raise MediaError(
+                            T.text("ARCHIVE_SERVICE_EXPORT_INCOMPLETE"), code="export_incomplete"
+                        ) from None
                     raise
                 with self.repository.db:
                     self.repository.db.execute(
@@ -987,7 +1009,7 @@ class ArchiveService:
             or not bot_member.can_manage_topics
             or await self.bot.get_chat_member_count(chat_id) > 2
         ):
-            raise ValueError(T.ARCHIVE_SERVICE_VAULT_REQUIREMENTS)
+            raise ValueError(T.text("ARCHIVE_SERVICE_VAULT_REQUIREMENTS"))
         if self.repository.owner(owner_id)["vault_chat_id"] == chat_id:
             return
         with self.repository.db:
@@ -1027,7 +1049,7 @@ class ArchiveService:
             keyboard=[
                 [
                     KeyboardButton(
-                        text=T.ARCHIVE_SERVICE_SELECT_VAULT,
+                        text=T.text("ARCHIVE_SERVICE_SELECT_VAULT"),
                         request_chat=KeyboardButtonRequestChat(
                             request_id=8142,
                             chat_is_channel=False,
@@ -1048,7 +1070,9 @@ class ArchiveService:
                 "INSERT OR REPLACE INTO archive_vault_requests VALUES (?,?)", (owner["owner_id"], time.time() + 300)
             )
         self.repository.task_status(task["id"], "sending")
-        await self.bot.send_message(owner["owner_id"], T.ARCHIVE_SERVICE_VAULT_INSTRUCTIONS, reply_markup=keyboard)
+        await self.bot.send_message(
+            owner["owner_id"], T.text("ARCHIVE_SERVICE_VAULT_INSTRUCTIONS"), reply_markup=keyboard
+        )
 
     def maintain(self):
         now = time.time()

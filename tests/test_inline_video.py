@@ -7,13 +7,88 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from aiogram import Bot, Dispatcher
-from aiogram.methods import AnswerInlineQuery, EditMessageMedia, EditMessageReplyMarkup
-from aiogram.types import InlineQueryResultArticle, Update
+from aiogram.methods import AnswerInlineQuery, EditMessageMedia, EditMessageReplyMarkup, SendMessage
+from aiogram.types import InlineQueryResultArticle, InlineQueryResultCachedVideo, Update
 
 from core import texts as T
 from core.models import Asset, MediaBundle, RenderOptions
-from handlers import inline_video
+from handlers import inline_video, start
+from services.application import Application
 from services.inline_video import InlineVideos, inline_link
+from services.telegram_setup import localize_update
+from tests.support import DatabaseFixture
+
+
+class InlineHelpTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.bot = Bot(self.settings.token)
+        self.addAsyncCleanup(self.bot.session.close)
+        self.app = Application(self.settings, self.database, self.bot, None)
+        self.dispatcher = Dispatcher(app=self.app)
+        self.dispatcher.update.outer_middleware(localize_update)
+        self.dispatcher.include_routers(deepcopy(inline_video.router), deepcopy(start.router))
+
+    async def feed(self, **payload):
+        with patch.object(Bot, "__call__", new_callable=AsyncMock) as telegram:
+            await self.dispatcher.feed_update(self.bot, Update.model_validate({"update_id": 1, **payload}))
+            telegram.assert_awaited_once()
+            return telegram.await_args.args[0]
+
+    async def query(self, user, text):
+        answer = await self.feed(inline_query={"id": "test", "from": user, "query": text, "offset": ""})
+        self.assertIsInstance(answer, AnswerInlineQuery)
+        self.assertEqual(answer.cache_time, 0)
+        self.assertTrue(answer.is_personal)
+        return answer
+
+    async def test_empty_and_unsupported_queries_offer_localized_help(self):
+        for language, locale in (("ru", "ru"), ("en-US", "en"), ("fr", "ru")):
+            user = {"id": 456, "first_name": "Test", "is_bot": False, "language_code": language}
+            with self.subTest(language=language):
+                for query in ("", "  ", "https://example.com/video"):
+                    answer = await self.query(user, query)
+                    self.assertEqual(answer.results, [])
+                    self.assertEqual(answer.button.text, T.text("INLINE_HELP_BUTTON", locale))
+                    self.assertEqual(answer.button.start_parameter, "inline_help")
+
+                reply = await self.feed(
+                    message={
+                        "message_id": 1,
+                        "from": user,
+                        "chat": {"id": user["id"], "type": "private"},
+                        "date": 1700000000,
+                        "text": f"/start {answer.button.start_parameter}",
+                    }
+                )
+                self.assertIsInstance(reply, SendMessage)
+                self.assertEqual(reply.chat_id, user["id"])
+                self.assertEqual(reply.text, T.text("INLINE_HELP", locale))
+                self.assertIsNone(reply.reply_markup)
+        self.assertIsNone(self.app.archive.repository.owner(456))
+        self.assertIsNone(self.app.inline_videos.task)
+        self.assertIsNone(self.database.claim())
+
+    async def test_supported_link_keeps_cached_video_and_private_fallback(self):
+        user = {"id": 456, "first_name": "Test", "is_bot": False, "language_code": "en"}
+        url = "https://youtu.be/abcdefghijk"
+        video = InlineQueryResultCachedVideo(id="cached", video_file_id="telegram-video", title="Send video")
+        with patch.object(self.app.inline_videos, "result", return_value=video):
+            cached = await self.query(user, url)
+        self.assertEqual(cached.results, [video])
+        self.assertIsNone(cached.button)
+
+        fallback = await self.query(user, url)
+        self.assertEqual(fallback.results, [])
+        self.assertEqual(fallback.button.text, T.text("INLINE_OPEN_BOT", "en"))
+        self.assertTrue(fallback.button.start_parameter.startswith("iv_"))
+        self.assertEqual(self.app.inline_videos.consume(user["id"], fallback.button.start_parameter), url)
+
+    async def test_when_stopping_inline_query_returns_an_empty_answer(self):
+        self.app.accepting = False
+        user = {"id": 456, "first_name": "Test", "is_bot": False}
+        answer = await self.query(user, "")
+        self.assertEqual(answer.results, [])
+        self.assertIsNone(answer.button)
 
 
 class InlineSelectionTests(unittest.IsolatedAsyncioTestCase):

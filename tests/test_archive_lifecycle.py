@@ -385,7 +385,7 @@ class ArchiveEventReliabilityTests(ArchiveFixture, unittest.IsolatedAsyncioTestC
         for _ in range(2):
             await self.service._process(self.repo.claim())
         known, unknown = (call.args[1] for call in self.bot.send_message.await_args_list)
-        self.assertEqual(known, "<b>✏️ Сообщение изменено</b>\nTest chat")
+        self.assertEqual(known, "<b>Сообщение изменено</b>\nTest chat")
         self.assertEqual(unknown, known)
 
     async def test_profile_event_stays_in_archive_without_a_chat_notice(self):

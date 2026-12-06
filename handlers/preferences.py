@@ -39,14 +39,19 @@ def panel(scope: str, subject: int, app: Application):
         ]
 
     rows = [
-        choices("mode", [("slideshow", T.PREF_SLIDESHOW), ("photos", T.PREF_PHOTOS)]),
-        choices("photo_seconds", [(value, T.PREF_SECONDS.format(n=value)) for value in (2, 3, 5, 10)]),
-        choices("live_limit", [(0, T.PREF_FULL), (5, T.PREF_LIMIT.format(n=5)), (10, T.PREF_LIMIT.format(n=10))]),
+        choices("mode", [("slideshow", T.PREF_SLIDESHOW), ("photos", T.text("PREF_PHOTOS"))]),
+        choices("photo_seconds", [(value, T.text("PREF_SECONDS").format(n=value)) for value in (2, 3, 5, 10)]),
+        choices(
+            "live_limit",
+            [(0, T.text("PREF_FULL")), (5, T.text("PREF_LIMIT").format(n=5)), (10, T.text("PREF_LIMIT").format(n=10))],
+        ),
     ]
     if scope == "group":
-        rows.append(choices("senders", [("all", T.PREF_ALL), ("admins", T.PREF_ADMINS)]))
-        rows.append(choices("senders", [("selected", T.PREF_SELECTED), ("mine", T.PREF_SELF)]))
-    return T.PREF_GROUP if scope == "group" else T.PREF_PERSONAL, InlineKeyboardMarkup(inline_keyboard=rows)
+        rows.append(choices("senders", [("all", T.text("PREF_ALL")), ("admins", T.text("PREF_ADMINS"))]))
+        rows.append(choices("senders", [("selected", T.text("PREF_SELECTED")), ("mine", T.text("PREF_SELF"))]))
+    return T.text("PREF_GROUP") if scope == "group" else T.text("PREF_PERSONAL"), InlineKeyboardMarkup(
+        inline_keyboard=rows
+    )
 
 
 @router.message(Command("settings"))
@@ -55,7 +60,7 @@ async def settings_command(message: Message, app: Application) -> None:
         return
     target = await editable(message, message.from_user.id, app)
     if target is None:
-        await message.answer(T.PREF_FORBIDDEN)
+        await message.answer(T.text("PREF_FORBIDDEN"))
         return
     text, markup = panel(*target, app)
     await message.answer(text, reply_markup=markup)
@@ -64,15 +69,15 @@ async def settings_command(message: Message, app: Application) -> None:
 @router.callback_query(F.data.startswith("pref:"))
 async def change_preference(query: CallbackQuery, app: Application) -> None:
     if not isinstance(query.message, Message):
-        await query.answer(T.PREF_FORBIDDEN, show_alert=True)
+        await query.answer(T.text("PREF_FORBIDDEN"), show_alert=True)
         return
     target = await editable(query.message, query.from_user.id, app)
     if target is None:
-        await query.answer(T.PREF_FORBIDDEN, show_alert=True)
+        await query.answer(T.text("PREF_FORBIDDEN"), show_alert=True)
         return
     parts = (query.data or "").split(":")
     if len(parts) != 3:
-        await query.answer(T.HANDLERS_CALLBACKS_INVALID_BUTTON)
+        await query.answer(T.text("HANDLERS_CALLBACKS_INVALID_BUTTON"))
         return
     scope, subject = target
     name, value = parts[1:]
@@ -87,7 +92,7 @@ async def change_preference(query: CallbackQuery, app: Application) -> None:
             value = int(value) if name in {"photo_seconds", "live_limit"} else value
             app.database.set_preference(scope, subject, name, value)
     except ValueError:
-        await query.answer(T.HANDLERS_CALLBACKS_INVALID_BUTTON)
+        await query.answer(T.text("HANDLERS_CALLBACKS_INVALID_BUTTON"))
         return
     text, markup = panel(scope, subject, app)
     try:
@@ -95,19 +100,19 @@ async def change_preference(query: CallbackQuery, app: Application) -> None:
     except TelegramBadRequest as error:
         if "message is not modified" not in error.message.lower():
             raise
-    await query.answer(T.PREF_AUTOMATIC if name == "senders" and scope == "user" else T.PREF_SAVED)
+    await query.answer(T.text("PREF_AUTOMATIC") if name == "senders" and scope == "user" else T.text("PREF_SAVED"))
 
 
 @router.message(Command("allow", "deny"))
 async def allow_sender(message: Message, app: Application) -> None:
     target = await editable(message, message.from_user.id, app) if message.from_user else None
     if target is None or target[0] != "group":
-        await message.answer(T.PREF_FORBIDDEN)
+        await message.answer(T.text("PREF_FORBIDDEN"))
         return
     reply = message.reply_to_message
     if not reply or not reply.from_user or reply.from_user.is_bot:
-        await message.answer(T.PREF_REPLY_REQUIRED)
+        await message.answer(T.text("PREF_REPLY_REQUIRED"))
         return
     enabled = (message.text or "").split()[0].split("@")[0] == "/allow"
     app.database.allow_sender(target[1], reply.from_user.id, enabled)
-    await message.answer(T.PREF_ALLOWED if enabled else T.PREF_DENIED)
+    await message.answer(T.text("PREF_ALLOWED") if enabled else T.text("PREF_DENIED"))

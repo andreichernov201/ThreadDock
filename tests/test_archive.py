@@ -611,6 +611,22 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         response = await self.request("PATCH", "/api/settings", {"enabled": True, "consent": "archive-permitted-chats"})
         self.assertEqual(response.status, 200)
 
+    async def test_localized_api_errors_have_stable_keys_and_hide_details(self):
+        self.repo.update_owner(10, {"language": "en", "enabled": False})
+        response = await self.request("PATCH", "/api/settings", {"enabled": True})
+        expected = json.loads(response.body)
+        self.assertEqual(response.status, 400)
+        self.assertEqual(expected["code"], "invalid_request")
+        self.assertEqual(expected["message_key"], "consent_required")
+        self.assertIn("Confirm", expected["error"])
+        token, _ = self.repo.create_session(20, 3600)
+        foreign = await self.request("GET", "/api/stats?days=invalid", token=token)
+        data = json.loads(foreign.body)
+        self.assertEqual(data["message_key"], "invalid_query")
+        self.assertNotEqual(data["error"], expected["error"])
+        unauthorized = await self.request("GET", "/api/session", token="not-a-session")
+        self.assertEqual(json.loads(unauthorized.body)["message_key"], "401")
+
     async def test_csrf_origin_and_foreign_object_denied(self):
         foreign = self.ingest(owner=20, media=[self.photo()], archived=True)
         media = self.repo.message(20, foreign)["media"][0]["id"]
@@ -719,6 +735,23 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request("POST", "/api/delete-me", {"confirmation": "delete_archive"})).status, 200)
         self.assertEqual((await self.request("GET", "/api/session")).status, 401)
         self.assertIsNotNone(self.repo.message(20, other))
+
+    async def test_timezone_settings_and_calendar_filter_are_owner_scoped(self):
+        self.repo.update_owner(20, {"timezone_name": "Europe/Berlin", "timezone_auto": False})
+        invalid = await self.request("PATCH", "/api/settings", {"timezone_name": "Archive/Invalid"})
+        self.assertEqual(invalid.status, 400)
+        self.assertEqual(json.loads(invalid.body)["message_key"], "timezone_invalid")
+        saved = await self.request(
+            "PATCH", "/api/settings", {"timezone_name": "America/New_York", "timezone_auto": False}
+        )
+        self.assertEqual(saved.status, 200)
+        self.assertEqual(json.loads(saved.body)["timezone_name"], "America/New_York")
+        self.assertEqual(self.repo.owner(20)["timezone_name"], "Europe/Berlin")
+        response = await self.request("GET", "/api/stats?date_start=2026-03-08&date_end=2026-03-08")
+        self.assertEqual(response.status, 200)
+        period = json.loads(response.body)["period"]
+        self.assertEqual(period["end"] - period["start"], 23 * 3600)
+        self.assertEqual((await self.request("GET", "/api/stats?date_start=2026-03-08")).status, 400)
 
     async def test_old_demo_address_serves_only_production_assets(self):
         async with TestClient(TestServer(self.app)) as client:

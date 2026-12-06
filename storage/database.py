@@ -100,6 +100,7 @@ class Database(BusinessDedup):
             ("active_since", "REAL NOT NULL DEFAULT 0"),
             ("render_options", "TEXT NOT NULL DEFAULT '{}'"),
             ("phase", "TEXT NOT NULL DEFAULT 'prepare'"),
+            ("language", "TEXT NOT NULL DEFAULT 'ru'"),
             ("business_request_id", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if name not in columns:
@@ -208,7 +209,7 @@ class Database(BusinessDedup):
             if count + len(new) > capacity:
                 raise QueueFull()
             self.connection.executemany(
-                "INSERT INTO jobs(request_key,url,cache_key,chat_id,message_id,requester_id,thread_id,business_id,mode,created_at,updated_at,requested_at,render_options,business_request_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO jobs(request_key,url,cache_key,chat_id,message_id,requester_id,thread_id,business_id,mode,created_at,updated_at,requested_at,render_options,business_request_id,language) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 [
                     (
                         key,
@@ -225,6 +226,7 @@ class Database(BusinessDedup):
                         now,
                         json.dumps(asdict(render)),
                         business_request_id,
+                        destination.language,
                     )
                     for key, url, cache_key, business_request_id in new
                 ],
@@ -263,7 +265,7 @@ class Database(BusinessDedup):
                 key = f"media:{source['business_id']}:{source['chat_id']}:{source['message_id']}:{source['cache_key']}:{mode}"
                 self.connection.execute(
                     """INSERT INTO jobs(request_key,url,cache_key,chat_id,message_id,requester_id,
-                    thread_id,business_id,mode,created_at,updated_at,requested_at,render_options) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    thread_id,business_id,mode,created_at,updated_at,requested_at,render_options,language) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         key,
                         source["url"],
@@ -278,6 +280,7 @@ class Database(BusinessDedup):
                         now,
                         now,
                         source["render_options"],
+                        source["language"],
                     ),
                 )
         return "accepted"
@@ -288,7 +291,14 @@ class Database(BusinessDedup):
             row["id"],
             row["url"],
             row["cache_key"],
-            Destination(row["chat_id"], row["message_id"], row["requester_id"], row["thread_id"], row["business_id"]),
+            Destination(
+                row["chat_id"],
+                row["message_id"],
+                row["requester_id"],
+                row["thread_id"],
+                row["business_id"],
+                language=row["language"],
+            ),
             row["mode"],
             row["attempts"],
             row["progress"],
