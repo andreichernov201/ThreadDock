@@ -94,7 +94,7 @@ async def show_inline_status(query: CallbackQuery) -> None:
 @router.message(CommandStart(deep_link=True, magic=F.args == HELP_START_PARAMETER), F.chat.type == "private")
 async def start_inline_help(message: Message) -> None:
     await message.answer(
-        T.text("INLINE_HELP").format(open_bot=T.text("INLINE_OPEN_BOT"), return_to_chat=T.text("INLINE_RETURN")),
+        T.text("INLINE_HELP"),
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text=T.text("INLINE_HELP_TRY"), switch_inline_query="")]]
         ),

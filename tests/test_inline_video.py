@@ -62,13 +62,7 @@ class InlineHelpTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertIsInstance(reply, SendMessage)
                 self.assertEqual(reply.chat_id, user["id"])
-                self.assertEqual(
-                    reply.text,
-                    T.text("INLINE_HELP", locale).format(
-                        open_bot=T.text("INLINE_OPEN_BOT", locale),
-                        return_to_chat=T.text("INLINE_RETURN", locale),
-                    ),
-                )
+                self.assertEqual(reply.text, T.text("INLINE_HELP", locale))
                 button = reply.reply_markup.inline_keyboard[0][0]
                 self.assertEqual(button.text, T.text("INLINE_HELP_TRY", locale))
                 self.assertEqual(button.switch_inline_query, "")
