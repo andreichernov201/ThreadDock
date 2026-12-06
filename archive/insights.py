@@ -2,6 +2,7 @@
 
 import statistics
 
+from archive.categories import category_sql
 from archive.timezones import local_sql
 
 
@@ -45,17 +46,12 @@ def insights(repository, owner_id, start, end, chat_id, owner, sample):
         sum(m.saved_files) AS saved_files,sum(m.saved_bytes) AS saved_bytes
         FROM archive_media_statistics m WHERE {where} GROUP BY m.kind ORDER BY files DESC""")
     events = rows(
-        """SELECT e.kind,count(*) AS count FROM archive_event_statistics e
+        f"""SELECT {category_sql("e.kind")} AS category,count(*) AS count FROM archive_event_statistics e
         WHERE e.owner_id=? AND (?=0 OR e.chat_id=?) AND e.occurred_at>=? AND e.occurred_at<?
-        AND e.kind!='new' GROUP BY e.kind ORDER BY count DESC""",
+        AND e.kind!='new' GROUP BY category ORDER BY count DESC,category""",
         args,
     )
-    edits = rows(
-        """SELECT count(*) AS edits FROM archive_event_statistics e
-        WHERE e.owner_id=? AND (?=0 OR e.chat_id=?) AND e.occurred_at>=? AND e.occurred_at<?
-        AND e.kind='edited'""",
-        args,
-    )[0]["edits"]
+    event_counts = [{"kind": item["category"], "count": item["count"]} for item in events]
     daily = rows(
         f"""SELECT date({local_time},'unixepoch') AS day,count(*) AS messages
         FROM archive_message_statistics m WHERE {where} GROUP BY day ORDER BY day""",
@@ -91,8 +87,8 @@ def insights(repository, owner_id, start, end, chat_id, owner, sample):
         "weekdays": weekdays,
         "top_chats": chats,
         "media_types": media,
-        "event_counts": events,
-        "edit_events": edits,
+        "event_counts": event_counts,
+        "edit_events": next((item["count"] for item in event_counts if item["kind"] == "edited"), 0),
         "longest_active_streak": longest,
         "busiest_day": max(daily, key=lambda item: item["messages"]) if daily else None,
         "responses": response,

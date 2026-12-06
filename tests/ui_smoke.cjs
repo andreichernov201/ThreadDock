@@ -12,6 +12,7 @@ const assert = require("node:assert/strict");
         ".js": "text/javascript",
         ".css": "text/css",
         ".svg": "image/svg+xml",
+        ".woff2": "font/woff2",
     };
     const server = http.createServer(async (req, res) => {
         const name = new URL(req.url, "http://localhost").pathname.replace(
@@ -26,6 +27,8 @@ const assert = require("node:assert/strict");
                 "style.css",
                 "texts.js",
                 "icon.svg",
+                "onest-cyrillic.woff2",
+                "onest-latin.woff2",
             ].includes(file)
         ) {
             res.writeHead(404).end();
@@ -61,13 +64,24 @@ const assert = require("node:assert/strict");
         assert.equal((await guest.request.get(url + "assets/demo.js")).status(), 404);
         await guest.close();
         const fixture = createArchiveFixture();
-        await fixture.request("/api/settings", { body: { timezone_auto: true } });
+        await fixture.request("/api/settings", { body: { timezone_auto: true, enabled: false } });
+        const requests = [];
+        let failActivation = true;
         await page.addInitScript(() => {
             window.Telegram = { WebApp: { initData: "fixture", ready() {}, expand() {}, onEvent() {} } };
         });
         await page.route("**/api/**", async (route) => {
             const req = route.request();
-            if (new URL(req.url()).pathname.endsWith("/file")) {
+            const pathname = new URL(req.url()).pathname;
+            requests.push(pathname);
+            if (pathname === "/api/settings" && req.postDataJSON()?.enabled === true &&
+                req.postDataJSON()?.consent) {
+                if (failActivation) {
+                    failActivation = false;
+                    return route.fulfill({ status: 500, json: { code: "unavailable" } });
+                }
+            }
+            if (pathname.endsWith("/file")) {
                 return route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="gray"/></svg>' });
             }
             return route.fulfill({ json: await fixture.request(req.url(), { method: req.method(), body: req.postDataJSON() }) });
@@ -96,10 +110,32 @@ const assert = require("node:assert/strict");
             }
         }
         await page.goto(url + "?chat=99");
+        const activation = page.locator("#activate-archive");
+        await activation.waitFor();
+        assert.deepEqual(requests, ["/api/auth", "/api/session"]);
+        assert.equal(await activation.locator("input").count(), 0);
+        assert.equal(await page.evaluate(async () => (await document.fonts.load("14px Onest", "архив ThreadDock")).length), 2);
+        await screenshot("mobile-activation");
+        const activate = activation.getByRole("button", { name: "Включить архив" });
+        await activate.click();
+        await activation.getByRole("alert").waitFor();
+        assert.equal(requests.includes("/api/chats"), false);
+        const enable = page.waitForRequest((req) => req.postDataJSON()?.consent === "archive-permitted-chats");
+        await activation.getByRole("button", { name: "Попробовать ещё раз" }).click();
+        assert.deepEqual((await enable).postDataJSON(), { enabled: true, paused: false, consent: "archive-permitted-chats" });
         await page.locator("#archive-chat").waitFor();
         assert.equal(await page.locator("#archive-chat").inputValue(), "1");
         assert.match(await page.locator("#archive-chat option:checked").innerText(), /@anna_demo/);
         await page.goto(url + "?demo=1");
+        await page.locator(".event-row").first().waitFor();
+        assert.equal(await activation.count(), 0);
+        await page.locator('.bottom-nav [data-view="settings"]').click();
+        const storage = page.locator("#storage-form");
+        await storage.locator('input[name="enabled"]').uncheck();
+        await storage.getByRole("button", { name: "Сохранить" }).click();
+        await activation.waitFor();
+        await page.reload();
+        await activate.click();
         await page.locator(".event-row").first().waitFor();
         assert(await page.locator(".feed-day").count() > 0);
         assert.equal(await page.locator(".sidebar").isVisible(), false);
@@ -124,6 +160,10 @@ const assert = require("node:assert/strict");
                 document.documentElement.scrollWidth <= innerWidth + 1
             ),
         );
+        await page.locator('[data-action="filter"][data-mode="view_once"]').click();
+        await page.locator(".event-row").first().click();
+        await page.locator('dialog[open] .record-state').getByText("Одноразовые", { exact: true }).waitFor();
+        await page.locator('.record-toolbar [data-action="close-modal"]').click();
         await page.locator('[data-action="filter"][data-mode="edited"]')
             .click();
         await page.locator(".event-row").first().click();

@@ -217,6 +217,16 @@ export function createArchiveFixture() {
         occurred_at: now - 900,
         payload: {},
     }, {
+        id: 9,
+        kind: "view_once",
+        chat_id: 3,
+        chat_title: COPY.CREATEDEMOAPI_TITLE_3,
+        message_id: 5,
+        body: messages[4].body,
+        favorite: 0,
+        occurred_at: now - 360,
+        payload: {},
+    }, {
         id: 6,
         kind: "keyword",
         chat_id: 2,
@@ -351,7 +361,14 @@ export function createArchiveFixture() {
                 ) {
                     counts[event.kind] = (counts[event.kind] || 0) + 1;
                 }
-                return { items, next_cursor: null, counts };
+                return {
+                    items: items.map((item) => ({
+                        ...item,
+                        category: item.kind,
+                    })),
+                    next_cursor: null,
+                    counts,
+                };
             }
             if (route === "/api/gallery") {
                 return {
@@ -444,7 +461,7 @@ export function createArchiveFixture() {
                         event_counts: [{ kind: "edited", count: 92 }, {
                             kind: "deleted",
                             count: 38,
-                        }],
+                        }, { kind: "view_once", count: 1 }],
                         edit_events: 92,
                         longest_active_streak: 6,
                         responses: {

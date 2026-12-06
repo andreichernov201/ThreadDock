@@ -29,7 +29,8 @@ def statistics_for(
         row = db.execute(
             f"""SELECT count(*) AS messages,count(DISTINCT chat_id) AS chats,
             coalesce(sum(deleted_at IS NOT NULL),0) AS deleted,coalesce(sum(edited),0) AS edited,
-            coalesce(sum(outgoing),0) AS outgoing,coalesce(sum(favorite),0) AS favorites
+            count(*)-coalesce(sum(outgoing),0) AS incoming,coalesce(sum(outgoing),0) AS outgoing,
+            coalesce(sum(favorite),0) AS favorites
             FROM archive_message_statistics WHERE {route} AND sent_at>=? AND sent_at<?""",
             (*values, low, high),
         ).fetchone()
