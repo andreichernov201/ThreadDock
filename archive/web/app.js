@@ -731,25 +731,53 @@ function feedGroups(items) {
 }
 function eventRow(item) {
   const stamp = item.occurred_at ?? item.sent_at;
-  const kind = item.category || item.kind;
-  const label = COPY.EVENT_NAMES[kind] || COPY.SERVICE_MESSAGE;
-  const name = chatLabel(item.chat_title || COPY.CONVERSATION, item.username);
+  const kind = item.kind || item.category;
+  const category = item.category || kind;
+  const label = S.query ? COPY.SEARCH_RESULTS : ({
+    edited: COPY.MESSAGE_EDITED,
+    deleted: COPY.MESSAGE_DELETED,
+    unknown_deleted: COPY.MESSAGE_DELETED,
+    profile: COPY.PROFILE_CHANGED,
+    reply_media: COPY.REPLY_MEDIA,
+    protected_media: COPY.PROTECTED_ATTACHMENT,
+  })[kind] || COPY.EVENT_NAMES[category] || COPY.SERVICE_MESSAGE;
+  const glyph = S.query ? "chats" : ({
+    unknown_deleted: "trash",
+    reply_media: "file",
+    protected_media: "file",
+  })[kind] || eventGlyph[category] || "chats";
+  const chat = S.chats.find(({ id }) => id === item.chat_id);
+  const name = chatLabel(
+    item.chat_title || chat?.title || COPY.CONVERSATION,
+    item.username ?? chat?.username,
+  );
+  const attachments = (item.media_kinds ?? []).map(attachmentName).join(" · ");
   const excerpt = item.match_text || item.body || item.match_filenames ||
-    (item.media_kinds?.length ? attachmentName(item.media_kinds[0]) : "");
+    (kind === "unknown_deleted"
+      ? COPY.UNKNOWN_MESSAGE
+      : kind === "profile"
+      ? COPY.PROFILE_UPDATE
+      : attachments
+      ? ""
+      : COPY.SERVICE_MESSAGE);
   return `<div class="event-entry"><button class="event-row" data-action="event-details" data-id="${item.id}">
     <span class="event-avatar avatar c${
     (item.chat_id || 0) % 5
-  }" aria-hidden="true">${e(initials(name))}</span>
+  }"><span aria-hidden="true">${
+    e(initials(name))
+  }</span><span class="event-mark ${e(S.query ? "search" : kind)}" title="${
+    e(label)
+  }"><span class="sr-only">${e(label)}</span>${icon(glyph)}</span></span>
     <span class="event-main"><span class="event-line"><strong>${
     e(name)
   }</strong><time datetime="${new Date(stamp * 1000).toISOString()}">${
     time(stamp)
   }</time></span>
-    <span class="event-summary"><span class="event-category">${
-    e(label)
-  }</span>${
-    excerpt ? `<span class="event-text">${e(excerpt)}</span>` : ""
-  }</span></span>
+    ${excerpt ? `<span class="event-text">${e(excerpt)}</span>` : ""}${
+    attachments
+      ? `<span class="event-attachment-type">${e(attachments)}</span>`
+      : ""
+  }</span>
     ${
     item.favorite
       ? `<span class="event-star" title="${e(COPY.FAVORITES)}">${
