@@ -1053,14 +1053,9 @@ class ArchiveRepository:
             }
         rows = self.db.execute(
             f"""{match_cte} SELECT e.*,c.title AS chat_title,c.username,coalesce(v.body,m.body) AS body,m.favorite,m.outgoing,
-            CASE WHEN m.outgoing=1 THEN 'owner' WHEN m.sender_id=c.telegram_id THEN 'contact' END AS sender_role,
             (SELECT json_group_array(DISTINCT a.kind) FROM archive_media a
-              WHERE a.message_id=e.message_id AND a.owner_id=e.owner_id) AS media_kinds,
-            (SELECT json_group_array(json_object(
-                'id', a.id, 'kind',a.kind,'filename',a.filename,'status',a.status,'size',a.size,'ephemeral',a.ephemeral))
-              FROM (SELECT id,kind,filename,status,size,ephemeral FROM archive_media
-                    WHERE message_id=e.message_id AND owner_id=e.owner_id ORDER BY created_at,id LIMIT 3) a
-            ) AS preview_media {match_columns}
+              WHERE a.message_id=e.message_id AND a.owner_id=e.owner_id) AS media_kinds
+            {match_columns}
             FROM archive_events e JOIN archive_chats c ON c.id=e.chat_id AND c.owner_id=e.owner_id
             {match_join}
             LEFT JOIN archive_messages m ON m.id=e.message_id AND m.owner_id=e.owner_id
@@ -1073,7 +1068,6 @@ class ArchiveRepository:
                 "payload": json.loads(row["payload"]),
                 "category": event_category(row["kind"]),
                 "media_kinds": json.loads(row["media_kinds"]),
-                "preview_media": json.loads(row["preview_media"]),
             }
             for row in rows[:limit]
         ]

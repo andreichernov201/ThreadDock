@@ -1,10 +1,23 @@
 // User-facing Mini App copy and HTML templates.
 // {{0}}, {{1}}, ... are already escaped values supplied by the rendering code.
 const RU = {
+  "LOAD_FAILED_TITLE": "Не удалось загрузить",
+  "LOAD_FAILED_HELP": "Проверьте подключение и повторите попытку.",
+  "SAVE_FAILED_HELP":
+    "Не удалось сохранить. Проверьте подключение и нажмите «Сохранить» ещё раз.",
+  "RETRY": "Повторить",
+  "CONNECTION_HELP":
+    "Подключите ThreadDock в настройках Telegram Business и выберите переписки.",
+  "CONNECTION_ACTION": "Как подключить",
+  "EMPTY_STATS_HELP": "Выберите другой период или чат.",
+  "EMPTY_STATS_TITLE": "Нет активности за этот период",
+  "EMPTY_MEDIA_TITLE": "Нет вложений",
+  "MEDIA_COPY_TITLE": "Копия недоступна",
+  "CLEAR_SEARCH": "Очистить поиск",
+  "MAIN_NAVIGATION": "Разделы архива",
+  "RECORD_SENDER": "Отправитель",
   "FEED_FROM_YOU": "Вы",
-  "FEED_FROM_CONTACT": "Входящее",
   "FEED_CLEAR_DATES": "Сбросить даты",
-  "FEED_MORE_ATTACHMENTS": "Ещё вложения",
   "FEED_NO_FILTERED_EVENTS": "За выбранный период событий нет.",
   "CHOOSE_DATE": "Выбрать",
   "STATS_GROUP": "Группировка",
@@ -412,10 +425,23 @@ const RU = {
 };
 
 const EN = {
+  "LOAD_FAILED_TITLE": "Could not load",
+  "LOAD_FAILED_HELP": "Check your connection and try again.",
+  "SAVE_FAILED_HELP":
+    "Could not save. Check your connection and select Save again.",
+  "RETRY": "Retry",
+  "CONNECTION_HELP":
+    "Connect ThreadDock in Telegram Business settings and choose your chats.",
+  "CONNECTION_ACTION": "Connection setup",
+  "EMPTY_STATS_HELP": "Choose a different period or chat.",
+  "EMPTY_STATS_TITLE": "No activity in this period",
+  "EMPTY_MEDIA_TITLE": "No attachments",
+  "MEDIA_COPY_TITLE": "Copy unavailable",
+  "CLEAR_SEARCH": "Clear search",
+  "MAIN_NAVIGATION": "Archive sections",
+  "RECORD_SENDER": "Sender",
   "FEED_FROM_YOU": "You",
-  "FEED_FROM_CONTACT": "Incoming",
   "FEED_CLEAR_DATES": "Clear dates",
-  "FEED_MORE_ATTACHMENTS": "More attachments",
   "FEED_NO_FILTERED_EVENTS": "No events in this period.",
   "CHOOSE_DATE": "Select",
   "STATS_GROUP": "Group by",

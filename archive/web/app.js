@@ -112,6 +112,7 @@ const S = {
   showSearch: false,
   showChatFilter: false,
   counts: {},
+  viewError: null,
   reads: new AbortController(),
 };
 function setLanguage(language) {
@@ -171,6 +172,7 @@ const size = (bytes) => {
   }).format(large ? bytes / 1e6 : Math.ceil(bytes / 1000));
 };
 const root = document.querySelector("#app");
+const startupMarkup = root.innerHTML;
 const modal = document.querySelector("#modal");
 let toastTimer, searchTimer;
 let viewRequest, pollRequest, chatsRequest, timezoneRequest, statisticsView;
@@ -346,6 +348,7 @@ function clearPrivate() {
   S.owner = null;
   S.meta = null;
   S.counts = {};
+  S.viewError = null;
   S.cursor = S.cursorBefore = null;
   S.newEvents = 0;
   S.query = "";
@@ -374,11 +377,20 @@ function resetReads() {
 }
 function showLogin(
   message = COPY.OPEN_THIS_APP_USING_THE_BUTTON_IN_THREADDOCK,
+  failure = false,
 ) {
   root.innerHTML =
-    `<div class="boot"><div class="lock-card panel"><div class="brand-symbol">t<span>·</span></div><h1>ThreadDock</h1><p>${
-      e(message)
-    }</p></div></div>`;
+    `<div class="boot"><div class="lock-card panel"><div class="brand-symbol">t<span>·</span></div><h1>ThreadDock</h1>
+    ${
+      failure
+        ? statePanel(
+          "load-error",
+          COPY.LOAD_FAILED_TITLE,
+          message,
+          retryButton("retry-login"),
+        )
+        : `<p>${e(message)}</p>`
+    }</div></div>`;
 }
 function showLock() {
   S.locked = true;
@@ -408,7 +420,7 @@ function showActivation() {
     <button class="button primary" type="submit">${
       e(COPY.ENABLE_ARCHIVE)
     }</button>
-    <p class="activation-error" role="alert" hidden></p>
+    <p class="activation-error form-error" role="alert" hidden></p>
   </form></div>`;
 }
 async function loadChats() {
@@ -452,7 +464,10 @@ async function bootstrap(meta) {
       }
     }).catch(fail);
   }
-  await load(false);
+  if (await load(false) === false) return;
+  await openPendingMessage();
+}
+async function openPendingMessage() {
   if (S.pendingMessage) {
     const id = S.pendingMessage;
     S.pendingMessage = 0;
@@ -468,6 +483,8 @@ async function boot() {
     showLogin();
     return;
   }
+  root.innerHTML = startupMarkup;
+  root.querySelector("[role=status]").setAttribute("aria-label", COPY.LOADING);
   try {
     const auth = await api.request("/api/auth", {
       method: "POST",
@@ -501,7 +518,12 @@ async function boot() {
       : 0;
     await bootstrap(auth.session);
   } catch (error) {
-    showLogin(error instanceof UserError ? error.message : COPY.ACTION_FAILED);
+    if (error.name !== "AbortError") {
+      showLogin(
+        error instanceof UserError ? error.message : COPY.LOAD_FAILED_HELP,
+        true,
+      );
+    }
   }
 }
 function navButtons() {
@@ -514,7 +536,9 @@ function navButtons() {
   ], ["settings", COPY.SETTINGS]].map(([key, label]) =>
     `<button data-action="nav" data-view="${key}" class="${
       S.view === key ? "active" : ""
-    }">${icon(key)}<span>${e(label)}</span></button>`
+    }" ${S.view === key ? 'aria-current="page"' : ""}>${icon(key)}<span>${
+      e(label)
+    }</span></button>`
   ).join("");
 }
 function shell(content) {
@@ -560,8 +584,12 @@ function shell(content) {
       }">${icon("lock")}</button>`
       : ""
   }</div></header>
-    ${S.view !== "settings" ? statusBanner() : ""}${content}</main>
-    <nav class="bottom-nav">${navButtons()}</nav></div>`;
+    ${
+    S.view !== "settings" && !S.viewError ? statusBanner() : ""
+  }${content}</main>
+    <nav class="bottom-nav" aria-label="${
+    e(COPY.MAIN_NAVIGATION)
+  }">${navButtons()}</nav></div>`;
   watchPagination();
   if (tg?.BackButton) S.chat ? tg.BackButton.show() : tg.BackButton.hide();
   loadThumbnails();
@@ -579,13 +607,18 @@ function watchPagination() {
   pageObserver.observe(sentinel);
 }
 function statusBanner() {
-  if (!S.owner.paused) return "";
+  const missing = S.meta.connections?.every((connection) =>
+    !connection.enabled
+  );
+  if (!S.owner.paused && !missing) return "";
+  const title = missing ? COPY.CONNECTION_MISSING : COPY.ARCHIVE_PAUSED;
+  const description = missing ? COPY.CONNECTION_HELP : COPY.PAUSED_DESCRIPTION;
   return `<div class="connection-banner">${icon("shield")}<div><strong>${
-    e(COPY.ARCHIVE_PAUSED)
+    e(title)
   }</strong><p>${
-    e(COPY.PAUSED_DESCRIPTION)
-  }</p></div><button class="button primary" data-action="nav" data-view="settings">${
-    e(COPY.SET_UP)
+    e(description)
+  }</p></div><button class="button" data-action="nav" data-view="settings">${
+    e(missing ? COPY.CONNECTION_ACTION : COPY.SET_UP)
   }</button></div>`;
 }
 function filterBar() {
@@ -594,11 +627,13 @@ function filterBar() {
     ...Object.keys(eventGlyph).map((kind) => [kind, COPY.EVENT_NAMES[kind]]),
     ["favorites", COPY.FAVORITES],
   ];
-  return `<div class="filters">${
+  return `<div class="filters" role="group" aria-label="${e(COPY.FILTERS)}">${
     labels.map(([key, label]) =>
       `<button class="filter ${
         S.mode === key ? "active" : ""
-      }" data-action="filter" data-mode="${key}">${e(label)}${
+      }" data-action="filter" data-mode="${key}" aria-pressed="${
+        S.mode === key
+      }">${e(label)}${
         S.counts[key] ? `<span>${fmt(S.counts[key])}</span>` : ""
       }</button>`
     ).join("")
@@ -650,9 +685,25 @@ function empty(
   description =
     COPY.EVENTS_APPEAR_AFTER_THE_BOT_RECEIVES_MESSAGES_FROM_CONNECTED_CHATS,
 ) {
-  return `<div class="empty"><div class="empty-icon">${icon("feed")}</div><h2>${
-    e(title)
-  }</h2><p>${e(description)}</p></div>`;
+  return statePanel("empty", title, description);
+}
+function statePanel(kind, title, description, actions = "") {
+  const tag = kind === "media-unavailable"
+    ? "h3"
+    : kind === "empty-stats"
+    ? "h4"
+    : "h2";
+  return `<section class="view-state" data-state="${kind}" ${
+    kind === "load-error" ? 'role="alert"' : ""
+  }>
+    <${tag}>${e(title)}</${tag}>${
+    description ? `<p>${e(description)}</p>` : ""
+  }${actions}</section>`;
+}
+function retryButton(action) {
+  return `<button class="button" type="button" data-action="${action}">${
+    e(COPY.RETRY)
+  }</button>`;
 }
 function more() {
   return S.cursor
@@ -679,91 +730,34 @@ function feedGroups(items) {
   ).join("");
 }
 function eventRow(item) {
-  const stamp = item.occurred_at || item.sent_at;
+  const stamp = item.occurred_at ?? item.sent_at;
   const kind = item.category || item.kind;
   const label = COPY.EVENT_NAMES[kind] || COPY.SERVICE_MESSAGE;
-  const glyph = eventGlyph[kind] || "chats";
-  const chat = S.chats.find((c) => c.id === item.chat_id);
-  const name = chatLabel(
-    item.chat_title || chat?.title || COPY.CONVERSATION,
-    item.username ?? chat?.username,
-  );
-  const message = item.message_id;
-  const id = message || item.chat_id;
-  const role = item.sender_role === "owner"
-    ? COPY.FEED_FROM_YOU
-    : item.sender_role === "contact"
-    ? COPY.FEED_FROM_CONTACT
-    : "";
-  const attachments = item.preview_media || [];
-  const body =
-    [item.match_text, item.match_filenames].filter(Boolean).join(" · ") ||
-    item.body ||
-    (item.kind === "unknown_deleted"
-      ? COPY.UNKNOWN_MESSAGE
-      : kind === "profile"
-      ? COPY.PROFILE_UPDATE
-      : attachments.length
-      ? ""
-      : COPY.SERVICE_MESSAGE);
-  return `<div class="event-entry"><button class="event-row" data-action="${
-    message ? "message" : "chat"
-  }" data-id="${id}" data-category="${e(item.category || "")}" aria-label="${
-    e(name)
-  }: ${e(label)}">
-      <span class="event-avatar avatar c${(item.chat_id || 0) % 5}">${
-    e(initials(name))
-  }<span class="event-mark ${e(kind)}" title="${e(label)}">${
-    icon(glyph)
-  }</span></span>
-      <span class="event-main"><span class="event-line"><strong>${
+  const name = chatLabel(item.chat_title || COPY.CONVERSATION, item.username);
+  const excerpt = item.match_text || item.body || item.match_filenames ||
+    (item.media_kinds?.length ? attachmentName(item.media_kinds[0]) : "");
+  return `<div class="event-entry"><button class="event-row" data-action="event-details" data-id="${item.id}">
+    <span class="event-avatar avatar c${
+    (item.chat_id || 0) % 5
+  }" aria-hidden="true">${e(initials(name))}</span>
+    <span class="event-main"><span class="event-line"><strong>${
     e(name)
   }</strong><time datetime="${new Date(stamp * 1000).toISOString()}">${
     time(stamp)
   }</time></span>
-    <span class="event-context">${
-    e([role, label].filter(Boolean).join(" · "))
-  }</span><span class="event-text">${e(body)}</span>${
-    attachments.length
-      ? `<span class="event-attachments">${
-        attachments.slice(0, 2).map(feedAttachment).join("")
-      }
-        ${
-        attachments.length > 2
-          ? `<span class="event-context">${
-            e(COPY.FEED_MORE_ATTACHMENTS)
-          }</span>`
-          : ""
-      }</span>`
-      : item.media_kinds?.length
-      ? `<span class="event-media">${
-        item.media_kinds.map((kind) =>
-          `<span data-kind="${e(kind)}">${icon(attachmentGlyph(kind))}${
-            e(attachmentName(kind))
-          }</span>`
-        ).join("")
+    <span class="event-summary"><span class="event-category">${
+    e(label)
+  }</span>${
+    excerpt ? `<span class="event-text">${e(excerpt)}</span>` : ""
+  }</span></span>
+    ${
+    item.favorite
+      ? `<span class="event-star" title="${e(COPY.FAVORITES)}">${
+        icon("star")
       }</span>`
       : ""
-  }</span>
-      ${item.favorite ? `<span class="event-star">${icon("star")}</span>` : ""}
-    </button><button class="icon-button event-delete" data-action="delete-event" data-id="${item.id}" data-record="${
-    message ? "1" : "0"
-  }" aria-label="${e(COPY.DELETE_RECORD)}" title="${e(COPY.DELETE_RECORD)}">${
-    icon("trash")
-  }</button></div>`;
-}
-function feedAttachment(media) {
-  const photo = media.kind === "photo" && media.status === "ready" &&
-    media.size <= 1024 * 1024;
-  return `<span class="event-attachment" data-kind="${e(media.kind)}">
-    <span class="event-attachment-icon" ${
-    photo ? `data-id="${e(media.id)}"` : ""
-  }>
-      ${icon(attachmentGlyph(media.kind))}</span>
-    <span><strong>${e(media.filename)}</strong><small>${
-    e(attachmentName(media.kind))
-  } ·
-    ${e(attachmentStatus(media))}</small></span></span>`;
+  }
+    </button></div>`;
 }
 function newEventsButton() {
   return S.newEvents
@@ -773,17 +767,23 @@ function newEventsButton() {
     : "";
 }
 function renderFeed() {
+  const emptyFeed = S.query
+    ? statePanel(
+      "no-results",
+      COPY.NO_RESULTS,
+      COPY.TRY_ANOTHER_WORD_OR_FILTER,
+      `<button class="button" type="button" data-action="clear-search">${
+        e(COPY.CLEAR_SEARCH)
+      }</button>`,
+    )
+    : empty(
+      COPY.NOTHING_HERE_YET,
+      S.feedStart ? COPY.FEED_NO_FILTERED_EVENTS : undefined,
+    );
   shell(
     `${filterBar()}<section class="archive-feed"><div id="new-events">${newEventsButton()}</div>
     <div class="feed">${
-      S.items.length ? feedGroups(S.items) : empty(
-        S.query ? COPY.NO_RESULTS : COPY.NOTHING_HERE_YET,
-        S.query
-          ? COPY.TRY_ANOTHER_WORD_OR_FILTER
-          : S.feedStart
-          ? COPY.FEED_NO_FILTERED_EVENTS
-          : undefined,
-      )
+      S.items.length ? feedGroups(S.items) : emptyFeed
     }</div>${more()}</section>`,
   );
 }
@@ -820,7 +820,7 @@ function renderGallery() {
       e(COPY.MEDIA),
       S.items.map(galleryCard).join(""),
       S.items.length ? "" : empty(
-        COPY.NOTHING_HERE_YET,
+        COPY.EMPTY_MEDIA_TITLE,
         COPY.EMPTY_MEDIA,
       ),
       more(),
@@ -898,9 +898,9 @@ function statsControls() {
     <label class="field">${e(COPY.PERIOD)}<select id="stats-days">${
     options(periods, S.statsDays)
   }</select></label>
-    <label class="field">${e(COPY.STATS_GROUP)}<select id="stats-group">${
-    options(groups, S.statsGroup)
-  }</select></label>
+    <label class="field stats-group-field">${
+    e(COPY.STATS_GROUP)
+  }<select id="stats-group">${options(groups, S.statsGroup)}</select></label>
     ${dateField(COPY.STATS_FROM, "stats-start", S.statsStart)}
     ${dateField(COPY.STATS_TO, "stats-end", S.statsEnd)}
     <button class="button" type="button" data-action="stats-period">${
@@ -1018,14 +1018,19 @@ function timezoneFields(owner) {
 
 function renderSettings() {
   const o = S.owner;
-  const connected = S.meta.connections.some((item) => item.enabled);
+  const connected = S.meta.connections?.some((item) => item.enabled);
   const deletion = S.meta.deletion;
   shell(
     fill(
       COPY.RENDERSETTINGS_TEMPLATE_2,
       e(COPY.ARCHIVING),
       connected ? "" : "off",
-      connected ? COPY.CONNECTION_ACTIVE : COPY.CONNECTION_MISSING,
+      connected
+        ? e(COPY.CONNECTION_ACTIVE)
+        : `<span>${e(COPY.CONNECTION_MISSING)}
+          <small class="connection-help">${
+          e(COPY.CONNECTION_HELP)
+        }</small></span>`,
       toggle("enabled", COPY.ARCHIVING_SETTING),
       toggle("paused", COPY.PAUSE),
       e(COPY.RETENTION),
@@ -1130,18 +1135,36 @@ function renderSettings() {
   );
 }
 function renderSkeleton(view) {
-  const count = view === "stats" ? 4 : 6;
+  const count = ["stats", "settings"].includes(view) ? 4 : 6;
   shell(
-    `${view === "stats" ? statsControls() : view === "feed" ? filterBar() : ""}
+    `${viewControls(view)}
     <div class="skeleton skeleton-${view}" role="status" aria-label="${
       e(COPY.LOADING)
     }">
-    ${"<i></i>".repeat(count)}</div>`,
+    <div class="skeleton-shapes" aria-hidden="true">${
+      "<i></i>".repeat(count)
+    }</div></div>`,
   );
+}
+function viewControls(view) {
+  return view === "stats"
+    ? statsControls()
+    : view === "feed"
+    ? filterBar()
+    : "";
 }
 function render() {
   if (S.locked) return;
-  if (S.view === "settings") renderSettings();
+  if (S.viewError?.view === S.view) {
+    shell(
+      viewControls(S.view) + statePanel(
+        "load-error",
+        COPY.LOAD_FAILED_TITLE,
+        S.viewError.message,
+        retryButton("retry-view"),
+      ),
+    );
+  } else if (S.view === "settings") renderSettings();
   else if (S.view === "stats") {
     if (statisticsView && S.stats) {
       shell(
@@ -1149,7 +1172,7 @@ function render() {
           S.stats,
           S.lang,
           COPY,
-          { e, fmt, chatLabel, timezone: timezoneLabel(S.owner) },
+          { e, fmt, chatLabel, timezone: timezoneLabel(S.owner), statePanel },
         ),
       );
     } else renderSkeleton("stats");
@@ -1221,9 +1244,28 @@ async function load(append = false, filters) {
         S.cursor = data.next_cursor;
         S.cursorBefore = data.next_before ?? null;
         S.newEvents = 0;
+        S.viewError = null;
         if (append && appendPage(view, data.items, preceding)) return;
       }
-      if (!signal.aborted) render();
+      if (!signal.aborted) {
+        S.viewError = null;
+        render();
+      }
+    } catch (error) {
+      if (signal.aborted || error.name === "AbortError" || !S.owner?.enabled) {
+        return false;
+      }
+      if (append) throw error;
+      S.viewError = {
+        view,
+        filters,
+        message:
+          error instanceof UserError && error.message !== COPY.ACTION_FAILED
+            ? error.message
+            : COPY.LOAD_FAILED_HELP,
+      };
+      render();
+      return false;
     } finally {
       if (viewRequest === request) viewRequest = null;
     }
@@ -1235,6 +1277,8 @@ async function navigate(view) {
   detailRequest?.abort();
   clearTimeout(searchTimer);
   S.view = view;
+  S.viewError = null;
+  S.pendingMessage = 0;
   S.chat = 0;
   S.mode = "all";
   S.query = "";
@@ -1296,7 +1340,39 @@ function openModal(title, body, actions = "") {
   if (!modal.open) modal.showModal();
   showTaskProgress();
 }
-async function openMessage(id, category) {
+async function openEvent(id) {
+  const event = S.items.find((item) => item.id === id);
+  if (!event) return;
+  if (event.message_id) {
+    await openMessage(event.message_id, event.category, event);
+    return;
+  }
+  detailRequest?.abort();
+  S.openMessage = null;
+  const name = chatLabel(event.chat_title, event.username);
+  const before = event.payload?.before, after = event.payload?.after;
+  const profile = (value) => value && chatLabel(value.title, value.username);
+  openModal(
+    name,
+    `<div class="record-header">${e(COPY.PROFILE_UPDATE)} · ${
+      time(event.occurred_at, true)
+    }</div>
+    <dl class="record-details"><div><dt>${e(COPY.BEFORE)}</dt><dd>${
+      e(profile(before) || "—")
+    }</dd></div>
+    <div><dt>${e(COPY.AFTER)}</dt><dd>${
+      e(profile(after) || "—")
+    }</dd></div></dl>`,
+    `<button class="button" data-action="chat" data-id="${event.chat_id}">${
+      e(COPY.OPEN_CHAT)
+    }</button>
+    <button class="button danger" data-action="delete-event" data-id="${event.id}" data-record="0">${
+      e(COPY.DELETE_RECORD)
+    }</button>`,
+  );
+  modal.dataset.view = "record";
+}
+async function openMessage(id, category, event) {
   detailRequest?.abort();
   const controller = new AbortController();
   detailRequest = controller;
@@ -1308,6 +1384,12 @@ async function openMessage(id, category) {
   S.openMessage = message;
   const kind = category || message.category || message.kind;
   const label = COPY.EVENT_NAMES[kind] || COPY.SERVICE_MESSAGE;
+  const body = event?.body ?? message.body;
+  const sender = message.outgoing
+    ? COPY.FEED_FROM_YOU
+    : message.sender_id
+    ? name
+    : "";
   const changes = (message.versions || []).filter((version) => version.edited);
   const history = changes.map((version, index) =>
     `<section class="version"><small>${e(COPY.VERSION_PREFIX)}${index + 1} · ${
@@ -1359,7 +1441,7 @@ async function openMessage(id, category) {
   <div class="record-header"><div class="avatar c${message.chat_id % 5}">${
       e(initials(message.chat_title))
     }</div><div><h2>${e(name)}</h2><p>${
-      time(message.sent_at, true)
+      time(event?.occurred_at ?? message.sent_at, true)
     }</p></div></div>
   <span class="record-state ${e(kind)}">${icon(eventGlyph[kind] || "file")}${
       e(label)
@@ -1400,11 +1482,12 @@ async function openMessage(id, category) {
   <div class="record-actions"><button data-action="chat" data-id="${message.chat_id}">${
       icon("chats")
     }${e(COPY.OPEN_CHAT)}${icon("arrow")}</button></div>
-  <div class="record-actions"><button class="danger" data-action="delete-message" data-id="${id}">${
-      icon("trash")
-    }${e(COPY.DELETE_RECORD)}</button></div><p class="record-note">${
-      e(COPY.ARCHIVE_COPY_NOTE)
-    }</p>`;
+  <div class="record-actions"><button class="danger" data-action="${
+      event ? "delete-event" : "delete-message"
+    }"
+    data-id="${event?.id ?? id}" data-record="1">${icon("trash")}${
+      e(COPY.DELETE_RECORD)
+    }</button></div><p class="record-note">${e(COPY.ARCHIVE_COPY_NOTE)}</p>`;
   modal.dataset.view = "record";
   modal.setAttribute("aria-label", name);
   if (!modal.open) modal.showModal();
@@ -1555,7 +1638,16 @@ function showUnavailableMedia(media, message) {
       e(COPY.SEND_TO_TELEGRAM),
       media.id,
     );
-  openModal(media.filename, `<p>${e(message)}</p>`, actions);
+  const title = media.status === "pending"
+    ? COPY.SAVING_FILE
+    : media.status === "remote" && !media.ephemeral
+    ? COPY.IN_TELEGRAM
+    : COPY.MEDIA_COPY_TITLE;
+  openModal(
+    media.filename,
+    statePanel("media-unavailable", title, title === message ? "" : message),
+    actions,
+  );
 }
 async function previewMedia(id) {
   const media = S.items.find((item) => item.id === id) ||
@@ -1613,14 +1705,9 @@ async function previewMedia(id) {
 }
 function loadThumbnails() {
   thumbnailObserver?.disconnect();
-  if (!["feed", "gallery"].includes(S.view) || !window.IntersectionObserver) {
-    return;
-  }
-  const mediaItems = S.view === "gallery"
-    ? S.items
-    : S.items.flatMap((item) => item.preview_media || []);
+  if (S.view !== "gallery" || !window.IntersectionObserver) return;
   const candidates = new Map(
-    mediaItems.filter((media) =>
+    S.items.filter((media) =>
       media.kind === "photo" && media.status === "ready" &&
       media.size <= 1024 * 1024
     ).map((media) => [media.id, media]),
@@ -1644,7 +1731,7 @@ function loadThumbnails() {
     }
   }, { rootMargin: "160px" });
   document.querySelectorAll(
-    ".gallery .media-preview, .feed .event-attachment-icon[data-id]",
+    ".gallery .media-preview",
   ).forEach((target) => {
     if (candidates.has(target.dataset.id)) thumbnailObserver.observe(target);
   });
@@ -1838,7 +1925,19 @@ document.addEventListener("click", async (event) => {
   if (!button) return;
   const action = button.dataset.action;
   try {
-    if (action === "nav") await navigate(button.dataset.view);
+    if (action === "retry-login") await boot();
+    else if (action === "retry-view") {
+      const filters = S.viewError?.filters;
+      renderSkeleton(S.view);
+      if (await load(false, filters) !== false) await openPendingMessage();
+    } else if (action === "clear-search") {
+      clearTimeout(searchTimer);
+      S.query = "";
+      S.cursor = null;
+      if (await load() !== false) {
+        document.querySelector("#global-search")?.focus();
+      }
+    } else if (action === "nav") await navigate(button.dataset.view);
     else if (action === "feed-search") {
       S.showSearch = !S.showSearch;
       render();
@@ -1866,8 +1965,8 @@ document.addEventListener("click", async (event) => {
     else if (action === "refresh") {
       await loadChats();
       await load();
-    } else if (action === "message") {
-      await openMessage(Number(button.dataset.id), button.dataset.category);
+    } else if (action === "event-details") {
+      await openEvent(Number(button.dataset.id));
     } else if (action === "favorite") {
       await api.request(`/api/messages/${button.dataset.id}/favorite`, {
         method: "POST",
@@ -1950,6 +2049,8 @@ document.addEventListener("click", async (event) => {
       } finally {
         button.disabled = false;
       }
+    } else if (action === "stats-filters") {
+      document.querySelector("#stats-days")?.focus();
     } else if (action === "stats-chat") {
       const chat = Number(button.dataset.id);
       if (chat !== S.chat) {
@@ -1965,6 +2066,9 @@ document.addEventListener("click", async (event) => {
       }
     } else if (action === "calendar-day") {
       const calendar = button.closest(".dashboard-calendar");
+      calendar.querySelector('[data-action="calendar-day"][tabindex="0"]')
+        ?.setAttribute("tabindex", "-1");
+      button.tabIndex = 0;
       calendar.querySelector('[aria-pressed="true"]')?.setAttribute(
         "aria-pressed",
         "false",
@@ -2021,6 +2125,26 @@ document.addEventListener("click", async (event) => {
   }
 });
 
+const settingsForms = new Set([
+  "storage-form",
+  "notification-form",
+  "keyword-form",
+  "chat-settings-form",
+  "pin-form",
+  "vault-form",
+  "unlock-form",
+]);
+function showFormError(form, message) {
+  let notice = form.querySelector(".form-error");
+  if (!notice) {
+    notice = document.createElement("p");
+    notice.className = "form-error";
+    notice.setAttribute("role", "alert");
+    form.append(notice);
+  }
+  notice.textContent = message;
+  notice.hidden = false;
+}
 document.addEventListener("submit", async (event) => {
   const form = event.target;
   if (!(form instanceof HTMLFormElement)) return;
@@ -2028,6 +2152,8 @@ document.addEventListener("submit", async (event) => {
   const data = new FormData(form);
   const button = form.querySelector("button[type=submit],button:not([type])");
   if (button?.disabled) return;
+  const notice = form.querySelector(".form-error");
+  if (notice) notice.hidden = true;
   if (button) button.disabled = true;
   try {
     if (form.id === "feed-period") {
@@ -2228,8 +2354,12 @@ document.addEventListener("submit", async (event) => {
         S.stats = null;
         renderSkeleton(S.view);
         try {
-          await loadChats();
-          await load();
+          await loadChats().catch(fail);
+          if (epoch !== S.epoch) return;
+          if (await load() === false) {
+            toast(COPY.DELETION_REFRESH_FAILED);
+            return;
+          }
         } catch (error) {
           if (epoch === S.epoch) toast(COPY.DELETION_REFRESH_FAILED);
           return;
@@ -2248,6 +2378,16 @@ document.addEventListener("submit", async (event) => {
         : COPY.ACTIVATION_FAILED;
       notice.hidden = false;
       button.textContent = COPY.RETRY_ACTIVATION;
+    } else if (
+      form.isConnected && settingsForms.has(form.id) &&
+      error.name !== "AbortError"
+    ) {
+      showFormError(
+        form,
+        error instanceof UserError && error.message !== COPY.ACTION_FAILED
+          ? error.message
+          : COPY.SAVE_FAILED_HELP,
+      );
     } else {
       fail(error);
     }
@@ -2258,7 +2398,7 @@ document.addEventListener("submit", async (event) => {
 
 document.addEventListener("input", (event) => {
   if (event.target.dataset.chart && S.stats) {
-    event.target.nextElementSibling.textContent = statisticsView.describeBucket(
+    const description = statisticsView.describeBucket(
       S.stats,
       event.target.dataset.chart,
       Number(event.target.value),
@@ -2266,6 +2406,8 @@ document.addEventListener("input", (event) => {
       COPY,
       fmt,
     );
+    event.target.nextElementSibling.textContent = description;
+    event.target.setAttribute("aria-valuetext", description);
   }
   if (event.target.matches(".stats-date-field input")) {
     event.target.nextElementSibling.textContent = dateFieldText(
@@ -2376,10 +2518,35 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 document.addEventListener("keydown", (event) => {
-  if ((event.ctrlKey || event.metaKey) && event.key === "k") {
+  if (
+    (event.ctrlKey || event.metaKey) && event.key === "k" && S.owner?.enabled &&
+    S.view === "feed"
+  ) {
     event.preventDefault();
+    if (!S.showSearch) {
+      S.showSearch = true;
+      render();
+    }
     document.querySelector("#global-search")?.focus();
+    return;
   }
+  const cell = event.target.closest?.('[data-action="calendar-day"]');
+  if (!cell) return;
+  const movement = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 };
+  if (
+    !Object.hasOwn(movement, event.key) && !["Home", "End"].includes(event.key)
+  ) return;
+  const cells = [...cell.parentElement.querySelectorAll("button")];
+  const current = cells.indexOf(cell);
+  const target = event.key === "Home"
+    ? 0
+    : event.key === "End"
+    ? cells.length - 1
+    : Math.max(0, Math.min(cells.length - 1, current + movement[event.key]));
+  event.preventDefault();
+  cell.tabIndex = -1;
+  cells[target].tabIndex = 0;
+  cells[target].focus();
 });
 setInterval(async () => {
   if (document.hidden || !S.owner || S.locked) return;
@@ -2393,7 +2560,8 @@ setInterval(async () => {
     return;
   }
   if (
-    !S.owner.enabled || S.view !== "feed" || S.query || viewRequest ||
+    !S.owner.enabled || S.view !== "feed" || S.query || S.viewError ||
+    viewRequest ||
     pollRequest
   ) return;
   const controller = new AbortController();

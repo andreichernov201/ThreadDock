@@ -352,10 +352,8 @@ class ArchiveIsolationTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         row = feed["items"][0]
         self.assertEqual(row["message_id"], first)
         self.assertEqual(row["match_text"], "Spring fixture")
-        self.assertEqual(row["sender_role"], "owner")
         self.assertEqual(row["category"], "deleted")
-        self.assertEqual(row["preview_media"][0]["kind"], "photo")
-        self.assertNotIn("file_id", row["preview_media"][0])
+        self.assertEqual(row["media_kinds"], ["photo"])
         more = await self.client.get("/api/events", params=params | {"cursor": str(row["id"])}, headers=headers)
         self.assertEqual((await more.json())["items"], [])
         foreign = self.repo.chats(20)[0]["id"]
