@@ -143,6 +143,31 @@ const assert = require("node:assert/strict");
         assert.equal(await page.locator(".sidebar").isVisible(), false);
         assert(await page.locator(".bottom-nav").isVisible());
         await screenshot("mobile-feed");
+        await page.locator(".event-attachment-icon img").first().waitFor();
+        await page.locator('[data-action="feed-filters"]').click();
+        const chatSelector = page.locator("#archive-chat");
+        const previousSelector = await chatSelector.elementHandle();
+        await chatSelector.selectOption("1");
+        await page.waitForFunction((node) => !node.isConnected, previousSelector);
+        await page.locator("#feed-start").fill("2000-01-01");
+        await page.locator("#feed-end").fill("2099-12-31");
+        await page.locator("#feed-period button[type=submit]").click();
+        await page.locator('[data-action="clear-feed-dates"]').waitFor();
+        const editsFilter = page.locator('[data-action="filter"][data-mode="edited"]');
+        await editsFilter.click();
+        await editsFilter.and(page.locator(".active")).waitFor();
+        await page.locator('[data-action="feed-search"]').click();
+        const searched = page.waitForRequest((req) => {
+            const target = new URL(req.url());
+            return target.pathname === "/api/events" && target.searchParams.get("chat") === "1" &&
+                target.searchParams.get("kind") === "edited" && target.searchParams.get("q") === "Встречаемся" &&
+                target.searchParams.get("date_start") === "2000-01-01";
+        });
+        await page.locator("#global-search").fill("Встречаемся");
+        await searched;
+        await page.locator(".event-row").first().getByText(/Встречаемся/).waitFor();
+        await page.goto(url);
+        await page.locator(".event-row").first().waitFor();
         const navBounds = await page.locator(".bottom-nav").evaluate((el) => {
             const rect = el.getBoundingClientRect();
             return {
@@ -197,24 +222,39 @@ const assert = require("node:assert/strict");
         await page.locator(".media-card").first().waitFor();
         assert.equal(await deletedPreview.count(), 0);
         await page.locator('.bottom-nav [data-view="stats"]').click();
-        await page.locator(".heatmap").waitFor();
+        await page.locator(".dashboard-calendar").waitFor();
         await screenshot("mobile-statistics-ru");
         assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
-        assert.equal(await page.locator(".statistics-section").count(), 5);
-        assert.equal(await page.locator(".insight-metrics").count(), 2);
+        assert.equal(await page.locator(".dashboard-section").count(), 2);
+        assert.equal(await page.locator(".dashboard-overview .dashboard-metric").count(), 5);
+        await page.locator(".calendar-grid .calendar-cell").first().click();
+        assert.match(await page.locator(".calendar-footer output").innerText(), /20 сообщ/);
+        assert.match(await page.locator(".dashboard-metric small").first().innerText(), /\+2.*\+5/);
+        assert(await page.locator(".dashboard-chats button").count() > 0);
         assert.match(await page.locator('#stats-chat option[value="1"]').innerText(), /@anna_demo/);
         await page.locator("#stats-chat").selectOption("1");
         await page.locator("#stats-days").selectOption("7");
+        await page.locator("#stats-group").selectOption("hour");
         const filteredStats = page.waitForRequest((req) => {
             const target = new URL(req.url());
             return target.pathname === "/api/stats" && target.searchParams.get("chat") === "1" &&
-                target.searchParams.get("days") === "7";
+                target.searchParams.get("days") === "7" && target.searchParams.get("group") === "hour";
         });
         const filterButton = page.locator('[data-action="stats-period"]');
         const previousButton = await filterButton.elementHandle();
         await filterButton.click();
         await filteredStats;
         await page.waitForFunction((button) => !button.isConnected, previousButton);
+        await page.locator("#stats-days").selectOption("1");
+        await page.locator("#stats-group").selectOption("week");
+        const grouped = page.waitForRequest((req) => {
+            const { searchParams } = new URL(req.url());
+            return searchParams.get("days") === "1" && searchParams.get("group") === "week";
+        });
+        await filterButton.click();
+        await grouped;
+        await page.waitForFunction(() => document.querySelector("#stats-days")?.value === "1" &&
+            !document.querySelector('[data-action="stats-period"]').disabled);
         await page.route("**/api/stats?**", async (route) => {
             const req = route.request();
             const query = new URL(req.url()).searchParams;
@@ -233,16 +273,17 @@ const assert = require("node:assert/strict");
         const dated = page.waitForRequest((req) => new URL(req.url()).searchParams.get("date_start") === "2026-03-08");
         await page.locator('[data-action="stats-period"]').click();
         await dated;
+        await page.waitForFunction(() => !document.querySelector('[data-action="stats-period"]').disabled);
+        await page.locator(".stats-details summary").click();
         await page.getByText(/^Выборка/).waitFor();
         await page.locator("#stats-days").selectOption("90");
         assert.equal(await page.locator("#stats-start").inputValue(), "");
         await page.locator('[data-action="stats-period"]').click();
-        await page.locator(".heatmap").waitFor({ state: "hidden" });
-        assert(await page.getByText("Недостаточно данных", { exact: true }).count() >= 1);
+        await page.locator(".dashboard-panel").getByText("Недостаточно данных", { exact: true }).first().waitFor();
         await page.locator("summary").filter({ hasText: "Как считаются показатели" }).click();
         assert(await page.locator(".stats-method").evaluate((el) => el.open));
         assert(await page.locator("#stats-chat").isVisible());
-        assert.equal(await page.locator(".stat").count(), 4);
+        assert.equal(await page.locator(".dashboard-metric").count(), 5);
         await page.locator('.bottom-nav [data-view="settings"]').click();
         await page.getByText(/^Часовой пояс тихих часов — /).waitFor();
         assert.equal(await page.locator("#timezone-mode").inputValue(), "auto");
@@ -290,9 +331,10 @@ const assert = require("node:assert/strict");
         await page.locator('button[data-view="settings"]:visible').first().click();
         assert.equal(await page.locator('[name="timezone_name"]').inputValue(), "America/New_York");
         await page.locator('button[data-view="stats"]:visible').first().click();
-        await page.getByRole("heading", { name: "Overview" }).waitFor();
-        assert.equal(await page.getByText("DD/MM/YYYY", { exact: true }).count(), 2);
-        assert.equal(await page.locator(".statistics-section").count(), 5);
+        await page.getByRole("heading", { name: "Message activity" }).waitFor();
+        await page.getByRole("heading", { name: "Archive events" }).waitFor();
+        assert.equal(await page.locator(".stats-date-field > span").first().innerText(), "Select");
+        assert.equal(await page.locator(".dashboard-section").count(), 2);
         assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
         await screenshot("desktop-statistics-en");
         await page.locator('button[data-view="settings"]:visible').first().click();
@@ -474,7 +516,14 @@ const assert = require("node:assert/strict");
         await layout.addInitScript(() => {
             window.Telegram = { WebApp: { initData: "owner-a", ready() {}, expand() {}, onEvent() {} } };
             const revoke = URL.revokeObjectURL.bind(URL);
+            const createURL = URL.createObjectURL.bind(URL);
+            window.createdURLs = [];
             window.revoked = [];
+            URL.createObjectURL = (blob) => {
+                const url = createURL(blob);
+                window.createdURLs.push(url);
+                return url;
+            };
             URL.revokeObjectURL = (url) => {
                 window.revoked.push(url);
                 revoke(url);
@@ -604,7 +653,11 @@ const assert = require("node:assert/strict");
                 await layout.locator(`.bottom-nav [data-view="${tab}"]`).click();
                 await layout.locator(".skeleton").waitFor({ state: "hidden" });
                 assert(await layout.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${tab} overflows at ${width}px`);
-                if (tab === "stats") assert.equal(await layout.locator(".statistics-section").count(), 5);
+                if (tab === "stats") {
+                    assert.equal(await layout.locator(".dashboard-section").count(), 2);
+                    assert(await layout.locator("#stats-group").isVisible());
+                    assert(await layout.locator(".dashboard-calendar").isVisible());
+                }
                 if (tab === "settings") {
                     const controls = layout.locator(".danger-card .setting-footer > button");
                     assert.equal(await controls.count(), 3);
@@ -654,7 +707,8 @@ const assert = require("node:assert/strict");
         await layout.getByText("Synthetic bravo record", { exact: true }).waitFor();
         assert.equal(await layout.getByText("Synthetic alpha record", { exact: true }).count(), 0);
         assert.equal(await layout.locator("dialog[open]").count(), 0);
-        assert.equal(await layout.evaluate(() => window.revoked.length), kinds.length);
+        assert(await layout.evaluate((minimum) =>
+            window.createdURLs.length >= minimum && window.createdURLs.every((url) => window.revoked.includes(url)), kinds.length));
         await layout.close();
         assert.deepEqual(errors, []);
         console.log("UI_CHECK_PASSED 320–1200px, safe areas and keyboard, typed media, cancelled views, session isolation");

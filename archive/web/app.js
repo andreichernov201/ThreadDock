@@ -81,7 +81,7 @@ const e = (value) =>
       "'": "&#39;",
     }[c]),
   );
-let COPY, formats;
+let COPY, numbers, reportClock;
 const S = {
   view: "feed",
   chat: 0,
@@ -104,8 +104,11 @@ const S = {
   newEvents: 0,
   epoch: 0,
   statsDays: "30",
+  statsGroup: "day",
   statsStart: "",
   statsEnd: "",
+  feedStart: "",
+  feedEnd: "",
   showSearch: false,
   showChatFilter: false,
   counts: {},
@@ -114,22 +117,8 @@ const S = {
 function setLanguage(language) {
   const locale = normalizeLanguage(language);
   if (COPY && locale !== S.lang) clearToast();
-  if (!formats || locale !== S.lang) {
-    const dateLocale = locale === "en" ? "en-GB" : "ru-RU";
-    const clock = { hour: "2-digit", minute: "2-digit" };
-    formats = {
-      number: new Intl.NumberFormat(locale === "en" ? "en-US" : "ru-RU"),
-      time: new Intl.DateTimeFormat(dateLocale, clock),
-      fullTime: new Intl.DateTimeFormat(dateLocale, {
-        ...clock,
-        day: "numeric",
-        month: "short",
-      }),
-      date: new Intl.DateTimeFormat(dateLocale, {
-        day: "numeric",
-        month: "long",
-      }),
-    };
+  if (!numbers || locale !== S.lang) {
+    numbers = new Intl.NumberFormat(locale === "en" ? "en-US" : "ru-RU");
   }
   S.lang = locale;
   COPY = catalogs[S.lang];
@@ -137,10 +126,36 @@ function setLanguage(language) {
   document.title = COPY.PAGE_TITLE;
   showTaskProgress();
 }
-const fmt = (number) => formats.number.format(number || 0);
+const fmt = (number) => numbers.format(number || 0);
+function formatStamp(stamp, field) {
+  const timezone = S.owner?.timezone_name;
+  const locale = S.lang === "en" ? "en-GB" : "ru-RU";
+  const timeZone = timezone || "UTC";
+  const key = locale + ":" + timeZone;
+  if (reportClock?.key !== key) {
+    const clock = { hour: "2-digit", minute: "2-digit", timeZone };
+    reportClock = {
+      key,
+      time: new Intl.DateTimeFormat(locale, clock),
+      fullTime: new Intl.DateTimeFormat(locale, {
+        ...clock,
+        day: "numeric",
+        month: "short",
+      }),
+      date: new Intl.DateTimeFormat(locale, {
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+        timeZone,
+      }),
+    };
+  }
+  const offset = timezone ? 0 : (S.owner?.utc_offset || 0) * 60;
+  return reportClock[field].format((stamp + offset) * 1000);
+}
 const time = (stamp, full = false) =>
-  stamp ? (full ? formats.fullTime : formats.time).format(stamp * 1000) : "";
-const date = (stamp) => formats.date.format(stamp * 1000);
+  stamp ? formatStamp(stamp, full ? "fullTime" : "time") : "";
+const date = (stamp) => formatStamp(stamp, "date");
 const chatLabel = (title, username) =>
   username ? `${title} · @${username}` : title;
 const initials = (name) =>
@@ -467,8 +482,11 @@ async function boot() {
       chat: 0,
       mode: "all",
       statsDays: "30",
+      statsGroup: "day",
       statsStart: "",
       statsEnd: "",
+      feedStart: "",
+      feedEnd: "",
       showSearch: false,
       showChatFilter: false,
     });
@@ -603,7 +621,20 @@ function filterBar() {
       }">${icon("settings")}</button>`
       : ""
   }
-  </div>`;
+  </div><form id="feed-period" class="feed-period" ${
+    !S.showChatFilter && !S.feedStart ? "hidden" : ""
+  }>
+    ${dateField(COPY.STATS_FROM, "feed-start", S.feedStart)}
+    ${dateField(COPY.STATS_TO, "feed-end", S.feedEnd)}
+    <button class="button" type="submit">${e(COPY.STATS_APPLY)}</button>
+    ${
+    S.feedStart
+      ? `<button class="button subtle" type="button" data-action="clear-feed-dates">${
+        e(COPY.FEED_CLEAR_DATES)
+      }</button>`
+      : ""
+  }
+  </form>`;
 }
 function chatOptions() {
   return `<option value="0">${e(COPY.ALL_CHATS)}</option>${
@@ -649,18 +680,22 @@ function feedGroups(items) {
 }
 function eventRow(item) {
   const stamp = item.occurred_at || item.sent_at;
-  const kind = S.query ? "search" : item.category || item.kind;
-  const label = kind === "search"
-    ? COPY.SEARCH_RESULTS
-    : COPY.EVENT_NAMES[kind] || COPY.SERVICE_MESSAGE;
+  const kind = item.category || item.kind;
+  const label = COPY.EVENT_NAMES[kind] || COPY.SERVICE_MESSAGE;
   const glyph = eventGlyph[kind] || "chats";
   const chat = S.chats.find((c) => c.id === item.chat_id);
   const name = chatLabel(
     item.chat_title || chat?.title || COPY.CONVERSATION,
     item.username ?? chat?.username,
   );
-  const message = item.message_id || kind === "search";
-  const id = message ? (item.message_id || item.id) : item.chat_id;
+  const message = item.message_id;
+  const id = message || item.chat_id;
+  const role = item.sender_role === "owner"
+    ? COPY.FEED_FROM_YOU
+    : item.sender_role === "contact"
+    ? COPY.FEED_FROM_CONTACT
+    : "";
+  const attachments = item.preview_media || [];
   const body =
     [item.match_text, item.match_filenames].filter(Boolean).join(" · ") ||
     item.body ||
@@ -668,6 +703,8 @@ function eventRow(item) {
       ? COPY.UNKNOWN_MESSAGE
       : kind === "profile"
       ? COPY.PROFILE_UPDATE
+      : attachments.length
+      ? ""
       : COPY.SERVICE_MESSAGE);
   return `<div class="event-entry"><button class="event-row" data-action="${
     message ? "message" : "chat"
@@ -681,10 +718,24 @@ function eventRow(item) {
   }</span></span>
       <span class="event-main"><span class="event-line"><strong>${
     e(name)
-  }</strong><time>${time(stamp)}</time></span><span class="event-text">${
-    e(body)
-  }</span>${
-    item.media_kinds?.length
+  }</strong><time datetime="${new Date(stamp * 1000).toISOString()}">${
+    time(stamp)
+  }</time></span>
+    <span class="event-context">${
+    e([role, label].filter(Boolean).join(" · "))
+  }</span><span class="event-text">${e(body)}</span>${
+    attachments.length
+      ? `<span class="event-attachments">${
+        attachments.slice(0, 2).map(feedAttachment).join("")
+      }
+        ${
+        attachments.length > 2
+          ? `<span class="event-context">${
+            e(COPY.FEED_MORE_ATTACHMENTS)
+          }</span>`
+          : ""
+      }</span>`
+      : item.media_kinds?.length
       ? `<span class="event-media">${
         item.media_kinds.map((kind) =>
           `<span data-kind="${e(kind)}">${icon(attachmentGlyph(kind))}${
@@ -695,11 +746,24 @@ function eventRow(item) {
       : ""
   }</span>
       ${item.favorite ? `<span class="event-star">${icon("star")}</span>` : ""}
-    </button><button class="icon-button event-delete" data-action="${
-    kind === "search" ? "delete-message" : "delete-event"
-  }" data-id="${item.id}" data-record="${message ? "1" : "0"}" aria-label="${
-    e(COPY.DELETE_RECORD)
-  }" title="${e(COPY.DELETE_RECORD)}">${icon("trash")}</button></div>`;
+    </button><button class="icon-button event-delete" data-action="delete-event" data-id="${item.id}" data-record="${
+    message ? "1" : "0"
+  }" aria-label="${e(COPY.DELETE_RECORD)}" title="${e(COPY.DELETE_RECORD)}">${
+    icon("trash")
+  }</button></div>`;
+}
+function feedAttachment(media) {
+  const photo = media.kind === "photo" && media.status === "ready" &&
+    media.size <= 1024 * 1024;
+  return `<span class="event-attachment" data-kind="${e(media.kind)}">
+    <span class="event-attachment-icon" ${
+    photo ? `data-id="${e(media.id)}"` : ""
+  }>
+      ${icon(attachmentGlyph(media.kind))}</span>
+    <span><strong>${e(media.filename)}</strong><small>${
+    e(attachmentName(media.kind))
+  } ·
+    ${e(attachmentStatus(media))}</small></span></span>`;
 }
 function newEventsButton() {
   return S.newEvents
@@ -714,7 +778,11 @@ function renderFeed() {
     <div class="feed">${
       S.items.length ? feedGroups(S.items) : empty(
         S.query ? COPY.NO_RESULTS : COPY.NOTHING_HERE_YET,
-        S.query ? COPY.TRY_ANOTHER_WORD_OR_FILTER : undefined,
+        S.query
+          ? COPY.TRY_ANOTHER_WORD_OR_FILTER
+          : S.feedStart
+          ? COPY.FEED_NO_FILTERED_EVENTS
+          : undefined,
       )
     }</div>${more()}</section>`,
   );
@@ -766,7 +834,6 @@ function appendPage(view, items, preceding) {
     const gallery = document.querySelector(".gallery");
     if (!gallery) return false;
     gallery.insertAdjacentHTML("beforeend", items.map(galleryCard).join(""));
-    loadThumbnails();
   } else {
     const feed = document.querySelector(".feed");
     if (!feed || !preceding) return false;
@@ -782,21 +849,24 @@ function appendPage(view, items, preceding) {
   sentinel.insertAdjacentHTML("afterend", more());
   sentinel.remove();
   watchPagination();
+  loadThumbnails();
   return true;
 }
-function statsDateText(value) {
+function dateFieldText(value) {
   return value
     ? new Intl.DateTimeFormat(S.lang === "en" ? "en-GB" : "ru-RU", {
-      dateStyle: "short",
+      day: "numeric",
+      month: "short",
+      year: "numeric",
       timeZone: "UTC",
     }).format(new Date(value + "T12:00:00Z"))
-    : COPY.STATS_DATE_PLACEHOLDER;
+    : COPY.CHOOSE_DATE;
 }
 
-function statsDateField(label, id, value) {
+function dateField(label, id, value) {
   return `<label class="field">${e(label)}<span class="stats-date-field">
     <input type="date" id="${id}" lang="${S.lang}" value="${e(value)}">
-    <span aria-hidden="true">${e(statsDateText(value))}</span>
+    <span aria-hidden="true">${e(dateFieldText(value))}</span>
   </span></label>`;
 }
 
@@ -806,12 +876,15 @@ function statsControls() {
     ...S.chats.map((chat) => [chat.id, chatLabel(chat.title, chat.username)]),
   ];
   const periods = [
+    ["1", COPY.STATS_24_HOURS],
     ["7", COPY.STATS_7_DAYS],
     ["30", COPY["30_DAYS"]],
     ["90", COPY["90_DAYS"]],
-    ["365", COPY.STATS_365_DAYS],
-    ["3660", COPY.INSIGHT_TEN_YEARS],
   ];
+  const groups = [["hour", COPY.STATS_HOUR], ["day", COPY.STATS_DAY], [
+    "week",
+    COPY.STATS_WEEK,
+  ]];
   const options = (values, selected) =>
     values.map(([value, name]) =>
       `<option value="${value}" ${value === selected ? "selected" : ""}>${
@@ -825,8 +898,11 @@ function statsControls() {
     <label class="field">${e(COPY.PERIOD)}<select id="stats-days">${
     options(periods, S.statsDays)
   }</select></label>
-    ${statsDateField(COPY.STATS_FROM, "stats-start", S.statsStart)}
-    ${statsDateField(COPY.STATS_TO, "stats-end", S.statsEnd)}
+    <label class="field">${e(COPY.STATS_GROUP)}<select id="stats-group">${
+    options(groups, S.statsGroup)
+  }</select></label>
+    ${dateField(COPY.STATS_FROM, "stats-start", S.statsStart)}
+    ${dateField(COPY.STATS_TO, "stats-end", S.statsEnd)}
     <button class="button" type="button" data-action="stats-period">${
     e(COPY.STATS_APPLY)
   }</button>
@@ -950,7 +1026,7 @@ function renderSettings() {
       e(COPY.ARCHIVING),
       connected ? "" : "off",
       connected ? COPY.CONNECTION_ACTIVE : COPY.CONNECTION_MISSING,
-      toggle("enabled", COPY.ENABLE_ARCHIVE),
+      toggle("enabled", COPY.ARCHIVING_SETTING),
       toggle("paused", COPY.PAUSE),
       e(COPY.RETENTION),
       [[0, COPY.FOREVER], [30, COPY["30_DAYS"]], [90, COPY["90_DAYS"]], [
@@ -1005,7 +1081,7 @@ function renderSettings() {
       e(COPY.LANGUAGE),
       S.lang === "ru" ? "selected" : "",
       S.lang === "en" ? "selected" : "",
-      e(COPY.AUTO_LOCK),
+      e(COPY.AUTO_LOCK_TITLE),
       [60, 300, 900, 1800].map((v) =>
         fill(
           COPY.RENDERSETTINGS_TEMPLATE,
@@ -1068,16 +1144,12 @@ function render() {
   if (S.view === "settings") renderSettings();
   else if (S.view === "stats") {
     if (statisticsView && S.stats) {
-      const { timezone_name, utc_offset } = S.owner;
       shell(
-        statsControls() + statisticsView(
-          {
-            stats: S.stats,
-            lang: S.lang,
-            owner: { timezone_name, utc_offset },
-          },
+        statsControls() + statisticsView.statisticsRenderer(
+          S.stats,
+          S.lang,
           COPY,
-          { e, fmt, icon, chatLabel, timezoneLabel },
+          { e, fmt, chatLabel, timezone: timezoneLabel(S.owner) },
         ),
       );
     } else renderSkeleton("stats");
@@ -1086,16 +1158,12 @@ function render() {
 }
 async function load(append = false, filters) {
   if (!S.owner?.enabled || (append && !S.cursor)) return;
-  const { view, query, chat, mode } = S;
+  const { view, chat } = S;
   let path;
   if (view === "stats") path = statsPath(filters);
   else if (view === "settings") path = "/api/session";
-  else if (query) {
-    path = `/api/search?q=${
-      encodeURIComponent(query)
-    }&chat=${chat}&kind=${mode}`;
-  } else if (view === "gallery") path = `/api/gallery?chat=${chat}`;
-  else path = `/api/events?kind=${mode}&chat=${chat}`;
+  else if (view === "gallery") path = `/api/gallery?chat=${chat}`;
+  else path = feedPath();
   if (append) {
     path += `&cursor=${encodeURIComponent(S.cursor)}`;
     if (path.startsWith("/api/events?")) {
@@ -1131,17 +1199,20 @@ async function load(append = false, filters) {
           ),
         ]);
         if (signal.aborted) return;
-        statisticsView = renderer.statisticsRenderer;
+        statisticsView = renderer;
         S.stats = stats;
         if (filters) {
           Object.assign(S, {
             chat: filters.chat,
             statsDays: filters.days,
+            statsGroup: filters.group,
             statsStart: filters.start,
             statsEnd: filters.end,
           });
         }
       } else {
+        if (view === "feed" && S.feedStart) await syncTimezone();
+        if (signal.aborted) return;
         const data = await api.request(path, { signal });
         if (signal.aborted) return;
         const preceding = S.items.at(-1);
@@ -1175,16 +1246,32 @@ async function navigate(view) {
   await load();
 }
 
-function statsPath({
-  chat = S.chat,
-  days = S.statsDays,
-  start = S.statsStart,
-  end = S.statsEnd,
-} = {}) {
+function feedPath(compact = false) {
+  const query = new URLSearchParams({ kind: S.mode, chat: S.chat });
+  if (S.query) query.set("q", S.query);
+  if (S.feedStart) {
+    query.set("date_start", S.feedStart);
+    query.set("date_end", S.feedEnd);
+  }
+  if (compact) query.set("compact", "1");
+  return `/api/events?${query}`;
+}
+
+function checkDates(start, end) {
   if (Boolean(start) !== Boolean(end) || (start && start > end)) {
     throw new UserError(COPY.INSIGHT_DATE_PAIR);
   }
+}
+function statsPath({
+  chat = S.chat,
+  days = S.statsDays,
+  group = S.statsGroup,
+  start = S.statsStart,
+  end = S.statsEnd,
+} = {}) {
+  checkDates(start, end);
   const query = new URLSearchParams({ chat });
+  if (group) query.set("group", group);
   if (start) {
     query.set("date_start", start);
     query.set("date_end", end);
@@ -1526,9 +1613,14 @@ async function previewMedia(id) {
 }
 function loadThumbnails() {
   thumbnailObserver?.disconnect();
-  if (S.view !== "gallery" || !window.IntersectionObserver) return;
+  if (!["feed", "gallery"].includes(S.view) || !window.IntersectionObserver) {
+    return;
+  }
+  const mediaItems = S.view === "gallery"
+    ? S.items
+    : S.items.flatMap((item) => item.preview_media || []);
   const candidates = new Map(
-    S.items.filter((media) =>
+    mediaItems.filter((media) =>
       media.kind === "photo" && media.status === "ready" &&
       media.size <= 1024 * 1024
     ).map((media) => [media.id, media]),
@@ -1551,7 +1643,9 @@ function loadThumbnails() {
       }).catch(() => {});
     }
   }, { rootMargin: "160px" });
-  document.querySelectorAll(".gallery .media-preview").forEach((target) => {
+  document.querySelectorAll(
+    ".gallery .media-preview, .feed .event-attachment-icon[data-id]",
+  ).forEach((target) => {
     if (candidates.has(target.dataset.id)) thumbnailObserver.observe(target);
   });
 }
@@ -1752,6 +1846,10 @@ document.addEventListener("click", async (event) => {
     } else if (action === "feed-filters") {
       S.showChatFilter = !S.showChatFilter;
       render();
+    } else if (action === "clear-feed-dates") {
+      S.feedStart = S.feedEnd = "";
+      S.cursor = null;
+      await load();
     } else if (action === "chat") {
       if (modal.open) modal.close();
       S.chat = Number(button.dataset.id);
@@ -1844,13 +1942,35 @@ document.addEventListener("click", async (event) => {
       const start = document.querySelector("#stats-start").value;
       const end = document.querySelector("#stats-end").value;
       const days = document.querySelector("#stats-days").value;
+      const group = document.querySelector("#stats-group").value;
       const chat = Number(document.querySelector("#stats-chat").value);
       button.disabled = true;
       try {
-        await load(false, { chat, days, start, end });
+        await load(false, { chat, days, group, start, end });
       } finally {
         button.disabled = false;
       }
+    } else if (action === "stats-chat") {
+      const chat = Number(button.dataset.id);
+      if (chat !== S.chat) {
+        await load(false, {
+          chat,
+          days: S.statsDays,
+          group: S.statsGroup,
+          start: S.statsStart,
+          end: S.statsEnd,
+        });
+        document.querySelector("#stats-chat")?.focus();
+        scrollTo(0, 0);
+      }
+    } else if (action === "calendar-day") {
+      const calendar = button.closest(".dashboard-calendar");
+      calendar.querySelector('[aria-pressed="true"]')?.setAttribute(
+        "aria-pressed",
+        "false",
+      );
+      button.setAttribute("aria-pressed", "true");
+      calendar.querySelector("output").textContent = button.dataset.description;
     } else if (action === "operator") {
       const data = await api.request("/api/operator");
       const rows = (items, fields) =>
@@ -1910,7 +2030,15 @@ document.addEventListener("submit", async (event) => {
   if (button?.disabled) return;
   if (button) button.disabled = true;
   try {
-    if (form.id === "activate-archive") {
+    if (form.id === "feed-period") {
+      const start = form.querySelector("#feed-start").value;
+      const end = form.querySelector("#feed-end").value;
+      checkDates(start, end);
+      S.feedStart = start;
+      S.feedEnd = end;
+      S.cursor = null;
+      await load();
+    } else if (form.id === "activate-archive") {
       form.querySelector(".activation-error").hidden = true;
       form.setAttribute("aria-busy", "true");
       if (!S.owner.enabled) {
@@ -2129,29 +2257,68 @@ document.addEventListener("submit", async (event) => {
 });
 
 document.addEventListener("input", (event) => {
+  if (event.target.dataset.chart && S.stats) {
+    event.target.nextElementSibling.textContent = statisticsView.describeBucket(
+      S.stats,
+      event.target.dataset.chart,
+      Number(event.target.value),
+      S.lang,
+      COPY,
+      fmt,
+    );
+  }
   if (event.target.matches(".stats-date-field input")) {
-    event.target.nextElementSibling.textContent = statsDateText(
+    event.target.nextElementSibling.textContent = dateFieldText(
       event.target.value,
     );
   }
   if (event.target.id === "global-search") {
     clearTimeout(searchTimer);
     const value = event.target.value;
+    S.query = value.trim();
     stopViewReads();
     searchTimer = setTimeout(async () => {
-      S.query = value;
       S.cursor = null;
       try {
         await load();
         const input = document.querySelector("#global-search");
         input?.focus();
-        input?.setSelectionRange(value.length, value.length);
+        input?.setSelectionRange(S.query.length, S.query.length);
       } catch (error) {
         fail(error);
       }
     }, 350);
   }
 });
+document.addEventListener("toggle", async (event) => {
+  const detail = event.target;
+  if (
+    !detail.matches?.(".stats-details") || !detail.open || detail.dataset.loaded
+  ) return;
+  const content = detail.querySelector("[data-stat-details]");
+  detail.dataset.loaded = "1";
+  content.textContent = COPY.LOADING;
+  const controller = new AbortController();
+  detailRequest?.abort();
+  detailRequest = controller;
+  try {
+    const data = await api.request(statsPath({ group: "" }), {
+      signal: controller.signal,
+    });
+    if (detail.isConnected) {
+      content.innerHTML = statisticsView.statisticsDetails(data, S.lang, COPY, {
+        e,
+        fmt,
+      });
+    }
+  } catch (error) {
+    if (error.name === "AbortError" || !detail.isConnected) return;
+    delete detail.dataset.loaded;
+    content.textContent = error instanceof UserError
+      ? error.message
+      : COPY.ACTION_FAILED;
+  }
+}, true);
 document.addEventListener("change", async (event) => {
   if (event.target.id === "archive-chat") {
     S.chat = Number(event.target.value);
@@ -2169,7 +2336,7 @@ document.addEventListener("change", async (event) => {
       for (const id of ["#stats-start", "#stats-end"]) {
         const input = document.querySelector(id);
         input.value = "";
-        input.nextElementSibling.textContent = COPY.STATS_DATE_PLACEHOLDER;
+        input.nextElementSibling.textContent = COPY.CHOOSE_DATE;
       }
     } else if (event.target.id === "language") {
       S.owner = await api.request("/api/settings", {
@@ -2234,7 +2401,7 @@ setInterval(async () => {
   try {
     const { chat, mode } = S;
     const result = await api.request(
-      `/api/events?kind=${mode}&chat=${chat}&compact=1`,
+      feedPath(true),
       { signal: controller.signal },
     );
     const holder = document.querySelector("#new-events");

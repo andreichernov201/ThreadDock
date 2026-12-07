@@ -985,10 +985,16 @@ class ArchiveRepository:
         limit: int = 50,
         compact: bool = False,
         include_counts: bool = True,
+        period: tuple[float, float] | None = None,
+        query: str = "",
     ) -> dict:
         chat_id = self.chat_id_for(owner_id, chat_id)
         where = "e.owner_id=? AND (?=0 OR e.chat_id=?)"
         values = [owner_id, chat_id, chat_id]
+        if period:
+            where += " AND e.occurred_at>=? AND e.occurred_at<?"
+            values.extend(period)
+        scope, scope_values = where, tuple(values)
         if cursor and before is None:
             anchor = self.db.execute(
                 "SELECT occurred_at FROM archive_events WHERE owner_id=? AND id=? AND (?=0 OR chat_id=?)",
@@ -1013,6 +1019,23 @@ class ArchiveRepository:
             where += " AND e.kind IN (" + ",".join("?" for _ in kinds) + ")"
             values.extend(kinds)
         order = f"WHERE {where} ORDER BY e.occurred_at DESC,e.id DESC LIMIT ?"
+        match_cte, match_join, match_columns = "", "", ""
+        match_params = ()
+        if query:
+            words = re.findall(r"\w+", query[:200], re.UNICODE)[:12]
+            if not words:
+                return {"items": [], "counts": {}, "next_cursor": None, "next_before": None}
+            match_cte = f"""WITH matches AS (
+                SELECT s.message_id,v.body AS match_text,v.payload,
+                row_number() OVER (PARTITION BY s.message_id ORDER BY {version_order("v", descending=True)}) AS position
+                FROM archive_search s JOIN archive_versions v ON v.id=s.rowid AND v.owner_id=s.owner_id
+                WHERE archive_search MATCH ? AND s.owner_id=?
+            )"""
+            match_params = (" AND ".join('"' + word + '"*' for word in words), owner_id)
+            match_join = "JOIN matches x ON x.message_id=e.message_id AND x.position=1"
+            match_columns = """, x.match_text,
+                (SELECT group_concat(json_extract(a.value,'$.filename'),', ')
+                FROM json_each(x.payload,'$.media') a) AS match_filenames"""
         if compact:
             join = (
                 "LEFT JOIN archive_messages m ON m.id=e.message_id AND m.owner_id=e.owner_id"
@@ -1022,17 +1045,27 @@ class ArchiveRepository:
             return {
                 "items": [
                     dict(row)
-                    for row in self.db.execute(f"SELECT e.id FROM archive_events e {join} {order}", (*values, limit))
+                    for row in self.db.execute(
+                        f"{match_cte} SELECT e.id FROM archive_events e {match_join} {join} {order}",
+                        (*match_params, *values, limit),
+                    )
                 ]
             }
         rows = self.db.execute(
-            f"""SELECT e.*,c.title AS chat_title,c.username,coalesce(v.body,m.body) AS body,m.favorite,m.outgoing,
+            f"""{match_cte} SELECT e.*,c.title AS chat_title,c.username,coalesce(v.body,m.body) AS body,m.favorite,m.outgoing,
+            CASE WHEN m.outgoing=1 THEN 'owner' WHEN m.sender_id=c.telegram_id THEN 'contact' END AS sender_role,
             (SELECT json_group_array(DISTINCT a.kind) FROM archive_media a
-              WHERE a.message_id=e.message_id AND a.owner_id=e.owner_id) AS media_kinds
+              WHERE a.message_id=e.message_id AND a.owner_id=e.owner_id) AS media_kinds,
+            (SELECT json_group_array(json_object(
+                'id', a.id, 'kind',a.kind,'filename',a.filename,'status',a.status,'size',a.size,'ephemeral',a.ephemeral))
+              FROM (SELECT id,kind,filename,status,size,ephemeral FROM archive_media
+                    WHERE message_id=e.message_id AND owner_id=e.owner_id ORDER BY created_at,id LIMIT 3) a
+            ) AS preview_media {match_columns}
             FROM archive_events e JOIN archive_chats c ON c.id=e.chat_id AND c.owner_id=e.owner_id
+            {match_join}
             LEFT JOIN archive_messages m ON m.id=e.message_id AND m.owner_id=e.owner_id
             LEFT JOIN archive_versions v ON v.id=e.version_id AND v.owner_id=e.owner_id {order}""",
-            (*values, limit + 1),
+            (*match_params, *values, limit + 1),
         ).fetchall()
         items = [
             dict(row)
@@ -1040,15 +1073,16 @@ class ArchiveRepository:
                 "payload": json.loads(row["payload"]),
                 "category": event_category(row["kind"]),
                 "media_kinds": json.loads(row["media_kinds"]),
+                "preview_media": json.loads(row["preview_media"]),
             }
             for row in rows[:limit]
         ]
         counts = {}
-        if include_counts:
+        if include_counts and not query:
             counts["deleted"] = 0
             for row in self.db.execute(
-                f"SELECT kind,count(*) AS total FROM archive_events WHERE owner_id=? AND (?=0 OR chat_id=?) AND kind IN {FEED_KINDS} GROUP BY kind",
-                (owner_id, chat_id, chat_id),
+                f"SELECT e.kind,count(*) AS total FROM archive_events e WHERE {scope} AND e.kind IN {FEED_KINDS} GROUP BY e.kind",
+                scope_values,
             ):
                 category = event_category(row["kind"])
                 counts[category] = counts.get(category, 0) + row["total"]
