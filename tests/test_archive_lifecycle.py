@@ -327,6 +327,52 @@ class ArchiveIsolationTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.headers["Cache-Control"], "no-store")
             await response.read()
 
+    async def test_feed_combines_text_category_chat_and_occurrence_date(self):
+        from archive.timezones import date_bounds
+
+        owner = self.repo.update_owner(10, {"timezone_name": "Europe/Moscow"})
+        date = "2026-03-08"
+        start, end = date_bounds(owner, date, date)
+        first = self.ingest(at=start - 60, body="Spring fixture", media=[self.photo()], outgoing=True, sender_id=10)
+        self.ingest(at=start - 60, changed=start + 60, body="Replacement copy", media=[self.photo()])
+        self.ingest(telegram_id=2, at=start - 50, body="Spring schedule")
+        self.ingest(owner=20, at=start - 40, body="Spring foreign")
+        with patch("archive.repository.time.time", return_value=start + 120):
+            self.repo.delete_messages(10, "connection-10", 30, [1], "Test chat")
+            self.repo.delete_messages(20, "connection-20", 30, [1], "Test chat")
+        with patch("archive.repository.time.time", return_value=end):
+            self.repo.delete_messages(10, "connection-10", 30, [2], "Test chat")
+        chat = self.repo.message(10, first)["chat_id"]
+        headers = self.sessions[10]
+        params = dict(kind="deleted", q="Spring", chat=str(chat), date_start=date, date_end=date)
+        response = await self.client.get("/api/events", params=params, headers=headers)
+        self.assertEqual(response.status, 200)
+        feed = await response.json()
+        self.assertEqual(len(feed["items"]), 1)
+        row = feed["items"][0]
+        self.assertEqual(row["message_id"], first)
+        self.assertEqual(row["match_text"], "Spring fixture")
+        self.assertEqual(row["category"], "deleted")
+        self.assertEqual(row["media_kinds"], ["photo"])
+        more = await self.client.get("/api/events", params=params | {"cursor": str(row["id"])}, headers=headers)
+        self.assertEqual((await more.json())["items"], [])
+        foreign = self.repo.chats(20)[0]["id"]
+        denied = await self.client.get("/api/events", params=params | {"chat": str(foreign)}, headers=headers)
+        self.assertEqual((await denied.json())["items"], [])
+        missing = await self.client.get("/api/events", params={"date_start": date}, headers=headers)
+        self.assertEqual(missing.status, 400)
+        stats = await self.client.get(
+            "/api/stats",
+            params={
+                "chat": str(foreign),
+                "group": "week",
+                "date_start": date,
+                "date_end": date,
+            },
+            headers=headers,
+        )
+        self.assertEqual(stats.status, 404)
+
     async def test_two_signed_in_owners_have_independent_archives_and_deletion(self):
         self.bot.download.side_effect = lambda name, *, destination, **_: destination.write(name.encode())
         a = self.ingest(owner=10, body="Alpha record", media=[self.photo("AAAA")], archived=True)

@@ -1,64 +1,252 @@
 import { fill, messageCount } from "./texts.js";
 
-export function statisticsRenderer(
-  S,
-  COPY,
-  { e, fmt, icon, chatLabel, timezoneLabel },
-) {
-  function statCards() {
-    const a = S.stats?.totals || {};
-    const counts = S.stats?.insights.event_counts || [];
-    const events = (kind) =>
-      counts.find((item) => item.kind === kind)?.count || 0;
-    return `<div class="stats-row">${
-      [[COPY.MESSAGES, a.messages, "feed"], [
-        COPY.EVENT_NAMES.deleted,
-        events("deleted"),
-        "trash",
-      ], [
-        COPY.EVENT_NAMES.edited,
-        events("edited"),
-        "edit",
-      ], [COPY.FAVORITES, a.favorites, "star"]].map(([label, value, name]) =>
-        `<div class="stat"><div class="stat-head">${e(label)}${
-          icon(name)
-        }</div><div class="stat-value">${fmt(value)}</div></div>`
-      ).join("")
-    }</div>`;
-  }
+const sum = (slot, kind) => kind === "archive" ? slot[3] : slot[1] + slot[2];
+const wallDate = (slot) =>
+  new Date(slot.length === 10 ? slot + "T00:00:00Z" : slot + "Z");
 
-  function statsDate(stamp) {
-    const name = S.owner.timezone_name;
-    const offset = name ? 0 : S.owner.utc_offset * 60;
-    return new Intl.DateTimeFormat(S.lang, {
-      day: "numeric",
-      month: "long",
-      timeZone: name || "UTC",
-    }).format(new Date((stamp + offset) * 1000));
+function slotLabel(slot, group, lang) {
+  const fields = { day: "numeric", month: "short", timeZone: "UTC" };
+  if (group === "hour") {
+    Object.assign(fields, { hour: "2-digit", minute: "2-digit" });
   }
-  function activityDay(value) {
-    return new Intl.DateTimeFormat(S.lang, {
-      day: "numeric",
-      month: "short",
-      timeZone: "UTC",
-    }).format(new Date(value + "T12:00:00Z"));
-  }
-  function activityChart() {
-    const items = S.stats.activity || [];
-    if (!items.length) return "";
-    const max = Math.max(...items.map((v) => v.messages), 1);
-    const points = items.map((v, i) =>
-      `${25 + i * 550 / Math.max(1, items.length - 1)},${
-        145 - v.messages / max * 125
+  return new Intl.DateTimeFormat(lang, fields).format(wallDate(slot));
+}
+
+export function describeBucket(stats, kind, index, lang, COPY, fmt) {
+  const slot = stats.series[index];
+  if (!slot) return "";
+  const label = slotLabel(slot[0], stats.group, lang);
+  if (kind === "archive") return `${label} · ${fmt(slot[3])}`;
+  return `${label} · ${COPY.INCOMING} ${fmt(slot[1])} · ${COPY.OUTGOING} ${
+    fmt(slot[2])
+  }`;
+}
+
+export function statisticsRenderer(
+  stats,
+  lang,
+  COPY,
+  { e, fmt, chatLabel, timezone, statePanel },
+) {
+  const signed = new Intl.NumberFormat(lang, {
+    signDisplay: "exceptZero",
+    maximumFractionDigits: 1,
+  });
+  const percent = new Intl.NumberFormat(lang, {
+    style: "percent",
+    signDisplay: "exceptZero",
+    maximumFractionDigits: 1,
+  });
+  const comparison = (current, previous) =>
+    fill(
+      COPY.STATS_PREVIOUS_VALUE,
+      fmt(previous),
+      signed.format(current - previous),
+      previous ? percent.format((current - previous) / previous) : "—",
+    );
+  const metric = (label, current, previous) =>
+    `<div class="dashboard-metric"><span>${e(label)}</span><strong>${
+      fmt(current)
+    }</strong>
+      <small>${e(comparison(current, previous))}</small></div>`;
+  const panel = (title, body, className = "") =>
+    `<section class="panel dashboard-panel ${className}"><h3>${
+      e(title)
+    }</h3>${body}</section>`;
+  const values = stats.messages;
+  const plot = (kind, title) => {
+    const points = stats.series.map((slot) => sum(slot, kind));
+    if (!points.some(Boolean)) {
+      return panel(
+        title,
+        statePanel(
+          "empty-stats",
+          COPY.EMPTY_STATS_TITLE,
+          COPY.EMPTY_STATS_HELP,
+          `<button class="button" type="button" data-action="stats-filters">${
+            e(COPY.FILTERS)
+          }</button>`,
+        ),
+      );
+    }
+    const peak = points.reduce(
+      (top, value, index) => value > points[top] ? index : top,
+      0,
+    );
+    const line = points.map((value, i) =>
+      `${(8 + i * 584 / Math.max(1, points.length - 1)).toFixed(1)},${
+        (122 - value * 100 / points[peak]).toFixed(1)
       }`
     ).join(" ");
-    return fill(
-      COPY.ACTIVITYCHART_TEMPLATE,
-      points,
-      e(activityDay(items[0].day)),
-      e(activityDay(items.at(-1).day)),
+    const peakDate = slotLabel(stats.series[peak][0], stats.group, lang);
+    const description = e(describeBucket(stats, kind, peak, lang, COPY, fmt));
+    return panel(
+      title,
+      `<p class="dashboard-peak">${
+        e(fill(COPY.STATS_PEAK, peakDate, fmt(points[peak])))
+      }</p>
+        <svg class="dashboard-plot" viewBox="0 0 600 130" preserveAspectRatio="none" aria-hidden="true">
+          <path d="M8 22H592M8 72H592M8 122H592" class="chart-grid"/>
+          ${
+        points.length === 1
+          ? '<circle cx="8" cy="22" r="4" class="dashboard-dot"/>'
+          : `<polyline points="${line}" class="chart-line"/>`
+      }
+        </svg>
+        <div class="dashboard-axis"><span>${
+        e(slotLabel(stats.series[0][0], stats.group, lang))
+      }</span>
+          <span>${
+        e(slotLabel(stats.series.at(-1)[0], stats.group, lang))
+      }</span></div>
+        <label class="plot-control"><span class="sr-only">${
+        e(COPY.STATS_INSPECT_PERIOD)
+      }</span>
+          <input type="range" min="0" max="${
+        points.length - 1
+      }" value="${peak}" data-chart="${kind}" aria-valuetext="${description}" ${
+        points.length < 2 ? "disabled" : ""
+      }>
+          <output>${description}</output></label>`,
+      `dashboard-chart dashboard-${kind}`,
     );
+  };
+  const calendar = () => {
+    const first = wallDate(stats.period.first_day);
+    const last = wallDate(stats.period.last_day);
+    const leading = (first.getUTCDay() + 6) % 7;
+    const cells = Array.from({ length: leading }, () => "<span></span>");
+    const months = [];
+    const dayLabel = new Intl.DateTimeFormat(lang, {
+      day: "numeric",
+      month: "long",
+      timeZone: "UTC",
+    });
+    const monthLabel = new Intl.DateTimeFormat(lang, {
+      month: "short",
+      timeZone: "UTC",
+    });
+    const max = Math.max(1, ...Object.values(stats.calendar));
+    let month = -1;
+    for (let date = first.getTime(); date <= last.getTime(); date += 86400000) {
+      const current = new Date(date);
+      const day = current.toISOString().slice(0, 10);
+      const count = stats.calendar[day] || 0;
+      const description = fill(
+        COPY.STATS_CALENDAR_DAY,
+        dayLabel.format(current),
+        messageCount(lang, count),
+      );
+      const week = Math.floor(cells.length / 7) + 1;
+      if (
+        month !== current.getUTCMonth() &&
+        !months.some((item) => item.week === week)
+      ) {
+        months.push({ week, name: monthLabel.format(current) });
+        month = current.getUTCMonth();
+      }
+      cells.push(
+        `<button class="calendar-cell level-${
+          Math.ceil(count / max * 4)
+        }" type="button"
+        data-action="calendar-day" data-description="${
+          e(description)
+        }" aria-label="${e(description)}" title="${e(description)}"
+        tabindex="${
+          date === first.getTime() ? "0" : "-1"
+        }" aria-pressed="false"></button>`,
+      );
+    }
+    const weeks = Math.ceil(cells.length / 7);
+    return panel(
+      COPY.STATS_CALENDAR,
+      `<div class="calendar-scroll"><div class="calendar-layout" style="--weeks:${weeks}">
+        <div class="calendar-months">${
+        months.map(({ week, name }) =>
+          `<span style="grid-column:${week}">${e(name)}</span>`
+        ).join("")
+      }</div>
+        <div class="calendar-weekdays">${
+        COPY.INSIGHT_WEEKDAYS.map((day) => `<span>${e(day)}</span>`).join("")
+      }</div>
+        <div class="calendar-grid">${cells.join("")}</div>
+      </div></div><div class="calendar-footer"><output aria-live="polite">${
+        e(timezone)
+      }</output>
+        <div class="calendar-scale" aria-hidden="true">${
+        [0, 1, 2, 3, 4].map((level) =>
+          `<i class="calendar-cell level-${level}"></i>`
+        ).join("")
+      }</div></div>`,
+      "dashboard-calendar",
+    );
+  };
+  const chats = stats.chats.length
+    ? `<ul class="dashboard-chats">${
+      stats.chats.map((chat) =>
+        `<li><button type="button" data-action="stats-chat" data-id="${chat.chat_id}">
+        <span><strong>${
+          e(chatLabel(chat.title, chat.username))
+        }</strong><small>${e(COPY.INCOMING)} ${fmt(chat.incoming)} ·
+        ${e(COPY.OUTGOING)} ${fmt(chat.outgoing)}</small></span><b>${
+          fmt(chat.total)
+        }</b></button></li>`
+      ).join("")
+    }</ul>${
+      values.current.chats > stats.chats.length
+        ? `<p class="muted">${e(COPY.STATS_MORE_CHATS)}</p>`
+        : ""
+    }`
+    : `<p class="muted">${e(COPY.STATS_NO_DATA)}</p>`;
+  const archiveRows = stats.archive.counts.map(({ kind, current, previous }) =>
+    `<li><span><strong>${e(COPY.EVENT_NAMES[kind])}</strong><small>${
+      e(comparison(current, previous))
+    }</small></span>
+      <b>${fmt(current)}</b></li>`
+  ).join("");
+  return `<section class="statistics-section dashboard-section" data-statistics="messages"><h2>${
+    e(COPY.STATS_GENERAL)
+  }</h2>
+    <div class="panel dashboard-overview">${
+    [
+      [COPY.MESSAGES, "total"],
+      [COPY.INCOMING, "incoming"],
+      [COPY.OUTGOING, "outgoing"],
+      [COPY.STATS_ACTIVE_CHATS, "chats"],
+    ].map(([label, key]) =>
+      metric(label, values.current[key], values.previous[key])
+    ).join("")
+  }</div>
+    ${plot("messages", COPY.STATS_MESSAGE_TREND)}
+    ${calendar()}
+    ${panel(COPY.STATS_CONVERSATIONS, chats)}
+  </section><section class="statistics-section dashboard-section" data-statistics="archive"><h2>${
+    e(COPY.STATS_ARCHIVE)
+  }</h2>
+    <div class="panel dashboard-overview">${
+    metric(
+      COPY.STATS_ARCHIVE_TOTAL,
+      stats.archive.total,
+      stats.archive.previous_total,
+    )
+  }</div>
+    ${plot("archive", COPY.STATS_ARCHIVE_TREND)}
+    ${
+    panel(
+      COPY.INSIGHT_EVENTS,
+      `<ul class="dashboard-event-counts">${archiveRows}</ul>`,
+    )
   }
+  </section>
+  <details class="panel trigger-help stats-details"><summary>${
+    e(COPY.STATS_EXTENDED)
+  }</summary><div data-stat-details></div></details>
+  <details class="panel trigger-help stats-method"><summary>${
+    e(COPY.STATS_METHOD)
+  }</summary><p>${e(COPY.INSIGHT_SCOPE)}</p></details>`;
+}
+
+export function statisticsDetails(stats, lang, COPY, { e, fmt }) {
   function statsCard(title, body) {
     return `<section class="panel"><div class="panel-header"><h3>${
       e(title)
@@ -119,94 +307,11 @@ export function statisticsRenderer(
       : fmt(Math.round(value / 60)) + COPY.MINUTE_UNIT;
   }
 
-  const data = S.stats;
-  const a = data.insights;
-  const c = a.content;
+  const data = stats, a = data.insights, c = a.content;
   const section = (title, body) =>
     `<section class="statistics-section"><h2>${e(title)}</h2>${body}</section>`;
   const cards = (...panels) =>
     `<div class="analytics-grid">${panels.join("")}</div>`;
-  const activitySeries = (items, size, key, label) =>
-    items.length
-      ? Array.from(
-        { length: size },
-        (_, index) => [
-          label(index),
-          items.find((item) => item[key] === index)?.messages || 0,
-        ],
-      )
-      : [];
-
-  const overview = section(
-    COPY.STATS_OVERVIEW,
-    (data.period
-      ? `<p class="insight-note">${e(statsDate(data.period.start))} — ${
-        e(statsDate(data.period.end - 1))
-      }</p>`
-      : "") +
-      statCards() + statsMetrics([
-        [COPY.INSIGHT_ACTIVE_DAYS, c.active_days],
-        [COPY.INSIGHT_STREAK, a.longest_active_streak],
-      ]) +
-      `<p class="insight-note">${e(COPY.INSIGHT_COMPARISON)} · ${
-        fmt(data.previous.messages)
-      } → ${fmt(data.totals.messages)}</p>`,
-  );
-  const activity = section(
-    COPY.STATS_ACTIVITY,
-    cards(
-      statsCard(
-        COPY.DAILY_ACTIVITY,
-        data.activity.length ? activityChart() : "",
-      ),
-      statsCard(COPY.ACTIVITY_HEATMAP, statsHeatmap(data.heatmap)),
-      statsCard(
-        COPY.INSIGHT_HOURS,
-        statsBars(activitySeries(a.hourly, 24, "hour", (hour) => `${hour}:00`)),
-      ),
-      statsCard(
-        COPY.INSIGHT_DAYS,
-        statsBars(
-          activitySeries(
-            a.weekdays,
-            7,
-            "weekday",
-            (day) => COPY.INSIGHT_WEEKDAYS[day],
-          ),
-        ),
-      ),
-    ),
-  );
-  const conversations = section(
-    COPY.STATS_CONVERSATIONS,
-    cards(
-      statsCard(
-        COPY.INSIGHT_CHATS,
-        statsBars(
-          a.top_chats.map((chat) => [
-            chatLabel(chat.title, chat.username),
-            chat.messages,
-          ]),
-        ),
-      ),
-      statsCard(
-        COPY.STATS_MESSAGES_DIRECTION,
-        statsBars(
-          data.totals.messages
-            ? [
-              [
-                COPY.INCOMING,
-                data.totals.incoming ??
-                  data.totals.messages - data.totals.outgoing,
-              ],
-              [COPY.OUTGOING, data.totals.outgoing],
-            ]
-            : [],
-        ),
-      ),
-    ),
-  );
-
   const limits = [
     COPY.DELAY_MINUTE,
     COPY.DELAY_HOUR,
@@ -217,9 +322,6 @@ export function statisticsRenderer(
   const words = data.frequent_deleted_words.map(({ word, count }) =>
     `<span class="word-chip">${e(word)}<small>${fmt(count)}</small></span>`
   ).join("");
-  const events = a.event_counts.map((
-    { kind, count },
-  ) => [COPY.EVENT_NAMES[kind] || COPY.SERVICE_MESSAGE, count]);
   const contents = section(
     COPY.STATS_CONTENT,
     statsMetrics([
@@ -243,7 +345,6 @@ export function statisticsRenderer(
           ) => [COPY.INSIGHT_MEDIA_NAMES[kind] || kind, files]),
         ),
       ),
-      statsCard(COPY.INSIGHT_EVENTS, statsBars(events)),
       statsCard(
         COPY.TIME_BEFORE_DELETION,
         statsBars(
@@ -283,7 +384,7 @@ export function statisticsRenderer(
           ? `<p class="insight-note">${
             e(fill(
               COPY.STATS_SAMPLE,
-              messageCount(S.lang, data.sampled_messages),
+              messageCount(lang, data.sampled_messages),
             ))
           }</p>`
           : ""
@@ -291,13 +392,5 @@ export function statisticsRenderer(
     ),
   );
 
-  return (
-    overview + activity + conversations + contents + replies +
-    `<details class="panel trigger-help stats-method"><summary>${
-      e(COPY.STATS_METHOD)
-    }</summary>
-      <p>${e(COPY.INSIGHT_SCOPE)}</p><p>${
-      e(COPY.INSIGHT_RESPONSE_METHOD)
-    }</p></details>`
-  );
+  return contents + replies;
 }

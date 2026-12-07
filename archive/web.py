@@ -11,6 +11,7 @@ from aiohttp import web
 
 from archive.analytics import statistics_for
 from archive.auth import AuthenticationError, hash_pin, new_token, token_hash, validate_init_data, verify_pin
+from archive.dashboard import dashboard_for
 from archive.exports import FORMATS
 from archive.timezones import date_bounds
 from core import texts as T
@@ -419,21 +420,29 @@ def create_web_app(service) -> web.Application:
 
     @routes.get("/api/events")
     async def events(request):
+        owner = request["owner"]
+        period = None
         try:
             before = float(request.query["before"]) if "before" in request.query else None
             if before is not None and not 0 <= before <= 10**11:
                 raise ValueError
-        except ValueError as error:
+            if "date_start" in request.query or "date_end" in request.query:
+                period = date_bounds(owner, request.query["date_start"], request.query["date_end"])
+                if period[0] >= period[1]:
+                    raise ValueError
+        except (KeyError, ValueError, OverflowError) as error:
             raise ValueError(T.ARCHIVE_WEB_INVALID_QUERY) from error
         return web.json_response(
             repository.events(
-                request["owner"]["owner_id"],
+                owner["owner_id"],
                 cursor=number(request, "cursor"),
                 before=before,
                 kind=request.query.get("kind", "all"),
                 chat_id=number(request, "chat"),
                 compact=request.query.get("compact") == "1",
                 include_counts=request.query.get("counts") != "0",
+                period=period,
+                query=request.query.get("q", ""),
             )
         )
 
@@ -615,10 +624,22 @@ def create_web_app(service) -> web.Application:
     @routes.get("/api/stats")
     async def stats(request):
         options = {"days": number(request, "days", 30, 3660), "chat_id": number(request, "chat")}
+        owner = request["owner"]
         try:
+            if "group" in request.query:
+                if "start" in request.query or "end" in request.query:
+                    raise ValueError
+                dates = (
+                    (request.query["date_start"], request.query["date_end"])
+                    if ("date_start" in request.query or "date_end" in request.query)
+                    else None
+                )
+                return web.json_response(
+                    dashboard_for(repository, owner, dates=dates, group=request.query["group"], **options)
+                )
             if "date_start" in request.query or "date_end" in request.query:
                 options["start"], options["end"] = date_bounds(
-                    request["owner"], request.query["date_start"], request.query["date_end"]
+                    owner, request.query["date_start"], request.query["date_end"]
                 )
             elif "start" in request.query or "end" in request.query:
                 options.update(start=float(request.query["start"]), end=float(request.query["end"]))

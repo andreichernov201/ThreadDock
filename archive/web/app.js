@@ -81,7 +81,7 @@ const e = (value) =>
       "'": "&#39;",
     }[c]),
   );
-let COPY, formats;
+let COPY, numbers, reportClock;
 const S = {
   view: "feed",
   chat: 0,
@@ -104,32 +104,22 @@ const S = {
   newEvents: 0,
   epoch: 0,
   statsDays: "30",
+  statsGroup: "day",
   statsStart: "",
   statsEnd: "",
+  feedStart: "",
+  feedEnd: "",
   showSearch: false,
   showChatFilter: false,
   counts: {},
+  viewError: null,
   reads: new AbortController(),
 };
 function setLanguage(language) {
   const locale = normalizeLanguage(language);
   if (COPY && locale !== S.lang) clearToast();
-  if (!formats || locale !== S.lang) {
-    const dateLocale = locale === "en" ? "en-GB" : "ru-RU";
-    const clock = { hour: "2-digit", minute: "2-digit" };
-    formats = {
-      number: new Intl.NumberFormat(locale === "en" ? "en-US" : "ru-RU"),
-      time: new Intl.DateTimeFormat(dateLocale, clock),
-      fullTime: new Intl.DateTimeFormat(dateLocale, {
-        ...clock,
-        day: "numeric",
-        month: "short",
-      }),
-      date: new Intl.DateTimeFormat(dateLocale, {
-        day: "numeric",
-        month: "long",
-      }),
-    };
+  if (!numbers || locale !== S.lang) {
+    numbers = new Intl.NumberFormat(locale === "en" ? "en-US" : "ru-RU");
   }
   S.lang = locale;
   COPY = catalogs[S.lang];
@@ -137,10 +127,36 @@ function setLanguage(language) {
   document.title = COPY.PAGE_TITLE;
   showTaskProgress();
 }
-const fmt = (number) => formats.number.format(number || 0);
+const fmt = (number) => numbers.format(number || 0);
+function formatStamp(stamp, field) {
+  const timezone = S.owner?.timezone_name;
+  const locale = S.lang === "en" ? "en-GB" : "ru-RU";
+  const timeZone = timezone || "UTC";
+  const key = locale + ":" + timeZone;
+  if (reportClock?.key !== key) {
+    const clock = { hour: "2-digit", minute: "2-digit", timeZone };
+    reportClock = {
+      key,
+      time: new Intl.DateTimeFormat(locale, clock),
+      fullTime: new Intl.DateTimeFormat(locale, {
+        ...clock,
+        day: "numeric",
+        month: "short",
+      }),
+      date: new Intl.DateTimeFormat(locale, {
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+        timeZone,
+      }),
+    };
+  }
+  const offset = timezone ? 0 : (S.owner?.utc_offset || 0) * 60;
+  return reportClock[field].format((stamp + offset) * 1000);
+}
 const time = (stamp, full = false) =>
-  stamp ? (full ? formats.fullTime : formats.time).format(stamp * 1000) : "";
-const date = (stamp) => formats.date.format(stamp * 1000);
+  stamp ? formatStamp(stamp, full ? "fullTime" : "time") : "";
+const date = (stamp) => formatStamp(stamp, "date");
 const chatLabel = (title, username) =>
   username ? `${title} · @${username}` : title;
 const initials = (name) =>
@@ -156,6 +172,7 @@ const size = (bytes) => {
   }).format(large ? bytes / 1e6 : Math.ceil(bytes / 1000));
 };
 const root = document.querySelector("#app");
+const startupMarkup = root.innerHTML;
 const modal = document.querySelector("#modal");
 let toastTimer, searchTimer;
 let viewRequest, pollRequest, chatsRequest, timezoneRequest, statisticsView;
@@ -331,6 +348,7 @@ function clearPrivate() {
   S.owner = null;
   S.meta = null;
   S.counts = {};
+  S.viewError = null;
   S.cursor = S.cursorBefore = null;
   S.newEvents = 0;
   S.query = "";
@@ -359,11 +377,20 @@ function resetReads() {
 }
 function showLogin(
   message = COPY.OPEN_THIS_APP_USING_THE_BUTTON_IN_THREADDOCK,
+  failure = false,
 ) {
   root.innerHTML =
-    `<div class="boot"><div class="lock-card panel"><div class="brand-symbol">t<span>·</span></div><h1>ThreadDock</h1><p>${
-      e(message)
-    }</p></div></div>`;
+    `<div class="boot"><div class="lock-card panel"><div class="brand-symbol">t<span>·</span></div><h1>ThreadDock</h1>
+    ${
+      failure
+        ? statePanel(
+          "load-error",
+          COPY.LOAD_FAILED_TITLE,
+          message,
+          retryButton("retry-login"),
+        )
+        : `<p>${e(message)}</p>`
+    }</div></div>`;
 }
 function showLock() {
   S.locked = true;
@@ -393,7 +420,7 @@ function showActivation() {
     <button class="button primary" type="submit">${
       e(COPY.ENABLE_ARCHIVE)
     }</button>
-    <p class="activation-error" role="alert" hidden></p>
+    <p class="activation-error form-error" role="alert" hidden></p>
   </form></div>`;
 }
 async function loadChats() {
@@ -437,7 +464,10 @@ async function bootstrap(meta) {
       }
     }).catch(fail);
   }
-  await load(false);
+  if (await load(false) === false) return;
+  await openPendingMessage();
+}
+async function openPendingMessage() {
   if (S.pendingMessage) {
     const id = S.pendingMessage;
     S.pendingMessage = 0;
@@ -453,6 +483,8 @@ async function boot() {
     showLogin();
     return;
   }
+  root.innerHTML = startupMarkup;
+  root.querySelector("[role=status]").setAttribute("aria-label", COPY.LOADING);
   try {
     const auth = await api.request("/api/auth", {
       method: "POST",
@@ -467,8 +499,11 @@ async function boot() {
       chat: 0,
       mode: "all",
       statsDays: "30",
+      statsGroup: "day",
       statsStart: "",
       statsEnd: "",
+      feedStart: "",
+      feedEnd: "",
       showSearch: false,
       showChatFilter: false,
     });
@@ -483,7 +518,12 @@ async function boot() {
       : 0;
     await bootstrap(auth.session);
   } catch (error) {
-    showLogin(error instanceof UserError ? error.message : COPY.ACTION_FAILED);
+    if (error.name !== "AbortError") {
+      showLogin(
+        error instanceof UserError ? error.message : COPY.LOAD_FAILED_HELP,
+        true,
+      );
+    }
   }
 }
 function navButtons() {
@@ -496,7 +536,9 @@ function navButtons() {
   ], ["settings", COPY.SETTINGS]].map(([key, label]) =>
     `<button data-action="nav" data-view="${key}" class="${
       S.view === key ? "active" : ""
-    }">${icon(key)}<span>${e(label)}</span></button>`
+    }" ${S.view === key ? 'aria-current="page"' : ""}>${icon(key)}<span>${
+      e(label)
+    }</span></button>`
   ).join("");
 }
 function shell(content) {
@@ -542,8 +584,12 @@ function shell(content) {
       }">${icon("lock")}</button>`
       : ""
   }</div></header>
-    ${S.view !== "settings" ? statusBanner() : ""}${content}</main>
-    <nav class="bottom-nav">${navButtons()}</nav></div>`;
+    ${
+    S.view !== "settings" && !S.viewError ? statusBanner() : ""
+  }${content}</main>
+    <nav class="bottom-nav" aria-label="${
+    e(COPY.MAIN_NAVIGATION)
+  }">${navButtons()}</nav></div>`;
   watchPagination();
   if (tg?.BackButton) S.chat ? tg.BackButton.show() : tg.BackButton.hide();
   loadThumbnails();
@@ -561,13 +607,18 @@ function watchPagination() {
   pageObserver.observe(sentinel);
 }
 function statusBanner() {
-  if (!S.owner.paused) return "";
+  const missing = S.meta.connections?.every((connection) =>
+    !connection.enabled
+  );
+  if (!S.owner.paused && !missing) return "";
+  const title = missing ? COPY.CONNECTION_MISSING : COPY.ARCHIVE_PAUSED;
+  const description = missing ? COPY.CONNECTION_HELP : COPY.PAUSED_DESCRIPTION;
   return `<div class="connection-banner">${icon("shield")}<div><strong>${
-    e(COPY.ARCHIVE_PAUSED)
+    e(title)
   }</strong><p>${
-    e(COPY.PAUSED_DESCRIPTION)
-  }</p></div><button class="button primary" data-action="nav" data-view="settings">${
-    e(COPY.SET_UP)
+    e(description)
+  }</p></div><button class="button" data-action="nav" data-view="settings">${
+    e(missing ? COPY.CONNECTION_ACTION : COPY.SET_UP)
   }</button></div>`;
 }
 function filterBar() {
@@ -576,11 +627,13 @@ function filterBar() {
     ...Object.keys(eventGlyph).map((kind) => [kind, COPY.EVENT_NAMES[kind]]),
     ["favorites", COPY.FAVORITES],
   ];
-  return `<div class="filters">${
+  return `<div class="filters" role="group" aria-label="${e(COPY.FILTERS)}">${
     labels.map(([key, label]) =>
       `<button class="filter ${
         S.mode === key ? "active" : ""
-      }" data-action="filter" data-mode="${key}">${e(label)}${
+      }" data-action="filter" data-mode="${key}" aria-pressed="${
+        S.mode === key
+      }">${e(label)}${
         S.counts[key] ? `<span>${fmt(S.counts[key])}</span>` : ""
       }</button>`
     ).join("")
@@ -603,7 +656,20 @@ function filterBar() {
       }">${icon("settings")}</button>`
       : ""
   }
-  </div>`;
+  </div><form id="feed-period" class="feed-period" ${
+    !S.showChatFilter && !S.feedStart ? "hidden" : ""
+  }>
+    ${dateField(COPY.STATS_FROM, "feed-start", S.feedStart)}
+    ${dateField(COPY.STATS_TO, "feed-end", S.feedEnd)}
+    <button class="button" type="submit">${e(COPY.STATS_APPLY)}</button>
+    ${
+    S.feedStart
+      ? `<button class="button subtle" type="button" data-action="clear-feed-dates">${
+        e(COPY.FEED_CLEAR_DATES)
+      }</button>`
+      : ""
+  }
+  </form>`;
 }
 function chatOptions() {
   return `<option value="0">${e(COPY.ALL_CHATS)}</option>${
@@ -619,9 +685,25 @@ function empty(
   description =
     COPY.EVENTS_APPEAR_AFTER_THE_BOT_RECEIVES_MESSAGES_FROM_CONNECTED_CHATS,
 ) {
-  return `<div class="empty"><div class="empty-icon">${icon("feed")}</div><h2>${
-    e(title)
-  }</h2><p>${e(description)}</p></div>`;
+  return statePanel("empty", title, description);
+}
+function statePanel(kind, title, description, actions = "") {
+  const tag = kind === "media-unavailable"
+    ? "h3"
+    : kind === "empty-stats"
+    ? "h4"
+    : "h2";
+  return `<section class="view-state" data-state="${kind}" ${
+    kind === "load-error" ? 'role="alert"' : ""
+  }>
+    <${tag}>${e(title)}</${tag}>${
+    description ? `<p>${e(description)}</p>` : ""
+  }${actions}</section>`;
+}
+function retryButton(action) {
+  return `<button class="button" type="button" data-action="${action}">${
+    e(COPY.RETRY)
+  }</button>`;
 }
 function more() {
   return S.cursor
@@ -648,58 +730,62 @@ function feedGroups(items) {
   ).join("");
 }
 function eventRow(item) {
-  const stamp = item.occurred_at || item.sent_at;
-  const kind = S.query ? "search" : item.category || item.kind;
-  const label = kind === "search"
-    ? COPY.SEARCH_RESULTS
-    : COPY.EVENT_NAMES[kind] || COPY.SERVICE_MESSAGE;
-  const glyph = eventGlyph[kind] || "chats";
-  const chat = S.chats.find((c) => c.id === item.chat_id);
+  const stamp = item.occurred_at ?? item.sent_at;
+  const kind = item.kind || item.category;
+  const category = item.category || kind;
+  const label = S.query ? COPY.SEARCH_RESULTS : ({
+    edited: COPY.MESSAGE_EDITED,
+    deleted: COPY.MESSAGE_DELETED,
+    unknown_deleted: COPY.MESSAGE_DELETED,
+    profile: COPY.PROFILE_CHANGED,
+    reply_media: COPY.REPLY_MEDIA,
+    protected_media: COPY.PROTECTED_ATTACHMENT,
+  })[kind] || COPY.EVENT_NAMES[category] || COPY.SERVICE_MESSAGE;
+  const glyph = S.query ? "chats" : ({
+    unknown_deleted: "trash",
+    reply_media: "file",
+    protected_media: "file",
+  })[kind] || eventGlyph[category] || "chats";
+  const chat = S.chats.find(({ id }) => id === item.chat_id);
   const name = chatLabel(
     item.chat_title || chat?.title || COPY.CONVERSATION,
     item.username ?? chat?.username,
   );
-  const message = item.message_id || kind === "search";
-  const id = message ? (item.message_id || item.id) : item.chat_id;
-  const body =
-    [item.match_text, item.match_filenames].filter(Boolean).join(" · ") ||
-    item.body ||
-    (item.kind === "unknown_deleted"
+  const attachments = (item.media_kinds ?? []).map(attachmentName).join(" · ");
+  const excerpt = item.match_text || item.body || item.match_filenames ||
+    (kind === "unknown_deleted"
       ? COPY.UNKNOWN_MESSAGE
       : kind === "profile"
       ? COPY.PROFILE_UPDATE
+      : attachments
+      ? ""
       : COPY.SERVICE_MESSAGE);
-  return `<div class="event-entry"><button class="event-row" data-action="${
-    message ? "message" : "chat"
-  }" data-id="${id}" data-category="${e(item.category || "")}" aria-label="${
-    e(name)
-  }: ${e(label)}">
-      <span class="event-avatar avatar c${(item.chat_id || 0) % 5}">${
+  return `<div class="event-entry"><button class="event-row" data-action="event-details" data-id="${item.id}">
+    <span class="event-avatar avatar c${
+    (item.chat_id || 0) % 5
+  }"><span aria-hidden="true">${
     e(initials(name))
-  }<span class="event-mark ${e(kind)}" title="${e(label)}">${
-    icon(glyph)
-  }</span></span>
-      <span class="event-main"><span class="event-line"><strong>${
+  }</span><span class="event-mark ${e(S.query ? "search" : kind)}" title="${
+    e(label)
+  }"><span class="sr-only">${e(label)}</span>${icon(glyph)}</span></span>
+    <span class="event-main"><span class="event-line"><strong>${
     e(name)
-  }</strong><time>${time(stamp)}</time></span><span class="event-text">${
-    e(body)
-  }</span>${
-    item.media_kinds?.length
-      ? `<span class="event-media">${
-        item.media_kinds.map((kind) =>
-          `<span data-kind="${e(kind)}">${icon(attachmentGlyph(kind))}${
-            e(attachmentName(kind))
-          }</span>`
-        ).join("")
-      }</span>`
+  }</strong><time datetime="${new Date(stamp * 1000).toISOString()}">${
+    time(stamp)
+  }</time></span>
+    ${excerpt ? `<span class="event-text">${e(excerpt)}</span>` : ""}${
+    attachments
+      ? `<span class="event-attachment-type">${e(attachments)}</span>`
       : ""
   }</span>
-      ${item.favorite ? `<span class="event-star">${icon("star")}</span>` : ""}
-    </button><button class="icon-button event-delete" data-action="${
-    kind === "search" ? "delete-message" : "delete-event"
-  }" data-id="${item.id}" data-record="${message ? "1" : "0"}" aria-label="${
-    e(COPY.DELETE_RECORD)
-  }" title="${e(COPY.DELETE_RECORD)}">${icon("trash")}</button></div>`;
+    ${
+    item.favorite
+      ? `<span class="event-star" title="${e(COPY.FAVORITES)}">${
+        icon("star")
+      }</span>`
+      : ""
+  }
+    </button></div>`;
 }
 function newEventsButton() {
   return S.newEvents
@@ -709,13 +795,23 @@ function newEventsButton() {
     : "";
 }
 function renderFeed() {
+  const emptyFeed = S.query
+    ? statePanel(
+      "no-results",
+      COPY.NO_RESULTS,
+      COPY.TRY_ANOTHER_WORD_OR_FILTER,
+      `<button class="button" type="button" data-action="clear-search">${
+        e(COPY.CLEAR_SEARCH)
+      }</button>`,
+    )
+    : empty(
+      COPY.NOTHING_HERE_YET,
+      S.feedStart ? COPY.FEED_NO_FILTERED_EVENTS : undefined,
+    );
   shell(
     `${filterBar()}<section class="archive-feed"><div id="new-events">${newEventsButton()}</div>
     <div class="feed">${
-      S.items.length ? feedGroups(S.items) : empty(
-        S.query ? COPY.NO_RESULTS : COPY.NOTHING_HERE_YET,
-        S.query ? COPY.TRY_ANOTHER_WORD_OR_FILTER : undefined,
-      )
+      S.items.length ? feedGroups(S.items) : emptyFeed
     }</div>${more()}</section>`,
   );
 }
@@ -752,7 +848,7 @@ function renderGallery() {
       e(COPY.MEDIA),
       S.items.map(galleryCard).join(""),
       S.items.length ? "" : empty(
-        COPY.NOTHING_HERE_YET,
+        COPY.EMPTY_MEDIA_TITLE,
         COPY.EMPTY_MEDIA,
       ),
       more(),
@@ -766,7 +862,6 @@ function appendPage(view, items, preceding) {
     const gallery = document.querySelector(".gallery");
     if (!gallery) return false;
     gallery.insertAdjacentHTML("beforeend", items.map(galleryCard).join(""));
-    loadThumbnails();
   } else {
     const feed = document.querySelector(".feed");
     if (!feed || !preceding) return false;
@@ -782,21 +877,24 @@ function appendPage(view, items, preceding) {
   sentinel.insertAdjacentHTML("afterend", more());
   sentinel.remove();
   watchPagination();
+  loadThumbnails();
   return true;
 }
-function statsDateText(value) {
+function dateFieldText(value) {
   return value
     ? new Intl.DateTimeFormat(S.lang === "en" ? "en-GB" : "ru-RU", {
-      dateStyle: "short",
+      day: "numeric",
+      month: "short",
+      year: "numeric",
       timeZone: "UTC",
     }).format(new Date(value + "T12:00:00Z"))
-    : COPY.STATS_DATE_PLACEHOLDER;
+    : COPY.CHOOSE_DATE;
 }
 
-function statsDateField(label, id, value) {
+function dateField(label, id, value) {
   return `<label class="field">${e(label)}<span class="stats-date-field">
     <input type="date" id="${id}" lang="${S.lang}" value="${e(value)}">
-    <span aria-hidden="true">${e(statsDateText(value))}</span>
+    <span aria-hidden="true">${e(dateFieldText(value))}</span>
   </span></label>`;
 }
 
@@ -806,12 +904,15 @@ function statsControls() {
     ...S.chats.map((chat) => [chat.id, chatLabel(chat.title, chat.username)]),
   ];
   const periods = [
+    ["1", COPY.STATS_24_HOURS],
     ["7", COPY.STATS_7_DAYS],
     ["30", COPY["30_DAYS"]],
     ["90", COPY["90_DAYS"]],
-    ["365", COPY.STATS_365_DAYS],
-    ["3660", COPY.INSIGHT_TEN_YEARS],
   ];
+  const groups = [["hour", COPY.STATS_HOUR], ["day", COPY.STATS_DAY], [
+    "week",
+    COPY.STATS_WEEK,
+  ]];
   const options = (values, selected) =>
     values.map(([value, name]) =>
       `<option value="${value}" ${value === selected ? "selected" : ""}>${
@@ -825,8 +926,11 @@ function statsControls() {
     <label class="field">${e(COPY.PERIOD)}<select id="stats-days">${
     options(periods, S.statsDays)
   }</select></label>
-    ${statsDateField(COPY.STATS_FROM, "stats-start", S.statsStart)}
-    ${statsDateField(COPY.STATS_TO, "stats-end", S.statsEnd)}
+    <label class="field stats-group-field">${
+    e(COPY.STATS_GROUP)
+  }<select id="stats-group">${options(groups, S.statsGroup)}</select></label>
+    ${dateField(COPY.STATS_FROM, "stats-start", S.statsStart)}
+    ${dateField(COPY.STATS_TO, "stats-end", S.statsEnd)}
     <button class="button" type="button" data-action="stats-period">${
     e(COPY.STATS_APPLY)
   }</button>
@@ -942,15 +1046,20 @@ function timezoneFields(owner) {
 
 function renderSettings() {
   const o = S.owner;
-  const connected = S.meta.connections.some((item) => item.enabled);
+  const connected = S.meta.connections?.some((item) => item.enabled);
   const deletion = S.meta.deletion;
   shell(
     fill(
       COPY.RENDERSETTINGS_TEMPLATE_2,
       e(COPY.ARCHIVING),
       connected ? "" : "off",
-      connected ? COPY.CONNECTION_ACTIVE : COPY.CONNECTION_MISSING,
-      toggle("enabled", COPY.ENABLE_ARCHIVE),
+      connected
+        ? e(COPY.CONNECTION_ACTIVE)
+        : `<span>${e(COPY.CONNECTION_MISSING)}
+          <small class="connection-help">${
+          e(COPY.CONNECTION_HELP)
+        }</small></span>`,
+      toggle("enabled", COPY.ARCHIVING_SETTING),
       toggle("paused", COPY.PAUSE),
       e(COPY.RETENTION),
       [[0, COPY.FOREVER], [30, COPY["30_DAYS"]], [90, COPY["90_DAYS"]], [
@@ -1005,7 +1114,7 @@ function renderSettings() {
       e(COPY.LANGUAGE),
       S.lang === "ru" ? "selected" : "",
       S.lang === "en" ? "selected" : "",
-      e(COPY.AUTO_LOCK),
+      e(COPY.AUTO_LOCK_TITLE),
       [60, 300, 900, 1800].map((v) =>
         fill(
           COPY.RENDERSETTINGS_TEMPLATE,
@@ -1054,30 +1163,44 @@ function renderSettings() {
   );
 }
 function renderSkeleton(view) {
-  const count = view === "stats" ? 4 : 6;
+  const count = ["stats", "settings"].includes(view) ? 4 : 6;
   shell(
-    `${view === "stats" ? statsControls() : view === "feed" ? filterBar() : ""}
+    `${viewControls(view)}
     <div class="skeleton skeleton-${view}" role="status" aria-label="${
       e(COPY.LOADING)
     }">
-    ${"<i></i>".repeat(count)}</div>`,
+    <div class="skeleton-shapes" aria-hidden="true">${
+      "<i></i>".repeat(count)
+    }</div></div>`,
   );
+}
+function viewControls(view) {
+  return view === "stats"
+    ? statsControls()
+    : view === "feed"
+    ? filterBar()
+    : "";
 }
 function render() {
   if (S.locked) return;
-  if (S.view === "settings") renderSettings();
+  if (S.viewError?.view === S.view) {
+    shell(
+      viewControls(S.view) + statePanel(
+        "load-error",
+        COPY.LOAD_FAILED_TITLE,
+        S.viewError.message,
+        retryButton("retry-view"),
+      ),
+    );
+  } else if (S.view === "settings") renderSettings();
   else if (S.view === "stats") {
     if (statisticsView && S.stats) {
-      const { timezone_name, utc_offset } = S.owner;
       shell(
-        statsControls() + statisticsView(
-          {
-            stats: S.stats,
-            lang: S.lang,
-            owner: { timezone_name, utc_offset },
-          },
+        statsControls() + statisticsView.statisticsRenderer(
+          S.stats,
+          S.lang,
           COPY,
-          { e, fmt, icon, chatLabel, timezoneLabel },
+          { e, fmt, chatLabel, timezone: timezoneLabel(S.owner), statePanel },
         ),
       );
     } else renderSkeleton("stats");
@@ -1086,16 +1209,12 @@ function render() {
 }
 async function load(append = false, filters) {
   if (!S.owner?.enabled || (append && !S.cursor)) return;
-  const { view, query, chat, mode } = S;
+  const { view, chat } = S;
   let path;
   if (view === "stats") path = statsPath(filters);
   else if (view === "settings") path = "/api/session";
-  else if (query) {
-    path = `/api/search?q=${
-      encodeURIComponent(query)
-    }&chat=${chat}&kind=${mode}`;
-  } else if (view === "gallery") path = `/api/gallery?chat=${chat}`;
-  else path = `/api/events?kind=${mode}&chat=${chat}`;
+  else if (view === "gallery") path = `/api/gallery?chat=${chat}`;
+  else path = feedPath();
   if (append) {
     path += `&cursor=${encodeURIComponent(S.cursor)}`;
     if (path.startsWith("/api/events?")) {
@@ -1131,17 +1250,20 @@ async function load(append = false, filters) {
           ),
         ]);
         if (signal.aborted) return;
-        statisticsView = renderer.statisticsRenderer;
+        statisticsView = renderer;
         S.stats = stats;
         if (filters) {
           Object.assign(S, {
             chat: filters.chat,
             statsDays: filters.days,
+            statsGroup: filters.group,
             statsStart: filters.start,
             statsEnd: filters.end,
           });
         }
       } else {
+        if (view === "feed" && S.feedStart) await syncTimezone();
+        if (signal.aborted) return;
         const data = await api.request(path, { signal });
         if (signal.aborted) return;
         const preceding = S.items.at(-1);
@@ -1150,9 +1272,28 @@ async function load(append = false, filters) {
         S.cursor = data.next_cursor;
         S.cursorBefore = data.next_before ?? null;
         S.newEvents = 0;
+        S.viewError = null;
         if (append && appendPage(view, data.items, preceding)) return;
       }
-      if (!signal.aborted) render();
+      if (!signal.aborted) {
+        S.viewError = null;
+        render();
+      }
+    } catch (error) {
+      if (signal.aborted || error.name === "AbortError" || !S.owner?.enabled) {
+        return false;
+      }
+      if (append) throw error;
+      S.viewError = {
+        view,
+        filters,
+        message:
+          error instanceof UserError && error.message !== COPY.ACTION_FAILED
+            ? error.message
+            : COPY.LOAD_FAILED_HELP,
+      };
+      render();
+      return false;
     } finally {
       if (viewRequest === request) viewRequest = null;
     }
@@ -1164,6 +1305,8 @@ async function navigate(view) {
   detailRequest?.abort();
   clearTimeout(searchTimer);
   S.view = view;
+  S.viewError = null;
+  S.pendingMessage = 0;
   S.chat = 0;
   S.mode = "all";
   S.query = "";
@@ -1175,16 +1318,32 @@ async function navigate(view) {
   await load();
 }
 
-function statsPath({
-  chat = S.chat,
-  days = S.statsDays,
-  start = S.statsStart,
-  end = S.statsEnd,
-} = {}) {
+function feedPath(compact = false) {
+  const query = new URLSearchParams({ kind: S.mode, chat: S.chat });
+  if (S.query) query.set("q", S.query);
+  if (S.feedStart) {
+    query.set("date_start", S.feedStart);
+    query.set("date_end", S.feedEnd);
+  }
+  if (compact) query.set("compact", "1");
+  return `/api/events?${query}`;
+}
+
+function checkDates(start, end) {
   if (Boolean(start) !== Boolean(end) || (start && start > end)) {
     throw new UserError(COPY.INSIGHT_DATE_PAIR);
   }
+}
+function statsPath({
+  chat = S.chat,
+  days = S.statsDays,
+  group = S.statsGroup,
+  start = S.statsStart,
+  end = S.statsEnd,
+} = {}) {
+  checkDates(start, end);
   const query = new URLSearchParams({ chat });
+  if (group) query.set("group", group);
   if (start) {
     query.set("date_start", start);
     query.set("date_end", end);
@@ -1209,7 +1368,101 @@ function openModal(title, body, actions = "") {
   if (!modal.open) modal.showModal();
   showTaskProgress();
 }
-async function openMessage(id, category) {
+async function openEvent(id) {
+  const event = S.items.find((item) => item.id === id);
+  if (!event) return;
+  if (event.message_id) {
+    await openMessage(event.message_id, event.category, event);
+    return;
+  }
+  detailRequest?.abort();
+  S.openMessage = null;
+  const name = chatLabel(event.chat_title, event.username);
+  const before = event.payload?.before, after = event.payload?.after;
+  const profile = (value) => value && chatLabel(value.title, value.username);
+  openModal(
+    name,
+    `<div class="record-header">${e(COPY.PROFILE_UPDATE)} · ${
+      time(event.occurred_at, true)
+    }</div>
+    <dl class="record-details"><div><dt>${e(COPY.BEFORE)}</dt><dd>${
+      e(profile(before) || "—")
+    }</dd></div>
+    <div><dt>${e(COPY.AFTER)}</dt><dd>${
+      e(profile(after) || "—")
+    }</dd></div></dl>`,
+    `<button class="button" data-action="chat" data-id="${event.chat_id}">${
+      e(COPY.OPEN_CHAT)
+    }</button>
+    <button class="button danger" data-action="delete-event" data-id="${event.id}" data-record="0">${
+      e(COPY.DELETE_RECORD)
+    }</button>`,
+  );
+  modal.dataset.view = "record";
+}
+function versionText(version) {
+  const parts = version.diff ?? [];
+  if (!version.has_previous || !parts.some(({ kind }) => kind !== "same")) {
+    return `<pre class="version-text">${e(version.body)}</pre>`;
+  }
+
+  const rows = [];
+  const hadText = parts.some(({ kind, text }) => kind !== "added" && text);
+  const hasText = parts.some(({ kind, text }) => kind !== "removed" && text);
+  let removed = [], added = [];
+  let before = "", after = "";
+  const row = (content, kind, sign, label = "") =>
+    `<div class="diff-row ${kind}"><span class="diff-sign" aria-hidden="true">${sign}</span>${
+      label ? `<span class="sr-only">${e(label)} </span>` : ""
+    }<code>${content}</code></div>`;
+  function flush() {
+    const shared = before === after;
+    if (!shared) {
+      removed.push(before);
+      added.push(after);
+    }
+    if (hadText) {
+      rows.push(
+        ...removed.map((line) => row(line, "removed", "−", COPY.DIFF_REMOVED)),
+      );
+    }
+    if (hasText) {
+      rows.push(
+        ...added.map((line) => row(line, "added", "+", COPY.DIFF_ADDED)),
+      );
+    }
+    if (shared) rows.push(row(before, "context", ""));
+    before = after = "";
+    removed = [];
+    added = [];
+  }
+  for (const { kind, text } of parts) {
+    const lines = text.split("\n");
+    for (const [index, line] of lines.entries()) {
+      if (index && kind === "same") flush();
+      if (kind === "removed") {
+        if (index) {
+          removed.push(before);
+          before = "";
+        }
+        if (line) before += `<del>${e(line)}</del>`;
+      } else if (kind === "added") {
+        if (index) {
+          added.push(after);
+          after = "";
+        }
+        if (line) after += `<ins>${e(line)}</ins>`;
+      } else {
+        const content = e(line);
+        before += content;
+        after += content;
+      }
+    }
+  }
+  flush();
+  return `<div class="version-diff">${rows.join("")}</div>`;
+}
+async function openMessage(id, category, event) {
   detailRequest?.abort();
   const controller = new AbortController();
   detailRequest = controller;
@@ -1221,6 +1474,12 @@ async function openMessage(id, category) {
   S.openMessage = message;
   const kind = category || message.category || message.kind;
   const label = COPY.EVENT_NAMES[kind] || COPY.SERVICE_MESSAGE;
+  const body = event?.body ?? message.body;
+  const sender = message.outgoing
+    ? COPY.FEED_FROM_YOU
+    : message.sender_id
+    ? name
+    : "";
   const changes = (message.versions || []).filter((version) => version.edited);
   const history = changes.map((version, index) =>
     `<section class="version"><small>${e(COPY.VERSION_PREFIX)}${index + 1} · ${
@@ -1229,18 +1488,7 @@ async function openMessage(id, category) {
       version.has_previous
         ? ""
         : `<p class="muted">${e(COPY.PREVIOUS_UNAVAILABLE)}</p>`
-    }<pre>${
-      version.has_previous && version.diff?.length
-        ? version.diff.map((part) => {
-          const tag = part.kind === "added"
-            ? "ins"
-            : part.kind === "removed"
-            ? "del"
-            : "span";
-          return `<${tag}>${e(part.text)}</${tag}>`;
-        }).join("")
-        : e(version.body)
-    }</pre>${
+    }${versionText(version)}${
       version.attachments?.length
         ? `<small>${e(version.attachments.join(", "))}</small>`
         : ""
@@ -1272,7 +1520,7 @@ async function openMessage(id, category) {
   <div class="record-header"><div class="avatar c${message.chat_id % 5}">${
       e(initials(message.chat_title))
     }</div><div><h2>${e(name)}</h2><p>${
-      time(message.sent_at, true)
+      time(event?.occurred_at ?? message.sent_at, true)
     }</p></div></div>
   <span class="record-state ${e(kind)}">${icon(eventGlyph[kind] || "file")}${
       e(label)
@@ -1288,9 +1536,7 @@ async function openMessage(id, category) {
       history
         ? `<h3 class="section-label">${
           e(COPY.EDIT_HISTORY)
-        } · ${changes.length}</h3>${history}<p class="diff-legend"><del>${
-          e(COPY.BEFORE)
-        }</del> → <ins>${e(COPY.AFTER)}</ins></p>`
+        } · ${changes.length}</h3>${history}`
         : ""
     }
   <h3 class="section-label">${
@@ -1313,11 +1559,12 @@ async function openMessage(id, category) {
   <div class="record-actions"><button data-action="chat" data-id="${message.chat_id}">${
       icon("chats")
     }${e(COPY.OPEN_CHAT)}${icon("arrow")}</button></div>
-  <div class="record-actions"><button class="danger" data-action="delete-message" data-id="${id}">${
-      icon("trash")
-    }${e(COPY.DELETE_RECORD)}</button></div><p class="record-note">${
-      e(COPY.ARCHIVE_COPY_NOTE)
-    }</p>`;
+  <div class="record-actions"><button class="danger" data-action="${
+      event ? "delete-event" : "delete-message"
+    }"
+    data-id="${event?.id ?? id}" data-record="1">${icon("trash")}${
+      e(COPY.DELETE_RECORD)
+    }</button></div><p class="record-note">${e(COPY.ARCHIVE_COPY_NOTE)}</p>`;
   modal.dataset.view = "record";
   modal.setAttribute("aria-label", name);
   if (!modal.open) modal.showModal();
@@ -1468,7 +1715,16 @@ function showUnavailableMedia(media, message) {
       e(COPY.SEND_TO_TELEGRAM),
       media.id,
     );
-  openModal(media.filename, `<p>${e(message)}</p>`, actions);
+  const title = media.status === "pending"
+    ? COPY.SAVING_FILE
+    : media.status === "remote" && !media.ephemeral
+    ? COPY.IN_TELEGRAM
+    : COPY.MEDIA_COPY_TITLE;
+  openModal(
+    media.filename,
+    statePanel("media-unavailable", title, title === message ? "" : message),
+    actions,
+  );
 }
 async function previewMedia(id) {
   const media = S.items.find((item) => item.id === id) ||
@@ -1551,7 +1807,9 @@ function loadThumbnails() {
       }).catch(() => {});
     }
   }, { rootMargin: "160px" });
-  document.querySelectorAll(".gallery .media-preview").forEach((target) => {
+  document.querySelectorAll(
+    ".gallery .media-preview",
+  ).forEach((target) => {
     if (candidates.has(target.dataset.id)) thumbnailObserver.observe(target);
   });
 }
@@ -1744,7 +2002,19 @@ document.addEventListener("click", async (event) => {
   if (!button) return;
   const action = button.dataset.action;
   try {
-    if (action === "nav") await navigate(button.dataset.view);
+    if (action === "retry-login") await boot();
+    else if (action === "retry-view") {
+      const filters = S.viewError?.filters;
+      renderSkeleton(S.view);
+      if (await load(false, filters) !== false) await openPendingMessage();
+    } else if (action === "clear-search") {
+      clearTimeout(searchTimer);
+      S.query = "";
+      S.cursor = null;
+      if (await load() !== false) {
+        document.querySelector("#global-search")?.focus();
+      }
+    } else if (action === "nav") await navigate(button.dataset.view);
     else if (action === "feed-search") {
       S.showSearch = !S.showSearch;
       render();
@@ -1752,6 +2022,10 @@ document.addEventListener("click", async (event) => {
     } else if (action === "feed-filters") {
       S.showChatFilter = !S.showChatFilter;
       render();
+    } else if (action === "clear-feed-dates") {
+      S.feedStart = S.feedEnd = "";
+      S.cursor = null;
+      await load();
     } else if (action === "chat") {
       if (modal.open) modal.close();
       S.chat = Number(button.dataset.id);
@@ -1768,8 +2042,8 @@ document.addEventListener("click", async (event) => {
     else if (action === "refresh") {
       await loadChats();
       await load();
-    } else if (action === "message") {
-      await openMessage(Number(button.dataset.id), button.dataset.category);
+    } else if (action === "event-details") {
+      await openEvent(Number(button.dataset.id));
     } else if (action === "favorite") {
       await api.request(`/api/messages/${button.dataset.id}/favorite`, {
         method: "POST",
@@ -1844,13 +2118,40 @@ document.addEventListener("click", async (event) => {
       const start = document.querySelector("#stats-start").value;
       const end = document.querySelector("#stats-end").value;
       const days = document.querySelector("#stats-days").value;
+      const group = document.querySelector("#stats-group").value;
       const chat = Number(document.querySelector("#stats-chat").value);
       button.disabled = true;
       try {
-        await load(false, { chat, days, start, end });
+        await load(false, { chat, days, group, start, end });
       } finally {
         button.disabled = false;
       }
+    } else if (action === "stats-filters") {
+      document.querySelector("#stats-days")?.focus();
+    } else if (action === "stats-chat") {
+      const chat = Number(button.dataset.id);
+      if (chat !== S.chat) {
+        await load(false, {
+          chat,
+          days: S.statsDays,
+          group: S.statsGroup,
+          start: S.statsStart,
+          end: S.statsEnd,
+        });
+        document.querySelector("#stats-chat")?.focus();
+        scrollTo(0, 0);
+      }
+    } else if (action === "calendar-day") {
+      const calendar = button.closest(".dashboard-calendar");
+      calendar.querySelector('[data-action="calendar-day"][tabindex="0"]')
+        ?.setAttribute("tabindex", "-1");
+      button.tabIndex = 0;
+      calendar.querySelector('[aria-pressed="true"]')?.setAttribute(
+        "aria-pressed",
+        "false",
+      );
+      button.setAttribute("aria-pressed", "true");
+      calendar.querySelector("output").textContent = button.dataset.description;
     } else if (action === "operator") {
       const data = await api.request("/api/operator");
       const rows = (items, fields) =>
@@ -1901,6 +2202,26 @@ document.addEventListener("click", async (event) => {
   }
 });
 
+const settingsForms = new Set([
+  "storage-form",
+  "notification-form",
+  "keyword-form",
+  "chat-settings-form",
+  "pin-form",
+  "vault-form",
+  "unlock-form",
+]);
+function showFormError(form, message) {
+  let notice = form.querySelector(".form-error");
+  if (!notice) {
+    notice = document.createElement("p");
+    notice.className = "form-error";
+    notice.setAttribute("role", "alert");
+    form.append(notice);
+  }
+  notice.textContent = message;
+  notice.hidden = false;
+}
 document.addEventListener("submit", async (event) => {
   const form = event.target;
   if (!(form instanceof HTMLFormElement)) return;
@@ -1908,9 +2229,19 @@ document.addEventListener("submit", async (event) => {
   const data = new FormData(form);
   const button = form.querySelector("button[type=submit],button:not([type])");
   if (button?.disabled) return;
+  const notice = form.querySelector(".form-error");
+  if (notice) notice.hidden = true;
   if (button) button.disabled = true;
   try {
-    if (form.id === "activate-archive") {
+    if (form.id === "feed-period") {
+      const start = form.querySelector("#feed-start").value;
+      const end = form.querySelector("#feed-end").value;
+      checkDates(start, end);
+      S.feedStart = start;
+      S.feedEnd = end;
+      S.cursor = null;
+      await load();
+    } else if (form.id === "activate-archive") {
       form.querySelector(".activation-error").hidden = true;
       form.setAttribute("aria-busy", "true");
       if (!S.owner.enabled) {
@@ -2100,8 +2431,12 @@ document.addEventListener("submit", async (event) => {
         S.stats = null;
         renderSkeleton(S.view);
         try {
-          await loadChats();
-          await load();
+          await loadChats().catch(fail);
+          if (epoch !== S.epoch) return;
+          if (await load() === false) {
+            toast(COPY.DELETION_REFRESH_FAILED);
+            return;
+          }
         } catch (error) {
           if (epoch === S.epoch) toast(COPY.DELETION_REFRESH_FAILED);
           return;
@@ -2120,6 +2455,16 @@ document.addEventListener("submit", async (event) => {
         : COPY.ACTIVATION_FAILED;
       notice.hidden = false;
       button.textContent = COPY.RETRY_ACTIVATION;
+    } else if (
+      form.isConnected && settingsForms.has(form.id) &&
+      error.name !== "AbortError"
+    ) {
+      showFormError(
+        form,
+        error instanceof UserError && error.message !== COPY.ACTION_FAILED
+          ? error.message
+          : COPY.SAVE_FAILED_HELP,
+      );
     } else {
       fail(error);
     }
@@ -2129,29 +2474,70 @@ document.addEventListener("submit", async (event) => {
 });
 
 document.addEventListener("input", (event) => {
+  if (event.target.dataset.chart && S.stats) {
+    const description = statisticsView.describeBucket(
+      S.stats,
+      event.target.dataset.chart,
+      Number(event.target.value),
+      S.lang,
+      COPY,
+      fmt,
+    );
+    event.target.nextElementSibling.textContent = description;
+    event.target.setAttribute("aria-valuetext", description);
+  }
   if (event.target.matches(".stats-date-field input")) {
-    event.target.nextElementSibling.textContent = statsDateText(
+    event.target.nextElementSibling.textContent = dateFieldText(
       event.target.value,
     );
   }
   if (event.target.id === "global-search") {
     clearTimeout(searchTimer);
     const value = event.target.value;
+    S.query = value.trim();
     stopViewReads();
     searchTimer = setTimeout(async () => {
-      S.query = value;
       S.cursor = null;
       try {
         await load();
         const input = document.querySelector("#global-search");
         input?.focus();
-        input?.setSelectionRange(value.length, value.length);
+        input?.setSelectionRange(S.query.length, S.query.length);
       } catch (error) {
         fail(error);
       }
     }, 350);
   }
 });
+document.addEventListener("toggle", async (event) => {
+  const detail = event.target;
+  if (
+    !detail.matches?.(".stats-details") || !detail.open || detail.dataset.loaded
+  ) return;
+  const content = detail.querySelector("[data-stat-details]");
+  detail.dataset.loaded = "1";
+  content.textContent = COPY.LOADING;
+  const controller = new AbortController();
+  detailRequest?.abort();
+  detailRequest = controller;
+  try {
+    const data = await api.request(statsPath({ group: "" }), {
+      signal: controller.signal,
+    });
+    if (detail.isConnected) {
+      content.innerHTML = statisticsView.statisticsDetails(data, S.lang, COPY, {
+        e,
+        fmt,
+      });
+    }
+  } catch (error) {
+    if (error.name === "AbortError" || !detail.isConnected) return;
+    delete detail.dataset.loaded;
+    content.textContent = error instanceof UserError
+      ? error.message
+      : COPY.ACTION_FAILED;
+  }
+}, true);
 document.addEventListener("change", async (event) => {
   if (event.target.id === "archive-chat") {
     S.chat = Number(event.target.value);
@@ -2169,7 +2555,7 @@ document.addEventListener("change", async (event) => {
       for (const id of ["#stats-start", "#stats-end"]) {
         const input = document.querySelector(id);
         input.value = "";
-        input.nextElementSibling.textContent = COPY.STATS_DATE_PLACEHOLDER;
+        input.nextElementSibling.textContent = COPY.CHOOSE_DATE;
       }
     } else if (event.target.id === "language") {
       S.owner = await api.request("/api/settings", {
@@ -2209,10 +2595,35 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 document.addEventListener("keydown", (event) => {
-  if ((event.ctrlKey || event.metaKey) && event.key === "k") {
+  if (
+    (event.ctrlKey || event.metaKey) && event.key === "k" && S.owner?.enabled &&
+    S.view === "feed"
+  ) {
     event.preventDefault();
+    if (!S.showSearch) {
+      S.showSearch = true;
+      render();
+    }
     document.querySelector("#global-search")?.focus();
+    return;
   }
+  const cell = event.target.closest?.('[data-action="calendar-day"]');
+  if (!cell) return;
+  const movement = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 };
+  if (
+    !Object.hasOwn(movement, event.key) && !["Home", "End"].includes(event.key)
+  ) return;
+  const cells = [...cell.parentElement.querySelectorAll("button")];
+  const current = cells.indexOf(cell);
+  const target = event.key === "Home"
+    ? 0
+    : event.key === "End"
+    ? cells.length - 1
+    : Math.max(0, Math.min(cells.length - 1, current + movement[event.key]));
+  event.preventDefault();
+  cell.tabIndex = -1;
+  cells[target].tabIndex = 0;
+  cells[target].focus();
 });
 setInterval(async () => {
   if (document.hidden || !S.owner || S.locked) return;
@@ -2226,7 +2637,8 @@ setInterval(async () => {
     return;
   }
   if (
-    !S.owner.enabled || S.view !== "feed" || S.query || viewRequest ||
+    !S.owner.enabled || S.view !== "feed" || S.query || S.viewError ||
+    viewRequest ||
     pollRequest
   ) return;
   const controller = new AbortController();
@@ -2234,7 +2646,7 @@ setInterval(async () => {
   try {
     const { chat, mode } = S;
     const result = await api.request(
-      `/api/events?kind=${mode}&chat=${chat}&compact=1`,
+      feedPath(true),
       { signal: controller.signal },
     );
     const holder = document.querySelector("#new-events");
