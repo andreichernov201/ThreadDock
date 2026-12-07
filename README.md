@@ -120,7 +120,7 @@ CI проверяет Python 3.12–3.15 на Linux и Python 3.14 на Windows/
 | Фильтр участников | `/allow`, `/deny` ответом на сообщение — администратору группы |
 | Разрешение групп | `/enable`, `/disable` — администратору группы |
 | Фотопубликации группы | `/photos`, `/slideshow` — администратору группы |
-| Архив | `/archive`, `/archive_on`, `/stats`, `/export`, `/pause`, `/mute`, `/delete_me` |
+| Архив | `/archive`, `/stats`, `/export`, `/pause`, `/mute`, `/delete_me` |
 
 ### Inline-режим
 

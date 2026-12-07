@@ -134,7 +134,7 @@ HANDLERS_CALLBACKS_JOB_EXPIRED = "Срок действия запроса ис�
 HANDLERS_CALLBACKS_SENDER_ONLY = "Эта кнопка доступна отправителю ссылки."
 HANDLERS_CALLBACKS_DELIVERY_UNAVAILABLE = "Отправка сейчас недоступна."
 HANDLERS_CALLBACKS_QUEUED = "Загрузка…"
-HANDLERS_COMMANDS_HELP = "Личный чат — загрузка публикаций по ссылке. /settings — формат фото, /status — состояние загрузок.\n\nГруппы — /enable и /disable включают и отключают обработку ссылок. /photos и /slideshow задают формат. Команды доступны администраторам.\n\nTelegram Business — загрузка по ссылкам в подключённых переписках, пока доступен ответ. При двух подключениях приходит один результат.\n\nInline — имя бота и ссылка на видео в поле сообщения.\n\nАрхив — /archive, /archive_on, /pause, /mute, /stats, /export, /delete_me.\n/optout запрещает архивировать сообщения автора, /optin разрешает снова.\n\nTikTok, Instagram, YouTube, VK, X, Reddit, Pinterest и Vimeo. Фото и аудио зависят от публикации."
+HANDLERS_COMMANDS_HELP = "Личный чат — загрузка публикаций по ссылке. /settings — формат фото, /status — состояние загрузок.\n\nГруппы — /enable и /disable включают и отключают обработку ссылок. /photos и /slideshow задают формат. Команды доступны администраторам.\n\nTelegram Business — загрузка по ссылкам в подключённых переписках, пока доступен ответ. При двух подключениях приходит один результат.\n\nInline — имя бота и ссылка на видео в поле сообщения.\n\nАрхив открывается по /archive. Включение и настройки доступны в приложении.\n/optout запрещает архивировать сообщения автора, /optin разрешает снова.\n\nTikTok, Instagram, YouTube, VK, X, Reddit, Pinterest и Vimeo. Фото и аудио зависят от публикации."
 HANDLERS_COMMANDS_GROUP_ONLY = "Эта команда используется администратором в группе."
 HANDLERS_COMMANDS_GROUP_ADMIN_ONLY = "Изменить эту настройку может администратор группы."
 HANDLERS_COMMANDS_GROUP_ENABLED = "Автоматическая обработка ссылок включена."
@@ -257,6 +257,8 @@ SERVICES_YTDLP_BLOCKED = "Пост недоступен."
 SERVICES_YTDLP_FORMAT_UNAVAILABLE = "Сайт не предоставил подходящий видеоформат."
 ARCHIVE_SERVICE_EPHEMERAL = "Исчезающее вложение"
 ARCHIVE_SERVICE_EPHEMERAL_UNAVAILABLE = "Исчезающее вложение недоступно"
+ARCHIVE_SERVICE_VIEW_ONCE = "Одноразовое сообщение"
+ARCHIVE_SERVICE_VIEW_ONCE_UNAVAILABLE = "Одноразовое сообщение недоступно"
 ARCHIVE_SERVICE_PROTECTED_ATTACHMENT = "Защищённое вложение"
 ARCHIVE_SERVICE_PREVIOUS_MISSING = "Исходная версия недоступна"
 ARCHIVE_SERVICE_EDIT_COMPARISON = (
@@ -289,7 +291,7 @@ ARCHIVE_SERVICE_NOTIFICATION_HEADER = "<b>{title}</b>\n{chat}"
 
 ARCHIVE_SERVICE_EMPTY_PREVIEW = "Без текста или подписи"
 
-HANDLERS_ARCHIVE_OVERVIEW = "Архив\n\nСохранение: {state}\nTelegram Business: {connection}\n\nСохраняются новые сообщения из разрешённых переписок Telegram Business.\n\n/archive_on — включить · /pause — пауза · /mute — уведомления · /export — экспорт"
+HANDLERS_ARCHIVE_OVERVIEW = "Архив\n\nСохранение: {state}\nTelegram Business: {connection}\n\nСохраняются новые сообщения из разрешённых переписок Telegram Business."
 
 HANDLERS_ARCHIVE_STATE_ENABLED = "включено"
 
@@ -387,6 +389,8 @@ TELEGRAM_EN = {
     "ARCHIVE_SERVICE_EMPTY_PREVIEW": "No text or caption",
     "ARCHIVE_SERVICE_EPHEMERAL": "Disappearing attachment",
     "ARCHIVE_SERVICE_EPHEMERAL_UNAVAILABLE": "Disappearing attachment unavailable",
+    "ARCHIVE_SERVICE_VIEW_ONCE": "View-once message",
+    "ARCHIVE_SERVICE_VIEW_ONCE_UNAVAILABLE": "View-once message unavailable",
     "ARCHIVE_SERVICE_EXPORT_INCOMPLETE": "Telegram stopped the delivery after sending some of the archive.",
     "ARCHIVE_SERVICE_EXPORT_INVALIDATED": "Archive contents were removed during export.",
     "ARCHIVE_SERVICE_KEYWORD_MATCH": "Keyword match",
@@ -442,7 +446,7 @@ TELEGRAM_EN = {
     "HANDLERS_ARCHIVE_NOTIFICATIONS_DISABLED": "Notifications disabled. Archiving continues.",
     "HANDLERS_ARCHIVE_NOTIFICATIONS_ENABLED": "Notifications enabled.",
     "HANDLERS_ARCHIVE_NOT_CONNECTED": "disconnected",
-    "HANDLERS_ARCHIVE_OVERVIEW": "Archive\n\nArchiving: {state}\nTelegram Business: {connection}\n\nThe archive stores new messages from permitted Telegram Business conversations.\n\n/archive_on — enable · /pause — pause · /mute — notifications · /export — export",
+    "HANDLERS_ARCHIVE_OVERVIEW": "Archive\n\nArchiving: {state}\nTelegram Business: {connection}\n\nThe archive stores new messages from permitted Telegram Business conversations.",
     "HANDLERS_ARCHIVE_PIN_REQUIRED": "This archive uses a PIN. Open the app and unlock it to continue.",
     "HANDLERS_ARCHIVE_PRIVATE_ARCHIVE_REQUIRED": "Open your archive in your private chat with the bot.",
     "HANDLERS_ARCHIVE_RECORD_MISSING": "This record is no longer available in your archive.",
@@ -468,7 +472,7 @@ TELEGRAM_EN = {
     "HANDLERS_COMMANDS_GROUP_DISABLED": "Automatic downloads disabled.",
     "HANDLERS_COMMANDS_GROUP_ENABLED": "Automatic downloads enabled.",
     "HANDLERS_COMMANDS_GROUP_ONLY": "This command is for group admins.",
-    "HANDLERS_COMMANDS_HELP": "Private chat — downloads from links. /settings for photo format, /status for downloads.\n\nGroups — admins can turn downloads on or off with /enable and /disable, and choose a format with /photos and /slideshow.\n\nTelegram Business — links in connected conversations are handled while replies are allowed. Two connections still produce one result.\n\nInline — the bot’s username and a video link in the message field.\n\nArchive — /archive, /archive_on, /pause, /mute, /stats, /export, /delete_me.\n/optout excludes an author’s messages from archives. /optin allows new messages again.\n\nTikTok, Instagram, YouTube, VK, X, Reddit, Pinterest and Vimeo. Photos and audio depend on the post.",
+    "HANDLERS_COMMANDS_HELP": "Private chat — downloads from links. /settings for photo format, /status for downloads.\n\nGroups — admins can turn downloads on or off with /enable and /disable, and choose a format with /photos and /slideshow.\n\nTelegram Business — links in connected conversations are handled while replies are allowed. Two connections still produce one result.\n\nInline — the bot’s username and a video link in the message field.\n\nOpen the archive with /archive. Use the app to enable it and change settings.\n/optout excludes an author’s messages from archives. /optin allows new messages again.\n\nTikTok, Instagram, YouTube, VK, X, Reddit, Pinterest and Vimeo. Photos and audio depend on the post.",
     "HANDLERS_COMMANDS_NO_JOBS": "No downloads.",
     "HANDLERS_COMMANDS_STATUS_DONE": "Complete",
     "HANDLERS_COMMANDS_STATUS_FAILED": "Failed",

@@ -8,6 +8,7 @@ import time
 import uuid
 
 from archive.auth import new_token, token_hash
+from archive.categories import FEED_CATEGORIES, event_category
 from archive.config import PREFETCH_TTL
 from archive.content import keyword_matches, visible_content, word_diff
 from archive.reconnect import LATEST_VERSION, version_order, version_position
@@ -30,7 +31,9 @@ BOOLEAN_SETTINGS = {
     "auto_delete_disconnected",
 }
 MEDIA_TYPES = set(DEFAULT_MEDIA_TYPES)
-RECORD_KINDS = "('edited','deleted','unknown_deleted','reply_media','protected_media')"
+RECORD_KINDS = repr(
+    tuple(kind for category, kinds in FEED_CATEGORIES.items() if category != "profile" for kind in kinds)
+)
 FEED_KINDS = RECORD_KINDS[:-1] + ",'profile')"
 RETAINED_MESSAGE = (
     """EXISTS (SELECT 1 FROM archive_events retained
@@ -346,6 +349,17 @@ class ArchiveRepository:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def chat_options(self, owner_id: int, *, query: str = "") -> list[dict]:
+        pattern = f"%{query[:100]}%"
+        return [
+            dict(row)
+            for row in self.db.execute(
+                """SELECT id,title,username,excluded,muted,mark_read FROM archive_chats
+                WHERE owner_id=? AND (title LIKE ? OR username LIKE ?) ORDER BY last_at DESC,id DESC LIMIT 1000""",
+                (owner_id, pattern, pattern),
+            )
+        ]
+
     def update_chat(self, owner_id: int, identifier: int, changes: dict) -> dict:
         identifier = self.chat_id_for(owner_id, identifier)
         if not self.chat(owner_id, identifier):
@@ -423,9 +437,23 @@ class ArchiveRepository:
                 return None
             if not captured_from_reply:
                 self._update_chat_profile(chat, title, username, changed_at, update_id)
-            if self.db.execute(
-                "SELECT 1 FROM archive_stat_messages WHERE chat_id=? AND telegram_id=?", (chat["id"], telegram_id)
-            ).fetchone():
+            statistic = self.db.execute(
+                "SELECT id,received FROM archive_stat_messages WHERE owner_id=? AND chat_id=? AND telegram_id=?",
+                (owner_id, chat["id"], telegram_id),
+            ).fetchone()
+            if statistic:
+                if not statistic["received"]:
+                    self._complete_deleted_statistic(
+                        statistic["id"],
+                        owner_id,
+                        chat["id"],
+                        sent_at,
+                        changed_at,
+                        outgoing,
+                        sender_id,
+                        edited_update,
+                        payload,
+                    )
                 return None
             self.db.execute(
                 "UPDATE archive_chats SET last_at=max(last_at,?) WHERE id=?",
@@ -513,18 +541,34 @@ class ArchiveRepository:
                     "UPDATE archive_messages SET sent_at=?,outgoing=?,sender_id=coalesce(?,sender_id),media_group_id=? WHERE id=?",
                     (sent_at, int(outgoing), sender_id, media_group, message_id),
                 )
-            # Later snapshots (including replies) can omit the disappearing marker.
-            ephemeral = bool(payload.get("ephemeral")) or (
-                old is not None
-                and self.db.execute(
-                    """SELECT 1 FROM archive_events WHERE owner_id=? AND message_id=? AND kind='reply_media'
-                    AND json_extract(payload,'$.ephemeral')=1""",
-                    (owner_id, message_id),
-                ).fetchone()
-                is not None
-            )
-            special = "reply_media" if ephemeral else "protected_media" if payload["protected"] else None
-            if special == "reply_media" or (special and payload["media"]):
+            # Later snapshots can omit the temporary marker. An explicit view-once
+            # signal refines an existing temporary event without counting it again.
+            temporary = self.db.execute(
+                """SELECT id,kind FROM archive_events WHERE owner_id=? AND message_id=?
+                AND (kind='view_once' OR (kind='reply_media' AND json_extract(payload,'$.ephemeral')=1))
+                ORDER BY kind='view_once' DESC LIMIT 1""",
+                (owner_id, message_id),
+            ).fetchone()
+            ephemeral = bool(payload.get("ephemeral") or temporary)
+            special = None
+            if ephemeral:
+                special = "view_once" if payload.get("temporary_kind") == "view_once" else "reply_media"
+                if temporary:
+                    if special == "view_once" and temporary["kind"] != special:
+                        self.db.execute("UPDATE archive_events SET kind=? WHERE id=?", (special, temporary["id"]))
+                else:
+                    self._event(
+                        owner_id,
+                        chat["id"],
+                        message_id,
+                        special,
+                        now,
+                        f"reply_media:{message_id}",
+                        version=version_id,
+                        payload={"from_reply": captured_from_reply, "ephemeral": True},
+                    )
+            elif payload["protected"] and payload["media"]:
+                special = "protected_media"
                 self._event(
                     owner_id,
                     chat["id"],
@@ -533,7 +577,7 @@ class ArchiveRepository:
                     now,
                     f"{special}:{message_id}",
                     version=version_id,
-                    payload={"from_reply": captured_from_reply, "ephemeral": special == "reply_media"},
+                    payload={"from_reply": captured_from_reply},
                 )
             for item in payload["media"]:
                 identifier = uuid.uuid4().hex
@@ -577,9 +621,45 @@ class ArchiveRepository:
                     ).fetchone()
                     if staged:
                         self._enqueue(owner_id, "prefetch", {"media_id": staged[0]}, f"prefetch:{staged[0]}")
-            urgent = special == "reply_media" or (captured_from_reply and special == "protected_media")
+            urgent = ephemeral or (captured_from_reply and special == "protected_media")
             self._activate_media(owner_id, message_id, owner["media_types"], urgent=urgent)
         return message_id
+
+    def _complete_deleted_statistic(
+        self, statistic_id, owner_id, chat_id, sent_at, changed_at, outgoing, sender_id, edited_update, payload
+    ) -> None:
+        body = payload["body"]
+        self.db.execute(
+            """UPDATE archive_stat_messages SET received=1,sent_at=?,outgoing=?,sender_id=?,edited=?,
+            characters=length(?),has_link=(? LIKE '%http://%' OR ? LIKE '%https://%'),has_reply=?,without_text=?
+            WHERE id=?""",
+            (
+                sent_at,
+                int(outgoing),
+                sender_id,
+                int(edited_update),
+                body,
+                body,
+                body,
+                int(payload.get("reply_to") is not None),
+                int(not body),
+                statistic_id,
+            ),
+        )
+        self.db.executemany(
+            """INSERT INTO archive_stat_media(message_id,kind,files,declared_bytes) VALUES (?,?,1,?)
+            ON CONFLICT(message_id,kind) DO UPDATE SET files=files+1,declared_bytes=declared_bytes+excluded.declared_bytes""",
+            [(statistic_id, item["kind"], item["size"]) for item in payload["media"]],
+        )
+        events = []
+        if edited_update:
+            events.append(("edited", changed_at))
+        if payload.get("ephemeral"):
+            events.append(("view_once" if payload.get("temporary_kind") == "view_once" else "reply_media", time.time()))
+        self.db.executemany(
+            "INSERT INTO archive_stat_events(owner_id,chat_id,message_id,kind,occurred_at) VALUES (?,?,?,?,?)",
+            [(owner_id, chat_id, statistic_id, kind, at) for kind, at in events],
+        )
 
     def _save_version(
         self, owner_id, chat_id, message_id, changed_at, body, snapshot, digest, edited_update
@@ -836,7 +916,18 @@ class ArchiveRepository:
                 (owner_id, identifier),
             ).fetchone()
             row["kind"] = row["kind"][0] if row["kind"] else None
+            row["category"] = event_category(row["kind"]) if row["kind"] else None
             row["media"] = self.media_for_message(owner_id, identifier)
+            row["unavailable_media"] = [
+                dict(item)
+                for item in self.db.execute(
+                    f"""SELECT a.kind,a.filename FROM archive_media a JOIN archive_messages m
+                    ON m.id=a.message_id AND m.owner_id=a.owner_id
+                    WHERE a.owner_id=? AND a.message_id=? AND a.status='staged' AND {RETAINED_MESSAGE}
+                    ORDER BY a.created_at,a.id""",
+                    (owner_id, identifier),
+                )
+            ]
             versions = self.db.execute(
                 f"""SELECT v.*, e.kind AS event_kind FROM archive_versions v LEFT JOIN archive_events e
                 ON e.version_id=v.id AND e.kind IN ('new','edited')
@@ -892,10 +983,18 @@ class ArchiveRepository:
         kind: str = "all",
         chat_id: int = 0,
         limit: int = 50,
+        compact: bool = False,
+        include_counts: bool = True,
+        period: tuple[float, float] | None = None,
+        query: str = "",
     ) -> dict:
         chat_id = self.chat_id_for(owner_id, chat_id)
         where = "e.owner_id=? AND (?=0 OR e.chat_id=?)"
         values = [owner_id, chat_id, chat_id]
+        if period:
+            where += " AND e.occurred_at>=? AND e.occurred_at<?"
+            values.extend(period)
+        scope, scope_values = where, tuple(values)
         if cursor and before is None:
             anchor = self.db.execute(
                 "SELECT occurred_at FROM archive_events WHERE owner_id=? AND id=? AND (?=0 OR chat_id=?)",
@@ -914,24 +1013,73 @@ class ArchiveRepository:
         elif kind == "all":
             where += f" AND e.kind IN {FEED_KINDS}"
         elif kind != "all":
-            if kind not in {"edited", "deleted", "profile", "reply_media", "protected_media"}:
+            kinds = FEED_CATEGORIES.get(event_category(kind))
+            if not kinds:
                 raise ValueError(T.ARCHIVE_REPOSITORY_UNKNOWN_EVENT_FILTER)
-            where += " AND e.kind IN ('deleted','unknown_deleted')" if kind == "deleted" else " AND e.kind=?"
-            if kind != "deleted":
-                values.append(kind)
-        rows = self.db.execute(
-            f"SELECT e.*,c.title AS chat_title,c.username,coalesce(v.body,m.body) AS body,m.favorite,m.outgoing FROM archive_events e JOIN archive_chats c ON c.id=e.chat_id LEFT JOIN archive_messages m ON m.id=e.message_id LEFT JOIN archive_versions v ON v.id=e.version_id WHERE {where} ORDER BY e.occurred_at DESC,e.id DESC LIMIT ?",
-            (*values, limit + 1),
-        ).fetchall()
-        items = [{**dict(row), "payload": json.loads(row["payload"])} for row in rows[:limit]]
-        counts = {
-            row["kind"]: row["total"]
-            for row in self.db.execute(
-                f"SELECT kind,count(*) AS total FROM archive_events WHERE owner_id=? AND (?=0 OR chat_id=?) AND kind IN {FEED_KINDS} GROUP BY kind",
-                (owner_id, chat_id, chat_id),
+            where += " AND e.kind IN (" + ",".join("?" for _ in kinds) + ")"
+            values.extend(kinds)
+        order = f"WHERE {where} ORDER BY e.occurred_at DESC,e.id DESC LIMIT ?"
+        match_cte, match_join, match_columns = "", "", ""
+        match_params = ()
+        if query:
+            words = re.findall(r"\w+", query[:200], re.UNICODE)[:12]
+            if not words:
+                return {"items": [], "counts": {}, "next_cursor": None, "next_before": None}
+            match_cte = f"""WITH matches AS (
+                SELECT s.message_id,v.body AS match_text,v.payload,
+                row_number() OVER (PARTITION BY s.message_id ORDER BY {version_order("v", descending=True)}) AS position
+                FROM archive_search s JOIN archive_versions v ON v.id=s.rowid AND v.owner_id=s.owner_id
+                WHERE archive_search MATCH ? AND s.owner_id=?
+            )"""
+            match_params = (" AND ".join('"' + word + '"*' for word in words), owner_id)
+            match_join = "JOIN matches x ON x.message_id=e.message_id AND x.position=1"
+            match_columns = """, x.match_text,
+                (SELECT group_concat(json_extract(a.value,'$.filename'),', ')
+                FROM json_each(x.payload,'$.media') a) AS match_filenames"""
+        if compact:
+            join = (
+                "LEFT JOIN archive_messages m ON m.id=e.message_id AND m.owner_id=e.owner_id"
+                if kind == "favorites"
+                else ""
             )
-        }
-        counts["deleted"] = counts.get("deleted", 0) + counts.pop("unknown_deleted", 0)
+            return {
+                "items": [
+                    dict(row)
+                    for row in self.db.execute(
+                        f"{match_cte} SELECT e.id FROM archive_events e {match_join} {join} {order}",
+                        (*match_params, *values, limit),
+                    )
+                ]
+            }
+        rows = self.db.execute(
+            f"""{match_cte} SELECT e.*,c.title AS chat_title,c.username,coalesce(v.body,m.body) AS body,m.favorite,m.outgoing,
+            (SELECT json_group_array(DISTINCT a.kind) FROM archive_media a
+              WHERE a.message_id=e.message_id AND a.owner_id=e.owner_id) AS media_kinds
+            {match_columns}
+            FROM archive_events e JOIN archive_chats c ON c.id=e.chat_id AND c.owner_id=e.owner_id
+            {match_join}
+            LEFT JOIN archive_messages m ON m.id=e.message_id AND m.owner_id=e.owner_id
+            LEFT JOIN archive_versions v ON v.id=e.version_id AND v.owner_id=e.owner_id {order}""",
+            (*match_params, *values, limit + 1),
+        ).fetchall()
+        items = [
+            dict(row)
+            | {
+                "payload": json.loads(row["payload"]),
+                "category": event_category(row["kind"]),
+                "media_kinds": json.loads(row["media_kinds"]),
+            }
+            for row in rows[:limit]
+        ]
+        counts = {}
+        if include_counts and not query:
+            counts["deleted"] = 0
+            for row in self.db.execute(
+                f"SELECT e.kind,count(*) AS total FROM archive_events e WHERE {scope} AND e.kind IN {FEED_KINDS} GROUP BY e.kind",
+                scope_values,
+            ):
+                category = event_category(row["kind"])
+                counts[category] = counts.get(category, 0) + row["total"]
         tail = items[-1] if len(rows) > limit else None
         return {
             "items": items,
@@ -961,12 +1109,15 @@ class ArchiveRepository:
             "deleted": "m.deleted_at IS NOT NULL",
             "edited": "m.edited_at IS NOT NULL",
             "favorites": "m.favorite=1",
-            "reply_media": "EXISTS(SELECT 1 FROM archive_events e WHERE e.message_id=m.id AND e.kind='reply_media')",
-            "protected_media": "EXISTS(SELECT 1 FROM archive_events e WHERE e.message_id=m.id AND e.kind='protected_media')",
         }
-        if mode not in conditions:
+        category = event_category(mode)
+        kinds = ()
+        if category in conditions:
+            where = conditions[category]
+        elif kinds := FEED_CATEGORIES.get(category):
+            where = f"EXISTS(SELECT 1 FROM archive_events e WHERE e.message_id=m.id AND e.kind IN ({','.join('?' for _ in kinds)}))"
+        else:
             raise ValueError(T.ARCHIVE_REPOSITORY_UNKNOWN_MESSAGE_FILTER)
-        where = conditions[mode]
         if events_only:
             where += f" AND {RETAINED_MESSAGE}"
         rows = self.db.execute(
@@ -979,7 +1130,7 @@ class ArchiveRepository:
               ORDER BY {version_order("matched", descending=True)} LIMIT 1)
             WHERE m.owner_id=? AND (?=0 OR m.chat_id=?) AND (?=0 OR m.id<?) AND ({where})
             ORDER BY m.id DESC LIMIT ?""",
-            (match, owner_id, owner_id, chat_id, chat_id, cursor, cursor, limit + 1),
+            (match, owner_id, owner_id, chat_id, chat_id, cursor, cursor, *kinds, limit + 1),
         ).fetchall()
         items = [dict(row) for row in rows[:limit]]
         return {"items": items, "next_cursor": items[-1]["id"] if len(rows) > limit else None}
@@ -1238,9 +1389,10 @@ class ArchiveRepository:
         params = (owner_id, *params)
         self.db.execute(
             f"""INSERT INTO archive_stat_messages(owner_id,chat_id,telegram_id,sender_id,sent_at,deleted_at,
-                edited,outgoing,characters,has_link,has_reply,without_text)
+                edited,outgoing,characters,has_link,has_reply,without_text,received)
             SELECT m.owner_id,m.chat_id,m.telegram_id,m.sender_id,m.sent_at,m.deleted_at,m.edited_at IS NOT NULL,
-                m.outgoing,length(m.body),(m.body LIKE '%http://%' OR m.body LIKE '%https://%'),m.reply_to IS NOT NULL,m.body=''
+                m.outgoing,length(m.body),(m.body LIKE '%http://%' OR m.body LIKE '%https://%'),m.reply_to IS NOT NULL,
+                m.body='',m.current_hash!=''
             FROM archive_messages m LEFT JOIN archive_statistics_resets r ON r.owner_id=m.owner_id
             WHERE {where} AND (r.reset_at IS NULL OR m.sent_at>=r.reset_at)""",
             params,
@@ -1249,7 +1401,9 @@ class ArchiveRepository:
         self.db.execute(
             f"""INSERT INTO archive_stat_events(owner_id,chat_id,message_id,kind,occurred_at)
             SELECT e.owner_id,e.chat_id,s.id,e.kind,e.occurred_at FROM archive_messages m
-            {source} JOIN archive_events e ON e.message_id=m.id WHERE {where} AND e.kind!='new'""",
+            LEFT {source} JOIN archive_events e ON e.message_id=m.id
+            LEFT JOIN archive_statistics_resets r ON r.owner_id=m.owner_id
+            WHERE {where} AND e.kind!='new' AND (r.reset_at IS NULL OR e.occurred_at>=r.reset_at)""",
             params,
         )
         self.db.execute(

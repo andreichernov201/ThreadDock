@@ -11,6 +11,7 @@ from aiohttp import web
 
 from archive.analytics import statistics_for
 from archive.auth import AuthenticationError, hash_pin, new_token, token_hash, validate_init_data, verify_pin
+from archive.dashboard import dashboard_for
 from archive.exports import FORMATS
 from archive.timezones import date_bounds
 from core import texts as T
@@ -190,9 +191,9 @@ def create_web_app(service) -> web.Application:
             response = api_problem(
                 request, 500, "internal", "internal", T.ARCHIVE_WEB_INTERNAL_ERROR, operation_id=operation
             )
+        response.headers.setdefault("Cache-Control", "no-store")
         response.headers.update(
             {
-                "Cache-Control": "no-store",
                 "X-Operation-Id": operation,
                 "X-Content-Type-Options": "nosniff",
                 "Referrer-Policy": "no-referrer",
@@ -212,9 +213,18 @@ def create_web_app(service) -> web.Application:
     @routes.get("/assets/{name}")
     async def asset(request):
         name = request.match_info["name"]
-        if name not in {"app.js", "style.css", "texts.js", "icon.svg", "inline-video.png"}:
+        if name not in {
+            "app.js",
+            "style.css",
+            "texts.js",
+            "statistics.js",
+            "icon.svg",
+            "inline-video.png",
+            "onest-cyrillic.woff2",
+            "onest-latin.woff2",
+        }:
             raise web.HTTPNotFound()
-        return web.FileResponse(ASSETS / name)
+        return web.FileResponse(ASSETS / name, headers={"Cache-Control": "public, max-age=0, must-revalidate"})
 
     @routes.get("/healthz")
     async def health(request):
@@ -237,21 +247,19 @@ def create_web_app(service) -> web.Application:
                     del auth_attempts[old_key]
         owner = repository.ensure_owner(user["id"], user.get("language_code", "ru"))
         token, csrf = repository.create_session(user["id"], config.session_ttl)
-        return web.json_response(
-            {
-                "token": token,
-                "csrf": csrf,
-                "locked": bool(owner["pin_hash"]),
-                "has_pin": bool(owner["pin_hash"]),
-                "language": owner["language"],
-                "user": {"id": user["id"], "first_name": user.get("first_name", "")},
-            }
-        )
+        result = {
+            "token": token,
+            "csrf": csrf,
+            "locked": bool(owner["pin_hash"]),
+            "has_pin": bool(owner["pin_hash"]),
+            "language": owner["language"],
+            "user": {"id": user["id"], "first_name": user.get("first_name", "")},
+        }
+        if body.get("include_session") is True:
+            result["session"] = session_payload(owner, result["locked"])
+        return web.json_response(result)
 
-    @routes.get("/api/session")
-    async def session_info(request):
-        owner, session = request["owner"], request["session"]
-        locked = bool(owner["pin_hash"] and session["unlocked_until"] <= time.time())
+    def session_payload(owner, locked):
         result = {
             "locked": locked,
             "has_pin": bool(owner["pin_hash"]),
@@ -266,7 +274,13 @@ def create_web_app(service) -> web.Application:
                 operator=owner["owner_id"] in config.operators,
                 deletion=repository.deletion_status(owner["owner_id"]),
             )
-        return web.json_response(result)
+        return result
+
+    @routes.get("/api/session")
+    async def session_info(request):
+        owner, session = request["owner"], request["session"]
+        locked = bool(owner["pin_hash"] and session["unlocked_until"] <= time.time())
+        return web.json_response(session_payload(owner, locked))
 
     def check_unlock_limit(owner_id):
         row = repository.db.execute(
@@ -397,26 +411,38 @@ def create_web_app(service) -> web.Application:
     @routes.get("/api/chats")
     async def chats(request):
         owner_id = request["owner"]["owner_id"]
-        response = {"items": repository.chats(owner_id, query=request.query.get("q", ""))}
+        lookup = repository.chat_options if request.query.get("summary") == "1" else repository.chats
+        response = {"items": lookup(owner_id, query=request.query.get("q", ""))}
         if "chat" in request.query:
-            response["selected_chat"] = repository.chat_id_for(owner_id, number(request, "chat"))
+            selected = repository.chat(owner_id, number(request, "chat"))
+            response["selected_chat"] = selected["id"] if selected else 0
         return web.json_response(response)
 
     @routes.get("/api/events")
     async def events(request):
+        owner = request["owner"]
+        period = None
         try:
             before = float(request.query["before"]) if "before" in request.query else None
             if before is not None and not 0 <= before <= 10**11:
                 raise ValueError
-        except ValueError as error:
+            if "date_start" in request.query or "date_end" in request.query:
+                period = date_bounds(owner, request.query["date_start"], request.query["date_end"])
+                if period[0] >= period[1]:
+                    raise ValueError
+        except (KeyError, ValueError, OverflowError) as error:
             raise ValueError(T.ARCHIVE_WEB_INVALID_QUERY) from error
         return web.json_response(
             repository.events(
-                request["owner"]["owner_id"],
+                owner["owner_id"],
                 cursor=number(request, "cursor"),
                 before=before,
                 kind=request.query.get("kind", "all"),
                 chat_id=number(request, "chat"),
+                compact=request.query.get("compact") == "1",
+                include_counts=request.query.get("counts") != "0",
+                period=period,
+                query=request.query.get("q", ""),
             )
         )
 
@@ -598,10 +624,22 @@ def create_web_app(service) -> web.Application:
     @routes.get("/api/stats")
     async def stats(request):
         options = {"days": number(request, "days", 30, 3660), "chat_id": number(request, "chat")}
+        owner = request["owner"]
         try:
+            if "group" in request.query:
+                if "start" in request.query or "end" in request.query:
+                    raise ValueError
+                dates = (
+                    (request.query["date_start"], request.query["date_end"])
+                    if ("date_start" in request.query or "date_end" in request.query)
+                    else None
+                )
+                return web.json_response(
+                    dashboard_for(repository, owner, dates=dates, group=request.query["group"], **options)
+                )
             if "date_start" in request.query or "date_end" in request.query:
                 options["start"], options["end"] = date_bounds(
-                    request["owner"], request.query["date_start"], request.query["date_end"]
+                    owner, request.query["date_start"], request.query["date_end"]
                 )
             elif "start" in request.query or "end" in request.query:
                 options.update(start=float(request.query["start"]), end=float(request.query["end"]))

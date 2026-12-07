@@ -12,6 +12,7 @@ const assert = require("node:assert/strict");
         ".js": "text/javascript",
         ".css": "text/css",
         ".svg": "image/svg+xml",
+        ".woff2": "font/woff2",
     };
     const server = http.createServer(async (req, res) => {
         const name = new URL(req.url, "http://localhost").pathname.replace(
@@ -25,7 +26,10 @@ const assert = require("node:assert/strict");
                 "app.js",
                 "style.css",
                 "texts.js",
+                "statistics.js",
                 "icon.svg",
+                "onest-cyrillic.woff2",
+                "onest-latin.woff2",
             ].includes(file)
         ) {
             res.writeHead(404).end();
@@ -61,13 +65,24 @@ const assert = require("node:assert/strict");
         assert.equal((await guest.request.get(url + "assets/demo.js")).status(), 404);
         await guest.close();
         const fixture = createArchiveFixture();
-        await fixture.request("/api/settings", { body: { timezone_auto: true } });
+        await fixture.request("/api/settings", { body: { timezone_auto: true, enabled: false } });
+        const requests = [];
+        let failActivation = true;
         await page.addInitScript(() => {
             window.Telegram = { WebApp: { initData: "fixture", ready() {}, expand() {}, onEvent() {} } };
         });
         await page.route("**/api/**", async (route) => {
             const req = route.request();
-            if (new URL(req.url()).pathname.endsWith("/file")) {
+            const pathname = new URL(req.url()).pathname;
+            requests.push(pathname);
+            if (pathname === "/api/settings" && req.postDataJSON()?.enabled === true &&
+                req.postDataJSON()?.consent) {
+                if (failActivation) {
+                    failActivation = false;
+                    return route.fulfill({ status: 500, json: { code: "unavailable" } });
+                }
+            }
+            if (pathname.endsWith("/file")) {
                 return route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="gray"/></svg>' });
             }
             return route.fulfill({ json: await fixture.request(req.url(), { method: req.method(), body: req.postDataJSON() }) });
@@ -96,15 +111,75 @@ const assert = require("node:assert/strict");
             }
         }
         await page.goto(url + "?chat=99");
+        const activation = page.locator("#activate-archive");
+        await activation.waitFor();
+        assert.deepEqual(requests, ["/api/auth"]);
+        assert.equal(await page.locator(".skeleton").count(), 0);
+        assert.equal(await activation.locator("input").count(), 0);
+        assert.equal(await page.evaluate(async () => (await document.fonts.load("14px Onest", "архив ThreadDock")).length), 2);
+        await screenshot("mobile-activation");
+        const activate = activation.getByRole("button", { name: "Включить архив" });
+        await activate.click();
+        await activation.getByRole("alert").waitFor();
+        assert.equal(requests.includes("/api/chats"), false);
+        const enable = page.waitForRequest((req) => req.postDataJSON()?.consent === "archive-permitted-chats");
+        await activation.getByRole("button", { name: "Попробовать ещё раз" }).click();
+        assert.deepEqual((await enable).postDataJSON(), { enabled: true, paused: false, consent: "archive-permitted-chats" });
         await page.locator("#archive-chat").waitFor();
         assert.equal(await page.locator("#archive-chat").inputValue(), "1");
         assert.match(await page.locator("#archive-chat option:checked").innerText(), /@anna_demo/);
         await page.goto(url + "?demo=1");
         await page.locator(".event-row").first().waitFor();
+        assert.equal(await activation.count(), 0);
+        await page.locator('.bottom-nav [data-view="settings"]').click();
+        const storage = page.locator("#storage-form");
+        await storage.locator('input[name="enabled"]').uncheck();
+        await storage.getByRole("button", { name: "Сохранить" }).click();
+        await activation.waitFor();
+        await page.reload();
+        await activate.click();
+        await page.locator(".event-row").first().waitFor();
         assert(await page.locator(".feed-day").count() > 0);
         assert.equal(await page.locator(".sidebar").isVisible(), false);
         assert(await page.locator(".bottom-nav").isVisible());
         await screenshot("mobile-feed");
+        assert.equal(await page.locator(".archive-feed [data-action='delete-event']").count(), 0);
+        assert.equal(await page.locator(".archive-feed .media-attachment, .archive-feed img").count(), 0);
+        const photoEvent = page.locator('.event-row[data-id="8"]');
+        assert(await photoEvent.locator(".event-avatar .event-mark.edited").isVisible());
+        assert.match(await photoEvent.locator(".event-line strong").innerText(), /@anna_demo/);
+        const preview = photoEvent.locator(".event-text");
+        assert.equal(await preview.evaluate((node) => getComputedStyle(node).whiteSpace), "nowrap");
+        assert.equal(await photoEvent.locator(".event-text + .event-attachment-type").innerText(), "Фото");
+        assert(await page.locator('.event-row[data-id="4"]').isVisible());
+        assert.equal(await page.locator('.event-row[data-id="4"] .event-attachment-type').count(), 0);
+        await page.setViewportSize({ width: 1200, height: 900 });
+        await screenshot("desktop-feed");
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.locator('[data-action="feed-filters"]').click();
+        const chatSelector = page.locator("#archive-chat");
+        const previousSelector = await chatSelector.elementHandle();
+        await chatSelector.selectOption("1");
+        await page.waitForFunction((node) => !node.isConnected, previousSelector);
+        await page.locator("#feed-start").fill("2000-01-01");
+        await page.locator("#feed-end").fill("2099-12-31");
+        await page.locator("#feed-period button[type=submit]").click();
+        await page.locator('[data-action="clear-feed-dates"]').waitFor();
+        const editsFilter = page.locator('[data-action="filter"][data-mode="edited"]');
+        await editsFilter.click();
+        await editsFilter.and(page.locator(".active")).waitFor();
+        await page.locator('[data-action="feed-search"]').click();
+        const searched = page.waitForRequest((req) => {
+            const target = new URL(req.url());
+            return target.pathname === "/api/events" && target.searchParams.get("chat") === "1" &&
+                target.searchParams.get("kind") === "edited" && target.searchParams.get("q") === "Встречаемся" &&
+                target.searchParams.get("date_start") === "2000-01-01";
+        });
+        await page.locator("#global-search").fill("Встречаемся");
+        await searched;
+        await page.locator(".event-row").first().getByText(/Встречаемся/).waitFor();
+        await page.goto(url);
+        await page.locator(".event-row").first().waitFor();
         const navBounds = await page.locator(".bottom-nav").evaluate((el) => {
             const rect = el.getBoundingClientRect();
             return {
@@ -124,55 +199,112 @@ const assert = require("node:assert/strict");
                 document.documentElement.scrollWidth <= innerWidth + 1
             ),
         );
+        await page.locator('[data-action="filter"][data-mode="view_once"]').click();
+        await page.locator(".event-row").first().click();
+        await page.locator('dialog[open] .record-state').getByText("Одноразовые", { exact: true }).waitFor();
+        await page.locator('.record-toolbar [data-action="close-modal"]').click();
         await page.locator('[data-action="filter"][data-mode="edited"]')
             .click();
         await page.locator(".event-row").first().click();
         await page.locator('dialog[open][data-view="record"]').waitFor();
         assert(await page.locator(".record-content").isVisible());
-        assert(await page.locator(".version ins").count() > 0);
-        assert(await page.locator(".version del").count() > 0);
+        const diff = page.locator(".version-diff");
+        assert.deepEqual(await diff.locator(".diff-sign").allTextContents(), ["−", "+"]);
+        assert.deepEqual(await diff.locator("code").allTextContents(), [
+            "Встречаемся в 18:00?", "Встречаемся в 18:30?",
+        ]);
+        assert.equal(await diff.locator("del").innerText(), "18:00?");
+        assert.equal(await diff.locator("ins").innerText(), "18:30?");
         await screenshot("mobile-event");
         await page.locator('.record-toolbar [data-action="close-modal"]')
             .click();
+        await page.route("**/api/messages/3", async (route) => {
+            const message = await fixture.request(route.request().url());
+            const edited = message.versions.find((version) => version.edited);
+            await route.fulfill({ json: {
+                ...message,
+                versions: [{
+                    ...edited, has_previous: false, body: "Первая доступная версия",
+                }, {
+                    ...edited,
+                    body: "Начало\nновая строка\nвторая строка\nКонец",
+                    diff: [
+                        { kind: "same", text: "Начало\n" },
+                        { kind: "removed", text: "старая строка" },
+                        { kind: "added", text: "новая строка\nвторая строка" },
+                        { kind: "same", text: "\nКонец" },
+                    ],
+                }],
+            } });
+        }, { times: 1 });
+        await page.setViewportSize({ width: 320, height: 844 });
+        await page.locator('.event-row[data-id="8"]').click();
+        await page.locator(".version-text").filter({ hasText: "Первая доступная версия" }).waitFor();
+        assert.deepEqual(await diff.locator(".diff-sign").allTextContents(), ["", "−", "+", "+", ""]);
+        assert.deepEqual(await diff.locator("code").allTextContents(), [
+            "Начало", "старая строка", "новая строка", "вторая строка", "Конец",
+        ]);
+        assert(await diff.evaluate((element) => element.scrollWidth <= element.clientWidth + 1));
+        await screenshot("layout-multiline-diff-320");
+        await page.locator('.record-toolbar [data-action="close-modal"]').click();
+        await page.setViewportSize({ width: 390, height: 844 });
         await page.locator('.bottom-nav [data-view="gallery"]').click();
         const deletedPreview = page.locator(`#preview-${"a".repeat(32)}`);
         await deletedPreview.waitFor();
         await page.locator('.bottom-nav [data-view="feed"]').click();
-        const deleteEvent = page.locator('[data-action="delete-event"][data-id="8"]');
+        const eventRow = page.locator('.event-row[data-id="8"]');
+        await eventRow.click();
+        const deleteEvent = page.locator('dialog[open] [data-action="delete-event"][data-id="8"]');
         await deleteEvent.click();
         const deleteEventForm = page.locator('dialog[open] #delete-form[data-kind="event"]');
         await deleteEventForm.waitFor();
         await deleteEventForm.locator('[data-action="close-modal"]').click();
-        assert(await deleteEvent.isVisible());
+        assert(await eventRow.isVisible());
+        await eventRow.click();
         await deleteEvent.click();
         await screenshot("mobile-delete-event");
         const deletedEvent = page.waitForRequest((req) => req.url().endsWith("/api/events/8/delete"));
         await deleteEventForm.locator('button[type="submit"]').click();
         assert.deepEqual((await deletedEvent).postDataJSON(), { confirmation: "delete_event" });
         await page.getByText("Запись удалена из архива.", { exact: true }).waitFor();
-        await deleteEvent.waitFor({ state: "detached" });
+        await eventRow.waitFor({ state: "detached" });
         await page.locator('.bottom-nav [data-view="gallery"]').click();
         await page.locator(".media-card").first().waitFor();
         assert.equal(await deletedPreview.count(), 0);
         await page.locator('.bottom-nav [data-view="stats"]').click();
-        await page.locator(".heatmap").waitFor();
+        await page.locator(".dashboard-calendar").waitFor();
         await screenshot("mobile-statistics-ru");
         assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
-        assert.equal(await page.locator(".statistics-section").count(), 5);
-        assert.equal(await page.locator(".insight-metrics").count(), 2);
+        assert.equal(await page.locator(".dashboard-section").count(), 2);
+        assert.equal(await page.locator(".dashboard-overview .dashboard-metric").count(), 5);
+        await page.locator(".calendar-grid .calendar-cell").first().click();
+        assert.match(await page.locator(".calendar-footer output").innerText(), /20 сообщ/);
+        assert.match(await page.locator(".dashboard-metric small").first().innerText(), /\+2.*\+5/);
+        assert(await page.locator(".dashboard-chats button").count() > 0);
         assert.match(await page.locator('#stats-chat option[value="1"]').innerText(), /@anna_demo/);
         await page.locator("#stats-chat").selectOption("1");
         await page.locator("#stats-days").selectOption("7");
+        await page.locator("#stats-group").selectOption("hour");
         const filteredStats = page.waitForRequest((req) => {
             const target = new URL(req.url());
             return target.pathname === "/api/stats" && target.searchParams.get("chat") === "1" &&
-                target.searchParams.get("days") === "7";
+                target.searchParams.get("days") === "7" && target.searchParams.get("group") === "hour";
         });
         const filterButton = page.locator('[data-action="stats-period"]');
         const previousButton = await filterButton.elementHandle();
         await filterButton.click();
         await filteredStats;
         await page.waitForFunction((button) => !button.isConnected, previousButton);
+        await page.locator("#stats-days").selectOption("1");
+        await page.locator("#stats-group").selectOption("week");
+        const grouped = page.waitForRequest((req) => {
+            const { searchParams } = new URL(req.url());
+            return searchParams.get("days") === "1" && searchParams.get("group") === "week";
+        });
+        await filterButton.click();
+        await grouped;
+        await page.waitForFunction(() => document.querySelector("#stats-days")?.value === "1" &&
+            !document.querySelector('[data-action="stats-period"]').disabled);
         await page.route("**/api/stats?**", async (route) => {
             const req = route.request();
             const query = new URL(req.url()).searchParams;
@@ -191,16 +323,17 @@ const assert = require("node:assert/strict");
         const dated = page.waitForRequest((req) => new URL(req.url()).searchParams.get("date_start") === "2026-03-08");
         await page.locator('[data-action="stats-period"]').click();
         await dated;
+        await page.waitForFunction(() => !document.querySelector('[data-action="stats-period"]').disabled);
+        await page.locator(".stats-details summary").click();
         await page.getByText(/^Выборка/).waitFor();
         await page.locator("#stats-days").selectOption("90");
         assert.equal(await page.locator("#stats-start").inputValue(), "");
         await page.locator('[data-action="stats-period"]').click();
-        await page.locator(".heatmap").waitFor({ state: "hidden" });
-        assert(await page.getByText("Недостаточно данных", { exact: true }).count() >= 1);
+        await page.getByText("Нет активности за этот период", { exact: true }).first().waitFor();
         await page.locator("summary").filter({ hasText: "Как считаются показатели" }).click();
         assert(await page.locator(".stats-method").evaluate((el) => el.open));
         assert(await page.locator("#stats-chat").isVisible());
-        assert.equal(await page.locator(".stat").count(), 4);
+        assert.equal(await page.locator(".dashboard-metric").count(), 5);
         await page.locator('.bottom-nav [data-view="settings"]').click();
         await page.getByText(/^Часовой пояс тихих часов — /).waitFor();
         assert.equal(await page.locator("#timezone-mode").inputValue(), "auto");
@@ -248,9 +381,10 @@ const assert = require("node:assert/strict");
         await page.locator('button[data-view="settings"]:visible').first().click();
         assert.equal(await page.locator('[name="timezone_name"]').inputValue(), "America/New_York");
         await page.locator('button[data-view="stats"]:visible').first().click();
-        await page.getByRole("heading", { name: "Overview" }).waitFor();
-        assert.equal(await page.getByText("DD/MM/YYYY", { exact: true }).count(), 2);
-        assert.equal(await page.locator(".statistics-section").count(), 5);
+        await page.getByRole("heading", { name: "Message activity" }).waitFor();
+        await page.getByRole("heading", { name: "Archive events" }).waitFor();
+        assert.equal(await page.locator(".stats-date-field > span").first().innerText(), "Select");
+        assert.equal(await page.locator(".dashboard-section").count(), 2);
         assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
         await screenshot("desktop-statistics-en");
         await page.locator('button[data-view="settings"]:visible').first().click();
@@ -311,7 +445,7 @@ const assert = require("node:assert/strict");
                 }
                 return route.fulfill({ json: await api.request(request.url(), { method: request.method(), body }) });
             });
-            await deletionPage.goto(url);
+            await deletionPage.goto(url + "?message=3");
             async function confirm(kind, confirmation, options = {}) {
                 const form = deletionPage.locator(`#delete-form[data-kind="${kind}"]`);
                 await form.waitFor();
@@ -327,7 +461,6 @@ const assert = require("node:assert/strict");
                 assert.equal(requests.length, before + 1);
                 assert.deepEqual(requests.at(-1), { confirmation, ...options });
             }
-            await deletionPage.locator(".event-row").first().click();
             await deletionPage.locator('[data-action="delete-message"]').click();
             failNext = true;
             await deletionPage.locator("#delete-form button[type=submit]").click();
@@ -336,7 +469,8 @@ const assert = require("node:assert/strict");
             assert(await deletionPage.locator("#delete-form").isVisible());
             await confirm("message", "delete_message");
             if (width === 1200) {
-                const event = deletionPage.locator('[data-action="delete-event"][data-id="4"]');
+                await deletionPage.locator('.event-row[data-id="4"]').click();
+                const event = deletionPage.locator('dialog[open] [data-action="delete-event"][data-id="4"]');
                 await event.click();
                 await screenshot("desktop-delete-event", deletionPage);
                 await confirm("event", "delete_event");
@@ -425,8 +559,325 @@ const assert = require("node:assert/strict");
         await confirmation.waitFor({ state: "hidden" });
         assert.equal(confirmations, 1);
         await sendPage.close();
+
+        const layout = await browser.newPage({ viewport: { width: 320, height: 750 } });
+        layout.on("pageerror", (error) => errors.push(error.message));
+        await layout.route("https://telegram.org/**", (route) => route.abort());
+        await layout.addInitScript(() => {
+            window.Telegram = { WebApp: { initData: "owner-a", ready() {}, expand() {}, onEvent() {} } };
+            const revoke = URL.revokeObjectURL.bind(URL);
+            const createURL = URL.createObjectURL.bind(URL);
+            window.createdURLs = [];
+            window.revoked = [];
+            URL.createObjectURL = (blob) => {
+                const url = createURL(blob);
+                window.createdURLs.push(url);
+                return url;
+            };
+            URL.revokeObjectURL = (url) => {
+                window.revoked.push(url);
+                revoke(url);
+            };
+        });
+        const layoutApi = createArchiveFixture();
+        const longName = "VeryLongSyntheticConversationName".repeat(4);
+        const kinds = ["photo", "video", "voice", "video_note", "document"];
+        const types = ["image/jpeg", "video/mp4", "audio/ogg", "video/mp4", "application/pdf"];
+        const testMedia = kinds.map((kind, i) => ({
+            id: String(i).repeat(32), kind, mime_type: types[i], filename: kind + "-fixture." + ["jpg", "mp4", "ogg", "mp4", "pdf"][i],
+            size: 128, chat_title: longName, status: "ready",
+        }));
+        const expired = { ...testMedia[0], id: "f".repeat(32), filename: "expired-fixture.jpg", status: "remote", ephemeral: 1 };
+        const layoutRequests = [];
+        let holdStats, holdDetail, statsStarted, detailStarted;
+        const typedRecord = {
+            id: 501, chat_id: 1, chat_title: longName, body: "Synthetic alpha record",
+            sent_at: Math.floor(Date.now() / 1000), kind: "view_once", category: "view_once",
+            media: [...testMedia, expired], versions: [],
+        };
+        await layout.route("**/api/**", async (route) => {
+            const request = route.request();
+            const target = new URL(request.url());
+            const endpoint = target.pathname;
+            layoutRequests.push(endpoint);
+            const ownerB = request.headers().authorization === "Bearer owner-b";
+            if (endpoint === "/api/auth") {
+                const auth = await layoutApi.request(target, { body: request.postDataJSON() });
+                return route.fulfill({ json: { ...auth, token: request.postDataJSON().init_data } });
+            }
+            if (endpoint === "/api/events" && !target.searchParams.get("compact")) {
+                if (target.searchParams.get("kind") === "deleted") {
+                    const cursor = target.searchParams.get("cursor");
+                    if (cursor) assert.equal(target.searchParams.get("counts"), "0");
+                    const length = cursor ? 1 : 16;
+                    return route.fulfill({ json: {
+                        items: Array.from({ length }, (_, i) => ({
+                            ...typedRecord, id: cursor ? 884 : 900 - i, message_id: 501, kind: "deleted", category: "deleted",
+                            occurred_at: typedRecord.sent_at, body: cursor ? "Last page fixture" : "First page fixture " + i,
+                        })),
+                        counts: cursor ? {} : { deleted: 17 },
+                        next_cursor: cursor ? null : 885,
+                        next_before: typedRecord.sent_at,
+                    } });
+                }
+                return route.fulfill({ json: {
+                    items: [{ ...typedRecord, id: 701, message_id: 501, media_kinds: kinds, body: ownerB ? "Synthetic bravo record" : typedRecord.body }],
+                    counts: { view_once: 1 },
+                } });
+            }
+            if (endpoint === "/api/messages/501") {
+                if (holdDetail) {
+                    detailStarted();
+                    await holdDetail;
+                }
+                return route.fulfill({ json: typedRecord }).catch(() => {});
+            }
+            if (endpoint.endsWith("/file")) {
+                const file = testMedia.find(({ id }) => endpoint.includes(id));
+                return route.fulfill({ contentType: file?.mime_type || "application/octet-stream", body: "synthetic media" });
+            }
+            if (endpoint === "/api/stats" && holdStats) {
+                statsStarted();
+                await holdStats;
+            }
+            const result = await layoutApi.request(target, { method: request.method(), body: request.postDataJSON() });
+            if (endpoint === "/api/chats") result.items[0].title = longName;
+            return route.fulfill({ json: result }).catch(() => {});
+        });
+        await layout.goto(url);
+        await layout.getByText("Synthetic alpha record", { exact: true }).waitFor();
+        assert(!layoutRequests.includes("/api/session"));
+        assert(!layoutRequests.includes("/api/stats"));
+        assert.equal(await layout.locator(".archive-feed [data-action='delete-event'], .archive-feed .media-attachment").count(), 0);
+        await layout.locator(".event-row").first().click();
+        await layout.locator('dialog[open] .record-state.view_once').waitFor();
+        assert.deepEqual(await layout.locator(".media-attachment[data-kind]").evaluateAll((nodes) => nodes.map((node) => node.dataset.kind)), [...kinds, "photo"]);
+        await screenshot("layout-typed-attachments-320", layout);
+        await layout.locator(`[data-id="${expired.id}"]`).click();
+        await layout.getByText("Для отправки нужна сохранённая копия.", { exact: true }).waitFor();
+        assert(!layoutRequests.includes(`/api/media/${expired.id}/file`));
+        await layout.locator('dialog button[data-action="close-modal"]').click();
+        const previewSelectors = ["img.full-media", "video.full-media", "audio.full-media", "video.round-video", "a[download]"];
+        for (const [i, file] of testMedia.entries()) {
+            await layout.locator(".event-row").first().click();
+            await layout.locator(`[data-id="${file.id}"]`).click();
+            await layout.locator("dialog " + previewSelectors[i]).waitFor();
+            await layout.locator('dialog button[data-action="close-modal"]').click();
+        }
+
+        let releaseStats;
+        holdStats = new Promise((resolve) => { releaseStats = resolve; });
+        const startingStats = new Promise((resolve) => { statsStarted = resolve; });
+        await layout.locator('.bottom-nav [data-view="stats"]').click();
+        await startingStats;
+        await layout.locator(".skeleton-stats").waitFor();
+        const cancelled = layout.waitForEvent("requestfailed", {
+            predicate: (request) => new URL(request.url()).pathname === "/api/stats",
+        });
+        await layout.locator('.bottom-nav [data-view="feed"]').click();
+        await cancelled;
+        releaseStats();
+        holdStats = null;
+        await layout.getByText("Synthetic alpha record", { exact: true }).waitFor();
+        assert.equal(await layout.locator(".statistics-section").count(), 0);
+
+        await layout.locator('.filter[data-mode="deleted"]').click();
+        await layout.getByText("First page fixture 0", { exact: true }).waitFor();
+        const firstRow = await layout.locator(".event-row").first().elementHandle();
+        await layout.locator("#more-sentinel").scrollIntoViewIfNeeded();
+        await layout.getByText("Last page fixture", { exact: true }).waitFor();
+        assert(await firstRow.evaluate((element) => element.isConnected));
+        assert.equal(await layout.locator(".feed-day").count(), 1);
+        assert.equal(await layout.locator(".filter[data-mode=deleted] span").innerText(), "17");
+        await layout.locator('.filter[data-mode="all"]').click();
+        await layout.getByText("Synthetic alpha record", { exact: true }).waitFor();
+
+        await layout.evaluate(() => {
+            document.documentElement.style.setProperty("--tg-safe-area-inset-top", "15px");
+            document.documentElement.style.setProperty("--tg-content-safe-area-inset-top", "22px");
+            document.documentElement.style.setProperty("--tg-content-safe-area-inset-bottom", "24px");
+        });
+        for (const width of [320, 360, 375, 390, 430, 768, 1024, 1200]) {
+            await layout.setViewportSize({ width, height: 750 });
+            for (const tab of ["settings", "gallery", "stats", "feed"]) {
+                await layout.locator(`.bottom-nav [data-view="${tab}"]`).click();
+                await layout.locator(".skeleton").waitFor({ state: "hidden" });
+                assert(await layout.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${tab} overflows at ${width}px`);
+                if (tab === "stats") {
+                    assert.equal(await layout.locator(".dashboard-section").count(), 2);
+                    assert(await layout.locator("#stats-group").isVisible());
+                    assert(await layout.locator(".dashboard-calendar").isVisible());
+                }
+                if (tab === "settings") {
+                    const controls = layout.locator(".danger-card .setting-footer > button");
+                    assert.equal(await controls.count(), 3);
+                    for (const button of await controls.all()) {
+                        assert(await button.evaluate((element) => {
+                            const rect = element.getBoundingClientRect();
+                            const card = element.closest(".danger-card").getBoundingClientRect();
+                            return rect.left >= card.left && rect.right <= card.right && rect.height >= 38;
+                        }), `data controls overflow at ${width}px`);
+                    }
+                    if ([320, 768, 1200].includes(width)) {
+                        await controls.last().scrollIntoViewIfNeeded();
+                        await screenshot("layout-settings-" + width, layout);
+                    }
+                }
+            }
+        }
+        await layout.setViewportSize({ width: 320, height: 750 });
+        await layout.locator('.bottom-nav [data-view="settings"]').click();
+        await layout.locator('[data-action="pin"]').click();
+        await layout.locator('input[name="new_pin"]').focus();
+        await layout.evaluate(() => {
+            Object.defineProperty(window.visualViewport, "height", { value: 355, configurable: true });
+            window.visualViewport.dispatchEvent(new Event("resize"));
+        });
+        assert(await layout.locator("dialog[open]").evaluate((element) => element.getBoundingClientRect().bottom <= 355));
+        assert.equal(await layout.locator(".bottom-nav").isVisible(), false);
+        await layout.locator('input[name="confirm_pin"]').scrollIntoViewIfNeeded();
+        await layout.keyboard.press("Escape");
+        await layout.evaluate(() => {
+            delete window.visualViewport.height;
+            window.visualViewport.dispatchEvent(new Event("resize"));
+        });
+        await layout.locator('.bottom-nav [data-view="feed"]').click();
+        await layout.getByText("Synthetic alpha record", { exact: true }).waitFor();
+        let releaseDetail;
+        holdDetail = new Promise((resolve) => { releaseDetail = resolve; });
+        const startingDetail = new Promise((resolve) => { detailStarted = resolve; });
+        await layout.locator(".event-row").first().click();
+        await startingDetail;
+        await layout.evaluate(() => {
+            window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+            window.Telegram.WebApp.initData = "owner-b";
+            window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        });
+        releaseDetail();
+        await layout.getByText("Synthetic bravo record", { exact: true }).waitFor();
+        assert.equal(await layout.getByText("Synthetic alpha record", { exact: true }).count(), 0);
+        assert.equal(await layout.locator("dialog[open]").count(), 0);
+        assert(await layout.evaluate((minimum) =>
+            window.createdURLs.length >= minimum && window.createdURLs.every((url) => window.revoked.includes(url)), kinds.length));
+        await layout.close();
+
+        const states = await browser.newPage({ viewport: { width: 390, height: 844 }, reducedMotion: "reduce" });
+        states.on("pageerror", (error) => errors.push(error.message));
+        await states.route("https://telegram.org/**", (route) => route.abort());
+        await states.addInitScript(() => {
+            window.Telegram = { WebApp: { initData: "fixture", ready() {}, expand() {}, onEvent() {} } };
+        });
+        const stateApi = createArchiveFixture();
+        let releaseAuth, failAuth = true, failFeed = true, failSave = true, profileDeleted = false;
+        const authGate = new Promise((resolve) => { releaseAuth = resolve; });
+        const profile = {
+            id: 76, kind: "profile", category: "profile", chat_id: 1, chat_title: "Анна",
+            occurred_at: Math.floor(Date.now() / 1000), payload: { before: { title: "Анна" }, after: { title: "Анна С." } },
+        };
+        await states.route("**/api/**", async (route) => {
+            const req = route.request();
+            const target = new URL(req.url());
+            const endpoint = target.pathname;
+            if (endpoint === "/api/auth" && failAuth) {
+                failAuth = false;
+                await authGate;
+                return route.fulfill({ status: 503, json: { code: "internal" } });
+            }
+            if (endpoint === "/api/events" && failFeed) {
+                failFeed = false;
+                return route.fulfill({ status: 503, json: { code: "internal" } });
+            }
+            if (endpoint === "/api/settings" && req.postDataJSON()?.notify_enabled !== undefined && failSave) {
+                failSave = false;
+                return route.fulfill({ status: 503, body: "Temporary failure" });
+            }
+            if (endpoint === "/api/events/76/delete") {
+                assert.deepEqual(req.postDataJSON(), { confirmation: "delete_event" });
+                profileDeleted = true;
+                return route.fulfill({ json: { ok: true, vault_pending: 0, vault_manual: 0 } });
+            }
+            if (endpoint === "/api/events") {
+                const items = target.searchParams.get("q") || profileDeleted ? [] : [profile];
+                return route.fulfill({ json: { items, counts: {}, next_cursor: null } });
+            }
+            const json = await stateApi.request(target, { method: req.method(), body: req.postDataJSON() });
+            if (endpoint === "/api/auth") json.session.connections = [];
+            if (endpoint === "/api/session") json.connections = [];
+            return route.fulfill({ json });
+        });
+        await states.goto(url);
+        await states.locator(".skeleton[role=status]").waitFor();
+        releaseAuth();
+        await states.locator('[data-action="retry-login"]').click();
+        await states.locator('[data-state="load-error"]').waitFor();
+        assert(await states.locator('.bottom-nav [aria-current=page]').isVisible());
+        await screenshot("mobile-load-error", states);
+        await states.locator('[data-action="retry-view"]').click();
+        await states.locator(".event-row").waitFor();
+        await states.getByText("Telegram Business ещё не подключён", { exact: true }).waitFor();
+        await screenshot("mobile-disconnected", states);
+        await states.keyboard.press("Control+k");
+        assert(await states.locator("#global-search").evaluate((node) => node === document.activeElement));
+        await states.locator("#global-search").fill("Тестовый поиск без совпадений");
+        await states.locator('[data-state="no-results"]').waitFor();
+        await screenshot("mobile-no-results", states);
+        await states.locator('[data-action="clear-search"]').click();
+        const profileRow = states.locator('.event-row[data-id="76"]');
+        await profileRow.click();
+        await states.locator("dialog[open]").getByText("Анна С.", { exact: true }).waitFor();
+        const removeProfile = states.locator('dialog[open] [data-action="delete-event"]');
+        await removeProfile.click();
+        await states.locator('#delete-form button[type=submit]').click();
+        await states.locator('[data-state="empty"]').waitFor();
+        assert.equal(await profileRow.count(), 0);
+        await screenshot("mobile-empty", states);
+        await states.locator('.bottom-nav [data-view="settings"]').click();
+        const notifications = states.locator("#notification-form");
+        await notifications.locator('input[name="notify_enabled"]').uncheck();
+        await notifications.getByRole("button", { name: "Сохранить" }).click();
+        const saveError = notifications.getByRole("alert");
+        await saveError.waitFor();
+        assert(await notifications.getByRole("button", { name: "Сохранить" }).isEnabled());
+        assert.equal(await notifications.locator('input[name="notify_enabled"]').isChecked(), false);
+        await saveError.scrollIntoViewIfNeeded();
+        await screenshot("mobile-save-error", states);
+        for (const selector of ["#notification-form .description", "#notification-form button.primary", "#notification-form .form-error"]) {
+            const contrast = await states.locator(selector).first().evaluate((element) => {
+                const channels = (color) => color.match(/[\d.]+/g).map(Number);
+                const luminance = (rgb) => rgb.slice(0, 3).reduce((total, value, i) => {
+                    const component = value / 255;
+                    return total + [0.2126, 0.7152, 0.0722][i] *
+                        (component <= 0.04045 ? component / 12.92 : ((component + 0.055) / 1.055) ** 2.4);
+                }, 0);
+                let surface = element;
+                while (surface && channels(getComputedStyle(surface).backgroundColor)[3] === 0) surface = surface.parentElement;
+                const a = luminance(channels(getComputedStyle(element).color));
+                const b = luminance(channels(getComputedStyle(surface).backgroundColor));
+                return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+            });
+            assert(contrast >= 4.5, `${selector} contrast was ${contrast.toFixed(2)}:1`);
+        }
+        await notifications.getByRole("button", { name: "Сохранить" }).click();
+        await states.getByText("Настройки сохранены", { exact: true }).waitFor();
+        assert.equal(await states.locator("#notification-form [role=alert]:visible").count(), 0);
+        await states.locator('.bottom-nav [data-view="stats"]').click();
+        const cells = states.locator(".calendar-grid button");
+        await cells.first().focus();
+        await states.keyboard.press("ArrowRight");
+        assert.equal(await cells.nth(7).evaluate((node) => node === document.activeElement && node.tabIndex === 0), true);
+        assert.equal(await cells.first().evaluate((node) => node.tabIndex), -1);
+        await states.keyboard.press("Enter");
+        assert.equal(await cells.nth(7).getAttribute("aria-pressed"), "true");
+        assert(await cells.nth(7).evaluate((node) => node.getBoundingClientRect().width >= 24 &&
+            node.getBoundingClientRect().height >= 24 && getComputedStyle(node).outlineStyle !== "none"));
+        assert(await states.locator(".top-actions .icon-button").first().evaluate((node) => {
+            const rect = node.getBoundingClientRect();
+            return rect.width >= 44 && rect.height >= 44;
+        }));
+        await screenshot("mobile-calendar-keyboard", states);
+        await states.close();
         assert.deepEqual(errors, []);
-        console.log("UI_CHECK_PASSED login, mobile and desktop, RU/EN, all deletions, export progress, confirmed media retry");
+        console.log("UI_CHECK_PASSED 320–1200px, keyboard and contrast, event details and deletion, recovery states, session isolation");
     } finally {
         try {
             await browser?.close();

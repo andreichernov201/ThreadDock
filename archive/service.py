@@ -438,6 +438,7 @@ class ArchiveService:
             "unknown_deleted": ("notify_deletes", T.text("ARCHIVE_SERVICE_UNKNOWN_DELETION")),
             "keyword": ("notify_keywords", T.text("ARCHIVE_SERVICE_KEYWORD_MATCH")),
             "reply_media": ("notify_enabled", T.text("ARCHIVE_SERVICE_EPHEMERAL")),
+            "view_once": ("notify_enabled", T.text("ARCHIVE_SERVICE_VIEW_ONCE")),
             "protected_media": ("notify_enabled", T.text("ARCHIVE_SERVICE_PROTECTED_ATTACHMENT")),
         }
         rows = [
@@ -474,13 +475,17 @@ class ArchiveService:
         if len(rows) > 1:
             title = T.text("ARCHIVE_SERVICE_DELETED_COUNT").format(value1=len(rows))
         elif (
-            kind == "reply_media"
+            kind in {"reply_media", "view_once"}
             and not self.repository.db.execute(
                 "SELECT 1 FROM archive_media WHERE owner_id=? AND message_id=? AND ephemeral=1",
                 (owner["owner_id"], rows[0]["message_id"]),
             ).fetchone()
         ):
-            title = T.text("ARCHIVE_SERVICE_EPHEMERAL_UNAVAILABLE")
+            title = T.text(
+                "ARCHIVE_SERVICE_VIEW_ONCE_UNAVAILABLE"
+                if kind == "view_once"
+                else "ARCHIVE_SERVICE_EPHEMERAL_UNAVAILABLE"
+            )
         text = T.text("ARCHIVE_SERVICE_NOTIFICATION_HEADER").format(
             title=html.escape(title), chat=html.escape(rows[0]["title"])
         )

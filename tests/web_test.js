@@ -8,7 +8,7 @@ function assert(value, message) {
 }
 
 Deno.test("UI copy references exist and copy stays outside app logic", async () => {
-  for (const filename of ["app.js"]) {
+  for (const filename of ["app.js", "statistics.js"]) {
     const source = await Deno.readTextFile(`archive/web/${filename}`);
     assert(!/[\u0400-\u04ff]/.test(source), `${filename} contains inline copy`);
     for (const match of source.matchAll(/COPY\.([A-Z][A-Z0-9_]*)/g)) {

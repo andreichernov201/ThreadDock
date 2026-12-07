@@ -217,6 +217,16 @@ export function createArchiveFixture() {
         occurred_at: now - 900,
         payload: {},
     }, {
+        id: 9,
+        kind: "view_once",
+        chat_id: 3,
+        chat_title: COPY.CREATEDEMOAPI_TITLE_3,
+        message_id: 5,
+        body: messages[4].body,
+        favorite: 0,
+        occurred_at: now - 360,
+        payload: {},
+    }, {
         id: 6,
         kind: "keyword",
         chat_id: 2,
@@ -262,7 +272,7 @@ export function createArchiveFixture() {
         kind: "photo",
         filename: COPY.CREATEDEMOAPI_FILENAME,
         mime_type: "image/jpeg",
-        size: 2400000,
+        size: 240000,
         status: "ready",
         chat_title: COPY.CREATEDEMOAPI_TITLE,
         message_id: 3,
@@ -303,6 +313,9 @@ export function createArchiveFixture() {
                     locked: false,
                     user: { id: 1, first_name: "Fixture User" },
                     language: "ru",
+                    ...(body.include_session
+                        ? { session: await this.request("/api/session") }
+                        : {}),
                 };
             }
             if (route === "/api/session") {
@@ -327,8 +340,19 @@ export function createArchiveFixture() {
                 };
             }
             if (route === "/api/events") {
+                const search = url.searchParams.get("q")?.toLowerCase();
+                const start = url.searchParams.get("date_start"),
+                    end = url.searchParams.get("date_end");
                 let items = events.filter((item) =>
                     !["new", "keyword"].includes(item.kind) &&
+                    (!search || item.body?.toLowerCase().includes(search)) &&
+                    (!start ||
+                        (new Date(item.occurred_at * 1000).toISOString().slice(
+                                    0,
+                                    10,
+                                ) >= start &&
+                            new Date(item.occurred_at * 1000).toISOString()
+                                    .slice(0, 10) <= end)) &&
                     (!Number(url.searchParams.get("chat")) ||
                         item.chat_id === Number(url.searchParams.get("chat")))
                 );
@@ -339,6 +363,9 @@ export function createArchiveFixture() {
                             ? item.favorite
                             : item.kind === kind
                     );
+                }
+                if (url.searchParams.get("compact") === "1") {
+                    return { items: items.map(({ id }) => ({ id })) };
                 }
                 const counts = {};
                 for (
@@ -351,7 +378,25 @@ export function createArchiveFixture() {
                 ) {
                     counts[event.kind] = (counts[event.kind] || 0) + 1;
                 }
-                return { items, next_cursor: null, counts };
+                return {
+                    items: items.map((item) => ({
+                        ...item,
+                        category: item.kind,
+                        sender_role: "contact",
+                        preview_media: media.filter((file) =>
+                            file.message_id === item.message_id
+                        ).slice(0, 3),
+                        media_kinds: [
+                            ...new Set(
+                                media.filter((file) =>
+                                    file.message_id === item.message_id
+                                ).map((file) => file.kind),
+                            ),
+                        ],
+                    })),
+                    next_cursor: null,
+                    counts,
+                };
             }
             if (route === "/api/gallery") {
                 return {
@@ -403,6 +448,69 @@ export function createArchiveFixture() {
                 ) || messages[0];
             }
             if (route === "/api/stats") {
+                const group = url.searchParams.get("group");
+                if (group) {
+                    const first = url.searchParams.get("date_start") ||
+                        "2026-11-24";
+                    const last = url.searchParams.get("date_end") ||
+                        "2026-12-06";
+                    const empty = url.searchParams.get("days") === "90";
+                    const range = group === "hour"
+                        ? [first + "T10:00", last + "T11:00"]
+                        : [first, last];
+                    return {
+                        group,
+                        period: { first_day: first, last_day: last },
+                        messages: {
+                            current: {
+                                total: empty ? 0 : 42,
+                                outgoing: empty ? 0 : 15,
+                                incoming: empty ? 0 : 27,
+                                chats: empty ? 0 : 1,
+                            },
+                            previous: {
+                                total: 40,
+                                outgoing: 11,
+                                incoming: 29,
+                                chats: 1,
+                            },
+                        },
+                        archive: {
+                            total: empty ? 0 : 3,
+                            previous_total: 1,
+                            counts: [
+                                {
+                                    kind: "deleted",
+                                    current: empty ? 0 : 1,
+                                    previous: 1,
+                                },
+                                {
+                                    kind: "view_once",
+                                    current: empty ? 0 : 2,
+                                    previous: 0,
+                                },
+                            ],
+                        },
+                        series: range.map((
+                            slot,
+                            i,
+                        ) => [
+                            slot,
+                            empty ? 0 : 13 + i,
+                            empty ? 0 : 7 + i,
+                            empty ? 0 : 1 + i,
+                        ]),
+                        calendar: empty ? {} : { [first]: 20, [last]: 22 },
+                        chats: empty ? [] : [{
+                            chat_id: 1,
+                            title: chats[0].title,
+                            username: chats[0].username,
+                            total: 42,
+                            incoming: 27,
+                            outgoing: 15,
+                        }],
+                    };
+                }
                 return {
                     insights: {
                         content: {
@@ -444,7 +552,7 @@ export function createArchiveFixture() {
                         event_counts: [{ kind: "edited", count: 92 }, {
                             kind: "deleted",
                             count: 38,
-                        }],
+                        }, { kind: "view_once", count: 1 }],
                         edit_events: 92,
                         longest_active_streak: 6,
                         responses: {
