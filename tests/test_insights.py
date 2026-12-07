@@ -3,12 +3,48 @@ import unittest
 from unittest.mock import patch
 
 from archive.analytics import statistics_for
+from archive.dashboard import dashboard_for
 from archive.schema import migrate
 from archive.timezones import date_bounds
 from tests.test_archive import ArchiveFixture
 
 
 class InsightTests(ArchiveFixture, unittest.TestCase):
+    def test_dashboard_groups_keep_calendar_and_event_totals_across_dst(self):
+        owner = self.repo.update_owner(10, {"timezone_name": "America/Los_Angeles"})
+        first = "2026-03-08"
+        start, end = date_bounds(owner, first, first)
+        previous, _ = date_bounds(owner, "2026-03-07", "2026-03-07")
+        self.ingest(telegram_id=1, at=previous + 600)
+        self.ingest(telegram_id=2, at=start, outgoing=True, sender_id=10)
+        self.ingest(telegram_id=3, at=start + 7200)
+        self.ingest(owner=20, at=start + 3, body="Other owner")
+        foreign = self.repo.chats(20)[0]["id"]
+        self.ingest(telegram_id=4, at=end)
+        self.ingest(telegram_id=3, at=start + 7200, changed=start + 7500, body="Edited during the window")
+        with patch("archive.repository.time.time", return_value=start + 7600):
+            self.repo.delete_messages(10, "connection-10", 30, [1, 5], "Test chat")
+        data = {}
+        for group in ("hour", "day", "week"):
+            result = dashboard_for(self.repo, owner, dates=(first, first), group=group)
+            data[group] = result
+            self.assertEqual(result["period"]["previous_start"], previous)
+            self.assertEqual(result["messages"]["current"], {"total": 2, "incoming": 1, "outgoing": 1, "chats": 1})
+            self.assertEqual(result["messages"]["previous"]["total"], 1)
+            self.assertEqual(result["calendar"], {first: 2})
+            self.assertEqual([sum(row[i] for row in result["series"]) for i in (1, 2, 3)], [1, 1, 3])
+            self.assertEqual(result["archive"]["total"], 3)
+            self.assertEqual(result["archive"]["counts"][0], {"kind": "deleted", "current": 2, "previous": 0})
+            self.assertEqual(result["chats"][0]["total"], 2)
+        wall_hours = [row[0] for row in data["hour"]["series"]]
+        self.assertEqual(len(wall_hours), 23)
+        self.assertNotIn(first + "T02:00", wall_hours)
+        self.assertEqual(data["week"]["series"][0][0], "2026-03-02")
+        with self.assertRaises(LookupError):
+            dashboard_for(self.repo, owner, chat_id=foreign, dates=(first, first))
+        self.repo.clear_history(10)
+        self.assertEqual(dashboard_for(self.repo, owner, dates=(first, first), group="day"), data["day"])
+
     def test_activity_counts_received_messages_once_at_daylight_saving_date_bounds(self):
         owner = self.repo.update_owner(10, {"timezone_name": "America/Los_Angeles"})
         start, end = date_bounds(owner, "2026-03-08", "2026-03-08")

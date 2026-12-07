@@ -349,6 +349,17 @@ class ArchiveRepository:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def chat_options(self, owner_id: int, *, query: str = "") -> list[dict]:
+        pattern = f"%{query[:100]}%"
+        return [
+            dict(row)
+            for row in self.db.execute(
+                """SELECT id,title,username,excluded,muted,mark_read FROM archive_chats
+                WHERE owner_id=? AND (title LIKE ? OR username LIKE ?) ORDER BY last_at DESC,id DESC LIMIT 1000""",
+                (owner_id, pattern, pattern),
+            )
+        ]
+
     def update_chat(self, owner_id: int, identifier: int, changes: dict) -> dict:
         identifier = self.chat_id_for(owner_id, identifier)
         if not self.chat(owner_id, identifier):
@@ -907,6 +918,16 @@ class ArchiveRepository:
             row["kind"] = row["kind"][0] if row["kind"] else None
             row["category"] = event_category(row["kind"]) if row["kind"] else None
             row["media"] = self.media_for_message(owner_id, identifier)
+            row["unavailable_media"] = [
+                dict(item)
+                for item in self.db.execute(
+                    f"""SELECT a.kind,a.filename FROM archive_media a JOIN archive_messages m
+                    ON m.id=a.message_id AND m.owner_id=a.owner_id
+                    WHERE a.owner_id=? AND a.message_id=? AND a.status='staged' AND {RETAINED_MESSAGE}
+                    ORDER BY a.created_at,a.id""",
+                    (owner_id, identifier),
+                )
+            ]
             versions = self.db.execute(
                 f"""SELECT v.*, e.kind AS event_kind FROM archive_versions v LEFT JOIN archive_events e
                 ON e.version_id=v.id AND e.kind IN ('new','edited')
@@ -962,10 +983,18 @@ class ArchiveRepository:
         kind: str = "all",
         chat_id: int = 0,
         limit: int = 50,
+        compact: bool = False,
+        include_counts: bool = True,
+        period: tuple[float, float] | None = None,
+        query: str = "",
     ) -> dict:
         chat_id = self.chat_id_for(owner_id, chat_id)
         where = "e.owner_id=? AND (?=0 OR e.chat_id=?)"
         values = [owner_id, chat_id, chat_id]
+        if period:
+            where += " AND e.occurred_at>=? AND e.occurred_at<?"
+            values.extend(period)
+        scope, scope_values = where, tuple(values)
         if cursor and before is None:
             anchor = self.db.execute(
                 "SELECT occurred_at FROM archive_events WHERE owner_id=? AND id=? AND (?=0 OR chat_id=?)",
@@ -989,21 +1018,68 @@ class ArchiveRepository:
                 raise ValueError(T.ARCHIVE_REPOSITORY_UNKNOWN_EVENT_FILTER)
             where += " AND e.kind IN (" + ",".join("?" for _ in kinds) + ")"
             values.extend(kinds)
+        order = f"WHERE {where} ORDER BY e.occurred_at DESC,e.id DESC LIMIT ?"
+        match_cte, match_join, match_columns = "", "", ""
+        match_params = ()
+        if query:
+            words = re.findall(r"\w+", query[:200], re.UNICODE)[:12]
+            if not words:
+                return {"items": [], "counts": {}, "next_cursor": None, "next_before": None}
+            match_cte = f"""WITH matches AS (
+                SELECT s.message_id,v.body AS match_text,v.payload,
+                row_number() OVER (PARTITION BY s.message_id ORDER BY {version_order("v", descending=True)}) AS position
+                FROM archive_search s JOIN archive_versions v ON v.id=s.rowid AND v.owner_id=s.owner_id
+                WHERE archive_search MATCH ? AND s.owner_id=?
+            )"""
+            match_params = (" AND ".join('"' + word + '"*' for word in words), owner_id)
+            match_join = "JOIN matches x ON x.message_id=e.message_id AND x.position=1"
+            match_columns = """, x.match_text,
+                (SELECT group_concat(json_extract(a.value,'$.filename'),', ')
+                FROM json_each(x.payload,'$.media') a) AS match_filenames"""
+        if compact:
+            join = (
+                "LEFT JOIN archive_messages m ON m.id=e.message_id AND m.owner_id=e.owner_id"
+                if kind == "favorites"
+                else ""
+            )
+            return {
+                "items": [
+                    dict(row)
+                    for row in self.db.execute(
+                        f"{match_cte} SELECT e.id FROM archive_events e {match_join} {join} {order}",
+                        (*match_params, *values, limit),
+                    )
+                ]
+            }
         rows = self.db.execute(
-            f"SELECT e.*,c.title AS chat_title,c.username,coalesce(v.body,m.body) AS body,m.favorite,m.outgoing FROM archive_events e JOIN archive_chats c ON c.id=e.chat_id LEFT JOIN archive_messages m ON m.id=e.message_id LEFT JOIN archive_versions v ON v.id=e.version_id WHERE {where} ORDER BY e.occurred_at DESC,e.id DESC LIMIT ?",
-            (*values, limit + 1),
+            f"""{match_cte} SELECT e.*,c.title AS chat_title,c.username,coalesce(v.body,m.body) AS body,m.favorite,m.outgoing,
+            (SELECT json_group_array(DISTINCT a.kind) FROM archive_media a
+              WHERE a.message_id=e.message_id AND a.owner_id=e.owner_id) AS media_kinds
+            {match_columns}
+            FROM archive_events e JOIN archive_chats c ON c.id=e.chat_id AND c.owner_id=e.owner_id
+            {match_join}
+            LEFT JOIN archive_messages m ON m.id=e.message_id AND m.owner_id=e.owner_id
+            LEFT JOIN archive_versions v ON v.id=e.version_id AND v.owner_id=e.owner_id {order}""",
+            (*match_params, *values, limit + 1),
         ).fetchall()
         items = [
-            dict(row) | {"payload": json.loads(row["payload"]), "category": event_category(row["kind"])}
+            dict(row)
+            | {
+                "payload": json.loads(row["payload"]),
+                "category": event_category(row["kind"]),
+                "media_kinds": json.loads(row["media_kinds"]),
+            }
             for row in rows[:limit]
         ]
-        counts = {"deleted": 0}
-        for row in self.db.execute(
-            f"SELECT kind,count(*) AS total FROM archive_events WHERE owner_id=? AND (?=0 OR chat_id=?) AND kind IN {FEED_KINDS} GROUP BY kind",
-            (owner_id, chat_id, chat_id),
-        ):
-            category = event_category(row["kind"])
-            counts[category] = counts.get(category, 0) + row["total"]
+        counts = {}
+        if include_counts and not query:
+            counts["deleted"] = 0
+            for row in self.db.execute(
+                f"SELECT e.kind,count(*) AS total FROM archive_events e WHERE {scope} AND e.kind IN {FEED_KINDS} GROUP BY e.kind",
+                scope_values,
+            ):
+                category = event_category(row["kind"])
+                counts[category] = counts.get(category, 0) + row["total"]
         tail = items[-1] if len(rows) > limit else None
         return {
             "items": items,

@@ -844,6 +844,50 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
 
 
 class ServiceTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_business_payload_preserves_attachment_kind_and_unavailable_status(self):
+        self.database.save_connection("connection-10", 10, True, True)
+        source = {
+            "business_connection_id": "connection-10",
+            "date": int(time.time()),
+            "chat": {"id": 30, "type": "private", "first_name": "Test contact"},
+            "from": {"id": 30, "first_name": "Test contact", "is_bot": False},
+            "is_view_once": True,
+        }
+        file = {"file_id": "fixture-file", "file_unique_id": "fixture-unique"}
+        items = {
+            "photo": [file | {"width": 10, "height": 10}],
+            "video": file | {"width": 10, "height": 10, "duration": 1},
+            "voice": file | {"duration": 1},
+            "video_note": file | {"length": 10, "duration": 1},
+            "document": file | {"file_name": "fixture.pdf", "mime_type": "application/pdf"},
+            "sticker": file
+            | {
+                "type": "regular",
+                "width": 10,
+                "height": 10,
+                "is_animated": False,
+                "is_video": True,
+            },
+        }
+        self.repo.update_owner(10, {"media_types": ["photo", "video", "voice", "video_note", "sticker"]})
+        for index, (kind, attachment) in enumerate(items.items(), 1):
+            await self.service.capture(
+                Message.model_validate(source | {"message_id": index, kind: attachment}), update_id=index
+            )
+            record = self.repo.events(10, kind="view_once")["items"][0]
+            self.assertEqual(record["media_kinds"], [kind])
+            self.assertEqual(record["category"], "view_once")
+            message = self.repo.message(10, record["message_id"])
+            if kind == "document":
+                self.assertEqual(message["unavailable_media"], [{"kind": "document", "filename": "fixture.pdf"}])
+                self.assertEqual(message["media"], [])
+            else:
+                self.assertEqual(message["media"][0]["kind"], kind)
+                self.assertEqual(message["media"][0]["status"], "pending")
+                if kind == "sticker":
+                    self.assertEqual(message["media"][0]["mime_type"], "video/webm")
+            self.assertIsNone(self.repo.message(20, record["message_id"]))
+
     async def test_business_edit_from_bot_api_reaches_archive_and_notification(self):
         self.database.save_connection("connection-10", 10, True, True)
         self.repo.update_owner(10, {"hide_content": False})

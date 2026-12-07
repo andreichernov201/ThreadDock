@@ -42,6 +42,11 @@ def message_payload(message: Message) -> dict:
     ):
         item = getattr(message, kind, None)
         if item and (kind != "document" or not message.animation):
+            if kind == "sticker":
+                if item.is_video:
+                    extension, default_mime = "webm", "video/webm"
+                elif item.is_animated:
+                    extension, default_mime = "tgs", "application/x-tgsticker"
             name = getattr(item, "file_name", None) or f"{kind}-{message.message_id}.{extension}"
             media.append(
                 {

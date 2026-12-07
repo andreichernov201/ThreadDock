@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport"
-      content="width=device-width, initial-scale=1, viewport-fit=cover">
+      content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
     <meta name="color-scheme" content="dark">
     <meta name="theme-color" content="#171819">
     <title>ThreadDock</title>
@@ -14,11 +14,14 @@
   </head>
   <body>
     <div id="app">
-      <div class="boot">
-        <div class="brand-symbol">t<span>·</span></div>
-        <h1>ThreadDock</h1>
-        <p></p>
-        <div class="loader" role="status"></div>
+      <div class="main">
+        <div class="topbar">
+          <h1>ThreadDock</h1>
+        </div>
+        <div class="skeleton skeleton-feed" role="status" aria-label="Загрузка">
+          <div class="skeleton-shapes"
+            aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        </div>
       </div>
     </div>
     <div id="task-progress" role="status" hidden></div>

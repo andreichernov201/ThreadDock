@@ -1,4 +1,4 @@
-import { catalogs, fill, messageCount, normalizeLanguage } from "./texts.js";
+import { catalogs, fill, normalizeLanguage } from "./texts.js";
 
 const tg = window.Telegram?.WebApp;
 
@@ -33,6 +33,12 @@ const icons = {
     '<path d="M9 18V5l12-2v13M9 5l12-2"/><ellipse cx="6" cy="18" rx="3" ry="3"/><ellipse cx="18" cy="16" rx="3" ry="3"/>',
   video:
     '<rect x="3" y="5" width="14" height="14" rx="3"/><path d="m17 10 5-3v10l-5-3"/>',
+  voice: '<path d="M3 11v2m4-5v8m5-12v16m5-12v8m4-5v2"/>',
+  video_note: '<circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4z"/>',
+  sticker:
+    '<path d="M20 14V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8z"/><path d="M14 20v-4a2 2 0 0 1 2-2h4M8 9h.01M14 9h.01M8 13c1 1 2 1.5 3 1.5"/>',
+  document:
+    '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10zM13 3v7h7M8 14h8m-8 3h8"/>',
   shield: '<path d="m12 2 9 4v6c0 5-9 10-9 10S3 17 3 12V6zM8 12l3 3 5-6"/>',
   key: '<circle cx="8" cy="15" r="5"/><path d="m12 11 9-9m-3 3 3 3m-6 0 3 3"/>',
   more:
@@ -50,6 +56,20 @@ const eventGlyph = {
   attachment: "file",
   profile: "settings",
 };
+function attachmentGlyph(kind) {
+  return ({
+    photo: "gallery",
+    video: "video",
+    live_photo: "video",
+    animation: "video",
+    voice: "voice",
+    video_note: "video_note",
+    audio: "audio",
+    document: "document",
+    sticker: "sticker",
+  })[kind] || "file";
+}
+const attachmentName = (kind) => COPY.ATTACHMENT_TYPES[kind] || COPY.ATTACHMENT;
 const e = (value) =>
   String(value ?? "").replace(
     /[&<>"']/g,
@@ -61,7 +81,7 @@ const e = (value) =>
       "'": "&#39;",
     }[c]),
   );
-let COPY;
+let COPY, numbers, reportClock;
 const S = {
   view: "feed",
   chat: 0,
@@ -78,47 +98,65 @@ const S = {
   locked: false,
   token: "",
   csrf: "",
-  user: null,
   urls: new Map(),
   lastActivity: Date.now(),
   activityPing: 0,
-  busy: false,
   newEvents: 0,
   epoch: 0,
   statsDays: "30",
+  statsGroup: "day",
   statsStart: "",
   statsEnd: "",
+  feedStart: "",
+  feedEnd: "",
   showSearch: false,
   showChatFilter: false,
   counts: {},
+  viewError: null,
+  reads: new AbortController(),
 };
 function setLanguage(language) {
   const locale = normalizeLanguage(language);
   if (COPY && locale !== S.lang) clearToast();
+  if (!numbers || locale !== S.lang) {
+    numbers = new Intl.NumberFormat(locale === "en" ? "en-US" : "ru-RU");
+  }
   S.lang = locale;
   COPY = catalogs[S.lang];
   document.documentElement.lang = S.lang;
   document.title = COPY.PAGE_TITLE;
   showTaskProgress();
 }
-const fmt = (number) =>
-  new Intl.NumberFormat(S.lang === "en" ? "en-US" : "ru-RU").format(
-    number || 0,
-  );
+const fmt = (number) => numbers.format(number || 0);
+function formatStamp(stamp, field) {
+  const timezone = S.owner?.timezone_name;
+  const locale = S.lang === "en" ? "en-GB" : "ru-RU";
+  const timeZone = timezone || "UTC";
+  const key = locale + ":" + timeZone;
+  if (reportClock?.key !== key) {
+    const clock = { hour: "2-digit", minute: "2-digit", timeZone };
+    reportClock = {
+      key,
+      time: new Intl.DateTimeFormat(locale, clock),
+      fullTime: new Intl.DateTimeFormat(locale, {
+        ...clock,
+        day: "numeric",
+        month: "short",
+      }),
+      date: new Intl.DateTimeFormat(locale, {
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+        timeZone,
+      }),
+    };
+  }
+  const offset = timezone ? 0 : (S.owner?.utc_offset || 0) * 60;
+  return reportClock[field].format((stamp + offset) * 1000);
+}
 const time = (stamp, full = false) =>
-  stamp
-    ? new Intl.DateTimeFormat(
-      S.lang === "en" ? "en-GB" : "ru-RU",
-      full
-        ? { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }
-        : { hour: "2-digit", minute: "2-digit" },
-    ).format(new Date(stamp * 1000))
-    : "";
-const date = (stamp) =>
-  new Intl.DateTimeFormat(S.lang === "en" ? "en-GB" : "ru-RU", {
-    day: "numeric",
-    month: "long",
-  }).format(new Date(stamp * 1000));
+  stamp ? formatStamp(stamp, full ? "fullTime" : "time") : "";
+const date = (stamp) => formatStamp(stamp, "date");
 const chatLabel = (title, username) =>
   username ? `${title} · @${username}` : title;
 const initials = (name) =>
@@ -134,8 +172,12 @@ const size = (bytes) => {
   }).format(large ? bytes / 1e6 : Math.ceil(bytes / 1000));
 };
 const root = document.querySelector("#app");
+const startupMarkup = root.innerHTML;
 const modal = document.querySelector("#modal");
 let toastTimer, searchTimer;
+let viewRequest, pollRequest, chatsRequest, timezoneRequest, statisticsView;
+let pageObserver, thumbnailObserver, detailRequest;
+const mediaRequests = new Map();
 
 class UserError extends Error {
   constructor(message, supportCode = "") {
@@ -190,6 +232,9 @@ function apiError(response, payload) {
 class Client {
   async request(path, options = {}) {
     const epoch = S.epoch;
+    const method = options.method || "GET";
+    const signal = options.signal ||
+      (method === "GET" ? S.reads.signal : undefined);
     const headers = {
       Authorization: `Bearer ${S.token}`,
       "X-CSRF-Token": S.csrf,
@@ -202,15 +247,15 @@ class Client {
       body = JSON.stringify(body);
     }
     const response = await fetch(path, {
-      method: options.method || "GET",
+      method,
       headers,
       body,
       credentials: "omit",
       cache: "no-store",
-      signal: options.signal,
+      signal,
     });
     const data = await response.json().catch(() => null);
-    if (epoch !== S.epoch) {
+    if (epoch !== S.epoch || signal?.aborted) {
       throw new DOMException("Stale response", "AbortError");
     }
     if (!response.ok) {
@@ -232,6 +277,7 @@ class Client {
       headers: { Authorization: `Bearer ${S.token}` },
       cache: "no-store",
       credentials: "omit",
+      signal: S.reads.signal,
     });
     if (!response.ok) {
       const result = await response.json().catch(() => ({}));
@@ -278,29 +324,73 @@ function telegramColors() {
   tg?.setHeaderColor?.("#151517");
   tg?.setBackgroundColor?.("#151517");
 }
+function fitViewport() {
+  const viewport = window.visualViewport;
+  if (!viewport) return;
+  const style = document.documentElement.style;
+  style.setProperty("--visible-height", `${viewport.height}px`);
+  style.setProperty("--visible-top", `${viewport.offsetTop}px`);
+  document.documentElement.toggleAttribute(
+    "data-keyboard",
+    innerHeight - viewport.height > 100 &&
+      document.activeElement?.matches("input:not([type=checkbox]), textarea"),
+  );
+}
 function clearPrivate() {
-  S.epoch++;
+  resetReads();
   taskActions.clear();
   showTaskProgress();
   clearToast();
-  for (const url of S.urls.values()) URL.revokeObjectURL(url);
-  S.urls.clear();
   S.items = [];
   S.chats = [];
   S.stats = null;
   S.openMessage = null;
   S.owner = null;
   S.meta = null;
+  S.counts = {};
+  S.viewError = null;
+  S.cursor = S.cursorBefore = null;
+  S.newEvents = 0;
+  S.query = "";
   if (modal.open) modal.close();
   document.querySelector("#modal-content").textContent = "";
 }
+function stopViewReads() {
+  viewRequest?.controller.abort();
+  viewRequest = null;
+  pollRequest?.abort();
+  pollRequest = null;
+}
+function resetReads() {
+  S.epoch++;
+  clearTimeout(searchTimer);
+  stopViewReads();
+  detailRequest?.abort();
+  detailRequest = null;
+  S.reads.abort();
+  S.reads = new AbortController();
+  pageObserver?.disconnect();
+  thumbnailObserver?.disconnect();
+  chatsRequest = timezoneRequest = null;
+  mediaRequests.clear();
+  for (const id of S.urls.keys()) dropMedia(id);
+}
 function showLogin(
   message = COPY.OPEN_THIS_APP_USING_THE_BUTTON_IN_THREADDOCK,
+  failure = false,
 ) {
   root.innerHTML =
-    `<div class="boot"><div class="lock-card panel"><div class="brand-symbol">t<span>·</span></div><h1>ThreadDock</h1><p>${
-      e(message)
-    }</p></div></div>`;
+    `<div class="boot"><div class="lock-card panel"><div class="brand-symbol">t<span>·</span></div><h1>ThreadDock</h1>
+    ${
+      failure
+        ? statePanel(
+          "load-error",
+          COPY.LOAD_FAILED_TITLE,
+          message,
+          retryButton("retry-login"),
+        )
+        : `<p>${e(message)}</p>`
+    }</div></div>`;
 }
 function showLock() {
   S.locked = true;
@@ -330,11 +420,25 @@ function showActivation() {
     <button class="button primary" type="submit">${
       e(COPY.ENABLE_ARCHIVE)
     }</button>
-    <p class="activation-error" role="alert" hidden></p>
+    <p class="activation-error form-error" role="alert" hidden></p>
   </form></div>`;
 }
-async function bootstrap() {
-  S.meta = await api.request("/api/session");
+async function loadChats() {
+  if (chatsRequest) return chatsRequest;
+  const query = new URLSearchParams({ summary: "1" });
+  if (S.chat) query.set("chat", S.chat);
+  const request = api.request(`/api/chats?${query}`);
+  chatsRequest = request;
+  try {
+    const data = await request;
+    S.chats = data.items;
+    return data;
+  } finally {
+    if (chatsRequest === request) chatsRequest = null;
+  }
+}
+async function bootstrap(meta) {
+  S.meta = meta || await api.request("/api/session");
   if (S.meta.locked) {
     showLock();
     return;
@@ -346,16 +450,24 @@ async function bootstrap() {
     showActivation();
     return;
   }
-  const epoch = S.epoch;
-  await syncTimezone();
-  if (epoch !== S.epoch) return;
   S.lastActivity = Date.now();
-  const chats = await api.request(
-    S.chat ? `/api/chats?chat=${S.chat}` : "/api/chats",
-  );
-  S.chats = chats.items;
-  S.chat = chats.selected_chat ?? S.chat;
-  await load(false);
+  S.zoneSynced = false;
+  if (S.chat) {
+    const chats = await loadChats();
+    S.chat = chats.selected_chat ?? S.chat;
+  } else {
+    loadChats().then(() => {
+      for (
+        const filter of document.querySelectorAll("#archive-chat, #stats-chat")
+      ) {
+        filter.innerHTML = chatOptions();
+      }
+    }).catch(fail);
+  }
+  if (await load(false) === false) return;
+  await openPendingMessage();
+}
+async function openPendingMessage() {
   if (S.pendingMessage) {
     const id = S.pendingMessage;
     S.pendingMessage = 0;
@@ -371,16 +483,30 @@ async function boot() {
     showLogin();
     return;
   }
+  root.innerHTML = startupMarkup;
+  root.querySelector("[role=status]").setAttribute("aria-label", COPY.LOADING);
   try {
     const auth = await api.request("/api/auth", {
       method: "POST",
-      body: { init_data: tg?.initData || "" },
+      body: { init_data: tg?.initData || "", include_session: true },
     });
     S.token = auth.token;
     S.csrf = auth.csrf;
-    S.user = auth.user;
     setLanguage(auth.language || S.lang);
     S.locked = auth.locked;
+    Object.assign(S, {
+      view: "feed",
+      chat: 0,
+      mode: "all",
+      statsDays: "30",
+      statsGroup: "day",
+      statsStart: "",
+      statsEnd: "",
+      feedStart: "",
+      feedEnd: "",
+      showSearch: false,
+      showChatFilter: false,
+    });
     const initial = Number(new URLSearchParams(location.search).get("chat"));
     if (Number.isSafeInteger(initial) && initial > 0) {
       S.chat = initial;
@@ -390,9 +516,14 @@ async function boot() {
     S.pendingMessage = Number.isSafeInteger(focused) && focused > 0
       ? focused
       : 0;
-    await bootstrap();
+    await bootstrap(auth.session);
   } catch (error) {
-    showLogin(error instanceof UserError ? error.message : COPY.ACTION_FAILED);
+    if (error.name !== "AbortError") {
+      showLogin(
+        error instanceof UserError ? error.message : COPY.LOAD_FAILED_HELP,
+        true,
+      );
+    }
   }
 }
 function navButtons() {
@@ -405,7 +536,9 @@ function navButtons() {
   ], ["settings", COPY.SETTINGS]].map(([key, label]) =>
     `<button data-action="nav" data-view="${key}" class="${
       S.view === key ? "active" : ""
-    }">${icon(key)}<span>${e(label)}</span></button>`
+    }" ${S.view === key ? 'aria-current="page"' : ""}>${icon(key)}<span>${
+      e(label)
+    }</span></button>`
   ).join("");
 }
 function shell(content) {
@@ -444,64 +577,63 @@ function shell(content) {
       }</button><button class="icon-button" data-action="export" aria-label="${
         e(COPY.EXPORT)
       }">${icon("download")}</button>`
+  }${
+    S.owner.has_pin
+      ? `<button class="icon-button" data-action="lock" aria-label="${
+        e(COPY.LOCK_APP)
+      }">${icon("lock")}</button>`
+      : ""
   }</div></header>
-    ${S.view !== "settings" ? statusBanner() : ""}${content}</main>
-    <nav class="bottom-nav">${navButtons()}</nav></div>`;
-  const sentinel = document.querySelector("#more-sentinel");
-  if (sentinel && S.cursor) {
-    new IntersectionObserver((entries, observer) => {
-      if (entries.some((entry) => entry.isIntersecting) && !S.busy) {
-        observer.disconnect();
-        load(true).catch(fail);
-      }
-    }, { rootMargin: "100px" }).observe(sentinel);
-  }
+    ${
+    S.view !== "settings" && !S.viewError ? statusBanner() : ""
+  }${content}</main>
+    <nav class="bottom-nav" aria-label="${
+    e(COPY.MAIN_NAVIGATION)
+  }">${navButtons()}</nav></div>`;
+  watchPagination();
   if (tg?.BackButton) S.chat ? tg.BackButton.show() : tg.BackButton.hide();
-  if (S.view === "gallery") loadThumbnails();
+  loadThumbnails();
+}
+function watchPagination() {
+  pageObserver?.disconnect();
+  const sentinel = document.querySelector("#more-sentinel");
+  if (!sentinel || !window.IntersectionObserver) return;
+  pageObserver = new IntersectionObserver((entries) => {
+    if (entries.some((entry) => entry.isIntersecting)) {
+      pageObserver.disconnect();
+      load(true)?.catch(fail);
+    }
+  }, { rootMargin: "100px" });
+  pageObserver.observe(sentinel);
 }
 function statusBanner() {
-  if (!S.owner.paused) return "";
+  const missing = S.meta.connections?.every((connection) =>
+    !connection.enabled
+  );
+  if (!S.owner.paused && !missing) return "";
+  const title = missing ? COPY.CONNECTION_MISSING : COPY.ARCHIVE_PAUSED;
+  const description = missing ? COPY.CONNECTION_HELP : COPY.PAUSED_DESCRIPTION;
   return `<div class="connection-banner">${icon("shield")}<div><strong>${
-    e(COPY.ARCHIVE_PAUSED)
+    e(title)
   }</strong><p>${
-    e(COPY.PAUSED_DESCRIPTION)
-  }</p></div><button class="button primary" data-action="nav" data-view="settings">${
-    e(COPY.SET_UP)
+    e(description)
+  }</p></div><button class="button" data-action="nav" data-view="settings">${
+    e(missing ? COPY.CONNECTION_ACTION : COPY.SET_UP)
   }</button></div>`;
 }
-function statCards() {
-  const a = S.stats?.totals || {};
-  const counts = S.stats?.insights.event_counts || [];
-  const events = (kind) =>
-    counts.find((item) => item.kind === kind)?.count || 0;
-  return `<div class="stats-row">${
-    [[COPY.MESSAGES, a.messages, "feed"], [
-      COPY.EVENT_NAMES.deleted,
-      events("deleted"),
-      "trash",
-    ], [
-      COPY.EVENT_NAMES.edited,
-      events("edited"),
-      "edit",
-    ], [COPY.FAVORITES, a.favorites, "star"]].map(([label, value, name]) =>
-      `<div class="stat"><div class="stat-head">${e(label)}${
-        icon(name)
-      }</div><div class="stat-value">${fmt(value)}</div></div>`
-    ).join("")
-  }</div>`;
-}
-
 function filterBar() {
   const labels = [
     ["all", COPY.ALL_EVENTS],
     ...Object.keys(eventGlyph).map((kind) => [kind, COPY.EVENT_NAMES[kind]]),
     ["favorites", COPY.FAVORITES],
   ];
-  return `<div class="filters">${
+  return `<div class="filters" role="group" aria-label="${e(COPY.FILTERS)}">${
     labels.map(([key, label]) =>
       `<button class="filter ${
         S.mode === key ? "active" : ""
-      }" data-action="filter" data-mode="${key}">${e(label)}${
+      }" data-action="filter" data-mode="${key}" aria-pressed="${
+        S.mode === key
+      }">${e(label)}${
         S.counts[key] ? `<span>${fmt(S.counts[key])}</span>` : ""
       }</button>`
     ).join("")
@@ -516,15 +648,7 @@ function filterBar() {
   }" aria-label="${e(COPY.SEARCH_YOUR_ARCHIVE)}"></div>
     <select id="archive-chat" ${
     !S.showChatFilter && !S.chat ? "hidden" : ""
-  } aria-label="${e(COPY.CONVERSATION)}"><option value="0">${
-    e(COPY.ALL_CHATS)
-  }</option>${
-    S.chats.map((chat) =>
-      `<option value="${chat.id}" ${S.chat === chat.id ? "selected" : ""}>${
-        e(chatLabel(chat.title, chat.username))
-      }</option>`
-    ).join("")
-  }</select>
+  } aria-label="${e(COPY.CONVERSATION)}">${chatOptions()}</select>
     ${
     S.chat
       ? `<button class="icon-button" data-action="chat-settings" aria-label="${
@@ -532,16 +656,54 @@ function filterBar() {
       }">${icon("settings")}</button>`
       : ""
   }
-  </div>`;
+  </div><form id="feed-period" class="feed-period" ${
+    !S.showChatFilter && !S.feedStart ? "hidden" : ""
+  }>
+    ${dateField(COPY.STATS_FROM, "feed-start", S.feedStart)}
+    ${dateField(COPY.STATS_TO, "feed-end", S.feedEnd)}
+    <button class="button" type="submit">${e(COPY.STATS_APPLY)}</button>
+    ${
+    S.feedStart
+      ? `<button class="button subtle" type="button" data-action="clear-feed-dates">${
+        e(COPY.FEED_CLEAR_DATES)
+      }</button>`
+      : ""
+  }
+  </form>`;
+}
+function chatOptions() {
+  return `<option value="0">${e(COPY.ALL_CHATS)}</option>${
+    S.chats.map((chat) =>
+      `<option value="${chat.id}" ${S.chat === chat.id ? "selected" : ""}>${
+        e(chatLabel(chat.title, chat.username))
+      }</option>`
+    ).join("")
+  }`;
 }
 function empty(
   title = COPY.NOTHING_HERE_YET,
   description =
     COPY.EVENTS_APPEAR_AFTER_THE_BOT_RECEIVES_MESSAGES_FROM_CONNECTED_CHATS,
 ) {
-  return `<div class="empty"><div class="empty-icon">${icon("feed")}</div><h2>${
-    e(title)
-  }</h2><p>${e(description)}</p></div>`;
+  return statePanel("empty", title, description);
+}
+function statePanel(kind, title, description, actions = "") {
+  const tag = kind === "media-unavailable"
+    ? "h3"
+    : kind === "empty-stats"
+    ? "h4"
+    : "h2";
+  return `<section class="view-state" data-state="${kind}" ${
+    kind === "load-error" ? 'role="alert"' : ""
+  }>
+    <${tag}>${e(title)}</${tag}>${
+    description ? `<p>${e(description)}</p>` : ""
+  }${actions}</section>`;
+}
+function retryButton(action) {
+  return `<button class="button" type="button" data-action="${action}">${
+    e(COPY.RETRY)
+  }</button>`;
 }
 function more() {
   return S.cursor
@@ -550,81 +712,106 @@ function more() {
     }</button></div>`
     : "";
 }
-function eventFeed() {
-  let last = "", opened = false;
-  const result = S.items.map((item) => {
-    const stamp = item.occurred_at || item.sent_at, d = date(stamp);
-    let divider = "";
-    if (d !== last) {
-      const label = d === date(Date.now() / 1000)
-        ? COPY.TODAY
-        : d === date(Date.now() / 1000 - 86400)
-        ? COPY.YESTERDAY
-        : d;
-      divider = `${opened ? "</div>" : ""}<div class="day-divider">${
-        e(label)
-      }</div><div class="feed-day">`;
-      opened = true;
-      last = d;
-    }
-    const kind = S.query ? "search" : item.category || item.kind;
-    const label = kind === "search"
-      ? COPY.SEARCH_RESULTS
-      : COPY.EVENT_NAMES[kind] || COPY.SERVICE_MESSAGE;
-    const glyph = eventGlyph[kind] || "chats";
-    const chat = S.chats.find((c) => c.id === item.chat_id);
-    const name = chatLabel(
-      item.chat_title || chat?.title || COPY.CONVERSATION,
-      item.username ?? chat?.username,
-    );
-    const message = item.message_id || kind === "search";
-    const id = message ? (item.message_id || item.id) : item.chat_id;
-    const body =
-      [item.match_text, item.match_filenames].filter(Boolean).join(" · ") ||
-      item.body ||
-      (item.kind === "unknown_deleted"
-        ? COPY.UNKNOWN_MESSAGE
-        : kind === "profile"
-        ? COPY.PROFILE_UPDATE
-        : COPY.SERVICE_MESSAGE);
-    return `${divider}<div class="event-entry"><button class="event-row" data-action="${
-      message ? "message" : "chat"
-    }" data-id="${id}" data-category="${e(item.category || "")}" aria-label="${
-      e(name)
-    }: ${e(label)}">
-      <span class="event-avatar avatar c${(item.chat_id || 0) % 5}">${
-      e(initials(name))
-    }<span class="event-mark ${e(kind)}" title="${e(label)}">${
-      icon(glyph)
-    }</span></span>
-      <span class="event-main"><span class="event-line"><strong>${
-      e(name)
-    }</strong><time>${time(stamp)}</time></span><span class="event-text">${
-      e(body)
-    }</span></span>
-      ${item.favorite ? `<span class="event-star">${icon("star")}</span>` : ""}
-    </button><button class="icon-button event-delete" data-action="${
-      kind === "search" ? "delete-message" : "delete-event"
-    }" data-id="${item.id}" data-record="${message ? "1" : "0"}" aria-label="${
-      e(COPY.DELETE_RECORD)
-    }" title="${e(COPY.DELETE_RECORD)}">${icon("trash")}</button></div>`;
-  }).join("");
-  return result + (opened ? "</div>" : "");
+const eventDay = (item) => date(item.occurred_at || item.sent_at);
+function feedGroups(items) {
+  const groups = [];
+  const today = date(Date.now() / 1000),
+    yesterday = date(Date.now() / 1000 - 86400);
+  for (const item of items) {
+    const day = eventDay(item);
+    if (groups.at(-1)?.day !== day) groups.push({ day, items: [] });
+    groups.at(-1).items.push(item);
+  }
+  return groups.map(({ day, items }) =>
+    `<div class="day-divider">${
+      e(day === today ? COPY.TODAY : day === yesterday ? COPY.YESTERDAY : day)
+    }</div>
+     <div class="feed-day">${items.map(eventRow).join("")}</div>`
+  ).join("");
+}
+function eventRow(item) {
+  const stamp = item.occurred_at ?? item.sent_at;
+  const kind = item.kind || item.category;
+  const category = item.category || kind;
+  const label = S.query ? COPY.SEARCH_RESULTS : ({
+    edited: COPY.MESSAGE_EDITED,
+    deleted: COPY.MESSAGE_DELETED,
+    unknown_deleted: COPY.MESSAGE_DELETED,
+    profile: COPY.PROFILE_CHANGED,
+    reply_media: COPY.REPLY_MEDIA,
+    protected_media: COPY.PROTECTED_ATTACHMENT,
+  })[kind] || COPY.EVENT_NAMES[category] || COPY.SERVICE_MESSAGE;
+  const glyph = S.query ? "chats" : ({
+    unknown_deleted: "trash",
+    reply_media: "file",
+    protected_media: "file",
+  })[kind] || eventGlyph[category] || "chats";
+  const chat = S.chats.find(({ id }) => id === item.chat_id);
+  const name = chatLabel(
+    item.chat_title || chat?.title || COPY.CONVERSATION,
+    item.username ?? chat?.username,
+  );
+  const attachments = (item.media_kinds ?? []).map(attachmentName).join(" · ");
+  const excerpt = item.match_text || item.body || item.match_filenames ||
+    (kind === "unknown_deleted"
+      ? COPY.UNKNOWN_MESSAGE
+      : kind === "profile"
+      ? COPY.PROFILE_UPDATE
+      : attachments
+      ? ""
+      : COPY.SERVICE_MESSAGE);
+  return `<div class="event-entry"><button class="event-row" data-action="event-details" data-id="${item.id}">
+    <span class="event-avatar avatar c${
+    (item.chat_id || 0) % 5
+  }"><span aria-hidden="true">${
+    e(initials(name))
+  }</span><span class="event-mark ${e(S.query ? "search" : kind)}" title="${
+    e(label)
+  }"><span class="sr-only">${e(label)}</span>${icon(glyph)}</span></span>
+    <span class="event-main"><span class="event-line"><strong>${
+    e(name)
+  }</strong><time datetime="${new Date(stamp * 1000).toISOString()}">${
+    time(stamp)
+  }</time></span>
+    ${excerpt ? `<span class="event-text">${e(excerpt)}</span>` : ""}${
+    attachments
+      ? `<span class="event-attachment-type">${e(attachments)}</span>`
+      : ""
+  }</span>
+    ${
+    item.favorite
+      ? `<span class="event-star" title="${e(COPY.FAVORITES)}">${
+        icon("star")
+      }</span>`
+      : ""
+  }
+    </button></div>`;
+}
+function newEventsButton() {
+  return S.newEvents
+    ? `<button class="new-events" data-action="refresh">${e(COPY.REFRESH)} · ${
+      fmt(S.newEvents)
+    }</button>`
+    : "";
 }
 function renderFeed() {
+  const emptyFeed = S.query
+    ? statePanel(
+      "no-results",
+      COPY.NO_RESULTS,
+      COPY.TRY_ANOTHER_WORD_OR_FILTER,
+      `<button class="button" type="button" data-action="clear-search">${
+        e(COPY.CLEAR_SEARCH)
+      }</button>`,
+    )
+    : empty(
+      COPY.NOTHING_HERE_YET,
+      S.feedStart ? COPY.FEED_NO_FILTERED_EVENTS : undefined,
+    );
   shell(
-    `${filterBar()}<section class="archive-feed">${
-      S.newEvents
-        ? `<button class="new-events" data-action="refresh">${
-          e(COPY.REFRESH)
-        } · ${fmt(S.newEvents)}</button>`
-        : ""
-    }
+    `${filterBar()}<section class="archive-feed"><div id="new-events">${newEventsButton()}</div>
     <div class="feed">${
-      S.items.length ? eventFeed() : empty(
-        S.query ? COPY.NO_RESULTS : COPY.NOTHING_HERE_YET,
-        S.query ? COPY.TRY_ANOTHER_WORD_OR_FILTER : undefined,
-      )
+      S.items.length ? feedGroups(S.items) : emptyFeed
     }</div>${more()}</section>`,
   );
 }
@@ -635,91 +822,79 @@ function attachmentStatus(media) {
   if (media.status === "remote" && !media.ephemeral) return COPY.IN_TELEGRAM;
   return COPY.MEDIA_UNAVAILABLE;
 }
+function galleryCard(media) {
+  return `<article class="media-card"><button class="media-preview" data-action="media" data-id="${media.id}" aria-label="${
+    e(media.filename)
+  }" id="preview-${media.id}" data-kind="${e(media.kind)}">${
+    icon(attachmentGlyph(media.kind))
+  }</button><div class="media-info"><strong>${
+    e(media.filename)
+  }</strong><small>${e(attachmentName(media.kind))} · ${
+    e(media.chat_title)
+  } · ${size(media.size)}</small><span class="badge ${
+    media.status === "ready" ? "green" : ""
+  }">${e(attachmentStatus(media))}</span>${
+    media.protected || (media.ephemeral && media.status !== "ready")
+      ? ""
+      : `<button class="text-button" data-action="send-media" data-id="${media.id}">${
+        e(COPY.SEND_TO_TELEGRAM)
+      }</button>`
+  }</div></article>`;
+}
 function renderGallery() {
   shell(
     fill(
       COPY.RENDERGALLERY_TEMPLATE,
       e(COPY.MEDIA),
-      S.items.map((media) =>
-        `<article class="media-card"><button class="media-preview" data-action="media" data-id="${media.id}" aria-label="${
-          e(media.filename)
-        }" id="preview-${media.id}">${
-          icon(
-            media.kind === "photo"
-              ? "gallery"
-              : ["voice", "audio"].includes(media.kind)
-              ? "audio"
-              : media.kind === "video"
-              ? "video"
-              : "file",
-          )
-        }</button><div class="media-info"><strong>${
-          e(media.filename)
-        }</strong><small>${e(media.chat_title)} · ${
-          size(media.size)
-        }</small><span class="badge ${
-          media.status === "ready" ? "green" : ""
-        }">${e(attachmentStatus(media))}</span>${
-          media.protected || (media.ephemeral && media.status !== "ready")
-            ? ""
-            : `<button class="text-button" data-action="send-media" data-id="${media.id}">${
-              e(COPY.SEND_TO_TELEGRAM)
-            }</button>`
-        }</div></article>`
-      ).join(""),
+      S.items.map(galleryCard).join(""),
       S.items.length ? "" : empty(
-        COPY.NOTHING_HERE_YET,
+        COPY.EMPTY_MEDIA_TITLE,
         COPY.EMPTY_MEDIA,
       ),
       more(),
     ),
   );
 }
-function statsDate(stamp) {
-  const name = S.owner.timezone_name;
-  const offset = name ? 0 : S.owner.utc_offset * 60;
-  return new Intl.DateTimeFormat(S.lang, {
-    day: "numeric",
-    month: "long",
-    timeZone: name || "UTC",
-  }).format(new Date((stamp + offset) * 1000));
+function appendPage(view, items, preceding) {
+  const sentinel = document.querySelector("#more-sentinel");
+  if (!sentinel) return false;
+  if (view === "gallery") {
+    const gallery = document.querySelector(".gallery");
+    if (!gallery) return false;
+    gallery.insertAdjacentHTML("beforeend", items.map(galleryCard).join(""));
+  } else {
+    const feed = document.querySelector(".feed");
+    if (!feed || !preceding) return false;
+    const day = eventDay(preceding);
+    const nextDay = items.findIndex((item) => eventDay(item) !== day);
+    const boundary = nextDay < 0 ? items.length : nextDay;
+    feed.lastElementChild.insertAdjacentHTML(
+      "beforeend",
+      items.slice(0, boundary).map(eventRow).join(""),
+    );
+    feed.insertAdjacentHTML("beforeend", feedGroups(items.slice(boundary)));
+  }
+  sentinel.insertAdjacentHTML("afterend", more());
+  sentinel.remove();
+  watchPagination();
+  loadThumbnails();
+  return true;
 }
-function activityDay(value) {
-  return new Intl.DateTimeFormat(S.lang, {
-    day: "numeric",
-    month: "short",
-    timeZone: "UTC",
-  }).format(new Date(value + "T12:00:00Z"));
-}
-function activityChart() {
-  const items = S.stats.activity || [];
-  if (!items.length) return empty();
-  const max = Math.max(...items.map((v) => v.messages), 1);
-  const points = items.map((v, i) =>
-    `${25 + i * 550 / Math.max(1, items.length - 1)},${
-      145 - v.messages / max * 125
-    }`
-  ).join(" ");
-  return fill(
-    COPY.ACTIVITYCHART_TEMPLATE,
-    points,
-    e(activityDay(items[0].day)),
-    e(activityDay(items.at(-1).day)),
-  );
-}
-function statsDateText(value) {
+function dateFieldText(value) {
   return value
     ? new Intl.DateTimeFormat(S.lang === "en" ? "en-GB" : "ru-RU", {
-      dateStyle: "short",
+      day: "numeric",
+      month: "short",
+      year: "numeric",
       timeZone: "UTC",
     }).format(new Date(value + "T12:00:00Z"))
-    : COPY.STATS_DATE_PLACEHOLDER;
+    : COPY.CHOOSE_DATE;
 }
 
-function statsDateField(label, id, value) {
+function dateField(label, id, value) {
   return `<label class="field">${e(label)}<span class="stats-date-field">
     <input type="date" id="${id}" lang="${S.lang}" value="${e(value)}">
-    <span aria-hidden="true">${e(statsDateText(value))}</span>
+    <span aria-hidden="true">${e(dateFieldText(value))}</span>
   </span></label>`;
 }
 
@@ -729,12 +904,15 @@ function statsControls() {
     ...S.chats.map((chat) => [chat.id, chatLabel(chat.title, chat.username)]),
   ];
   const periods = [
+    ["1", COPY.STATS_24_HOURS],
     ["7", COPY.STATS_7_DAYS],
     ["30", COPY["30_DAYS"]],
     ["90", COPY["90_DAYS"]],
-    ["365", COPY.STATS_365_DAYS],
-    ["3660", COPY.INSIGHT_TEN_YEARS],
   ];
+  const groups = [["hour", COPY.STATS_HOUR], ["day", COPY.STATS_DAY], [
+    "week",
+    COPY.STATS_WEEK,
+  ]];
   const options = (values, selected) =>
     values.map(([value, name]) =>
       `<option value="${value}" ${value === selected ? "selected" : ""}>${
@@ -748,255 +926,15 @@ function statsControls() {
     <label class="field">${e(COPY.PERIOD)}<select id="stats-days">${
     options(periods, S.statsDays)
   }</select></label>
-    ${statsDateField(COPY.STATS_FROM, "stats-start", S.statsStart)}
-    ${statsDateField(COPY.STATS_TO, "stats-end", S.statsEnd)}
+    <label class="field stats-group-field">${
+    e(COPY.STATS_GROUP)
+  }<select id="stats-group">${options(groups, S.statsGroup)}</select></label>
+    ${dateField(COPY.STATS_FROM, "stats-start", S.statsStart)}
+    ${dateField(COPY.STATS_TO, "stats-end", S.statsEnd)}
     <button class="button" type="button" data-action="stats-period">${
     e(COPY.STATS_APPLY)
   }</button>
   </div>`;
-}
-
-function statsCard(title, body) {
-  return `<section class="panel"><div class="panel-header"><h3>${
-    e(title)
-  }</h3></div>
-    <div class="chart-wrap">${
-    body || `<p class="muted">${e(COPY.STATS_NO_DATA)}</p>`
-  }</div></section>`;
-}
-
-function statsBars(rows) {
-  if (!rows.length) return "";
-  const max = Math.max(1, ...rows.map(([, value]) => value));
-  return `<div class="bar-list">${
-    rows.map(([name, value]) =>
-      `<div class="bar-row"><div class="bar-label"><span>${
-        e(name)
-      }</span><strong>${fmt(value)}</strong></div>
-      <meter min="0" max="${max}" value="${value}"></meter></div>`
-    ).join("")
-  }</div>`;
-}
-
-function statsMetrics(rows) {
-  return `<div class="insight-metrics">${
-    rows.map(([name, value]) =>
-      `<div class="panel insight-metric"><small>${e(name)}</small><strong>${
-        value == null ? "—" : fmt(value)
-      }</strong></div>`
-    ).join("")
-  }</div>`;
-}
-
-function statsHeatmap(heat) {
-  const max = Math.max(...heat.flat(), 0);
-  if (!max) return "";
-  const days = COPY.INSIGHT_WEEKDAYS;
-  const hours = Array.from(
-    { length: 24 },
-    (_, hour) => `<span class="heat-day">${hour % 3 === 0 ? hour : ""}</span>`,
-  ).join("");
-  const cells = heat.map((row, weekday) =>
-    `<span class="heat-day">${days[weekday]}</span>${
-      row.map((count, hour) =>
-        `<span class="heat-cell l${Math.ceil(count / max * 5)}"
-        title="${e(days[weekday])} ${hour}:00 · ${fmt(count)}"></span>`
-      ).join("")
-    }`
-  ).join("");
-  return `<div class="heatmap"><span></span>${hours}${cells}</div>
-    <p class="chart-note">${e(timezoneLabel(S.owner))}</p>`;
-}
-
-function statsDuration(value) {
-  if (value == null) return "—";
-  return value < 60
-    ? fmt(Math.round(value)) + COPY.STATS_SECONDS
-    : fmt(Math.round(value / 60)) + COPY.MINUTE_UNIT;
-}
-
-function renderStats() {
-  const data = S.stats;
-  const a = data.insights;
-  const c = a.content;
-  const section = (title, body) =>
-    `<section class="statistics-section"><h2>${e(title)}</h2>${body}</section>`;
-  const cards = (...panels) =>
-    `<div class="analytics-grid">${panels.join("")}</div>`;
-  const activitySeries = (items, size, key, label) =>
-    items.length
-      ? Array.from(
-        { length: size },
-        (_, index) => [
-          label(index),
-          items.find((item) => item[key] === index)?.messages || 0,
-        ],
-      )
-      : [];
-
-  const overview = section(
-    COPY.STATS_OVERVIEW,
-    (data.period
-      ? `<p class="insight-note">${e(statsDate(data.period.start))} — ${
-        e(statsDate(data.period.end - 1))
-      }</p>`
-      : "") +
-      statCards() + statsMetrics([
-        [COPY.INSIGHT_ACTIVE_DAYS, c.active_days],
-        [COPY.INSIGHT_STREAK, a.longest_active_streak],
-      ]) +
-      `<p class="insight-note">${e(COPY.INSIGHT_COMPARISON)} · ${
-        fmt(data.previous.messages)
-      } → ${fmt(data.totals.messages)}</p>`,
-  );
-  const activity = section(
-    COPY.STATS_ACTIVITY,
-    cards(
-      statsCard(
-        COPY.DAILY_ACTIVITY,
-        data.activity.length ? activityChart() : "",
-      ),
-      statsCard(COPY.ACTIVITY_HEATMAP, statsHeatmap(data.heatmap)),
-      statsCard(
-        COPY.INSIGHT_HOURS,
-        statsBars(activitySeries(a.hourly, 24, "hour", (hour) => `${hour}:00`)),
-      ),
-      statsCard(
-        COPY.INSIGHT_DAYS,
-        statsBars(
-          activitySeries(
-            a.weekdays,
-            7,
-            "weekday",
-            (day) => COPY.INSIGHT_WEEKDAYS[day],
-          ),
-        ),
-      ),
-    ),
-  );
-  const conversations = section(
-    COPY.STATS_CONVERSATIONS,
-    cards(
-      statsCard(
-        COPY.INSIGHT_CHATS,
-        statsBars(
-          a.top_chats.map((chat) => [
-            chatLabel(chat.title, chat.username),
-            chat.messages,
-          ]),
-        ),
-      ),
-      statsCard(
-        COPY.STATS_MESSAGES_DIRECTION,
-        statsBars(
-          data.totals.messages
-            ? [
-              [
-                COPY.INCOMING,
-                data.totals.incoming ??
-                  data.totals.messages - data.totals.outgoing,
-              ],
-              [COPY.OUTGOING, data.totals.outgoing],
-            ]
-            : [],
-        ),
-      ),
-    ),
-  );
-
-  const limits = [
-    COPY.DELAY_MINUTE,
-    COPY.DELAY_HOUR,
-    COPY.DELAY_DAY,
-    COPY.DELAY_WEEK,
-    COPY.DELAY_LONGER,
-  ];
-  const words = data.frequent_deleted_words.map(({ word, count }) =>
-    `<span class="word-chip">${e(word)}<small>${fmt(count)}</small></span>`
-  ).join("");
-  const events = a.event_counts.map((
-    { kind, count },
-  ) => [COPY.EVENT_NAMES[kind] || COPY.SERVICE_MESSAGE, count]);
-  const contents = section(
-    COPY.STATS_CONTENT,
-    statsMetrics([
-      [COPY.INSIGHT_CHARACTERS, c.characters],
-      [
-        COPY.INSIGHT_MEAN_LENGTH,
-        data.totals.messages ? Math.round(c.mean_characters) : null,
-      ],
-      [
-        COPY.INSIGHT_LONGEST,
-        data.totals.messages ? c.longest_characters : null,
-      ],
-      [COPY.INSIGHT_LINKS, c.messages_with_links],
-      [COPY.INSIGHT_REPLIES, c.replies],
-    ]) + cards(
-      statsCard(
-        COPY.INSIGHT_MEDIA,
-        statsBars(
-          a.media_types.map((
-            { kind, files },
-          ) => [COPY.INSIGHT_MEDIA_NAMES[kind] || kind, files]),
-        ),
-      ),
-      statsCard(COPY.INSIGHT_EVENTS, statsBars(events)),
-      statsCard(
-        COPY.TIME_BEFORE_DELETION,
-        statsBars(
-          data.deletion_delays.some(Boolean)
-            ? limits.map((name, index) => [name, data.deletion_delays[index]])
-            : [],
-        ),
-      ),
-      statsCard(
-        COPY.FREQUENT_WORDS_IN_DELETED_MESSAGES,
-        words ? `<div class="word-cloud">${words}</div>` : "",
-      ),
-    ),
-  );
-
-  const replyRows = [["outgoing", COPY.OUTGOING], ["incoming", COPY.INCOMING]]
-    .map(([key, title]) => {
-      const row = a.responses[key];
-      return `<div><dt>${e(title)}</dt><dd>${
-        statsDuration(row.median_seconds)
-      } · P90 ${statsDuration(row.p90_seconds)}
-      <br><small>${e(COPY.STATS_REPLY_SAMPLE)} · ${
-        fmt(row.count)
-      }</small></dd></div>`;
-    }).join("");
-  const replies = section(
-    COPY.STATS_REPLIES,
-    statsCard(
-      COPY.INSIGHT_RESPONSE,
-      `<p>${e(COPY.MEDIAN_REPLY_TIME)} · <strong>${
-        statsDuration(data.reply_median_seconds)
-      }</strong></p>
-    <p>${e(COPY.STATS_REPLY_SAMPLE)} · ${fmt(data.reply_sample)}</p>
-    <dl class="record-details">${replyRows}</dl>
-    ${
-        data.sample_is_partial
-          ? `<p class="insight-note">${
-            e(fill(
-              COPY.STATS_SAMPLE,
-              messageCount(S.lang, data.sampled_messages),
-            ))
-          }</p>`
-          : ""
-      }`,
-    ),
-  );
-
-  shell(
-    statsControls() + overview + activity + conversations + contents + replies +
-      `<details class="panel trigger-help stats-method"><summary>${
-        e(COPY.STATS_METHOD)
-      }</summary>
-      <p>${e(COPY.INSIGHT_SCOPE)}</p><p>${
-        e(COPY.INSIGHT_RESPONSE_METHOD)
-      }</p></details>`,
-  );
 }
 
 const checked = (value) => value ? "checked" : "";
@@ -1034,19 +972,24 @@ function timezoneLabel(owner) {
   return `UTC${offset < 0 ? "−" : "+"}${hours}:${minutes}`;
 }
 
-async function syncTimezone() {
-  if (!S.owner.timezone_auto) return;
+function syncTimezone() {
+  if (timezoneRequest) return timezoneRequest;
+  if (S.zoneSynced || !S.owner?.timezone_auto) return;
   const timezone = deviceTimezone();
+  S.zoneSynced = true;
   if (!timezone || timezone === S.owner.timezone_name) return;
-  try {
-    S.owner = await api.request("/api/settings", {
-      method: "PATCH",
-      body: { timezone_name: timezone, timezone_auto: true },
-    });
-  } catch (error) {
-    if (error.name === "AbortError") return;
-    // Keep using the saved time zone if this client cannot update it.
-  }
+  const request = api.request("/api/settings", {
+    method: "PATCH",
+    body: { timezone_name: timezone, timezone_auto: true },
+  }).then((owner) => {
+    S.owner = owner;
+  }).catch((error) => {
+    if (error.name !== "AbortError") S.zoneSynced = false;
+  }).finally(() => {
+    if (timezoneRequest === request) timezoneRequest = null;
+  });
+  timezoneRequest = request;
+  return request;
 }
 
 function timezoneFields(owner) {
@@ -1103,15 +1046,20 @@ function timezoneFields(owner) {
 
 function renderSettings() {
   const o = S.owner;
-  const connected = S.meta.connections.some((item) => item.enabled);
+  const connected = S.meta.connections?.some((item) => item.enabled);
   const deletion = S.meta.deletion;
   shell(
     fill(
       COPY.RENDERSETTINGS_TEMPLATE_2,
       e(COPY.ARCHIVING),
       connected ? "" : "off",
-      connected ? COPY.CONNECTION_ACTIVE : COPY.CONNECTION_MISSING,
-      toggle("enabled", COPY.ENABLE_ARCHIVE),
+      connected
+        ? e(COPY.CONNECTION_ACTIVE)
+        : `<span>${e(COPY.CONNECTION_MISSING)}
+          <small class="connection-help">${
+          e(COPY.CONNECTION_HELP)
+        }</small></span>`,
+      toggle("enabled", COPY.ARCHIVING_SETTING),
       toggle("paused", COPY.PAUSE),
       e(COPY.RETENTION),
       [[0, COPY.FOREVER], [30, COPY["30_DAYS"]], [90, COPY["90_DAYS"]], [
@@ -1166,7 +1114,7 @@ function renderSettings() {
       e(COPY.LANGUAGE),
       S.lang === "ru" ? "selected" : "",
       S.lang === "en" ? "selected" : "",
-      e(COPY.AUTO_LOCK),
+      e(COPY.AUTO_LOCK_TITLE),
       [60, 300, 900, 1800].map((v) =>
         fill(
           COPY.RENDERSETTINGS_TEMPLATE,
@@ -1214,80 +1162,188 @@ function renderSettings() {
       }</p><p>${e(COPY.MEDIA_POLICY)}</p></details>`,
   );
 }
+function renderSkeleton(view) {
+  const count = ["stats", "settings"].includes(view) ? 4 : 6;
+  shell(
+    `${viewControls(view)}
+    <div class="skeleton skeleton-${view}" role="status" aria-label="${
+      e(COPY.LOADING)
+    }">
+    <div class="skeleton-shapes" aria-hidden="true">${
+      "<i></i>".repeat(count)
+    }</div></div>`,
+  );
+}
+function viewControls(view) {
+  return view === "stats"
+    ? statsControls()
+    : view === "feed"
+    ? filterBar()
+    : "";
+}
 function render() {
   if (S.locked) return;
-  if (S.view === "settings") renderSettings();
-  else if (S.view === "stats") renderStats();
-  else if (S.view === "gallery") renderGallery();
+  if (S.viewError?.view === S.view) {
+    shell(
+      viewControls(S.view) + statePanel(
+        "load-error",
+        COPY.LOAD_FAILED_TITLE,
+        S.viewError.message,
+        retryButton("retry-view"),
+      ),
+    );
+  } else if (S.view === "settings") renderSettings();
+  else if (S.view === "stats") {
+    if (statisticsView && S.stats) {
+      shell(
+        statsControls() + statisticsView.statisticsRenderer(
+          S.stats,
+          S.lang,
+          COPY,
+          { e, fmt, chatLabel, timezone: timezoneLabel(S.owner), statePanel },
+        ),
+      );
+    } else renderSkeleton("stats");
+  } else if (S.view === "gallery") renderGallery();
   else renderFeed();
 }
-async function load(append = false) {
-  if (!S.owner?.enabled) return;
-  if (S.busy) {
-    if (!append) S.reloadPending = true;
-    return;
-  }
-  S.busy = true;
-  try {
-    let path;
-    if (S.view === "settings") {
-      const session = await api.request("/api/session");
-      S.meta.deletion = session.deletion;
-      render();
-      return;
-    }
-    if (S.view === "stats") {
-      S.stats = await api.request(statsPath());
-      render();
-      return;
-    }
-    if (S.query) {
-      path = `/api/search?q=${encodeURIComponent(S.query)}&chat=${
-        S.chat || 0
-      }&kind=${S.mode}`;
-    } else if (S.view === "gallery") path = `/api/gallery?chat=${S.chat || 0}`;
-    else path = `/api/events?kind=${S.mode}&chat=${S.chat || 0}`;
-    if (append && S.cursor) {
-      path += `&cursor=${encodeURIComponent(S.cursor)}`;
-      if (S.cursorBefore != null && path.startsWith("/api/events?")) {
+async function load(append = false, filters) {
+  if (!S.owner?.enabled || (append && !S.cursor)) return;
+  const { view, chat } = S;
+  let path;
+  if (view === "stats") path = statsPath(filters);
+  else if (view === "settings") path = "/api/session";
+  else if (view === "gallery") path = `/api/gallery?chat=${chat}`;
+  else path = feedPath();
+  if (append) {
+    path += `&cursor=${encodeURIComponent(S.cursor)}`;
+    if (path.startsWith("/api/events?")) {
+      path += "&counts=0";
+      if (S.cursorBefore != null) {
         path += `&before=${encodeURIComponent(S.cursorBefore)}`;
       }
     }
-    const data = await api.request(path);
-    S.items = append ? [...S.items, ...data.items] : data.items;
-    S.counts = data.counts || {};
-    S.cursor = data.next_cursor;
-    S.cursorBefore = data.next_before ?? null;
-    S.newEvents = 0;
-    render();
-  } finally {
-    S.busy = false;
-    if (S.reloadPending && !S.locked) {
-      S.reloadPending = false;
-      load(false).catch(fail);
-    }
   }
+  if (viewRequest?.path === path) return viewRequest.promise;
+  stopViewReads();
+  const controller = new AbortController();
+  const request = { path, controller };
+  viewRequest = request;
+  const signal = controller.signal;
+  request.promise = (async () => {
+    try {
+      if (view === "settings") {
+        await syncTimezone();
+        if (signal.aborted) return;
+        const session = await api.request(path, { signal });
+        if (session.locked) {
+          showLock();
+          return;
+        }
+        S.meta = session;
+        S.owner = session.owner;
+      } else if (view === "stats") {
+        const [renderer, stats] = await Promise.all([
+          import("./statistics.js"),
+          Promise.resolve(syncTimezone()).then(() =>
+            signal.aborted ? null : api.request(path, { signal })
+          ),
+        ]);
+        if (signal.aborted) return;
+        statisticsView = renderer;
+        S.stats = stats;
+        if (filters) {
+          Object.assign(S, {
+            chat: filters.chat,
+            statsDays: filters.days,
+            statsGroup: filters.group,
+            statsStart: filters.start,
+            statsEnd: filters.end,
+          });
+        }
+      } else {
+        if (view === "feed" && S.feedStart) await syncTimezone();
+        if (signal.aborted) return;
+        const data = await api.request(path, { signal });
+        if (signal.aborted) return;
+        const preceding = S.items.at(-1);
+        S.items = append ? [...S.items, ...data.items] : data.items;
+        if (data.counts && !append) S.counts = data.counts;
+        S.cursor = data.next_cursor;
+        S.cursorBefore = data.next_before ?? null;
+        S.newEvents = 0;
+        S.viewError = null;
+        if (append && appendPage(view, data.items, preceding)) return;
+      }
+      if (!signal.aborted) {
+        S.viewError = null;
+        render();
+      }
+    } catch (error) {
+      if (signal.aborted || error.name === "AbortError" || !S.owner?.enabled) {
+        return false;
+      }
+      if (append) throw error;
+      S.viewError = {
+        view,
+        filters,
+        message:
+          error instanceof UserError && error.message !== COPY.ACTION_FAILED
+            ? error.message
+            : COPY.LOAD_FAILED_HELP,
+      };
+      render();
+      return false;
+    } finally {
+      if (viewRequest === request) viewRequest = null;
+    }
+  })();
+  return request.promise;
 }
 async function navigate(view) {
+  if (view === S.view && viewRequest) return;
+  detailRequest?.abort();
+  clearTimeout(searchTimer);
   S.view = view;
+  S.viewError = null;
+  S.pendingMessage = 0;
   S.chat = 0;
   S.mode = "all";
   S.query = "";
-  S.cursor = null;
+  S.cursor = S.cursorBefore = null;
   S.items = [];
+  if (view === "stats") S.stats = null;
+  renderSkeleton(view);
+  scrollTo(0, 0);
   await load();
 }
 
-function statsPath({
-  chat = S.chat,
-  days = S.statsDays,
-  start = S.statsStart,
-  end = S.statsEnd,
-} = {}) {
+function feedPath(compact = false) {
+  const query = new URLSearchParams({ kind: S.mode, chat: S.chat });
+  if (S.query) query.set("q", S.query);
+  if (S.feedStart) {
+    query.set("date_start", S.feedStart);
+    query.set("date_end", S.feedEnd);
+  }
+  if (compact) query.set("compact", "1");
+  return `/api/events?${query}`;
+}
+
+function checkDates(start, end) {
   if (Boolean(start) !== Boolean(end) || (start && start > end)) {
     throw new UserError(COPY.INSIGHT_DATE_PAIR);
   }
+}
+function statsPath({
+  chat = S.chat,
+  days = S.statsDays,
+  group = S.statsGroup,
+  start = S.statsStart,
+  end = S.statsEnd,
+} = {}) {
+  checkDates(start, end);
   const query = new URLSearchParams({ chat });
+  if (group) query.set("group", group);
   if (start) {
     query.set("date_start", start);
     query.set("date_end", end);
@@ -1299,6 +1355,7 @@ function statsPath({
 function openModal(title, body, actions = "") {
   if (S.locked) return;
   modal.dataset.view = "";
+  delete modal.dataset.media;
   modal.setAttribute("aria-label", title);
   document.querySelector("#modal-content").innerHTML =
     `<div class="modal-head"><h2>${
@@ -1311,12 +1368,118 @@ function openModal(title, body, actions = "") {
   if (!modal.open) modal.showModal();
   showTaskProgress();
 }
-async function openMessage(id, category) {
-  const message = await api.request(`/api/messages/${id}`);
+async function openEvent(id) {
+  const event = S.items.find((item) => item.id === id);
+  if (!event) return;
+  if (event.message_id) {
+    await openMessage(event.message_id, event.category, event);
+    return;
+  }
+  detailRequest?.abort();
+  S.openMessage = null;
+  const name = chatLabel(event.chat_title, event.username);
+  const before = event.payload?.before, after = event.payload?.after;
+  const profile = (value) => value && chatLabel(value.title, value.username);
+  openModal(
+    name,
+    `<div class="record-header">${e(COPY.PROFILE_UPDATE)} · ${
+      time(event.occurred_at, true)
+    }</div>
+    <dl class="record-details"><div><dt>${e(COPY.BEFORE)}</dt><dd>${
+      e(profile(before) || "—")
+    }</dd></div>
+    <div><dt>${e(COPY.AFTER)}</dt><dd>${
+      e(profile(after) || "—")
+    }</dd></div></dl>`,
+    `<button class="button" data-action="chat" data-id="${event.chat_id}">${
+      e(COPY.OPEN_CHAT)
+    }</button>
+    <button class="button danger" data-action="delete-event" data-id="${event.id}" data-record="0">${
+      e(COPY.DELETE_RECORD)
+    }</button>`,
+  );
+  modal.dataset.view = "record";
+}
+function versionText(version) {
+  const parts = version.diff ?? [];
+  if (!version.has_previous || !parts.some(({ kind }) => kind !== "same")) {
+    return `<pre class="version-text">${e(version.body)}</pre>`;
+  }
+
+  const rows = [];
+  const hadText = parts.some(({ kind, text }) => kind !== "added" && text);
+  const hasText = parts.some(({ kind, text }) => kind !== "removed" && text);
+  let removed = [], added = [];
+  let before = "", after = "";
+  const row = (content, kind, sign, label = "") =>
+    `<div class="diff-row ${kind}"><span class="diff-sign" aria-hidden="true">${sign}</span>${
+      label ? `<span class="sr-only">${e(label)} </span>` : ""
+    }<code>${content}</code></div>`;
+  function flush() {
+    const shared = before === after;
+    if (!shared) {
+      removed.push(before);
+      added.push(after);
+    }
+    if (hadText) {
+      rows.push(
+        ...removed.map((line) => row(line, "removed", "−", COPY.DIFF_REMOVED)),
+      );
+    }
+    if (hasText) {
+      rows.push(
+        ...added.map((line) => row(line, "added", "+", COPY.DIFF_ADDED)),
+      );
+    }
+    if (shared) rows.push(row(before, "context", ""));
+    before = after = "";
+    removed = [];
+    added = [];
+  }
+  for (const { kind, text } of parts) {
+    const lines = text.split("\n");
+    for (const [index, line] of lines.entries()) {
+      if (index && kind === "same") flush();
+      if (kind === "removed") {
+        if (index) {
+          removed.push(before);
+          before = "";
+        }
+        if (line) before += `<del>${e(line)}</del>`;
+      } else if (kind === "added") {
+        if (index) {
+          added.push(after);
+          after = "";
+        }
+        if (line) after += `<ins>${e(line)}</ins>`;
+      } else {
+        const content = e(line);
+        before += content;
+        after += content;
+      }
+    }
+  }
+  flush();
+  return `<div class="version-diff">${rows.join("")}</div>`;
+}
+async function openMessage(id, category, event) {
+  detailRequest?.abort();
+  const controller = new AbortController();
+  detailRequest = controller;
+  const message = await api.request(`/api/messages/${id}`, {
+    signal: controller.signal,
+  });
+  if (controller.signal.aborted) return;
   const name = chatLabel(message.chat_title, message.chat_username);
   S.openMessage = message;
   const kind = category || message.category || message.kind;
   const label = COPY.EVENT_NAMES[kind] || COPY.SERVICE_MESSAGE;
+  const body = event?.body ?? message.body;
+  const sender = message.outgoing
+    ? COPY.FEED_FROM_YOU
+    : message.sender_id
+    ? name
+    : "";
   const changes = (message.versions || []).filter((version) => version.edited);
   const history = changes.map((version, index) =>
     `<section class="version"><small>${e(COPY.VERSION_PREFIX)}${index + 1} · ${
@@ -1325,36 +1488,27 @@ async function openMessage(id, category) {
       version.has_previous
         ? ""
         : `<p class="muted">${e(COPY.PREVIOUS_UNAVAILABLE)}</p>`
-    }<pre>${
-      version.has_previous && version.diff?.length
-        ? version.diff.map((part) => {
-          const tag = part.kind === "added"
-            ? "ins"
-            : part.kind === "removed"
-            ? "del"
-            : "span";
-          return `<${tag}>${e(part.text)}</${tag}>`;
-        }).join("")
-        : e(version.body)
-    }</pre>${
+    }${versionText(version)}${
       version.attachments?.length
         ? `<small>${e(version.attachments.join(", "))}</small>`
         : ""
     }</section>`
   ).join("");
-  const attachments = (message.media || []).map((media) =>
-    `<button class="media-attachment" data-action="media" data-id="${media.id}">${
-      icon(
-        media.kind === "photo"
-          ? "gallery"
-          : media.kind === "video"
-          ? "video"
-          : "file",
-      )
-    }<span>${e(media.filename)}<small>${
-      e(attachmentStatus(media))
-    }</small></span>${icon("arrow")}</button>`
-  ).join("");
+  const attachments =
+    (message.media || []).map((media) =>
+      `<button class="media-attachment" data-action="media" data-id="${media.id}" data-kind="${
+        e(media.kind)
+      }">${icon(attachmentGlyph(media.kind))}<span>${e(media.filename)}<small>${
+        e(attachmentName(media.kind))
+      } · ${e(attachmentStatus(media))}</small></span>${icon("arrow")}</button>`
+    ).join("") + (message.unavailable_media || []).map((media) =>
+      `<div class="media-attachment unavailable" data-kind="${e(media.kind)}">${
+        icon(attachmentGlyph(media.kind))
+      }
+    <span>${e(media.filename)}<small>${e(attachmentName(media.kind))} · ${
+        e(COPY.MEDIA_UNAVAILABLE)
+      }</small></span></div>`
+    ).join("");
   document.querySelector("#modal-content").innerHTML =
     `<div class="record-toolbar"><button class="icon-button round" data-action="close-modal" aria-label="${
       e(COPY.CLOSE)
@@ -1366,7 +1520,7 @@ async function openMessage(id, category) {
   <div class="record-header"><div class="avatar c${message.chat_id % 5}">${
       e(initials(message.chat_title))
     }</div><div><h2>${e(name)}</h2><p>${
-      time(message.sent_at, true)
+      time(event?.occurred_at ?? message.sent_at, true)
     }</p></div></div>
   <span class="record-state ${e(kind)}">${icon(eventGlyph[kind] || "file")}${
       e(label)
@@ -1382,9 +1536,7 @@ async function openMessage(id, category) {
       history
         ? `<h3 class="section-label">${
           e(COPY.EDIT_HISTORY)
-        } · ${changes.length}</h3>${history}<p class="diff-legend"><del>${
-          e(COPY.BEFORE)
-        }</del> → <ins>${e(COPY.AFTER)}</ins></p>`
+        } · ${changes.length}</h3>${history}`
         : ""
     }
   <h3 class="section-label">${
@@ -1407,11 +1559,12 @@ async function openMessage(id, category) {
   <div class="record-actions"><button data-action="chat" data-id="${message.chat_id}">${
       icon("chats")
     }${e(COPY.OPEN_CHAT)}${icon("arrow")}</button></div>
-  <div class="record-actions"><button class="danger" data-action="delete-message" data-id="${id}">${
-      icon("trash")
-    }${e(COPY.DELETE_RECORD)}</button></div><p class="record-note">${
-      e(COPY.ARCHIVE_COPY_NOTE)
-    }</p>`;
+  <div class="record-actions"><button class="danger" data-action="${
+      event ? "delete-event" : "delete-message"
+    }"
+    data-id="${event?.id ?? id}" data-record="1">${icon("trash")}${
+      e(COPY.DELETE_RECORD)
+    }</button></div><p class="record-note">${e(COPY.ARCHIVE_COPY_NOTE)}</p>`;
   modal.dataset.view = "record";
   modal.setAttribute("aria-label", name);
   if (!modal.open) modal.showModal();
@@ -1509,84 +1662,156 @@ function chatSettings() {
     fill(COPY.CHATSETTINGS_TEMPLATE_2),
   );
 }
+function dropMedia(id) {
+  const cached = S.urls.get(id);
+  if (cached) URL.revokeObjectURL(cached.url);
+  S.urls.delete(id);
+}
+function getMedia(media) {
+  const cached = S.urls.get(media.id);
+  if (cached) {
+    S.urls.delete(media.id);
+    S.urls.set(media.id, cached);
+    return Promise.resolve(cached);
+  }
+  if (mediaRequests.has(media.id)) return mediaRequests.get(media.id);
+  const epoch = S.epoch;
+  const request = api.blob(media).then((blob) => {
+    if (epoch !== S.epoch) throw new DOMException("Stale media", "AbortError");
+    const resource = {
+      url: URL.createObjectURL(blob),
+      type: blob.type,
+      bytes: blob.size,
+    };
+    S.urls.set(media.id, resource);
+    let bytes = [...S.urls.values()].reduce(
+      (total, item) => total + item.bytes,
+      0,
+    );
+    for (const [id, cached] of S.urls) {
+      if (bytes <= 24 * 1024 * 1024 && S.urls.size <= 20) break;
+      if (id === media.id || (modal.open && modal.dataset.media === id)) {
+        continue;
+      }
+      dropMedia(id);
+      bytes -= cached.bytes;
+    }
+    return resource;
+  }).finally(() => {
+    if (mediaRequests.get(media.id) === request) mediaRequests.delete(media.id);
+  });
+  mediaRequests.set(media.id, request);
+  return request;
+}
+function showUnavailableMedia(media, message) {
+  const actions = media.protected || media.status === "protected" ||
+      media.status === "pending"
+    ? ""
+    : media.ephemeral
+    ? fill(COPY.RETRY_MEDIA_SAVE, media.id, e(COPY.RETRY_SAVING))
+    : fill(
+      COPY.PREVIEWMEDIA_TEMPLATE,
+      media.id,
+      e(COPY.SEND_TO_TELEGRAM),
+      media.id,
+    );
+  const title = media.status === "pending"
+    ? COPY.SAVING_FILE
+    : media.status === "remote" && !media.ephemeral
+    ? COPY.IN_TELEGRAM
+    : COPY.MEDIA_COPY_TITLE;
+  openModal(
+    media.filename,
+    statePanel("media-unavailable", title, title === message ? "" : message),
+    actions,
+  );
+}
 async function previewMedia(id) {
-  let media = S.items.find((v) => v.id === id) ||
-    S.items.flatMap((item) => item.media || []).find((v) => v.id === id) ||
-    (S.openMessage?.media || []).find((v) => v.id === id);
+  const media = S.items.find((item) => item.id === id) ||
+    S.openMessage?.media?.find((item) => item.id === id);
   if (!media) {
     toast(COPY.MEDIA_UNAVAILABLE);
     return;
   }
+  detailRequest?.abort();
+  if (media.status !== "ready" && !S.urls.has(id)) {
+    showUnavailableMedia(
+      media,
+      media.ephemeral && !media.protected && media.status !== "pending"
+        ? COPY.EPHEMERAL_COPY_MISSING
+        : attachmentStatus(media),
+    );
+    return;
+  }
+  const controller = new AbortController();
+  detailRequest = controller;
   try {
-    let url = S.urls.get(id);
-    if (!url) {
-      const blob = await api.blob(media);
-      url = URL.createObjectURL(blob);
-      S.urls.set(id, url);
-    }
-    const type = media.mime_type || "";
-    let element = media.kind === "photo"
+    const { url, type } = await getMedia(media);
+    if (controller.signal.aborted) return;
+    const element = media.kind === "document"
+      ? `<p>${e(attachmentName(media.kind))} · ${e(size(media.size))}</p>`
+      : type.startsWith("image/")
       ? `<img class="full-media" src="${url}" alt="${e(media.filename)}">`
       : type.startsWith("video/")
-      ? `<video class="full-media" src="${url}" controls playsinline></video>`
+      ? `<video class="full-media ${
+        media.kind === "video_note" ? "round-video" : ""
+      }" src="${url}" controls playsinline preload="metadata"></video>`
       : type.startsWith("audio/")
-      ? `<audio class="full-media" src="${url}" controls></audio>`
-      : COPY.REMOTE_FILE;
+      ? `<audio class="full-media" src="${url}" controls preload="metadata"></audio>`
+      : `<p>${e(attachmentName(media.kind))}</p>`;
+    const download = `<a class="button" href="${url}" download="${
+      e(media.filename)
+    }">${e(COPY.DOWNLOAD_ATTACHMENT)}</a>`;
     openModal(
       media.filename,
       element,
-      media.protected
-        ? ""
-        : `<button class="button primary" data-action="send-media" data-id="${id}">${
-          e(COPY.SEND_TO_TELEGRAM)
-        }</button>`,
+      download +
+        (media.protected
+          ? ""
+          : `<button class="button primary" data-action="send-media" data-id="${id}">${
+            e(COPY.SEND_TO_TELEGRAM)
+          }</button>`),
     );
+    modal.dataset.media = id;
   } catch (error) {
-    if (S.locked || error.name === "AbortError") return;
-    openModal(
-      media.filename,
-      `<p>${
-        e(
-          media.ephemeral && !media.protected
-            ? COPY.EPHEMERAL_COPY_MISSING
-            : error.message,
-        )
-      }</p>`,
-      media.protected
-        ? ""
-        : media.ephemeral
-        ? fill(COPY.RETRY_MEDIA_SAVE, id, e(COPY.RETRY_SAVING))
-        : fill(COPY.PREVIEWMEDIA_TEMPLATE, id, e(COPY.SEND_TO_TELEGRAM), id),
-    );
+    if (controller.signal.aborted || S.locked || error.name === "AbortError") {
+      return;
+    }
+    showUnavailableMedia(media, error.message);
   }
 }
-async function loadThumbnails() {
-  const epoch = S.epoch;
-  for (
-    const media of S.items.filter((item) =>
-      item.kind === "photo" && item.status === "ready"
-    ).slice(0, 30)
-  ) {
-    if (epoch !== S.epoch) return;
-    try {
-      let url = S.urls.get(media.id);
-      if (!url) {
-        const blob = await api.blob(media);
-        if (epoch !== S.epoch) return;
-        url = URL.createObjectURL(blob);
-        S.urls.set(media.id, url);
-      }
-      const container = document.querySelector(`#preview-${media.id}`);
-      if (container) {
-        container.textContent = "";
-        const image = document.createElement("img");
+function loadThumbnails() {
+  thumbnailObserver?.disconnect();
+  if (S.view !== "gallery" || !window.IntersectionObserver) return;
+  const candidates = new Map(
+    S.items.filter((media) =>
+      media.kind === "photo" && media.status === "ready" &&
+      media.size <= 1024 * 1024
+    ).map((media) => [media.id, media]),
+  );
+  thumbnailObserver = new IntersectionObserver((entries, observer) => {
+    for (const { target, isIntersecting } of entries) {
+      if (!isIntersecting) continue;
+      observer.unobserve(target);
+      const media = candidates.get(target.dataset.id);
+      if (!media || target.querySelector("img")) continue;
+      const epoch = S.epoch;
+      getMedia(media).then(({ url, type }) => {
+        if (
+          S.epoch !== epoch || !target.isConnected || !type.startsWith("image/")
+        ) return;
+        const image = new Image();
         image.src = url;
-        image.alt = media.filename;
-        image.loading = "lazy";
-        container.append(image);
-      }
-    } catch { /* A remote-only or expired preview remains a file card. */ }
-  }
+        image.alt = "";
+        target.replaceChildren(image);
+      }).catch(() => {});
+    }
+  }, { rootMargin: "160px" });
+  document.querySelectorAll(
+    ".gallery .media-preview",
+  ).forEach((target) => {
+    if (candidates.has(target.dataset.id)) thumbnailObserver.observe(target);
+  });
 }
 const taskActions = new Map();
 
@@ -1690,12 +1915,9 @@ async function retryArchiveMedia(button) {
     {},
     async () => {
       const epoch = S.epoch;
-      const previous = S.urls.get(id);
-      if (previous) URL.revokeObjectURL(previous);
-      S.urls.delete(id);
+      dropMedia(id);
       try {
-        const blob = await api.blob({ id });
-        S.urls.set(id, URL.createObjectURL(blob));
+        await getMedia({ id });
       } catch {
         if (epoch === S.epoch) toast(COPY.MEDIA_COPY_UNAVAILABLE);
         return;
@@ -1780,7 +2002,19 @@ document.addEventListener("click", async (event) => {
   if (!button) return;
   const action = button.dataset.action;
   try {
-    if (action === "nav") await navigate(button.dataset.view);
+    if (action === "retry-login") await boot();
+    else if (action === "retry-view") {
+      const filters = S.viewError?.filters;
+      renderSkeleton(S.view);
+      if (await load(false, filters) !== false) await openPendingMessage();
+    } else if (action === "clear-search") {
+      clearTimeout(searchTimer);
+      S.query = "";
+      S.cursor = null;
+      if (await load() !== false) {
+        document.querySelector("#global-search")?.focus();
+      }
+    } else if (action === "nav") await navigate(button.dataset.view);
     else if (action === "feed-search") {
       S.showSearch = !S.showSearch;
       render();
@@ -1788,6 +2022,10 @@ document.addEventListener("click", async (event) => {
     } else if (action === "feed-filters") {
       S.showChatFilter = !S.showChatFilter;
       render();
+    } else if (action === "clear-feed-dates") {
+      S.feedStart = S.feedEnd = "";
+      S.cursor = null;
+      await load();
     } else if (action === "chat") {
       if (modal.open) modal.close();
       S.chat = Number(button.dataset.id);
@@ -1802,10 +2040,10 @@ document.addEventListener("click", async (event) => {
       await load();
     } else if (action === "more") await load(true);
     else if (action === "refresh") {
-      S.chats = (await api.request("/api/chats")).items;
+      await loadChats();
       await load();
-    } else if (action === "message") {
-      await openMessage(Number(button.dataset.id), button.dataset.category);
+    } else if (action === "event-details") {
+      await openEvent(Number(button.dataset.id));
     } else if (action === "favorite") {
       await api.request(`/api/messages/${button.dataset.id}/favorite`, {
         method: "POST",
@@ -1813,8 +2051,10 @@ document.addEventListener("click", async (event) => {
       });
       if (modal.open) modal.close();
       await load();
-    } else if (action === "close-modal") modal.close();
-    else if (action === "export") exportModal();
+    } else if (action === "close-modal") {
+      detailRequest?.abort();
+      modal.close();
+    } else if (action === "export") exportModal();
     else if (action === "pin") pinModal();
     else if (action === "enroll-bio") await enrollBiometric();
     else if (action === "unlock-bio") await unlockBiometric();
@@ -1878,20 +2118,40 @@ document.addEventListener("click", async (event) => {
       const start = document.querySelector("#stats-start").value;
       const end = document.querySelector("#stats-end").value;
       const days = document.querySelector("#stats-days").value;
+      const group = document.querySelector("#stats-group").value;
       const chat = Number(document.querySelector("#stats-chat").value);
       button.disabled = true;
       try {
-        S.stats = await api.request(statsPath({ chat, days, start, end }));
-        Object.assign(S, {
-          chat,
-          statsDays: days,
-          statsStart: start,
-          statsEnd: end,
-        });
-        renderStats();
+        await load(false, { chat, days, group, start, end });
       } finally {
         button.disabled = false;
       }
+    } else if (action === "stats-filters") {
+      document.querySelector("#stats-days")?.focus();
+    } else if (action === "stats-chat") {
+      const chat = Number(button.dataset.id);
+      if (chat !== S.chat) {
+        await load(false, {
+          chat,
+          days: S.statsDays,
+          group: S.statsGroup,
+          start: S.statsStart,
+          end: S.statsEnd,
+        });
+        document.querySelector("#stats-chat")?.focus();
+        scrollTo(0, 0);
+      }
+    } else if (action === "calendar-day") {
+      const calendar = button.closest(".dashboard-calendar");
+      calendar.querySelector('[data-action="calendar-day"][tabindex="0"]')
+        ?.setAttribute("tabindex", "-1");
+      button.tabIndex = 0;
+      calendar.querySelector('[aria-pressed="true"]')?.setAttribute(
+        "aria-pressed",
+        "false",
+      );
+      button.setAttribute("aria-pressed", "true");
+      calendar.querySelector("output").textContent = button.dataset.description;
     } else if (action === "operator") {
       const data = await api.request("/api/operator");
       const rows = (items, fields) =>
@@ -1942,6 +2202,26 @@ document.addEventListener("click", async (event) => {
   }
 });
 
+const settingsForms = new Set([
+  "storage-form",
+  "notification-form",
+  "keyword-form",
+  "chat-settings-form",
+  "pin-form",
+  "vault-form",
+  "unlock-form",
+]);
+function showFormError(form, message) {
+  let notice = form.querySelector(".form-error");
+  if (!notice) {
+    notice = document.createElement("p");
+    notice.className = "form-error";
+    notice.setAttribute("role", "alert");
+    form.append(notice);
+  }
+  notice.textContent = message;
+  notice.hidden = false;
+}
 document.addEventListener("submit", async (event) => {
   const form = event.target;
   if (!(form instanceof HTMLFormElement)) return;
@@ -1949,9 +2229,19 @@ document.addEventListener("submit", async (event) => {
   const data = new FormData(form);
   const button = form.querySelector("button[type=submit],button:not([type])");
   if (button?.disabled) return;
+  const notice = form.querySelector(".form-error");
+  if (notice) notice.hidden = true;
   if (button) button.disabled = true;
   try {
-    if (form.id === "activate-archive") {
+    if (form.id === "feed-period") {
+      const start = form.querySelector("#feed-start").value;
+      const end = form.querySelector("#feed-end").value;
+      checkDates(start, end);
+      S.feedStart = start;
+      S.feedEnd = end;
+      S.cursor = null;
+      await load();
+    } else if (form.id === "activate-archive") {
       form.querySelector(".activation-error").hidden = true;
       form.setAttribute("aria-busy", "true");
       if (!S.owner.enabled) {
@@ -1965,7 +2255,7 @@ document.addEventListener("submit", async (event) => {
         });
       }
       button.textContent = COPY.OPENING_ARCHIVE;
-      await bootstrap();
+      await bootstrap({ ...S.meta, owner: S.owner });
     } else if (form.id === "unlock-form") {
       await api.request("/api/unlock", {
         method: "POST",
@@ -2071,7 +2361,7 @@ document.addEventListener("submit", async (event) => {
       if (data.has("include")) body.excluded = false;
       await api.request(`/api/chats/${S.chat}`, { method: "PATCH", body });
       modal.close();
-      S.chats = (await api.request("/api/chats")).items;
+      await loadChats();
       renderFeed();
     } else if (form.id === "send-retry-form") {
       if (data.has("checked_chat")) {
@@ -2129,18 +2419,24 @@ document.addEventListener("submit", async (event) => {
         clearPrivate();
         showLogin([form.outcome, cleanup].filter(Boolean).join(" "));
       } else {
-        for (const url of S.urls.values()) URL.revokeObjectURL(url);
-        S.urls.clear();
+        resetReads();
+        S.items = [];
+        S.cursor = S.cursorBefore = null;
         if (!modal.open) {
           S.openMessage = null;
           document.querySelector("#modal-content").textContent = "";
         }
         S.meta.deletion = result;
-        const epoch = ++S.epoch;
+        const epoch = S.epoch;
         S.stats = null;
+        renderSkeleton(S.view);
         try {
-          S.chats = (await api.request("/api/chats")).items;
-          await load();
+          await loadChats().catch(fail);
+          if (epoch !== S.epoch) return;
+          if (await load() === false) {
+            toast(COPY.DELETION_REFRESH_FAILED);
+            return;
+          }
         } catch (error) {
           if (epoch === S.epoch) toast(COPY.DELETION_REFRESH_FAILED);
           return;
@@ -2159,6 +2455,16 @@ document.addEventListener("submit", async (event) => {
         : COPY.ACTIVATION_FAILED;
       notice.hidden = false;
       button.textContent = COPY.RETRY_ACTIVATION;
+    } else if (
+      form.isConnected && settingsForms.has(form.id) &&
+      error.name !== "AbortError"
+    ) {
+      showFormError(
+        form,
+        error instanceof UserError && error.message !== COPY.ACTION_FAILED
+          ? error.message
+          : COPY.SAVE_FAILED_HELP,
+      );
     } else {
       fail(error);
     }
@@ -2168,28 +2474,70 @@ document.addEventListener("submit", async (event) => {
 });
 
 document.addEventListener("input", (event) => {
+  if (event.target.dataset.chart && S.stats) {
+    const description = statisticsView.describeBucket(
+      S.stats,
+      event.target.dataset.chart,
+      Number(event.target.value),
+      S.lang,
+      COPY,
+      fmt,
+    );
+    event.target.nextElementSibling.textContent = description;
+    event.target.setAttribute("aria-valuetext", description);
+  }
   if (event.target.matches(".stats-date-field input")) {
-    event.target.nextElementSibling.textContent = statsDateText(
+    event.target.nextElementSibling.textContent = dateFieldText(
       event.target.value,
     );
   }
   if (event.target.id === "global-search") {
     clearTimeout(searchTimer);
     const value = event.target.value;
+    S.query = value.trim();
+    stopViewReads();
     searchTimer = setTimeout(async () => {
-      S.query = value;
       S.cursor = null;
       try {
         await load();
         const input = document.querySelector("#global-search");
         input?.focus();
-        input?.setSelectionRange(value.length, value.length);
+        input?.setSelectionRange(S.query.length, S.query.length);
       } catch (error) {
         fail(error);
       }
     }, 350);
   }
 });
+document.addEventListener("toggle", async (event) => {
+  const detail = event.target;
+  if (
+    !detail.matches?.(".stats-details") || !detail.open || detail.dataset.loaded
+  ) return;
+  const content = detail.querySelector("[data-stat-details]");
+  detail.dataset.loaded = "1";
+  content.textContent = COPY.LOADING;
+  const controller = new AbortController();
+  detailRequest?.abort();
+  detailRequest = controller;
+  try {
+    const data = await api.request(statsPath({ group: "" }), {
+      signal: controller.signal,
+    });
+    if (detail.isConnected) {
+      content.innerHTML = statisticsView.statisticsDetails(data, S.lang, COPY, {
+        e,
+        fmt,
+      });
+    }
+  } catch (error) {
+    if (error.name === "AbortError" || !detail.isConnected) return;
+    delete detail.dataset.loaded;
+    content.textContent = error instanceof UserError
+      ? error.message
+      : COPY.ACTION_FAILED;
+  }
+}, true);
 document.addEventListener("change", async (event) => {
   if (event.target.id === "archive-chat") {
     S.chat = Number(event.target.value);
@@ -2207,7 +2555,7 @@ document.addEventListener("change", async (event) => {
       for (const id of ["#stats-start", "#stats-end"]) {
         const input = document.querySelector(id);
         input.value = "";
-        input.nextElementSibling.textContent = COPY.STATS_DATE_PLACEHOLDER;
+        input.nextElementSibling.textContent = COPY.CHOOSE_DATE;
       }
     } else if (event.target.id === "language") {
       S.owner = await api.request("/api/settings", {
@@ -2247,10 +2595,35 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 document.addEventListener("keydown", (event) => {
-  if ((event.ctrlKey || event.metaKey) && event.key === "k") {
+  if (
+    (event.ctrlKey || event.metaKey) && event.key === "k" && S.owner?.enabled &&
+    S.view === "feed"
+  ) {
     event.preventDefault();
+    if (!S.showSearch) {
+      S.showSearch = true;
+      render();
+    }
     document.querySelector("#global-search")?.focus();
+    return;
   }
+  const cell = event.target.closest?.('[data-action="calendar-day"]');
+  if (!cell) return;
+  const movement = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 };
+  if (
+    !Object.hasOwn(movement, event.key) && !["Home", "End"].includes(event.key)
+  ) return;
+  const cells = [...cell.parentElement.querySelectorAll("button")];
+  const current = cells.indexOf(cell);
+  const target = event.key === "Home"
+    ? 0
+    : event.key === "End"
+    ? cells.length - 1
+    : Math.max(0, Math.min(cells.length - 1, current + movement[event.key]));
+  event.preventDefault();
+  cell.tabIndex = -1;
+  cells[target].tabIndex = 0;
+  cells[target].focus();
 });
 setInterval(async () => {
   if (document.hidden || !S.owner || S.locked) return;
@@ -2263,28 +2636,48 @@ setInterval(async () => {
     showLock();
     return;
   }
-  if (S.owner.enabled && S.view === "feed" && !S.query) {
-    try {
-      const { chat, mode } = S;
-      const result = await api.request(
-        `/api/events?kind=${mode}&chat=${chat || 0}`,
-      );
-      if (
-        !S.owner?.enabled || S.view !== "feed" || S.query || S.chat !== chat ||
-        S.mode !== mode
-      ) {
-        return;
-      }
-      const loaded = new Set(S.items.map((item) => item.id));
-      const unseen = result.items.filter((item) => !loaded.has(item.id)).length;
-      if (unseen !== S.newEvents) {
-        S.newEvents = unseen;
-        render();
-      }
-    } catch {}
+  if (
+    !S.owner.enabled || S.view !== "feed" || S.query || S.viewError ||
+    viewRequest ||
+    pollRequest
+  ) return;
+  const controller = new AbortController();
+  pollRequest = controller;
+  try {
+    const { chat, mode } = S;
+    const result = await api.request(
+      feedPath(true),
+      { signal: controller.signal },
+    );
+    const holder = document.querySelector("#new-events");
+    if (!holder || S.mode !== mode || S.chat !== chat || S.query) return;
+    const loaded = new Set(S.items.map((item) => item.id));
+    const unseen = result.items.filter((item) => !loaded.has(item.id)).length;
+    if (unseen !== S.newEvents) {
+      S.newEvents = unseen;
+      holder.innerHTML = newEventsButton();
+    }
+  } catch {
+    // Background checks leave the current list usable during intermittent failures.
+  } finally {
+    if (pollRequest === controller) pollRequest = null;
   }
 }, 10000);
+modal.addEventListener("cancel", () => detailRequest?.abort());
 modal.addEventListener("close", showTaskProgress);
+window.visualViewport?.addEventListener("resize", fitViewport);
+window.visualViewport?.addEventListener("scroll", fitViewport);
+document.addEventListener("focusin", fitViewport);
+document.addEventListener("focusout", () => requestAnimationFrame(fitViewport));
+window.addEventListener("pagehide", (event) => {
+  if (!event.persisted) return;
+  S.token = S.csrf = "";
+  clearPrivate();
+  showLogin();
+});
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) boot();
+});
 tg?.onEvent("themeChanged", telegramColors);
 tg?.BackButton?.onClick(() => navigate("feed").catch(fail));
 boot();
