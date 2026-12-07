@@ -26,7 +26,7 @@ export function statisticsRenderer(
   stats,
   lang,
   COPY,
-  { e, fmt, chatLabel, timezone },
+  { e, fmt, chatLabel, timezone, statePanel },
 ) {
   const signed = new Intl.NumberFormat(lang, {
     signDisplay: "exceptZero",
@@ -57,7 +57,17 @@ export function statisticsRenderer(
   const plot = (kind, title) => {
     const points = stats.series.map((slot) => sum(slot, kind));
     if (!points.some(Boolean)) {
-      return panel(title, `<p class="muted">${e(COPY.STATS_NO_DATA)}</p>`);
+      return panel(
+        title,
+        statePanel(
+          "empty-stats",
+          COPY.EMPTY_STATS_TITLE,
+          COPY.EMPTY_STATS_HELP,
+          `<button class="button" type="button" data-action="stats-filters">${
+            e(COPY.FILTERS)
+          }</button>`,
+        ),
+      );
     }
     const peak = points.reduce(
       (top, value, index) => value > points[top] ? index : top,
@@ -69,6 +79,7 @@ export function statisticsRenderer(
       }`
     ).join(" ");
     const peakDate = slotLabel(stats.series[peak][0], stats.group, lang);
+    const description = e(describeBucket(stats, kind, peak, lang, COPY, fmt));
     return panel(
       title,
       `<p class="dashboard-peak">${
@@ -93,12 +104,10 @@ export function statisticsRenderer(
       }</span>
           <input type="range" min="0" max="${
         points.length - 1
-      }" value="${peak}" data-chart="${kind}" ${
+      }" value="${peak}" data-chart="${kind}" aria-valuetext="${description}" ${
         points.length < 2 ? "disabled" : ""
       }>
-          <output>${
-        e(describeBucket(stats, kind, peak, lang, COPY, fmt))
-      }</output></label>`,
+          <output>${description}</output></label>`,
       `dashboard-chart dashboard-${kind}`,
     );
   };
@@ -143,7 +152,9 @@ export function statisticsRenderer(
         data-action="calendar-day" data-description="${
           e(description)
         }" aria-label="${e(description)}" title="${e(description)}"
-        aria-pressed="false"></button>`,
+        tabindex="${
+          date === first.getTime() ? "0" : "-1"
+        }" aria-pressed="false"></button>`,
       );
     }
     const weeks = Math.ceil(cells.length / 7);
