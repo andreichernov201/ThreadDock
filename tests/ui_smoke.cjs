@@ -208,11 +208,46 @@ const assert = require("node:assert/strict");
         await page.locator(".event-row").first().click();
         await page.locator('dialog[open][data-view="record"]').waitFor();
         assert(await page.locator(".record-content").isVisible());
-        assert(await page.locator(".version ins").count() > 0);
-        assert(await page.locator(".version del").count() > 0);
+        const diff = page.locator(".version-diff");
+        assert.deepEqual(await diff.locator(".diff-sign").allTextContents(), ["−", "+"]);
+        assert.deepEqual(await diff.locator("code").allTextContents(), [
+            "Встречаемся в 18:00?", "Встречаемся в 18:30?",
+        ]);
+        assert.equal(await diff.locator("del").innerText(), "18:00?");
+        assert.equal(await diff.locator("ins").innerText(), "18:30?");
         await screenshot("mobile-event");
         await page.locator('.record-toolbar [data-action="close-modal"]')
             .click();
+        await page.route("**/api/messages/3", async (route) => {
+            const message = await fixture.request(route.request().url());
+            const edited = message.versions.find((version) => version.edited);
+            await route.fulfill({ json: {
+                ...message,
+                versions: [{
+                    ...edited, has_previous: false, body: "Первая доступная версия",
+                }, {
+                    ...edited,
+                    body: "Начало\nновая строка\nвторая строка\nКонец",
+                    diff: [
+                        { kind: "same", text: "Начало\n" },
+                        { kind: "removed", text: "старая строка" },
+                        { kind: "added", text: "новая строка\nвторая строка" },
+                        { kind: "same", text: "\nКонец" },
+                    ],
+                }],
+            } });
+        }, { times: 1 });
+        await page.setViewportSize({ width: 320, height: 844 });
+        await page.locator('.event-row[data-id="8"]').click();
+        await page.locator(".version-text").filter({ hasText: "Первая доступная версия" }).waitFor();
+        assert.deepEqual(await diff.locator(".diff-sign").allTextContents(), ["", "−", "+", "+", ""]);
+        assert.deepEqual(await diff.locator("code").allTextContents(), [
+            "Начало", "старая строка", "новая строка", "вторая строка", "Конец",
+        ]);
+        assert(await diff.evaluate((element) => element.scrollWidth <= element.clientWidth + 1));
+        await screenshot("layout-multiline-diff-320");
+        await page.locator('.record-toolbar [data-action="close-modal"]').click();
+        await page.setViewportSize({ width: 390, height: 844 });
         await page.locator('.bottom-nav [data-view="gallery"]').click();
         const deletedPreview = page.locator(`#preview-${"a".repeat(32)}`);
         await deletedPreview.waitFor();

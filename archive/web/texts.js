@@ -168,6 +168,8 @@ const RU = {
   "LAST_EDIT": "Последняя правка",
   "DELETED_AT": "Удалено",
   "EDIT_HISTORY": "История правок",
+  "DIFF_REMOVED": "Удалено:",
+  "DIFF_ADDED": "Добавлено:",
   "BEFORE": "было",
   "AFTER": "стало",
   "ARCHIVE_COPY_NOTE":
@@ -593,6 +595,8 @@ const EN = {
   "LAST_EDIT": "Last edit",
   "DELETED_AT": "Deleted",
   "EDIT_HISTORY": "Edit history",
+  "DIFF_REMOVED": "Removed:",
+  "DIFF_ADDED": "Added:",
   "BEFORE": "Before",
   "AFTER": "After",
   "ARCHIVE_COPY_NOTE":

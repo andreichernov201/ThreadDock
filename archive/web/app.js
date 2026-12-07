@@ -1400,6 +1400,68 @@ async function openEvent(id) {
   );
   modal.dataset.view = "record";
 }
+function versionText(version) {
+  const parts = version.diff ?? [];
+  if (!version.has_previous || !parts.some(({ kind }) => kind !== "same")) {
+    return `<pre class="version-text">${e(version.body)}</pre>`;
+  }
+
+  const rows = [];
+  const hadText = parts.some(({ kind, text }) => kind !== "added" && text);
+  const hasText = parts.some(({ kind, text }) => kind !== "removed" && text);
+  let removed = [], added = [];
+  let before = "", after = "";
+  const row = (content, kind, sign, label = "") =>
+    `<div class="diff-row ${kind}"><span class="diff-sign" aria-hidden="true">${sign}</span>${
+      label ? `<span class="sr-only">${e(label)} </span>` : ""
+    }<code>${content}</code></div>`;
+  function flush() {
+    const shared = before === after;
+    if (!shared) {
+      removed.push(before);
+      added.push(after);
+    }
+    if (hadText) {
+      rows.push(
+        ...removed.map((line) => row(line, "removed", "−", COPY.DIFF_REMOVED)),
+      );
+    }
+    if (hasText) {
+      rows.push(
+        ...added.map((line) => row(line, "added", "+", COPY.DIFF_ADDED)),
+      );
+    }
+    if (shared) rows.push(row(before, "context", ""));
+    before = after = "";
+    removed = [];
+    added = [];
+  }
+  for (const { kind, text } of parts) {
+    const lines = text.split("\n");
+    for (const [index, line] of lines.entries()) {
+      if (index && kind === "same") flush();
+      if (kind === "removed") {
+        if (index) {
+          removed.push(before);
+          before = "";
+        }
+        if (line) before += `<del>${e(line)}</del>`;
+      } else if (kind === "added") {
+        if (index) {
+          added.push(after);
+          after = "";
+        }
+        if (line) after += `<ins>${e(line)}</ins>`;
+      } else {
+        const content = e(line);
+        before += content;
+        after += content;
+      }
+    }
+  }
+  flush();
+  return `<div class="version-diff">${rows.join("")}</div>`;
+}
 async function openMessage(id, category, event) {
   detailRequest?.abort();
   const controller = new AbortController();
@@ -1426,18 +1488,7 @@ async function openMessage(id, category, event) {
       version.has_previous
         ? ""
         : `<p class="muted">${e(COPY.PREVIOUS_UNAVAILABLE)}</p>`
-    }<pre>${
-      version.has_previous && version.diff?.length
-        ? version.diff.map((part) => {
-          const tag = part.kind === "added"
-            ? "ins"
-            : part.kind === "removed"
-            ? "del"
-            : "span";
-          return `<${tag}>${e(part.text)}</${tag}>`;
-        }).join("")
-        : e(version.body)
-    }</pre>${
+    }${versionText(version)}${
       version.attachments?.length
         ? `<small>${e(version.attachments.join(", "))}</small>`
         : ""
@@ -1485,9 +1536,7 @@ async function openMessage(id, category, event) {
       history
         ? `<h3 class="section-label">${
           e(COPY.EDIT_HISTORY)
-        } · ${changes.length}</h3>${history}<p class="diff-legend"><del>${
-          e(COPY.BEFORE)
-        }</del> → <ins>${e(COPY.AFTER)}</ins></p>`
+        } · ${changes.length}</h3>${history}`
         : ""
     }
   <h3 class="section-label">${

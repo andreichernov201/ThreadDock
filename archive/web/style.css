@@ -1934,23 +1934,55 @@ dialog[data-view=record] #modal-content {
   margin-bottom: 5px;
   font-size: 13px;
 }
-ins {
+.version-diff {
+  overflow: hidden;
+  margin: 8px -16px 0;
+  border-block: 1px solid var(--line);
+  background: var(--bg);
+}
+.diff-row {
+  display: grid;
+  grid-template-columns: 2rem minmax(0, 1fr);
+  align-items: start;
+  font: 13px/1.6 ui-monospace, Consolas, monospace;
+  color: var(--ink);
+}
+.diff-sign {
+  padding-block: 4px;
+  text-align: center;
+  font-weight: 600;
+}
+.diff-row code {
+  padding: 4px 12px 4px 0;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.diff-row.removed {
+  background: #382427;
+}
+.diff-row.added {
+  background: #1d3125;
+}
+.diff-row.removed .diff-sign {
+  background: #49292e;
+  color: #ff9a9e;
+}
+.diff-row.added .diff-sign {
+  background: #22442c;
+  color: #8fe1a0;
+}
+.version-diff ins {
   text-decoration: none;
-  background: #1a412a;
-  color: #83d89c;
-  border-radius: 4px;
-  padding: 1px 2px;
+  background: #295e39;
 }
-del {
-  background: #4a262b;
-  color: #f08b93;
-  border-radius: 4px;
-  padding: 1px 2px;
+.version-diff del {
+  text-decoration: none;
+  background: #693840;
 }
-.diff-legend {
-  font-size: 12px;
-  margin: 6px 16px 0;
-  color: var(--muted);
+.version-diff + small,
+.version-text + small {
+  margin-top: 8px;
 }
 .record-details {
   background: var(--surface);
