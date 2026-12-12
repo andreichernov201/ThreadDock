@@ -10,7 +10,7 @@ from aiogram.types import BusinessConnection, Message
 from archive.service import ArchiveService
 from config import Settings
 from core import texts as T
-from core.models import Destination, RenderOptions
+from core.models import DeliveryMode, Destination, RenderOptions
 from services.access import sender_permitted
 from services.delivery import TelegramDelivery
 from services.http import PublicHttp
@@ -89,7 +89,7 @@ class Application:
         return destination if await sender_permitted(self.bot, self.database, destination) else None
 
     def submit(
-        self, destination: Destination, text: str, entities=(), *, force_video: bool = False
+        self, destination: Destination, text: str, entities=(), *, mode: DeliveryMode | None = None
     ) -> tuple[int, list[str]]:
         errors: list[str] = []
         requests = []
@@ -118,7 +118,7 @@ class Application:
                 requests.append((request_key, link.url, render.cache_key(link.cache_key)))
         if not self.accepting:
             return 0, [T.text("SERVICES_APPLICATION_RESTARTING")]
-        mode = "album" if prefs["mode"] == "photos" and not force_video else "video"
+        mode = mode or ("album" if prefs["mode"] == "photos" else "video")
         event = ""
         if connection and destination.sent_at:
             # The two Business accounts have different message IDs. Match the

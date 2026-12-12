@@ -329,14 +329,22 @@ PREF_DENIED = "Участник убран из списка."
 PREF_SAVED = "Настройки сохранены для новых загрузок."
 
 INLINE_HELP_BUTTON = "Справка"
-INLINE_HELP = "Для отправки видео нужна одна ссылка после имени бота."
+INLINE_HELP = "Вставь одну ссылку после имени бота и выбери формат отправки."
 INLINE_SEND_VIDEO = "Отправить видео"
-INLINE_OPEN_BOT = "Загрузить видео в боте"
-INLINE_LOADING = "Подготовка видео…"
+INLINE_SEND_MEDIA = "Отправить медиа"
+INLINE_SEND_PHOTO = "Отправить фото"
+INLINE_SEND_ALBUM = "Отправить альбом"
+INLINE_SEND_PHOTOS = "Отправить оригинальные фото"
+INLINE_SEND_AUDIO = "Отправить аудио"
+INLINE_SEND_DOCUMENT = "Отправить файл"
+INLINE_OPEN_BOT = "Загрузить в боте"
+INLINE_LOADING = "Готовлю медиа…"
 INLINE_STATUS = "Статус загрузки"
-INLINE_VIDEO_UNAVAILABLE = "Видео недоступно."
+INLINE_REGULAR_REQUIRED = (
+    "Не удалось отправить выбранный формат через инлайн. Открой бота или отправь ссылку в чат обычным сообщением."
+)
 INLINE_EXPIRED = "Срок действия запроса истёк."
-INLINE_QUEUED = "Подготовка видео…"
+INLINE_QUEUED = "Готовлю медиа…"
 INLINE_RETURN = "Отправить в другой чат"
 GUEST_VIDEO_LINK_REQUIRED = "Нужна одна ссылка на видео с поддерживаемого сайта."
 GUEST_VIDEO_UNAVAILABLE = "Видео недоступно."
@@ -485,14 +493,20 @@ TELEGRAM_EN = {
     "HANDLERS_START_WELCOME": "ThreadDock\n\nDownload videos and photo posts from links.\n\n/settings — settings · /archive — archive\n/status — downloads · /help — help",
     "INLINE_EXPIRED": "The request expired.",
     "INLINE_HELP_BUTTON": "Help",
-    "INLINE_HELP": "One video link is required after the bot’s username.",
-    "INLINE_LOADING": "Preparing video…",
-    "INLINE_OPEN_BOT": "Download video in the bot",
-    "INLINE_QUEUED": "Preparing video…",
+    "INLINE_HELP": "Paste one link after the bot’s username and choose an output format.",
+    "INLINE_LOADING": "Preparing media…",
+    "INLINE_OPEN_BOT": "Download in the bot",
+    "INLINE_QUEUED": "Preparing media…",
+    "INLINE_REGULAR_REQUIRED": "This format could not be sent inline. Open the bot or post the link as a regular chat message.",
     "INLINE_RETURN": "Send to another chat",
     "INLINE_SEND_VIDEO": "Send video",
+    "INLINE_SEND_MEDIA": "Send media",
+    "INLINE_SEND_PHOTO": "Send photo",
+    "INLINE_SEND_ALBUM": "Send album",
+    "INLINE_SEND_PHOTOS": "Send original photos",
+    "INLINE_SEND_AUDIO": "Send audio",
+    "INLINE_SEND_DOCUMENT": "Send file",
     "INLINE_STATUS": "Download status",
-    "INLINE_VIDEO_UNAVAILABLE": "Video unavailable.",
     "PREF_ADMINS": "Admins",
     "PREF_ALL": "Everyone",
     "PREF_ALLOWED": "Member added. Choose Allowlist in /settings to use the list.",

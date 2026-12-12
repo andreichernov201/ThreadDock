@@ -1,4 +1,5 @@
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandObject, CommandStart
 from aiogram.types import (
     CallbackQuery,
@@ -8,17 +9,35 @@ from aiogram.types import (
     InlineQuery,
     InlineQueryResultArticle,
     InlineQueryResultsButton,
+    InputRichMessageContent,
     InputTextMessageContent,
     Message,
 )
 
 from core import texts as T
+from core.models import DeliveryMode
 from services.application import Application
-from services.inline_video import inline_link, pending_result_id, video_link
-from services.links import extract_urls
+from services.inline_media import MODE_TITLE
+from services.inline_video import INLINE_MODES, inline_link, pending_result_id, video_link
+from services.links import VideoLink, extract_urls
 
 router = Router()
 HELP_START_PARAMETER = "inline_help"
+
+
+def pending_result(link: VideoLink, mode: DeliveryMode, public_url: str) -> InlineQueryResultArticle:
+    thumbnail = public_url and mode == "video"
+    return InlineQueryResultArticle(
+        id=pending_result_id(link, mode),
+        title=T.text(MODE_TITLE[mode]),
+        thumbnail_url=f"{public_url}/assets/inline-video.png" if thumbnail else None,
+        thumbnail_width=128 if thumbnail else None,
+        thumbnail_height=128 if thumbnail else None,
+        input_message_content=InputTextMessageContent(message_text=T.text("INLINE_LOADING")),
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text=T.text("INLINE_STATUS"), callback_data="inline:video:status")]]
+        ),
+    )
 
 
 @router.guest_message(F.guest_query_id, F.text)
@@ -46,28 +65,32 @@ async def handle_inline(query: InlineQuery, app: Application) -> None:
             button=InlineQueryResultsButton(text=T.text("INLINE_HELP_BUTTON"), start_parameter=HELP_START_PARAMETER),
         )
         return
-    render = app.inline_videos.render(query.from_user.id)
-    result = app.inline_videos.result(link, render)
-    if result:
-        await query.answer([result], cache_time=0, is_personal=True)
-        return
-    if app.settings.inline_cache_chat_id:
-        public_url = app.archive.config.public_url
-        pending = InlineQueryResultArticle(
-            id=pending_result_id(link),
-            title=T.text("INLINE_SEND_VIDEO"),
-            thumbnail_url=f"{public_url}/assets/inline-video.png" if public_url else None,
-            thumbnail_width=128 if public_url else None,
-            thumbnail_height=128 if public_url else None,
-            input_message_content=InputTextMessageContent(message_text=T.text("INLINE_LOADING")),
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(text=T.text("INLINE_STATUS"), callback_data="inline:video:status")]
-                ]
-            ),
-        )
-        await query.answer([pending], cache_time=0, is_personal=True)
-        return
+    videos = app.inline_videos
+    render = videos.render(query.from_user.id)
+    can_upload = bool(app.settings.inline_cache_chat_id)
+    options = []
+    for mode in videos.modes(link, render):
+        if result := videos.result(link, render, mode):
+            options.append((mode, result))
+        elif can_upload:
+            options.append((mode, pending_result(link, mode, app.archive.config.public_url)))
+    if options:
+        try:
+            await query.answer([result for _, result in options], cache_time=0, is_personal=True)
+        except TelegramBadRequest:
+            if not any(isinstance(result.input_message_content, InputRichMessageContent) for _, result in options):
+                raise
+            results = []
+            for mode, result in options:
+                if not isinstance(result.input_message_content, InputRichMessageContent):
+                    results.append(result)
+                elif can_upload:
+                    results.append(pending_result(link, mode, app.archive.config.public_url))
+            if results:
+                await query.answer(results, cache_time=0, is_personal=True)
+                return
+        else:
+            return
     token = app.inline_videos.ticket(query.from_user.id, query.query.strip())
     await query.answer(
         [],
@@ -82,8 +105,11 @@ async def handle_inline_choice(choice: ChosenInlineResult, app: Application) -> 
     if not app.accepting or not app.settings.inline_cache_chat_id:
         return
     link = inline_link(choice.query)
-    if link and choice.result_id == pending_result_id(link):
-        await app.inline_videos.submit_inline(choice.inline_message_id, choice.from_user.id, link)
+    if link:
+        for mode in INLINE_MODES:
+            if choice.result_id == pending_result_id(link, mode):
+                await app.inline_videos.submit_inline(choice.inline_message_id, choice.from_user.id, link, mode)
+                return
 
 
 @router.callback_query(F.inline_message_id, F.data == "inline:video:status")
@@ -100,15 +126,19 @@ async def start_inline_help(message: Message) -> None:
 async def start_inline(message: Message, command: CommandObject, app: Application) -> None:
     if not message.from_user or not command.args:
         return
-    raw = app.inline_videos.consume(message.from_user.id, command.args)
-    link = inline_link(raw or "")
+    ticket = app.inline_videos.consume(message.from_user.id, command.args)
+    if ticket is None:
+        await message.answer(T.text("INLINE_EXPIRED"))
+        return
+    raw, mode = ticket
+    link = inline_link(raw)
     if not link:
         await message.answer(T.text("INLINE_EXPIRED"))
         return
     destination = await app.destination(message)
     if destination is None:
         return
-    _, errors = app.submit(destination, link.url, force_video=True)
+    _, errors = app.submit(destination, link.url, mode=mode)
     if errors:
         await message.answer("\n".join(errors))
         return
