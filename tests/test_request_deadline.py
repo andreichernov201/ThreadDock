@@ -5,6 +5,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from core.errors import MediaError
 from services.jobs import JobQueue
 from tests.support import DatabaseFixture
 
@@ -62,6 +63,16 @@ class RequestDeadlineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         row = self.database.get_job(job.id)
         self.assertEqual(row["status"], "uncertain")
         self.assertFalse(row["retryable"])
+        self.assertIsNone(self.database.claim())
+
+    async def test_retry_after_cannot_extend_active_deadline(self):
+        job = self.job()
+        self.pipeline.fetch.side_effect = MediaError(
+            "temporary", code="source_rate_limited", retryable=True, retry_after=65
+        )
+        await self.queue._process(job, prepare_only=True)
+        row = self.database.get_job(job.id)
+        self.assertEqual((row["status"], row["error_code"]), ("ready", "request_expired"))
         self.assertIsNone(self.database.claim())
 
     async def test_accepted_media_stays_done_if_optional_keyboard_runs_out_of_time(self):

@@ -70,6 +70,9 @@ class Settings:
     business_chats: frozenset[int] = frozenset()
     api_base: str = ""
     inline_cache_chat_id: int = 0
+    network_processes: int = 2
+    compute_processes: int = 1
+    video_encoder: str = "libx264"
 
     def __post_init__(self) -> None:
         positive = (
@@ -86,6 +89,8 @@ class Settings:
             self.min_free_bytes,
             self.max_duration,
             self.max_photos,
+            self.network_processes,
+            self.compute_processes,
         )
         if any(not math.isfinite(value) or value <= 0 for value in positive):
             raise ValueError(T.CONFIG_POSITIVE_SETTINGS_REQUIRED)
@@ -93,6 +98,8 @@ class Settings:
             raise ValueError(T.CONFIG_INTEGER_RANGE.format(name="REQUEST_TIMEOUT_SECONDS", minimum=1, maximum=60))
         if not self.api_base and self.max_upload_bytes > 50_000_000:
             raise ValueError(T.CONFIG_LOCAL_API_REQUIRED)
+        if self.video_encoder not in {"libx264", "h264_nvenc"}:
+            raise ValueError(T.CONFIG_VIDEO_ENCODER_REQUIRED)
 
 
 def load_settings(*, require_token: bool = True) -> Settings:
@@ -135,6 +142,9 @@ def load_settings(*, require_token: bool = True) -> Settings:
         business_chats=_ids("BUSINESS_ALLOWED_CHAT_IDS"),
         api_base=os.getenv("BOT_API_BASE_URL", "").strip().rstrip("/"),
         inline_cache_chat_id=_integer("INLINE_CACHE_CHAT_ID", 0, minimum=-(10**15), maximum=0),
+        network_processes=_integer("DOWNLOAD_NETWORK_PROCESSES", 2, maximum=16),
+        compute_processes=_integer("MEDIA_COMPUTE_PROCESSES", 1, maximum=16),
+        video_encoder=os.getenv("FFMPEG_VIDEO_ENCODER", "libx264").strip(),
     )
 
 

@@ -185,7 +185,7 @@ class TikTokPhotos:
                 async with asyncio.timeout(min(60, self.settings.download_timeout)):
                     return (await self.http.get(url, limit, destination=target)).content_type
             except MediaError as error:
-                if error.code == "file_too_large":
+                if error.retry_after is not None or error.code in {"file_too_large", "source_rate_limited"}:
                     raise
                 last_error = error
         raise last_error or MediaError(T.SERVICES_TIKTOK_MEDIA_URL_MISSING, code="photo_metadata")
@@ -205,7 +205,9 @@ class TikTokPhotos:
                 alternate = await self.http.get(canonical, 8 * 1024**2)
                 post = parse_photo_page(alternate.body.decode("utf-8", errors="replace"), match[1])
         except MediaError as error:
-            raise PhotoModeError(str(error), code=error.code, retryable=error.retryable) from error
+            raise PhotoModeError(
+                str(error), code=error.code, retryable=error.retryable, retry_after=error.retry_after
+            ) from error
         logger.info(
             "tiktok_photo_probe route=%s metadata=%s bytes=%s",
             "photo" if confirmed_photo else "video" if "/video/" in response.url else "other",
@@ -233,7 +235,11 @@ class TikTokPhotos:
                                 raise MediaError(T.SERVICES_MEDIA_INVALID_FILE, code="invalid_media")
                             break
                         except MediaError as error:
-                            if error.code in {"file_too_large", "duration_limit"}:
+                            if error.retry_after is not None or error.code in {
+                                "file_too_large",
+                                "duration_limit",
+                                "source_rate_limited",
+                            }:
                                 raise
                             last_error = error
                             logger.info("tiktok_video_candidate_failed code=%s", error.code)
@@ -243,7 +249,7 @@ class TikTokPhotos:
                 raise MediaError(T.SERVICES_HTTP_SOURCE_UNAVAILABLE, code="source_temporary", retryable=True) from error
             # Once a valid video is downloaded, conversion failures must not
             # restart downloads/transcodes of every alternate URL of that file.
-            asset, has_audio = await self.media.compatible_video(source, directory)
+            asset, has_audio = await self.media.compatible_video(source, directory, info=info)
             return MediaBundle(directory, link.url, link.platform, title, asset, has_audio=has_audio)
         return await self.render_post(link, directory, post)
 
@@ -254,7 +260,9 @@ class TikTokPhotos:
                 post = replace(post, motion=motion or post.motion, motion_pending=motion is None)
             return await self._render_post(link, directory, post)
         except MediaError as error:
-            raise PhotoModeError(str(error), code=error.code, retryable=error.retryable) from error
+            raise PhotoModeError(
+                str(error), code=error.code, retryable=error.retryable, retry_after=error.retry_after
+            ) from error
 
     async def _render_post(self, link: VideoLink, directory: Path, post: PhotoPost) -> MediaBundle:
         if len(post.images) > self.settings.max_photos:
@@ -272,7 +280,7 @@ class TikTokPhotos:
             info = await self.media.probe(original)
             if not info.video_codec or info.width * info.height > 80_000_000:
                 raise MediaError(T.SERVICES_TIKTOK_INVALID_IMAGE, code="invalid_image")
-            photo = await self.media.photo(original, directory)
+            photo = await self.media.photo(original, directory, info=info)
             images.append(photo.path(directory))
             if directory_size(directory) > self.settings.max_download_bytes:
                 raise MediaError(T.SERVICES_TIKTOK_PHOTO_POST_TOO_LARGE, code="file_too_large")

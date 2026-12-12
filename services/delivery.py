@@ -1,6 +1,8 @@
 """Telegram transport: scoped file_id cache and durable delivery checkpoints."""
 
+import asyncio
 import logging
+import time
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
@@ -161,27 +163,44 @@ class TelegramDelivery:
         for index, piece in enumerate(pieces):
             if index < job.progress:
                 continue
-            if not self.permitted(job.destination) or not await sender_permitted(
-                self.bot, self.database, job.destination
+            if not self.permitted(job.destination) or (
+                index > job.progress and not await sender_permitted(self.bot, self.database, job.destination)
             ):
                 raise MediaError(T.text("SERVICES_DELIVERY_SEND_PERMISSION_REVOKED"), code="permission_revoked")
             self._check_deadline(job)
+            started = time.monotonic()
+            outcome = "error"
             self.database.status(job.id, "sending")
             try:
                 caption = bundle.comment if index == 0 and job.mode != "audio" else ""
-                messages = await self._send_piece(job, bundle, piece, use_cache=True, caption=caption)
-            except TelegramBadRequest as error:
-                if not is_file_id_error(error):
-                    raise
-                self.database.status(job.id, "running")
-                for asset in piece:
-                    for part in asset.parts:
-                        self.database.forget_file_id(self.bot.id, job.cache_key, part.filename, part.kind)
-                self._check_deadline(job)
-                self.database.status(job.id, "sending")
-                messages = await self._send_piece(job, bundle, piece, use_cache=False, caption=caption)
-            # Save checkpoint before cache writes: a crash must not replay an accepted album.
-            self.database.delivered_piece(job.id, index, [message.message_id for message in messages])
+                try:
+                    messages = await self._send_piece(job, bundle, piece, use_cache=True, caption=caption)
+                except TelegramBadRequest as error:
+                    if not is_file_id_error(error):
+                        raise
+                    self.database.status(job.id, "running")
+                    for asset in piece:
+                        for part in asset.parts:
+                            self.database.forget_file_id(self.bot.id, job.cache_key, part.filename, part.kind)
+                    if not self.permitted(job.destination) or not await sender_permitted(
+                        self.bot, self.database, job.destination
+                    ):
+                        raise MediaError(T.text("SERVICES_DELIVERY_SEND_PERMISSION_REVOKED"), code="permission_revoked")
+                    self._check_deadline(job)
+                    self.database.status(job.id, "sending")
+                    messages = await self._send_piece(job, bundle, piece, use_cache=False, caption=caption)
+                # Save checkpoint before cache writes: a crash must not replay an accepted album.
+                self.database.delivered_piece(job.id, index, [message.message_id for message in messages])
+                outcome = "ok"
+            except asyncio.CancelledError:
+                outcome = "cancelled"
+                raise
+            finally:
+                logger.info(
+                    "media_stage stage=telegram_send outcome=%s elapsed_ms=%d",
+                    outcome,
+                    round((time.monotonic() - started) * 1000),
+                )
             for asset, message in zip(piece, messages, strict=True):
                 remote = getattr(message, asset.kind, None)
                 if asset.kind == "photo" and remote:
@@ -205,10 +224,15 @@ class TelegramDelivery:
                     options["reply_parameters"] = ReplyParameters(
                         message_id=messages[-1].message_id, allow_sending_without_reply=True
                     )
-                    await self.bot.send_message(
-                        **options,
-                        text=T.text("SERVICES_DELIVERY_ALBUM_ACTIONS"),
-                        reply_markup=self.keyboard(job, bundle),
-                    )
-                except TelegramAPIError as error:
+                    budget = min(2.0, self.database.request_remaining(job.id, self.settings.request_timeout))
+                    async with asyncio.timeout(budget):
+                        if self.permitted(job.destination) and await sender_permitted(
+                            self.bot, self.database, job.destination
+                        ):
+                            await self.bot.send_message(
+                                **options,
+                                text=T.text("SERVICES_DELIVERY_ALBUM_ACTIONS"),
+                                reply_markup=self.keyboard(job, bundle),
+                            )
+                except (TelegramAPIError, TimeoutError) as error:
                     logger.info("album_controls_unavailable type=%s", type(error).__name__)

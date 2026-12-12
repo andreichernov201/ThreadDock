@@ -742,6 +742,7 @@ small,
   min-width: 0;
 }
 .media-preview {
+  width: 100%;
   height: 150px;
   background: var(--soft);
   display: flex;
@@ -2258,12 +2259,12 @@ dialog[open] {
 .media-attachment.unavailable {
   color: var(--muted);
 }
-.full-media.round-video {
-  border-radius: 50%;
-  max-inline-size: min(100%, 300px);
-  aspect-ratio: 1;
-  object-fit: cover;
+.archive-video-preview img {
+  display: block;
+  max-inline-size: 100%;
+  max-block-size: 360px;
   margin-inline: auto;
+  border-radius: 12px;
 }
 .feed-day,
 .media-card,

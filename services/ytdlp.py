@@ -13,11 +13,34 @@ from services.network import SafeProxy
 from services.processes import run_process
 
 SAFE_PROTOCOL = "[protocol~='^(https|m3u8_native|http_dash_segments)$']"
-FORMAT = f"bv{SAFE_PROTOCOL}+ba{SAFE_PROTOCOL}/b{SAFE_PROTOCOL}/bv{SAFE_PROTOCOL}"
-INSTAGRAM_FORMAT = (
-    f"b{SAFE_PROTOCOL}[ext=mp4][width>=720][height>=720][vcodec~=?'^(avc1|h264)'][acodec~=?'^(mp4a|aac)']/" + FORMAT
-)
+AVC = "[vcodec~='^(avc1|h264)']"
+AAC = "[acodec~='^(mp4a|aac)']"
+HD = "[width>=?720][height>=720][width<=?1920][height<=1920]"
 LIVE_MARKER = "THREDDOCK_LIVE:"
+TITLE_MARKER = "THREDDOCK_TITLE:"
+
+
+def preferred_format(settings: Settings, link: VideoLink) -> str:
+    transport = min(settings.max_download_bytes, settings.max_upload_bytes)
+
+    def size_limit(maximum: int) -> str:
+        return f"[filesize<=?{maximum}][filesize_approx<=?{maximum}]"
+
+    fit = size_limit(transport)
+    source = f"[filesize<=?{settings.max_download_bytes}]"
+    ready_video, ready_audio = AVC, AAC
+    if link.platform == "Instagram":
+        # Instagram can omit codec labels on its ready MP4 renditions.
+        ready_video, ready_audio = AVC.replace("~=", "~=?"), AAC.replace("~=", "~=?")
+    direct = f"b{SAFE_PROTOCOL}{HD}[ext=mp4]{ready_video}{ready_audio}{fit}"
+    avc_video = f"bv{SAFE_PROTOCOL}{HD}{AVC}{size_limit(transport * 9 // 10)}"
+    aac_audio = f"ba{SAFE_PROTOCOL}{AAC}{size_limit(transport // 10)}"
+    split = f"{avc_video}+{aac_audio}"
+    generic = f"bv{SAFE_PROTOCOL}{source}+ba{SAFE_PROTOCOL}{source}/b{SAFE_PROTOCOL}{source}/bv{SAFE_PROTOCOL}{source}"
+    # Prefer one compatible download for Reels, but keep YouTube's separate
+    # HD video when its progressive rendition is of lower quality.
+    preferred = f"{split}/{direct}" if link.platform == "YouTube" else f"{direct}/{split}"
+    return f"{preferred}/{generic}"
 
 
 def build_command(settings: Settings, link: VideoLink, directory: Path, proxy: str) -> list[str]:
@@ -39,15 +62,21 @@ def build_command(settings: Settings, link: VideoLink, directory: Path, proxy: s
         "--geo-verification-proxy",
         proxy,
         "--socket-timeout",
-        "15",
+        "8",
         "--retries",
-        "0",
+        "1",
         "--fragment-retries",
-        "0",
+        "1",
+        "--concurrent-fragments",
+        "3",
         "--extractor-retries",
         "0",
+        "--file-access-retries",
+        "0",
         "--retry-sleep",
-        "http:exp=1:5",
+        "http:0.3",
+        "--retry-sleep",
+        "fragment:0.2",
         "--abort-on-unavailable-fragments",
         "--max-filesize",
         str(settings.max_download_bytes),
@@ -55,9 +84,11 @@ def build_command(settings: Settings, link: VideoLink, directory: Path, proxy: s
         "!is_live & !is_upcoming & live_status!=?post_live",
         "--print",
         f"pre_process:{LIVE_MARKER}%(is_live)j:%(is_upcoming)j:%(live_status)j",
+        "--print",
+        f"after_move:{TITLE_MARKER}%(title)j",
         "--no-simulate",
         "--format",
-        INSTAGRAM_FORMAT if link.platform == "Instagram" else FORMAT,
+        preferred_format(settings, link),
         "--downloader",
         "native",
         "--merge-output-format",
@@ -74,7 +105,6 @@ def build_command(settings: Settings, link: VideoLink, directory: Path, proxy: s
         "--no-js-runtimes",
         "--js-runtimes",
         f"deno:{shutil.which(settings.deno) or settings.deno}",
-        "--write-info-json",
         "--output",
         str(directory / "source-%(autonumber)03d.%(ext)s"),
     ]
@@ -107,9 +137,10 @@ def source_error(stderr: bytes) -> MediaError:
         )
     ):
         return MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
-    if any(
-        word in text
-        for word in ("timed out", "429", "502", "503", "temporary", "resolve", "connection", "reset by peer")
+    if "too many requests" in text or re.search(r"\b429\b", text):
+        return MediaError(T.SERVICES_YTDLP_SOURCE_UNAVAILABLE, code="source_rate_limited", retryable=True)
+    if any(word in text for word in ("timed out", "temporary", "resolve", "connection", "reset by peer")) or re.search(
+        r"\b(?:500|502|503|504)\b", text
     ):
         return MediaError(T.SERVICES_YTDLP_SOURCE_UNAVAILABLE, code="source_temporary", retryable=True)
     if any(word in text for word in ("403", "captcha", "challenge", "status code 0", "impersonat", "cloudflare")):
@@ -146,12 +177,21 @@ class YtDlpAdapter:
             result = await run_process(
                 build_command(self.settings, link, directory, proxy.url),
                 timeout=min(self.settings.download_timeout, self.settings.extractor_timeout),
+                resource="network",
                 watch_directory=directory,
                 max_disk_bytes=self.settings.max_download_bytes * 3,
             )
         # Read only our structured status marker, never a title or an upstream
         # diagnostic that might happen to contain the word "live".
+        title = link.platform
         for line in result.stdout.decode("utf-8", errors="replace").splitlines():
+            if line.startswith(TITLE_MARKER) and title == link.platform:
+                try:
+                    candidate = json.loads(line[len(TITLE_MARKER) :])
+                    if isinstance(candidate, str) and candidate:
+                        title = candidate[:500]
+                except ValueError:
+                    pass
             if line.startswith(LIVE_MARKER):
                 values = line[len(LIVE_MARKER) :].split(":")
                 if len(values) == 3 and (
@@ -174,11 +214,4 @@ class YtDlpAdapter:
             or sum(path.stat().st_size for path in files) > self.settings.max_download_bytes
         ):
             raise MediaError(T.SERVICES_YTDLP_DOWNLOAD_TOO_LARGE, code="file_too_large")
-        title = link.platform
-        metadata = next(directory.glob("source-*.info.json"), directory / "missing.json")
-        if metadata.is_file() and metadata.stat().st_size < 8 * 1024**2:
-            try:
-                title = str(json.loads(metadata.read_text(encoding="utf-8")).get("title") or title)[:500]
-            except (ValueError, OSError):
-                pass
         return files[0] if len(files) == 1 else files, title

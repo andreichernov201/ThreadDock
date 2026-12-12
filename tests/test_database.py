@@ -68,6 +68,18 @@ class DatabaseTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(other.destination.chat_id, 11)
         self.assertEqual(audio.mode, "audio")
 
+    def test_recovery_does_not_cancel_new_message_for_previously_delivered_url(self):
+        first = self.job()
+        self.database.complete_job(first.id)
+        self.database.enqueue([("new-post", first.url, first.cache_key)], Destination(10, 2, 20), "video", 100)
+        later = self.database.claim()
+        self.database.connection.execute("UPDATE jobs SET created_at=0 WHERE id=?", (later.id,))
+        self.database.connection.commit()
+
+        self.database.recover()
+
+        self.assertEqual(self.database.claim().id, later.id)
+
     def test_retry_button_does_not_resurrect_completed_or_permanent_failure(self):
         job = self.job()
         self.database.status(job.id, "failed", "unavailable")

@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -92,6 +93,30 @@ class InlineHelpTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
 
 
 class InlineSelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_video_send_and_guest_reply_share_the_request_deadline(self):
+        async def slow(**kwargs):
+            await asyncio.sleep(10)
+
+        bot = SimpleNamespace(
+            edit_message_media=AsyncMock(side_effect=slow),
+            edit_message_text=AsyncMock(),
+            answer_guest_query=AsyncMock(side_effect=slow),
+        )
+        database = Mock()
+        database.claim_guest_reply.side_effect = [True, False]
+        videos = InlineVideos(SimpleNamespace(request_timeout=60), database, bot, Mock())
+        result = InlineQueryResultCachedVideo(id="cached", video_file_id="video", title="Video")
+
+        async with asyncio.timeout(1):
+            await videos._edit_inline("send", result, deadline=asyncio.get_running_loop().time() + 0.02)
+            await videos._answer_guest("insert", result, deadline=asyncio.get_running_loop().time() + 0.02)
+            await videos._answer_guest("insert", result)
+            await videos._edit_inline("expired", result, deadline=0)
+
+        bot.edit_message_media.assert_awaited_once()
+        bot.answer_guest_query.assert_awaited_once()
+        self.assertEqual(bot.edit_message_text.await_args.kwargs["text"], T.DOWNLOAD_TIME_LIMIT.format(seconds=60))
+
     async def test_video_with_pending_motion_is_returned_for_this_request_only(self):
         link = inline_link("https://www.tiktok.com/@test/photo/123456789")
         settings = SimpleNamespace(inline_cache_chat_id=-100123, request_timeout=5, max_upload_bytes=1000)
@@ -132,7 +157,7 @@ class InlineSelectionTests(unittest.IsolatedAsyncioTestCase):
         url = "https://youtu.be/abcdefghijk"
         user = {"id": 456, "first_name": "Test", "is_bot": False}
 
-        async def cache_prepared_video(*args):
+        async def cache_prepared_video(*args, **kwargs):
             cache = Mock()
             cache.items.return_value = (Asset("video.mp4", "video"),)
             database.get_delivery_cache.return_value = cache

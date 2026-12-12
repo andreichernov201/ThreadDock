@@ -1,10 +1,12 @@
 import asyncio
+import errno
 import os
+import sys
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from core.errors import MediaError
-from services.processes import remove_directory, run_process, worker_environment
+from services.processes import process_limits, remove_directory, run_process, worker_environment
 from tests.support import DatabaseFixture
 
 
@@ -59,6 +61,13 @@ class ProcessTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(MediaError, "большой ответ"):
                     await run_process(["program"], timeout=1, output_limit=100)
 
+    async def test_output_limit_reaps_real_child_with_full_pipe(self):
+        command = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x' * (8 * 1024**2))"]
+        async with asyncio.timeout(2):
+            with self.assertRaises(MediaError) as raised:
+                await run_process(command, timeout=1, output_limit=1024)
+        self.assertEqual(raised.exception.code, "output_limit")
+
     async def test_disk_limit_stops_unknown_length_download(self):
         process = FakeProcess(delay=60)
         (self.root / "part").write_bytes(b"x" * 1024)
@@ -66,6 +75,57 @@ class ProcessTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             with patch("services.processes.stop_process", AsyncMock()):
                 with self.assertRaisesRegex(MediaError, "размер"):
                     await run_process(["program"], timeout=1, watch_directory=self.root, max_disk_bytes=100)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    async def test_timeout_reaps_child_holding_pipes_after_parent_exit(self):
+        command = [
+            sys.executable,
+            "-c",
+            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])",
+        ]
+        async with asyncio.timeout(2):
+            with self.assertRaises(MediaError) as raised:
+                await run_process(command, timeout=0.3)
+        self.assertEqual(raised.exception.code, "timeout")
+
+    async def test_compute_and_network_slots_are_independent_and_wait_counts_against_timeout(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def fake_run(command, **options):
+            if command[0] == "blocked":
+                started.set()
+                await release.wait()
+            return FakeProcess(code=0)
+
+        with (
+            process_limits(network=1, compute=1),
+            patch("services.processes._run_process", side_effect=fake_run) as run,
+        ):
+            active = asyncio.create_task(run_process(["blocked"], timeout=2, resource="network"))
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                await run_process(["probe"], timeout=1, resource="compute")
+                with self.assertRaises(MediaError) as raised:
+                    await run_process(["waiting"], timeout=0.02, resource="network")
+                self.assertEqual(raised.exception.code, "timeout")
+                self.assertEqual(run.await_count, 2)
+            finally:
+                release.set()
+                await active
+            await run_process(["next"], timeout=1, resource="network")
+
+    async def test_spawn_pressure_is_retryable_and_releases_a_slot(self):
+        for pressure, expected in ((errno.ENOMEM, "worker_unavailable"), (errno.ENOSPC, "disk_full")):
+            with (
+                self.subTest(pressure=pressure),
+                process_limits(network=1, compute=1),
+                patch("services.processes.asyncio.create_subprocess_exec", side_effect=OSError(pressure, "test")),
+            ):
+                for _ in range(2):
+                    with self.assertRaises(MediaError) as raised:
+                        await run_process(["program"], timeout=0.1, resource="compute")
+                    self.assertEqual(raised.exception.code, expected)
+                    self.assertTrue(raised.exception.retryable)
 
     def test_cleanup_rejects_parent_or_outside_directory(self):
         with self.assertRaises(ValueError):

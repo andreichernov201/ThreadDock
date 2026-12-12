@@ -1,24 +1,27 @@
 """Shared media service for every message source. No Telegram imports."""
 
 import asyncio
+import errno
 import logging
 import shutil
+import sqlite3
 import tempfile
 import time
 import uuid
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from config import Settings
 from core import texts as T
 from core.errors import MediaError
-from core.models import MediaBundle, RenderOptions
+from core.models import Asset, MediaBundle, RenderOptions
 from services.comments import TikTokComments
 from services.gallery import GalleryAdapter
 from services.http import PublicHttp
 from services.instagram import InstagramEmbed, InstagramGalleryError, video_post_id
-from services.links import normalize_url
+from services.links import LinkError, VideoLink, normalize_url
 from services.media import MediaTools
 from services.processes import directory_size, remove_directory
 from services.tiktok import PhotoModeError, TikTokPhotos
@@ -30,18 +33,41 @@ logger = logging.getLogger(__name__)
 
 
 def preserve_limits(error: MediaError) -> None:
-    # Re-running another extractor cannot make an over-limit asset admissible.
-    if error.code in {
+    # Prohibited or over-limit media and rate limiting must stop fallback.
+    if error.retry_after is not None or error.code in {
         "file_too_large",
         "duration_limit",
         "photo_count",
         "disk_full",
         "processing_timeout",
+        "worker_unavailable",
         "conversion_failed",
         "invalid_output",
         "live_unsupported",
+        "source_rate_limited",
     }:
         raise error
+
+
+@contextmanager
+def media_stage(stage: str, platform: str):
+    started = time.monotonic()
+    outcome = "cancelled"
+    try:
+        yield
+    except Exception:
+        outcome = "error"
+        raise
+    else:
+        outcome = "ok"
+    finally:
+        logger.info(
+            "media_stage stage=%s platform=%s outcome=%s elapsed_ms=%d",
+            stage,
+            platform,
+            outcome,
+            round((time.monotonic() - started) * 1000),
+        )
 
 
 class KeyedLocks:
@@ -65,7 +91,7 @@ class KeyedLocks:
 
 class MediaPipeline:
     def __init__(self, settings: Settings, database: Database, http: PublicHttp):
-        self.settings, self.database = settings, database
+        self.settings, self.database, self.http = settings, database, http
         self.tools = MediaTools(settings)
         self.video = YtDlpAdapter(settings)
         self.photos = TikTokPhotos(settings, http, self.tools)
@@ -103,9 +129,71 @@ class MediaPipeline:
         link = normalize_url(url)
         if link.is_live:
             raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
-        instagram_video = link.platform == "Instagram" and video_post_id(link.url) is not None
         cache_key = render.cache_key(link.cache_key)
         prefer_tiktok_page = link.is_short_tiktok or bool(link.comment_id)
+        try:
+            async with AsyncExitStack() as locks:
+                if link.is_short:
+                    await locks.enter_async_context(self.locks.hold("alias:" + cache_key))
+                    alias = self.database.get_cache_alias(cache_key)
+                    if alias:
+                        cache_key, canonical_url = alias
+                        link = normalize_url(canonical_url)
+                    elif force or not self._usable_cache(self.database.get_cache(cache_key), audio):
+                        with media_stage("resolve_share", link.platform):
+                            link = await self._resolve_short(link)
+                        if link.is_live:
+                            raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
+                        resolved_key = render.cache_key(link.cache_key)
+                        self.database.remember_cache_alias(cache_key, resolved_key, link.url)
+                        if alias := self.database.get_cache_alias(cache_key):
+                            cache_key = alias[0]
+                await locks.enter_async_context(self.locks.hold(cache_key))
+                return await self._fetch(link, cache_key, prefer_tiktok_page, force=force, render=render, audio=audio)
+        except OSError as error:
+            if error.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}:
+                raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True) from error
+            raise MediaError(T.SERVICES_PIPELINE_SAVE_FAILED, code="storage_error", retryable=True) from error
+        except sqlite3.OperationalError as error:
+            if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
+                raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True) from error
+            raise
+
+    async def _resolve_short(self, link: VideoLink) -> VideoLink:
+        if link.is_short_tiktok:
+            return await self.comments.resolve(link)
+        try:
+            async with asyncio.timeout(4):
+                target = await self.http.resolve(link.url, lambda url: link.short_target(url) is not None)
+            return link.short_target(target) or link
+        except (MediaError, LinkError, TimeoutError) as error:
+            if isinstance(error, MediaError):
+                preserve_limits(error)
+            return link
+
+    @staticmethod
+    def _usable_cache(cached: MediaBundle | None, audio: bool) -> bool:
+        if not cached or (cached.motion_pending and not audio):
+            return False
+        # A file ID may survive local eviction, but deriving audio needs disk.
+        available = cached.audio or cached.audio_source
+        return (
+            not audio
+            or available is None
+            or available.path(cached.directory).is_file()
+            or (cached.audio_source is not None and cached.audio_source.path(cached.directory).is_file())
+        )
+
+    async def _fetch(
+        self,
+        link: VideoLink,
+        cache_key: str,
+        prefer_tiktok_page: bool,
+        *,
+        force: bool,
+        render: RenderOptions,
+        audio: bool,
+    ) -> MediaBundle:
         tools, photos, gallery = self.tools, self.photos, self.gallery
         if render != RenderOptions():
             settings = replace(
@@ -114,156 +202,168 @@ class MediaPipeline:
             tools = MediaTools(settings)
             photos = TikTokPhotos(settings, self.photos.http, tools)
             gallery = GalleryAdapter(settings, self.gallery.http, tools)
-        async with self.locks.hold(cache_key):
-            cached = self.database.get_cache(cache_key)
-            if cached and (not cached.motion_pending or audio) and not force:
-                # Missing local files can still be sent through Telegram's cache,
-                # but extracting a new track needs a local source.
-                available = cached.audio or cached.audio_source
-                if (
-                    not audio
-                    or available is None
-                    or available.path(cached.directory).is_file()
-                    or (cached.audio_source and cached.audio_source.path(cached.directory).is_file())
-                ):
-                    logger.info("media_cache hit=disk platform=%s", link.platform)
-                    return await self._audio(cached, cache_key) if audio else cached
-            # Keep the incoming request's key through redirects. Active jobs and
-            # ready deliveries protect this exact cache entry from maintenance.
-            if link.is_short_tiktok:
-                link = await self.comments.resolve(link)
-            if link.is_live:
-                raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
-            comment_link = link if link.comment_id else None
-            if comment_link:
-                link = link.without_comment
-            logger.info("media_fetch platform=%s force=%s", link.platform, force)
+        if not force:
+            with media_stage("cache_lookup", link.platform):
+                cached = self.database.get_cache(cache_key)
+            if self._usable_cache(cached, audio):
+                logger.info("media_cache hit=disk platform=%s", link.platform)
+                return await self._audio(cached, cache_key) if audio else cached
+        comment_link = link if link.comment_id else None
+        if comment_link:
+            link = link.without_comment
+        logger.info("media_fetch platform=%s force=%s", link.platform, force)
+        if (
+            shutil.disk_usage(self.settings.data_dir).free
+            < self.settings.min_free_bytes + self.settings.max_download_bytes * 2
+        ):
+            self.maintain(needed_free=self.settings.min_free_bytes + self.settings.max_download_bytes * 2)
             if (
                 shutil.disk_usage(self.settings.data_dir).free
                 < self.settings.min_free_bytes + self.settings.max_download_bytes * 2
             ):
-                self.maintain(needed_free=self.settings.min_free_bytes + self.settings.max_download_bytes * 2)
-                if (
-                    shutil.disk_usage(self.settings.data_dir).free
-                    < self.settings.min_free_bytes + self.settings.max_download_bytes * 2
-                ):
-                    raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True)
-            directory = Path(tempfile.mkdtemp(prefix="job-", dir=self.work))
-            comment_task = asyncio.create_task(self.comments.text(comment_link)) if comment_link else None
-            try:
-                async with asyncio.timeout(self.settings.download_timeout + self.settings.process_timeout * 2):
-                    bundle = None
-                    photo_error = None
-                    instagram_gallery = False
-                    if link.youtube_post_id:
-                        entries = await self.youtube_posts.entries(link)
-                        bundle = await gallery.render_entries(link, directory, entries)
-                    if instagram_video:
-                        try:
-                            entries = await self.instagram.entries(link)
-                            instagram_gallery = len(entries) > 1 or any(
-                                info.get("type") == "image" for _, info in entries
-                            )
-                            bundle = await gallery.render_entries(link, directory, entries)
-                        except MediaError as error:
-                            preserve_limits(error)
-                            instagram_gallery = instagram_gallery or isinstance(error, InstagramGalleryError)
-                            logger.info("instagram_embed_failed code=%s", error.code)
-                    if link.platform == "TikTok" and (prefer_tiktok_page or "/video/" not in link.url):
-                        try:
-                            bundle = await photos.download(link, directory)
-                        except MediaError as error:
-                            preserve_limits(error)
-                            photo_error = error
-                            logger.info("tiktok_photo_probe_failed code=%s", error.code)
-                    if bundle is None and link.platform in {"Instagram", "Reddit", "Pinterest", "TikTok", "X"}:
-                        # Reels and ordinary TikTok videos use the video extractor
-                        # first. Gallery discovery can otherwise consume the whole
-                        # request budget before an authenticated video is attempted.
-                        prefer_gallery = (
-                            (link.platform != "TikTok" and (not instagram_video or instagram_gallery))
-                            or isinstance(photo_error, PhotoModeError)
-                            or "/stor" in link.url
-                        )
-                        if prefer_gallery:
-                            try:
-                                bundle = await gallery.download(link, directory)
-                            except MediaError as error:
-                                preserve_limits(error)
-                                logger.info("gallery_probe_failed platform=%s code=%s", link.platform, error.code)
-                                if isinstance(photo_error, PhotoModeError):
-                                    raise photo_error from error
-                                if instagram_gallery:
-                                    raise
-                                photo_error = photo_error or error
-                    if bundle is None:
-                        try:
-                            source, title = await self.video.download(link, directory)
-                        except MediaError as video_error:
-                            preserve_limits(video_error)
-                            if link.platform == "TikTok" and "/video/" in link.url:
-                                # TikTok sometimes serves photo posts at a /video/ route.
-                                # Only check after video extraction failed.
-                                try:
-                                    bundle = await photos.download(link, directory)
-                                except MediaError as error:
-                                    preserve_limits(error)
-                                    photo_error = error
-                                    logger.info("tiktok_photo_fallback_failed code=%s", error.code)
-                            if bundle is None:
-                                if link.platform in {"TikTok", "X"} or instagram_video:
-                                    try:
-                                        bundle = await gallery.download(link, directory)
-                                    except MediaError as error:
-                                        preserve_limits(error)
-                                        logger.info("gallery_fallback_failed code=%s", error.code)
-                            if bundle is None:
-                                if photo_error and video_error.code == "extractor_failed":
-                                    raise photo_error from video_error
-                                raise
-                        if bundle is None:
-                            if isinstance(source, list):
-                                from core.models import Asset
-
-                                media = []
-                                for index, item in enumerate(source):
-                                    asset, _ = await tools.compatible_video(item, directory)
-                                    target = directory / f"media-{index:03}.mp4"
-                                    asset.path(directory).replace(target)
-                                    media.append(Asset(target.name, "video", asset.duration, asset.width, asset.height))
-                                bundle = MediaBundle(
-                                    directory, link.url, link.platform, title, None, media=tuple(media)
-                                )
-                        if bundle is None:
-                            video, has_audio = await tools.compatible_video(source, directory)
-                            bundle = MediaBundle(directory, link.url, link.platform, title, video, has_audio=has_audio)
-                    if comment_task:
-                        bundle = replace(bundle, source_url=comment_link.url, comment=await comment_task)
-                    keep = {asset.filename for asset in bundle.assets}
-                    for path in directory.iterdir():
-                        if path.is_file() and path.name not in keep:
-                            path.unlink()
-                    # Never replace files another chat may currently be sending.
-                    target = self.cache / (cache_key + "-" + uuid.uuid4().hex[:16])
-                    directory.replace(target)
-                    bundle = replace(bundle, directory=target)
+                raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True)
+        directory = Path(tempfile.mkdtemp(prefix="job-", dir=self.work))
+        comment_task = asyncio.create_task(self.comments.text(comment_link)) if comment_link else None
+        try:
+            async with asyncio.timeout(self.settings.download_timeout + self.settings.process_timeout * 2):
+                bundle = await self._extract(link, directory, tools, photos, gallery, prefer_tiktok_page)
+                if comment_task:
+                    bundle = replace(bundle, source_url=comment_link.url, comment=await comment_task)
+                keep = {asset.filename for asset in bundle.assets}
+                for path in directory.iterdir():
+                    if path.is_file() and path.name not in keep:
+                        path.unlink()
+                # Never replace files another chat may currently be sending.
+                target = self.cache / (cache_key + "-" + uuid.uuid4().hex[:16])
+                directory.replace(target)
+                bundle = replace(bundle, directory=target)
+                try:
                     self.database.put_cache(
                         cache_key,
                         bundle,
                         min(60, self.settings.cache_ttl) if bundle.motion_pending else self.settings.cache_ttl,
                     )
-                    return await self._audio(bundle, cache_key) if audio else bundle
-            except TimeoutError as error:
-                raise MediaError(T.SERVICES_PIPELINE_TIMEOUT, code="timeout", retryable=True) from error
-            except OSError as error:
-                raise MediaError(T.SERVICES_PIPELINE_SAVE_FAILED, code="storage_error", retryable=True) from error
-            finally:
-                if comment_task:
-                    if not comment_task.done():
-                        comment_task.cancel()
-                    await asyncio.gather(comment_task, return_exceptions=True)
-                if directory.exists():
-                    remove_directory(directory, self.work)
+                except Exception:
+                    remove_directory(target, self.cache)
+                    raise
+                return await self._audio(bundle, cache_key) if audio else bundle
+        except TimeoutError as error:
+            raise MediaError(T.SERVICES_PIPELINE_TIMEOUT, code="timeout", retryable=True) from error
+        finally:
+            if comment_task:
+                if not comment_task.done():
+                    comment_task.cancel()
+                await asyncio.gather(comment_task, return_exceptions=True)
+            if directory.exists():
+                remove_directory(directory, self.work)
+
+    async def _extract(
+        self,
+        link: VideoLink,
+        directory: Path,
+        tools: MediaTools,
+        photos: TikTokPhotos,
+        gallery: GalleryAdapter,
+        prefer_tiktok_page: bool,
+    ) -> MediaBundle:
+        instagram_video = link.platform == "Instagram" and video_post_id(link.url) is not None
+        gallery_attempted = False
+        photo_attempted = False
+        tiktok_photo = link.platform == "TikTok" and "/photo/" in urlsplit(link.url).path
+        bundle = None
+        photo_error = None
+        instagram_gallery = False
+        if link.youtube_post_id:
+            with media_stage("youtube_post", link.platform):
+                entries = await self.youtube_posts.entries(link)
+                return await gallery.render_entries(link, directory, entries)
+        if instagram_video:
+            try:
+                with media_stage("instagram_metadata", link.platform):
+                    entries = await self.instagram.entries(link)
+                instagram_gallery = len(entries) > 1 or any(info.get("type") == "image" for _, info in entries)
+                bundle = await gallery.render_entries(link, directory, entries)
+            except MediaError as error:
+                preserve_limits(error)
+                instagram_gallery = instagram_gallery or isinstance(error, InstagramGalleryError)
+                logger.info("instagram_embed_failed code=%s", error.code)
+        if link.platform == "TikTok" and (prefer_tiktok_page or "/video/" not in link.url):
+            photo_attempted = True
+            try:
+                with media_stage("tiktok_direct", link.platform):
+                    bundle = await photos.download(link, directory)
+            except MediaError as error:
+                preserve_limits(error)
+                photo_error = error
+                logger.info("tiktok_photo_probe_failed code=%s", error.code)
+        if bundle is None and link.platform in {"Instagram", "Reddit", "Pinterest", "TikTok", "X"}:
+            # Reels and ordinary TikTok videos use the video extractor
+            # first. Gallery discovery can otherwise consume the whole
+            # request budget before an authenticated video is attempted.
+            prefer_gallery = (
+                (
+                    link.platform != "TikTok"
+                    and not link.url.startswith("https://v.redd.it/")
+                    and (not instagram_video or instagram_gallery)
+                )
+                or tiktok_photo
+                or isinstance(photo_error, PhotoModeError)
+                or "/stor" in link.url
+            )
+            if prefer_gallery:
+                gallery_attempted = True
+                try:
+                    with media_stage("gallery", link.platform):
+                        bundle = await gallery.download(link, directory)
+                except MediaError as error:
+                    preserve_limits(error)
+                    logger.info("gallery_probe_failed platform=%s code=%s", link.platform, error.code)
+                    if isinstance(photo_error, PhotoModeError):
+                        raise photo_error from error
+                    if instagram_gallery or tiktok_photo:
+                        raise
+                    photo_error = photo_error or error
+        if bundle is None:
+            try:
+                with media_stage("video_extractor", link.platform):
+                    source, title = await self.video.download(link, directory)
+            except MediaError as video_error:
+                preserve_limits(video_error)
+                if not photo_attempted and link.platform == "TikTok" and "/video/" in link.url:
+                    # TikTok sometimes serves photo posts at a /video/ route.
+                    # Only check after video extraction failed.
+                    try:
+                        with media_stage("tiktok_direct", link.platform):
+                            bundle = await photos.download(link, directory)
+                    except MediaError as error:
+                        preserve_limits(error)
+                        photo_error = error
+                        logger.info("tiktok_photo_fallback_failed code=%s", error.code)
+                if bundle is None:
+                    if not gallery_attempted and link.platform in {"TikTok", "X", "Instagram", "Reddit", "Pinterest"}:
+                        try:
+                            with media_stage("gallery", link.platform):
+                                bundle = await gallery.download(link, directory)
+                        except MediaError as error:
+                            preserve_limits(error)
+                            logger.info("gallery_fallback_failed code=%s", error.code)
+                if bundle is None:
+                    if photo_error and video_error.code == "extractor_failed":
+                        raise photo_error from video_error
+                    raise
+            if bundle is None:
+                if isinstance(source, list):
+                    media = []
+                    for index, item in enumerate(source):
+                        asset, _ = await tools.compatible_video(item, directory)
+                        target = directory / f"media-{index:03}.mp4"
+                        asset.path(directory).replace(target)
+                        media.append(Asset(target.name, "video", asset.duration, asset.width, asset.height))
+                    bundle = MediaBundle(directory, link.url, link.platform, title, None, media=tuple(media))
+            if bundle is None:
+                video, has_audio = await tools.compatible_video(source, directory)
+                bundle = MediaBundle(directory, link.url, link.platform, title, video, has_audio=has_audio)
+        return bundle
 
     async def _audio(self, bundle: MediaBundle, cache_key: str) -> MediaBundle:
         if bundle.audio and bundle.audio.path(bundle.directory).is_file():
@@ -275,7 +375,7 @@ class MediaPipeline:
         try:
             # The caller holds the cache-key lock. Publish only a completed track;
             # cancellation cannot leave a partial file in the shared manifest.
-            with self.using(bundle):
+            with self.using(bundle), media_stage("audio_extract", bundle.platform):
                 async with asyncio.timeout(self.settings.process_timeout):
                     audio = await self.tools.extract_audio(source.path(bundle.directory), directory)
                 if audio is None:

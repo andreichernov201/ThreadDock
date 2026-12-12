@@ -142,6 +142,8 @@ class Application:
             if requests
             else 0
         )
+        if count:
+            self.queue.wake()
         if requests:
             logger.info(
                 "download_submit chat=%s message=%s business=%s links=%s queued=%s suppressed=%s",

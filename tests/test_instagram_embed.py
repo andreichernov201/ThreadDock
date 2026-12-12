@@ -62,6 +62,13 @@ class EmbedParserTests(unittest.TestCase):
         with self.assertRaises(MediaError):
             parse_embed(page(media), "wanted", 100)
 
+    def test_invalid_carousel_url_keeps_the_confirmed_gallery_status(self):
+        still = {"is_video": False, "display_url": "http://invalid.example/photo.jpg"}
+        media = {"shortcode": "wanted", "edge_sidecar_to_children": {"edges": [{"node": still}, {"node": video()}]}}
+        with self.assertRaises(InstagramGalleryError) as caught:
+            parse_embed(page(media), "wanted", 100)
+        self.assertEqual(caught.exception.code, "unsafe_url")
+
     def test_only_single_post_video_routes_are_eligible(self):
         for path in ("/reel/wanted/", "/reels/wanted/", "/tv/wanted/", "/author/reel/wanted/"):
             self.assertEqual(video_post_id("https://www.instagram.com" + path), "wanted")

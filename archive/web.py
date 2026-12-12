@@ -13,6 +13,7 @@ from archive.analytics import statistics_for
 from archive.auth import AuthenticationError, hash_pin, new_token, token_hash, validate_init_data, verify_pin
 from archive.dashboard import dashboard_for
 from archive.exports import FORMATS
+from archive.previews import VIDEO_FORMATS
 from archive.timezones import date_bounds
 from core import texts as T
 from core.errors import MediaError
@@ -543,11 +544,21 @@ def create_web_app(service) -> web.Application:
             )
         )
 
-    @routes.get("/api/media/{id:[a-f0-9]{32}}/file")
-    async def media_file(request):
+    def archive_media(request):
         media = repository.media(request["owner"]["owner_id"], request.match_info["id"])
         if media is None:
             raise LookupError()
+        return media
+
+    def local_media_file(media):
+        path = service.safe_path(media["local_path"], service.blobs / str(media["owner_id"]))
+        if not path.is_file():
+            raise LookupError()
+        return path
+
+    @routes.get("/api/media/{id:[a-f0-9]{32}}/file")
+    async def media_file(request):
+        media = archive_media(request)
         if not media["local_path"]:
             key, fallback = (
                 ("protected_media", T.ARCHIVE_WEB_PROTECTED_MEDIA)
@@ -555,9 +566,7 @@ def create_web_app(service) -> web.Application:
                 else ("remote_media", T.ARCHIVE_WEB_REMOTE_MEDIA)
             )
             return api_problem(request, 409, key, key, fallback)
-        path = service.safe_path(media["local_path"], service.blobs)
-        if not path.is_file():
-            raise LookupError()
+        path = local_media_file(media)
         safe_mime = (
             media["mime_type"]
             if media["mime_type"]
@@ -580,6 +589,28 @@ def create_web_app(service) -> web.Application:
         if safe_mime == "application/octet-stream":
             response.headers["Content-Disposition"] = "attachment"
         return response
+
+    @routes.get("/api/media/{id:[a-f0-9]{32}}/preview", allow_head=False)
+    async def media_preview(request):
+        media = archive_media(request)
+        if media["mime_type"] not in VIDEO_FORMATS or not media["local_path"]:
+            raise LookupError()
+        path = local_media_file(media)
+        preview = await service.previews.get(path, media["mime_type"])
+        # Preview generation can yield while an owner deletes the media or locks the session.
+        session = repository.session(request.headers["Authorization"][7:])
+        if session is None:
+            raise web.HTTPUnauthorized()
+        owner = repository.owner(session["owner_id"])
+        if owner is None:
+            raise web.HTTPUnauthorized()
+        if owner["pin_hash"] and session["unlocked_until"] <= time.time():
+            return api_problem(request, 423, "locked", "locked", T.ARCHIVE_WEB_ARCHIVE_LOCKED)
+        if archive_media(request)["local_path"] != media["local_path"]:
+            raise LookupError()
+        if preview is None:
+            return web.Response(status=204)
+        return web.Response(body=preview, content_type="image/webp")
 
     @routes.post("/api/media/{id:[a-f0-9]{32}}/send")
     async def send_media(request):

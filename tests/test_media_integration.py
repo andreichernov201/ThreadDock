@@ -7,6 +7,7 @@ import unittest
 from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
+from core.errors import MediaError
 from services.links import normalize_url
 from services.media import MediaTools
 from services.pipeline import MediaPipeline
@@ -55,6 +56,170 @@ class FFmpegIntegrationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             timeout=20,
         )
         return path
+
+    def video_fixture(self, name, *, video="libx264", audio="aac", extra=()):
+        path = self.root / name
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=2",
+                "-c:v",
+                video,
+                "-threads:v",
+                "2",
+                "-c:a",
+                audio,
+                *extra,
+                str(path),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+        return path
+
+    async def test_faststart_mp4_is_verified_and_passed_through(self):
+        source = self.video_fixture("fast.mp4", extra=("-movflags", "+faststart"))
+        self.tools.probe = AsyncMock(wraps=self.tools.probe)
+        self.tools.ffmpeg = AsyncMock(wraps=self.tools.ffmpeg)
+
+        asset, has_audio = await self.tools.compatible_video(source, self.root)
+
+        self.assertTrue(has_audio)
+        self.assertEqual(source.read_bytes(), asset.path(self.root).read_bytes())
+        self.tools.probe.assert_awaited_once_with(source)
+        self.tools.ffmpeg.assert_awaited_once()
+        self.assertIn("null", self.tools.ffmpeg.call_args.args[0])
+
+    async def test_remux_uses_faststart_and_normalizes_metadata_without_encoding(self):
+        source = self.video_fixture("late.mp4", extra=("-metadata", "title=private-fixture"))
+        self.tools.ffmpeg = AsyncMock(wraps=self.tools.ffmpeg)
+
+        asset, has_audio = await self.tools.compatible_video(source, self.root)
+
+        self.assertTrue(has_audio)
+        result = asset.path(self.root).read_bytes()
+        self.assertLess(result.index(b"moov"), result.index(b"mdat"))
+        self.assertNotIn(b"private-fixture", result)
+        mux, verification = (call.args[0] for call in self.tools.ffmpeg.call_args_list)
+        self.assertEqual(mux[mux.index("-c:v") + 1], "copy")
+        self.assertEqual(mux[mux.index("-c:a") + 1], "copy")
+        self.assertIn("null", verification)
+
+    async def test_extra_streams_are_discarded_before_resizing_an_oversized_source(self):
+        short = self.video_fixture("single-audio.mp4")
+        source = self.root / "extra-audio.mkv"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-i",
+                str(short),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:duration=2",
+                "-map",
+                "0:v",
+                "-map",
+                "0:a",
+                "-map",
+                "1:a",
+                "-c",
+                "copy",
+                "-c:a:1",
+                "pcm_s16le",
+                str(source),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+        limit = short.stat().st_size + 1000
+        self.assertGreater(source.stat().st_size, limit)
+        tools = MediaTools(replace(self.settings, max_upload_bytes=limit))
+        tools.ffmpeg = AsyncMock(wraps=tools.ffmpeg)
+
+        asset, has_audio = await tools.compatible_video(source, self.root)
+
+        self.assertTrue(has_audio)
+        self.assertLessEqual(asset.path(self.root).stat().st_size, limit)
+        mux, _ = (call.args[0] for call in tools.ffmpeg.call_args_list)
+        self.assertEqual(mux[mux.index("-c:v") + 1], "copy")
+        self.assertEqual((await tools.probe(asset.path(self.root))).stream_count, 2)
+
+    async def test_incompatible_audio_preserves_compatible_video(self):
+        source = self.video_fixture("opus.mkv", audio="libopus")
+        self.tools.ffmpeg = AsyncMock(wraps=self.tools.ffmpeg)
+
+        asset, has_audio = await self.tools.compatible_video(source, self.root)
+
+        self.assertTrue(has_audio)
+        self.assertEqual((await self.tools.probe(asset.path(self.root))).audio_codec, "aac")
+        mux, verification = (call.args[0] for call in self.tools.ffmpeg.call_args_list)
+        self.assertEqual(mux[mux.index("-c:v") + 1], "copy")
+        self.assertEqual(mux[mux.index("-c:a") + 1], "aac")
+        self.assertIn("0:V:0", verification)
+        self.assertNotIn("0:a:0", verification)
+
+    async def test_encoder_initialization_failure_falls_back_once_to_cpu(self):
+        source = self.video_fixture("vp9.webm", video="libvpx-vp9", audio="libopus")
+        tools = MediaTools(replace(self.settings, video_encoder="h264_nvenc"))
+        accelerated = []
+
+        async def fail_nvenc(command, **kwargs):
+            if "h264_nvenc" in command:
+                accelerated.append(command)
+                return ProcessResult(1, b"", b"[h264_nvenc] Cannot load libcuda.so.1")
+            return await local_process(command, **kwargs)
+
+        tools.ffmpeg = AsyncMock(wraps=tools.ffmpeg)
+        with patch("services.media.run_process", side_effect=fail_nvenc):
+            asset, has_audio = await tools.compatible_video(source, self.root)
+
+        self.assertTrue(has_audio)
+        self.assertEqual((await tools.probe(asset.path(self.root))).video_codec, "h264")
+        self.assertEqual(len(accelerated), 1)
+        self.assertEqual(tools.ffmpeg.await_count, 2)
+        self.assertIn("libx264", tools.ffmpeg.call_args.args[0])
+
+    async def test_fast_path_checks_late_frames_even_when_header_is_intact(self):
+        source = self.video_fixture("corrupt.mp4", extra=("-movflags", "+faststart"))
+        with source.open("r+b") as file:
+            file.seek(-4000, 2)
+            file.write(bytes(4000))
+        self.tools.ffmpeg = AsyncMock(wraps=self.tools.ffmpeg)
+
+        with self.assertRaises(MediaError):
+            await self.tools.compatible_video(source, self.root)
+
+        self.tools.ffmpeg.assert_awaited_once()
+        self.assertIn("null", self.tools.ffmpeg.call_args.args[0])
+        self.assertFalse((self.root / "video.mp4").exists())
+
+    async def test_truncated_mp4_is_rejected_and_partial_output_is_removed(self):
+        source = self.video_fixture("truncated.mp4", extra=("-movflags", "+faststart"))
+        source.write_bytes(source.read_bytes()[:-2000])
+
+        with self.assertRaises(MediaError):
+            await self.tools.compatible_video(source, self.root)
+
+        self.assertFalse((self.root / "video.mp4").exists())
+        self.assertEqual(list(self.root.glob(".video-*.mp4")), [])
 
     async def test_one_photo_without_music(self):
         photo = self.fixture("one.jpg", "red")

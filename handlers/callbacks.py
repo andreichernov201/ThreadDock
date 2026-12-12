@@ -60,6 +60,8 @@ async def media_action(query: CallbackQuery, app: Application) -> None:
     except MediaError as error:
         await query.answer(str(error), show_alert=True)
         return
+    if outcome == "accepted":
+        app.queue.wake()
     answers = {
         "accepted": T.text("HANDLERS_CALLBACKS_QUEUED"),
         "queued": T.text("HANDLERS_CALLBACKS_ALREADY_QUEUED"),

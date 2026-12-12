@@ -77,6 +77,23 @@ class DeliveryTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         await self.delivery.deliver(job, bundle)
         self.assertEqual(self.bot.send_video.await_count, 2)
 
+    async def test_permission_revoked_during_cached_send_prevents_fallback_upload(self):
+        self.database.set_group(-123, True)
+        job, bundle = self.job(chat_id=-123), self.bundle()
+        self.database.save_file_id(123, job.cache_key, "video.mp4", "video", "expired")
+
+        async def reject(**options):
+            self.database.set_group(-123, False)
+            raise TelegramBadRequest(method=SendVideo(chat_id=-123, video="expired"), message="wrong file identifier")
+
+        self.bot.send_video.side_effect = reject
+
+        with self.assertRaises(MediaError) as caught:
+            await self.delivery.deliver(job, bundle)
+
+        self.assertEqual(caught.exception.code, "permission_revoked")
+        self.bot.send_video.assert_awaited_once()
+
     async def test_missing_asset_is_detected_before_sending(self):
         job, bundle = self.job(), self.bundle()
         (bundle.directory / "video.mp4").unlink()

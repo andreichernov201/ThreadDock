@@ -589,7 +589,16 @@ const assert = require("node:assert/strict");
         }));
         const expired = { ...testMedia[0], id: "f".repeat(32), filename: "expired-fixture.jpg", status: "remote", ephemeral: 1 };
         const layoutRequests = [];
-        let holdStats, holdDetail, statsStarted, detailStarted;
+        const webp = Buffer.from("UklGRjYAAABXRUJQVlA4ICoAAACwAQCdASoQABAAAgA0JaACdLoABDAAAP7eEn/wQW1Hphx4f9x2Buu8QAA=", "base64");
+        const farVideo = { ...testMedia[1], id: "9".repeat(32), filename: "offscreen.mp4" };
+        const gallery = [
+            testMedia[1],
+            ...Array.from({ length: 24 }, (_, i) => ({
+                ...testMedia[4], id: (100 + i).toString(16).padStart(32, "0"), filename: `fixture-${i}.pdf`,
+            })),
+            farVideo,
+        ];
+        let holdStats, holdDetail, holdPreview, statsStarted, detailStarted, previewStarted;
         const typedRecord = {
             id: 501, chat_id: 1, chat_title: longName, body: "Synthetic alpha record",
             sent_at: Math.floor(Date.now() / 1000), kind: "view_once", category: "view_once",
@@ -632,6 +641,17 @@ const assert = require("node:assert/strict");
                 }
                 return route.fulfill({ json: typedRecord }).catch(() => {});
             }
+            if (endpoint === "/api/gallery") {
+                return route.fulfill({ json: { items: gallery } });
+            }
+            if (endpoint.endsWith("/preview")) {
+                assert.match(request.headers().authorization, /^Bearer owner-[ab]$/);
+                if (holdPreview) {
+                    previewStarted();
+                    await holdPreview;
+                }
+                return route.fulfill({ contentType: "image/webp", body: webp }).catch(() => {});
+            }
             if (endpoint.endsWith("/file")) {
                 const file = testMedia.find(({ id }) => endpoint.includes(id));
                 return route.fulfill({ contentType: file?.mime_type || "application/octet-stream", body: "synthetic media" });
@@ -657,13 +677,54 @@ const assert = require("node:assert/strict");
         await layout.getByText("Для отправки нужна сохранённая копия.", { exact: true }).waitFor();
         assert(!layoutRequests.includes(`/api/media/${expired.id}/file`));
         await layout.locator('dialog button[data-action="close-modal"]').click();
-        const previewSelectors = ["img.full-media", "video.full-media", "audio.full-media", "video.round-video", "a[download]"];
+        const firstVideo = testMedia[1];
+        const videoPreviewPath = `/api/media/${firstVideo.id}/preview`;
+        let releasePreview;
+        holdPreview = new Promise((resolve) => { releasePreview = resolve; });
+        const startingPreview = new Promise((resolve) => { previewStarted = resolve; });
+        await layout.locator(".event-row").first().click();
+        await layout.locator(`[data-id="${firstVideo.id}"]`).click();
+        await startingPreview;
+        const cancelledPreview = layout.waitForEvent("requestfailed", {
+            predicate: (request) => new URL(request.url()).pathname === videoPreviewPath,
+        });
+        await layout.locator('dialog button[data-action="close-modal"]').click();
+        await cancelledPreview;
+        releasePreview();
+        holdPreview = null;
+
+        const previewSelectors = ["img.full-media", ".archive-video-preview img", "audio.full-media", ".archive-video-preview img", "a[download]"];
         for (const [i, file] of testMedia.entries()) {
             await layout.locator(".event-row").first().click();
             await layout.locator(`[data-id="${file.id}"]`).click();
             await layout.locator("dialog " + previewSelectors[i]).waitFor();
+            if (file.mime_type === "video/mp4") {
+                assert.equal(await layout.locator("dialog video, dialog a[download]").count(), 0);
+                assert(await layout.locator('dialog [data-action="send-media"]').isVisible());
+                assert(!layoutRequests.includes(`/api/media/${file.id}/file`));
+            }
             await layout.locator('dialog button[data-action="close-modal"]').click();
         }
+
+        await layout.locator('.bottom-nav [data-view="gallery"]').click();
+        await layout.locator(`#preview-${firstVideo.id} img`).waitFor();
+        await screenshot("layout-gallery-video-preview-320", layout);
+        assert(!layoutRequests.includes(`/api/media/${farVideo.id}/preview`));
+        await layout.locator(`#preview-${farVideo.id}`).scrollIntoViewIfNeeded();
+        await layout.locator(`#preview-${farVideo.id} img`).waitFor();
+        assert(!layoutRequests.includes(`/api/media/${farVideo.id}/file`));
+        await layout.setViewportSize({ width: 1200, height: 750 });
+        await layout.evaluate(() => scrollTo({ top: 0, behavior: "instant" }));
+        await layout.waitForFunction((id) => {
+            const image = document.querySelector(`#preview-${id} img`);
+            const box = image?.getBoundingClientRect();
+            return box && box.height > 0 && box.top >= 0 && box.bottom < innerHeight && image.complete;
+        }, firstVideo.id);
+        await layout.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await screenshot("layout-gallery-video-preview-1200", layout);
+        await layout.locator('.bottom-nav [data-view="feed"]').click();
+        await layout.getByText("Synthetic alpha record", { exact: true }).waitFor();
+        await layout.setViewportSize({ width: 320, height: 750 });
 
         let releaseStats;
         holdStats = new Promise((resolve) => { releaseStats = resolve; });

@@ -65,6 +65,17 @@ class OrderedQueueTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.delivery.text.assert_awaited_once()
         self.assertEqual(self.database.get_job(second.id)["status"], "failed")
 
+    async def test_same_message_alias_does_not_replay_an_uncertain_delivery(self):
+        first, second = self.enqueue_pair()
+        self.database.remember_cache_alias(first.cache_key, second.cache_key, second.url)
+        self.database.status(first.id, "uncertain", "delivery_uncertain")
+        await self.queue._process(second, prepare_only=True)
+
+        await self.queue._deliver_ready(self.database.claim_ready())
+
+        self.assertEqual(self.database.get_job(second.id)["status"], "cancelled")
+        self.delivery.deliver.assert_not_awaited()
+
     async def test_ready_bundle_survives_restart(self):
         job = self.job()
         bundle = self.bundle()
@@ -75,6 +86,20 @@ class OrderedQueueTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         await self.queue._deliver_ready(self.database.claim_ready())
         self.assertEqual(self.database.get_job(job.id)["status"], "done")
         self.assertEqual(self.pipeline.fetch.await_count, 1)
+
+    async def test_submit_and_preparation_wake_idle_workers(self):
+        delivered = asyncio.Event()
+        self.pipeline.clean_work = lambda: None
+        self.pipeline.maintain = lambda: None
+        self.delivery.deliver.side_effect = lambda *args: delivered.set()
+        self.queue.start()
+        try:
+            await asyncio.sleep(0)
+            self.database.enqueue([("one", "https://youtu.be/one", "one")], Destination(10, 1, 20), "video", 100)
+            self.queue.wake()
+            await asyncio.wait_for(delivered.wait(), 0.5)
+        finally:
+            await self.queue.close()
 
     def test_claimed_delivery_and_its_error_survive_restart(self):
         job = self.job()

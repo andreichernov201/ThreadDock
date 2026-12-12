@@ -1,10 +1,13 @@
+import asyncio
 import importlib.util
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from core.errors import MediaError
-from services.http import PublicHttp
+from services.http import DownloadBudget, PublicHttp
 
 
 class Response:
@@ -50,10 +53,74 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             await client.get("https://site.example/post", 100)
 
     async def test_temporary_source_status_is_retryable(self):
-        client = self.client([Response(status=503)])
+        client = self.client([Response(status=503), Response(status=503)])
         with self.assertRaises(MediaError) as captured:
             await client.get("https://site.example/post", 100)
         self.assertTrue(captured.exception.retryable)
+
+    async def test_cooldown_and_denied_status_are_not_retried_inline(self):
+        for status, headers, after, code in (
+            (403, {}, None, "source_http"),
+            (429, {"Retry-After": "12"}, 12, "source_rate_limited"),
+            (503, {"Retry-After": "8"}, 8, "source_http"),
+        ):
+            with self.subTest(status=status):
+                client = self.client([Response(status=status, headers=headers)])
+                with self.assertRaises(MediaError) as captured:
+                    await client.get("https://site.example/post", 100)
+                self.assertEqual(captured.exception.retry_after, after)
+                self.assertEqual(captured.exception.code, code)
+                client.session.get.assert_called_once()
+
+    async def test_transient_status_can_recover_in_one_bounded_retry(self):
+        client = self.client([Response(status=502), Response(body=b"recovered")])
+        self.assertEqual((await client.get("https://site.example/post", 100)).body, b"recovered")
+        self.assertEqual(client.session.get.call_count, 2)
+
+    async def test_share_redirect_stops_before_downloading_canonical_page(self):
+        target = "https://site.example/post"
+        client = self.client([Response(status=302, headers={"Location": target})])
+        self.assertEqual(await client.resolve("https://site.example/short", lambda url: url == target), target)
+        client.session.get.assert_called_once()
+
+    async def test_atomic_file_and_shared_budget_are_restored_after_cancellation(self):
+        started = asyncio.Event()
+
+        class InterruptedResponse(Response):
+            async def iter_chunked(self, size):
+                yield b"first chunk"
+                started.set()
+                await asyncio.Future()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            target = directory / "existing"
+            target.write_bytes(b"existing contents")
+            client = self.client([InterruptedResponse()])
+            budget = DownloadBudget(100)
+            request = asyncio.create_task(
+                client.get("https://site.example/file", 100, destination=target, budget=budget)
+            )
+            await asyncio.wait_for(started.wait(), 1)
+            self.assertLess(budget.remaining, 100)
+            request.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await request
+            self.assertEqual(budget.remaining, 100)
+            self.assertEqual(target.read_bytes(), b"existing contents")
+            self.assertEqual(list(directory.iterdir()), [target])
+
+    async def test_shared_budget_bounds_sum_of_otherwise_valid_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            client = self.client([Response(body=b"1234"), Response(body=b"5678")])
+            budget = DownloadBudget(7)
+            await client.get("https://site.example/one", 100, destination=directory / "one", budget=budget)
+            with self.assertRaises(MediaError) as captured:
+                await client.get("https://site.example/two", 100, destination=directory / "two", budget=budget)
+            self.assertEqual(captured.exception.code, "file_too_large")
+            self.assertEqual(budget.remaining, 3)
+            self.assertEqual([item.name for item in directory.iterdir()], ["one"])
 
 
 @unittest.skipUnless(importlib.util.find_spec("curl_cffi"), "curl_cffi media extra is not installed")

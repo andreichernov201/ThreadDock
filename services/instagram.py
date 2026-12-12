@@ -8,7 +8,7 @@ from http.cookiejar import CookieJar, MozillaCookieJar
 from config import Settings
 from core import texts as T
 from core.errors import MediaError
-from services.http import PublicHttp, check_https_url
+from services.http import PublicHttp, check_https_url, response_error
 from services.links import VideoLink
 
 
@@ -57,6 +57,12 @@ def parse_embed(page: str, expected_id: str, maximum: int) -> list[tuple[str, di
             check_https_url(url)
             entries.append((url, {"type": kind, "extension": "mp4" if kind == "video" else "jpg"}))
         return entries
+    except MediaError as error:
+        if gallery:
+            raise InstagramGalleryError(
+                str(error), code=error.code, retryable=error.retryable, retry_after=error.retry_after
+            ) from error
+        raise
     except (ValueError, KeyError, TypeError, AttributeError) as error:
         kind = InstagramGalleryError if gallery else MediaError
         raise kind(T.DOWNLOAD_UNAVAILABLE, code="instagram_embed_missing") from error
@@ -105,6 +111,8 @@ class InstagramEmbed:
                         stream=True,
                     )
                     try:
+                        if response.status_code in {429, 503}:
+                            raise response_error(response.status_code, response.headers)
                         if response.status_code != 200:
                             raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="instagram_embed_missing")
                         body = bytearray()
