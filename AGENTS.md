@@ -26,6 +26,11 @@ Update the relevant documentation when a change alters a documented contract.
 - Preserve ordering within each conversation and deduplication across mirrored
   Business updates. Recheck permissions before delivery. A restart can resume
   pending work, but an uncertain Telegram send must not trigger an automatic resend.
+- Keep inline delivery in step with the regular downloader when adding or changing
+  supported links, formats, or delivery options. Share extraction and rendering
+  for videos, photos, albums, slideshows, audio and other supported media. If an
+  inline result cannot carry the complete output, provide a clear way to use
+  regular delivery for that link. Preserve every item in its original order.
 - Use `PublicHttp` or `SafeProxy` for external media. Give FFmpeg local files only.
   Keep permanent archive files independent of the downloader's expiring cache.
 - Use synthetic fixtures and temporary databases. Keep `.env`, `secrets/`, `data/`
@@ -54,6 +59,7 @@ uv run python scripts/check.py --full
 | Archive repository, schema or API | Upgrade a database with existing records. With two owners, exercise the changed operation and check that one owner cannot access or change the other's data. See [archive tests](tests/test_archive.py) and [lifecycle tests](tests/test_archive_lifecycle.py). |
 | Queues, retries or Business delivery | Cover restart recovery, delivery order or duplicate updates as applicable. Distinguish an explicit send failure from an uncertain result. See [queue tests](tests/test_ordered_queue.py) and [Business tests](tests/test_business_dedup.py). |
 | Media extraction, cache or rendering | Run `--full` and exercise the affected path with a fixture. Use the [release checklist](docs/release-checklist.md) for live checks on the affected source, server or Telegram route. |
+| Inline delivery | Check the affected format in regular delivery and inline, with and without a cached Telegram file. For results that require regular delivery, verify that the inline response directs the user there with the same link. |
 | Mini App | Run `--full`. For visual changes, inspect the Playwright fixture at mobile and desktop widths. Check the altered interaction in [Playwright](tests/ui_smoke.cjs), including confirmation and the visible outcome for destructive actions. |
 
 ## Dependencies and delivery
