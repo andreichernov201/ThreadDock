@@ -41,6 +41,58 @@ def is_file_id_error(error: TelegramBadRequest) -> bool:
     return any(part in text for part in ("wrong file", "file reference", "file_id", "failed to get http url content"))
 
 
+async def send_group(bot, assets, inputs, options, caption_options=None):
+    media = []
+    for index, (asset, value) in enumerate(zip(assets, inputs, strict=True)):
+        item_options = (caption_options or {}) if index == 0 else {}
+        if asset.kind == "photo":
+            item = InputMediaPhoto(media=value, **item_options)
+        elif asset.kind == "video":
+            item = InputMediaVideo(
+                media=value,
+                duration=int(asset.duration),
+                width=asset.width,
+                height=asset.height,
+                supports_streaming=True,
+                **item_options,
+            )
+        else:
+            item = InputMediaDocument(media=value, **item_options)
+        media.append(item)
+    return await bot.send_media_group(**options, media=media)
+
+
+async def send_single(bot, asset, value, options, *, title="", markup=None):
+    if asset.kind == "video":
+        return await bot.send_video(
+            **options,
+            video=value,
+            duration=int(asset.duration),
+            width=asset.width,
+            height=asset.height,
+            supports_streaming=True,
+            reply_markup=markup,
+        )
+    if asset.kind == "audio":
+        return await bot.send_audio(
+            **options,
+            audio=value,
+            title=title[:64],
+            duration=int(asset.duration),
+            reply_markup=markup,
+        )
+    if asset.kind == "photo":
+        return await bot.send_photo(**options, photo=value, reply_markup=markup)
+    return await bot.send_document(**options, document=value)
+
+
+def sent_file_id(message, asset: Asset) -> str | None:
+    remote = getattr(message, asset.kind, None)
+    if asset.kind == "photo" and remote:
+        remote = remote[-1]
+    return remote.file_id if remote else None
+
+
 class TelegramDelivery:
     def __init__(self, bot: Bot, database: Database, settings: Settings):
         self.bot, self.database, self.settings = bot, database, settings
@@ -101,49 +153,11 @@ class TelegramDelivery:
         options = target_options(job.destination)
         caption_options = {"caption": comment_caption(caption), "parse_mode": None} if caption else {}
         if len(assets) > 1:
-            media = []
-            for index, (asset, value) in enumerate(zip(assets, inputs, strict=True)):
-                item_options = caption_options if index == 0 else {}
-                if asset.kind == "photo":
-                    media.append(InputMediaPhoto(media=value, **item_options))
-                elif asset.kind == "video":
-                    media.append(
-                        InputMediaVideo(
-                            media=value,
-                            duration=int(asset.duration),
-                            width=asset.width,
-                            height=asset.height,
-                            supports_streaming=True,
-                            **item_options,
-                        )
-                    )
-                else:
-                    media.append(InputMediaDocument(media=value, **item_options))
-            return await self.bot.send_media_group(**options, media=media)
-        asset, value = assets[0], inputs[0]
+            return await send_group(self.bot, assets, inputs, options, caption_options)
         options.update(caption_options)
-        if asset.kind == "video":
-            result = await self.bot.send_video(
-                **options,
-                video=value,
-                duration=int(asset.duration),
-                width=asset.width,
-                height=asset.height,
-                supports_streaming=True,
-                reply_markup=self.keyboard(job, bundle),
-            )
-        elif asset.kind == "audio":
-            result = await self.bot.send_audio(
-                **options,
-                audio=value,
-                title=bundle.title[:64],
-                duration=int(asset.duration),
-                reply_markup=self.keyboard(job, bundle),
-            )
-        elif asset.kind == "photo":
-            result = await self.bot.send_photo(**options, photo=value, reply_markup=self.keyboard(job, bundle))
-        else:
-            result = await self.bot.send_document(**options, document=value, reply_markup=self.keyboard(job, bundle))
+        result = await send_single(
+            self.bot, assets[0], inputs[0], options, title=bundle.title, markup=self.keyboard(job, bundle)
+        )
         return [result]
 
     async def deliver(self, job: Job, bundle: MediaBundle) -> None:
@@ -202,11 +216,8 @@ class TelegramDelivery:
                     round((time.monotonic() - started) * 1000),
                 )
             for asset, message in zip(piece, messages, strict=True):
-                remote = getattr(message, asset.kind, None)
-                if asset.kind == "photo" and remote:
-                    remote = remote[-1]
-                if remote:
-                    self.database.save_file_id(self.bot.id, job.cache_key, asset.filename, asset.kind, remote.file_id)
+                if file_id := sent_file_id(message, asset):
+                    self.database.save_file_id(self.bot.id, job.cache_key, asset.filename, asset.kind, file_id)
             self.database.remember_delivery(job.cache_key, bundle)
             if (
                 len(piece) > 1
