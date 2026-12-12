@@ -13,6 +13,7 @@ from zipfile import ZipFile
 
 from aiohttp.test_utils import TestClient, TestServer
 
+from archive.auth import hash_pin
 from archive.config import PREFETCH_TTL
 from archive.exports import bundle_export
 from archive.service import ArchiveService
@@ -372,6 +373,61 @@ class ArchiveIsolationTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             headers=headers,
         )
         self.assertEqual(stats.status, 404)
+
+    async def test_video_preview_authorizes_owner_pin_and_deletion(self):
+        item = self.photo("stored-video", filename="clip.mp4", kind="video", mime_type="video/mp4")
+        message = self.ingest(media=[item], archived=True)
+        media = self.repo.message(10, message)["media"][0]
+        source = self.service.root / "source"
+        source.write_bytes(b"synthetic video")
+        self.service._store_archive_file(self.repo.media(10, media["id"]), source)
+        route = f"/api/media/{media['id']}/preview"
+        headers = self.sessions[10]
+        webp = b"RIFF\x04\x00\x00\x00WEBP"
+        with patch.object(self.service.previews, "get", return_value=webp) as render:
+            self.assertEqual((await self.client.get(route)).status, 401)
+            self.assertEqual((await self.client.get(route, headers=self.sessions[20])).status, 404)
+            render.assert_not_awaited()
+            response = await self.client.get(route, headers=headers)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.content_type, "image/webp")
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(await response.read(), webp)
+
+        with self.repo.db:
+            self.repo.db.execute(
+                "UPDATE archive_owners SET pin_hash=?,pin_salt=? WHERE owner_id=10", hash_pin("123456")
+            )
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def render_slowly(*_):
+            started.set()
+            await release.wait()
+            return webp
+
+        with patch.object(self.service.previews, "get", side_effect=render_slowly) as render:
+            response = await self.client.post("/api/lock", headers=headers, json={})
+            self.assertEqual(response.status, 200)
+            self.assertEqual((await self.client.get(route, headers=headers)).status, 423)
+            render.assert_not_awaited()
+            response = await self.client.post("/api/unlock", headers=headers, json={"pin": "123456"})
+            self.assertEqual(response.status, 200)
+            request = asyncio.create_task(self.client.get(route, headers=headers))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                response = await self.client.post("/api/lock", headers=headers, json={})
+                self.assertEqual(response.status, 200)
+            finally:
+                release.set()
+            self.assertEqual((await request).status, 423)
+
+        response = await self.client.post("/api/unlock", headers=headers, json={"pin": "123456"})
+        self.assertEqual(response.status, 200)
+        response = await self.client.post(
+            f"/api/messages/{message}/delete", headers=headers, json={"confirmation": "delete_message"}
+        )
+        self.assertEqual(response.status, 200)
+        self.assertEqual((await self.client.get(route, headers=headers)).status, 404)
 
     async def test_two_signed_in_owners_have_independent_archives_and_deletion(self):
         self.bot.download.side_effect = lambda name, *, destination, **_: destination.write(name.encode())

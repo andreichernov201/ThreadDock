@@ -79,6 +79,33 @@ class NormalizeUrlTests(unittest.TestCase):
             normalize_url("https://www.tiktok.com/@two/photo/123?share=1").cache_key,
         )
 
+    def test_supported_share_routes_resolve_to_publication_identity(self):
+        routes = [
+            (
+                "https://pin.it/short",
+                "https://www.pinterest.ru/pin/plant--123/?ref=9",
+                "https://www.pinterest.com/pin/123/",
+            ),
+            (
+                "https://redd.it/example",
+                "https://www.reddit.com/r/example/comments/abc/title/?share=9",
+                "https://old.reddit.com/comments/abc/",
+            ),
+            (
+                "https://www.instagram.com/share/reel/example",
+                "https://www.instagram.com/user/reels/abc/",
+                "https://www.instagram.com/p/abc/",
+            ),
+        ]
+        for short, redirect, canonical in routes:
+            with self.subTest(short=short):
+                link = normalize_url(short)
+                self.assertTrue(link.is_short)
+                target = link.short_target(redirect)
+                self.assertFalse(target.is_short)
+                self.assertEqual(target.cache_key, normalize_url(canonical).cache_key)
+                self.assertNotIn("?", target.url)
+
     def test_youtube_short_url_and_tracking(self):
         link = normalize_url(" http://youtu.be/abc?si=tracking&t=10&utm_source=test#fragment ")
         self.assertEqual(link.url, "https://www.youtube.com/watch?v=abc&t=10")

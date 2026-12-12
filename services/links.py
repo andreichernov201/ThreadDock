@@ -47,6 +47,41 @@ class VideoLink:
         )
 
     @property
+    def is_short(self) -> bool:
+        if self.is_short_tiktok:
+            return True
+        parts = urlsplit(self.url)
+        if self.platform == "Instagram":
+            return bool(re.fullmatch(r"/share/(?:reels?/|p/)?[\w-]+/?", parts.path, re.ASCII))
+        if self.platform == "Reddit":
+            return parts.hostname == "redd.it" or bool(re.fullmatch(r"/r/[^/]+/s/[\w-]+/?", parts.path, re.ASCII))
+        return self.platform == "Pinterest" and parts.hostname == "pin.it"
+
+    @property
+    def publication_id(self) -> str:
+        path = urlsplit(self.url).path
+        pattern = {
+            "TikTok": r"/(?:@[^/]+/)?(?:video|photo|story|stories)/(\d+)/?",
+            "Instagram": r"/(?:[\w.]+/)?(?:reel|reels|tv|p)/([\w-]+)/?",
+            "Reddit": r"/(?:r/[^/]+/)?comments/([a-z0-9]+)(?:/[^/]+)?/?",
+            "Pinterest": r"/pin/(?:[^/]+--)?([0-9]+)/?",
+        }.get(self.platform)
+        match = re.fullmatch(pattern, path, re.ASCII) if pattern else None
+        return match[1] if match else ""
+
+    def short_target(self, url: str) -> VideoLink | None:
+        target = normalize_url(url)
+        if target.platform != self.platform:
+            raise LinkError("SERVICES_LINKS_UNSUPPORTED_SITE")
+        if target.is_short or not (target.publication_id or target.is_live):
+            return None
+        # Only publication identifiers and the selected comment survive alias resolution.
+        # Unrelated query values from an upstream redirect need not be stored or reused.
+        comment = self.comment_id or target.comment_id
+        query = urlencode({"comment_id": comment}) if comment else ""
+        return VideoLink(urlunsplit(urlsplit(target.url)._replace(query=query)), self.platform)
+
+    @property
     def comment_id(self) -> str:
         if self.platform != "TikTok":
             return ""
@@ -88,10 +123,11 @@ class VideoLink:
             match = re.search(r"/(?:video|photo)/(\d+)", parts.path)
             if match:
                 identity = f"tiktok:{match[1]}"
-        if self.platform == "Instagram":
-            match = re.fullmatch(r"/(?:reel|reels|p)/([\w-]+)/?", parts.path, re.ASCII)
-            if match:
-                identity = f"instagram:{match[1]}"
+        if self.platform in {"Instagram", "Reddit", "Pinterest"} and (publication := self.publication_id):
+            identity = f"{self.platform.lower()}:{publication}"
+            if self.platform == "Pinterest":
+                # Preserve the existing key for the standard publication URL.
+                identity = f"https://www.pinterest.com/pin/{publication}/"
         if self.platform == "X":
             match = re.search(r"/status/(\d+)", parts.path)
             if match:

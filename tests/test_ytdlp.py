@@ -15,6 +15,9 @@ class AdapterTests(DatabaseFixture, unittest.TestCase):
         error = source_error(b"Video unavailable: HTTP Error 503: temporary service failure")
         self.assertEqual(error.code, "source_temporary")
         self.assertTrue(error.retryable)
+        for status in (500, 502, 504):
+            self.assertTrue(source_error(f"HTTP Error {status}".encode()).retryable)
+        self.assertEqual(source_error(b"HTTP Error 429: Too Many Requests").code, "source_rate_limited")
 
     def test_tiktok_challenge_is_explained(self):
         self.assertEqual(source_error(b"Video not available, status code 0").code, "source_blocked")
@@ -24,10 +27,17 @@ class AdapterTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(error.code, "authentication")
         self.assertFalse(error.retryable)
 
-    def test_queue_is_the_only_owner_of_download_retries(self):
+    def test_retries_are_bounded_and_missing_fragments_abort_the_download(self):
         command = build_command(self.settings, normalize_url("https://vt.tiktok.com/abc/"), self.root, "http://guard")
-        for flag in ("--retries", "--fragment-retries", "--extractor-retries"):
-            self.assertEqual(command[command.index(flag) + 1], "0")
+        for flag, value in (
+            ("--retries", "1"),
+            ("--fragment-retries", "1"),
+            ("--extractor-retries", "0"),
+            ("--concurrent-fragments", "3"),
+        ):
+            self.assertEqual(command[command.index(flag) + 1], value)
+        self.assertIn("--abort-on-unavailable-fragments", command)
+        self.assertNotIn("--write-info-json", command)
 
     def test_external_ffmpeg_fallback_has_local_only_inputs(self):
         command = build_command(self.settings, normalize_url("https://youtu.be/abc"), self.root, "http://guard")

@@ -231,7 +231,7 @@ class MotionBundleTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
 
         media = SimpleNamespace(
             probe=AsyncMock(return_value=SimpleNamespace(video_codec="mjpeg", width=320, height=240)),
-            photo=AsyncMock(side_effect=lambda path, root: Asset(path.name, "photo")),
+            photo=AsyncMock(side_effect=lambda path, root, **kwargs: Asset(path.name, "photo")),
             compatible_video=AsyncMock(side_effect=compatible),
             extract_audio=AsyncMock(return_value=Asset("audio.m4a", "audio", 16)),
             slideshow=AsyncMock(side_effect=slideshow),

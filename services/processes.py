@@ -1,15 +1,36 @@
 """Cancellable subprocesses with bounded output and process-tree termination."""
 
 import asyncio
+import errno
+import logging
 import os
 import signal
 import subprocess
 import tempfile
+import time
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from core import texts as T
 from core.errors import MediaError
+
+logger = logging.getLogger(__name__)
+Resource = Literal["network", "compute"]
+_slots: ContextVar[dict[Resource, asyncio.Semaphore] | None] = ContextVar("process_slots", default=None)
+DISK_ERRORS = {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}
+RESOURCE_ERRORS = DISK_ERRORS | {errno.ENOMEM, errno.EAGAIN, errno.EMFILE, errno.ENFILE}
+
+
+@contextmanager
+def process_limits(*, network: int, compute: int):
+    token = _slots.set({"network": asyncio.Semaphore(network), "compute": asyncio.Semaphore(compute)})
+    try:
+        yield
+    finally:
+        _slots.reset(token)
 
 
 @dataclass(frozen=True)
@@ -50,9 +71,15 @@ def remove_directory(directory: Path, parent: Path) -> None:
 
 
 async def stop_process(process: asyncio.subprocess.Process) -> None:
-    if process.returncode is not None:
-        return
+    # Process.wait() can wait for pipe closure as well as the child. A reader
+    # that exceeded its output limit may have paused its full pipe indefinitely.
+    for reader in (process.stdout, process.stderr):
+        transport = getattr(reader, "_transport", None)
+        if transport is not None:
+            transport.close()
     if os.name == "nt":
+        if process.returncode is not None:
+            return
         taskkill = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32/taskkill.exe"
         killer = await asyncio.create_subprocess_exec(
             str(taskkill),
@@ -70,6 +97,7 @@ async def stop_process(process: asyncio.subprocess.Process) -> None:
             killer.kill()
             await killer.wait()
     else:
+        # The group can outlive its leader and hold the stdout/stderr pipes open.
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -91,6 +119,69 @@ async def _read_bounded(reader: asyncio.StreamReader, limit: int) -> bytes:
     return bytes(output)
 
 
+async def _run_process(
+    command: list[str],
+    *,
+    cwd: Path | None,
+    output_limit: int,
+    watch_directory: Path | None,
+    max_disk_bytes: int | None,
+) -> ProcessResult:
+    flags = (
+        {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
+        if os.name == "nt"
+        else {"start_new_session": True}
+    )
+    launch = asyncio.create_task(
+        asyncio.create_subprocess_exec(
+            *command,
+            cwd=cwd,
+            env=worker_environment(),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **flags,
+        )
+    )
+    try:
+        process = await asyncio.shield(launch)
+    except asyncio.CancelledError:
+        # The OS may already have started the child before its pipes are ready.
+        try:
+            process = await launch
+        except OSError:
+            pass
+        else:
+            await stop_process(process)
+        raise
+
+    tasks = [
+        asyncio.create_task(_read_bounded(process.stdout, output_limit)),
+        asyncio.create_task(_read_bounded(process.stderr, output_limit)),
+        asyncio.create_task(process.wait()),
+    ]
+    try:
+        if watch_directory and max_disk_bytes:
+            while not all(task.done() for task in tasks):
+                for task in tasks:
+                    if task.done() and not task.cancelled() and task.exception():
+                        raise task.exception()
+                if directory_size(watch_directory) > max_disk_bytes:
+                    raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
+                await asyncio.wait(tasks, timeout=0.2, return_when=asyncio.FIRST_EXCEPTION)
+        stdout, stderr, returncode = await asyncio.gather(*tasks)
+        if watch_directory and max_disk_bytes and directory_size(watch_directory) > max_disk_bytes:
+            raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
+        return ProcessResult(returncode, stdout, stderr)
+    finally:
+        try:
+            await stop_process(process)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def run_process(
     command: list[str],
     *,
@@ -99,43 +190,44 @@ async def run_process(
     output_limit: int = 8 * 1024**2,
     watch_directory: Path | None = None,
     max_disk_bytes: int | None = None,
+    resource: Resource | None = None,
 ) -> ProcessResult:
-    flags = (
-        {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
-        if os.name == "nt"
-        else {"start_new_session": True}
-    )
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        cwd=cwd,
-        env=worker_environment(),
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        **flags,
-    )
-    tasks = [
-        asyncio.create_task(_read_bounded(process.stdout, output_limit)),
-        asyncio.create_task(_read_bounded(process.stderr, output_limit)),
-        asyncio.create_task(process.wait()),
-    ]
+    slots = _slots.get()
+    permit = slots[resource] if slots and resource else nullcontext()
+    started = time.monotonic()
+    acquired = None
+    outcome = "error"
     try:
-        async with asyncio.timeout(timeout):
-            while not all(task.done() for task in tasks):
-                for task in tasks:
-                    if task.done() and not task.cancelled() and task.exception():
-                        raise task.exception()
-                if watch_directory and max_disk_bytes and directory_size(watch_directory) > max_disk_bytes:
-                    raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
-                await asyncio.wait(tasks, timeout=0.2, return_when=asyncio.FIRST_EXCEPTION)
-            stdout, stderr, returncode = await asyncio.gather(*tasks)
-            if watch_directory and max_disk_bytes and directory_size(watch_directory) > max_disk_bytes:
-                raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
-            return ProcessResult(returncode, stdout, stderr)
+        async with asyncio.timeout(timeout), permit:
+            acquired = time.monotonic()
+            result = await _run_process(
+                command,
+                cwd=cwd,
+                output_limit=output_limit,
+                watch_directory=watch_directory,
+                max_disk_bytes=max_disk_bytes,
+            )
+        outcome = "nonzero" if result.returncode else "ok"
+        return result
     except TimeoutError as error:
+        outcome = "timeout"
         raise MediaError(T.SERVICES_PROCESSES_TIMEOUT, code="timeout", retryable=True) from error
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
+    except OSError as error:
+        if error.errno in RESOURCE_ERRORS:
+            outcome = "resource_limit"
+            code = "disk_full" if error.errno in DISK_ERRORS else "worker_unavailable"
+            raise MediaError(T.SERVICES_PROCESSES_RESOURCE_UNAVAILABLE, code=code, retryable=True) from error
+        raise
     finally:
-        await stop_process(process)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if resource:
+            finished = time.monotonic()
+            logger.info(
+                "media_stage stage=%s_process outcome=%s wait_ms=%d elapsed_ms=%d",
+                resource,
+                outcome,
+                round(((acquired or finished) - started) * 1000),
+                round((finished - started) * 1000),
+            )

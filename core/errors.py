@@ -4,10 +4,14 @@ from core import texts as T
 class MediaError(Exception):
     """Safe to display; never contains upstream URLs or credentials."""
 
-    def __init__(self, message: str, *, code: str = "media_error", retryable: bool = False):
+    def __init__(
+        self, message: str, *, code: str = "media_error", retryable: bool = False, retry_after: float | None = None
+    ):
+        """retry_after is a minimum source cooldown in seconds when supplied."""
         super().__init__(message)
         self.code = code
         self.retryable = retryable
+        self.retry_after = retry_after
 
 
 class MissingAsset(MediaError):

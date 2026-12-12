@@ -9,7 +9,7 @@ from urllib.parse import urlencode, urlsplit
 from core import texts as T
 from core.errors import MediaError
 from services.http import PublicHttp
-from services.links import LinkError, VideoLink, normalize_url
+from services.links import LinkError, VideoLink
 
 logger = logging.getLogger(__name__)
 
@@ -50,15 +50,28 @@ class TikTokComments:
     async def resolve(self, link: VideoLink) -> VideoLink:
         if not link.is_short_tiktok:
             return link
+
+        def accept(url: str) -> bool:
+            return link.short_target(url) is not None
+
         try:
             async with asyncio.timeout(6):
-                result = await self.http.get_browser(link.url, 8 * 1024**2)
-            resolved = normalize_url(result.url)
-            if resolved.platform == "TikTok" and (
-                resolved.is_live or re.search(r"/(?:video|photo|story|stories)/[0-9]+", urlsplit(resolved.url).path)
-            ):
-                return resolved
-        except (MediaError, LinkError, TimeoutError):
+                try:
+                    async with asyncio.timeout(2.5):
+                        target = await self.http.resolve(link.url, accept)
+                    if resolved := link.short_target(target):
+                        return resolved
+                except (MediaError, LinkError, TimeoutError) as error:
+                    if isinstance(error, MediaError) and (
+                        error.code == "source_rate_limited" or error.retry_after is not None
+                    ):
+                        raise
+                result = await self.http.get_browser(link.url, 8 * 1024**2, accept=accept)
+                if resolved := link.short_target(result.url):
+                    return resolved
+        except (MediaError, LinkError, TimeoutError) as error:
+            if isinstance(error, MediaError) and (error.code == "source_rate_limited" or error.retry_after is not None):
+                raise
             logger.info("tiktok_comment_redirect unavailable=true")
         return link
 

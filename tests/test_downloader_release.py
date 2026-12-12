@@ -25,7 +25,7 @@ class PhotoFallbackTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         super().setUp()
         self.media = SimpleNamespace(
             probe=AsyncMock(return_value=MediaInfo(0, 100, 100, "mjpeg", "")),
-            photo=AsyncMock(side_effect=lambda path, directory: Asset(path.name, "photo")),
+            photo=AsyncMock(side_effect=lambda path, directory, **kwargs: Asset(path.name, "photo")),
             slideshow=AsyncMock(return_value=(Asset("video.mp4", "video"), True)),
             extract_audio=AsyncMock(return_value=Asset("audio.m4a", "audio", 20)),
         )

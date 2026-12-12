@@ -32,6 +32,7 @@ class JobQueue:
     def __init__(self, settings: Settings, database: Database, pipeline: MediaPipeline, delivery: TelegramDelivery):
         self.settings, self.database, self.pipeline, self.delivery = settings, database, pipeline, delivery
         self.stopping = asyncio.Event()
+        self.changed = asyncio.Event()
         self.tasks: list[asyncio.Task] = []
         self.prepared = {}
         self.processing: dict[int, asyncio.Task] = {}
@@ -50,6 +51,7 @@ class JobQueue:
 
     async def close(self) -> None:
         self.stopping.set()
+        self.wake()
         if not self.tasks:
             return
         _, pending = await asyncio.wait(self.tasks, timeout=self.settings.shutdown_timeout)
@@ -63,11 +65,22 @@ class JobQueue:
         except TimeoutError:
             pass
 
+    def wake(self) -> None:
+        self.changed.set()
+
+    async def _wait_for_work(self, seconds: float = 1) -> None:
+        try:
+            async with asyncio.timeout(seconds):
+                await self.changed.wait()
+        except TimeoutError:
+            pass
+
     async def _worker(self) -> None:
         while not self.stopping.is_set():
+            self.changed.clear()
             job = self.database.claim(parallel=True)
             if job is None:
-                await self._idle(0.3)
+                await self._wait_for_work(self.database.retry_poll_interval())
                 continue
             task = asyncio.create_task(self._process(job, prepare_only=True))
             self.processing[job.id] = task
@@ -79,14 +92,19 @@ class JobQueue:
                     raise
             finally:
                 self.processing.pop(job.id, None)
+                self.wake()
 
     async def _delivery_worker(self) -> None:
         while not self.stopping.is_set():
+            self.changed.clear()
             job = self.database.claim_ready()
             if job is None:
-                await self._idle(0.1)
+                await self._wait_for_work()
                 continue
-            await self._deliver_ready(job)
+            try:
+                await self._deliver_ready(job)
+            finally:
+                self.wake()
 
     async def _deliver_ready(self, job: Job) -> None:
         with T.use_language(job.destination.language):
@@ -96,6 +114,10 @@ class JobQueue:
                 row = self.database.get_job(job.id)
                 if row["status"] == "cancelled":
                     self.prepared.pop(job.id, None)
+                    return
+                if self.database.has_matching_delivery(job.id):
+                    self.prepared.pop(job.id, None)
+                    self.database.status(job.id, "cancelled", "duplicate_delivered")
                     return
                 if row["error_code"]:
                     await self._notify(
@@ -191,6 +213,10 @@ class JobQueue:
                         await self.delivery.deliver(replace(job, progress=row["progress"]), bundle)
                 self.database.complete_job(job.id)
                 logger.info("download_done elapsed_ms=%s", round((time.monotonic() - started) * 1000))
+                active = self.settings.request_timeout - self.database.request_remaining(
+                    job.id, self.settings.request_timeout
+                )
+                logger.info("media_stage stage=active_request outcome=ok elapsed_ms=%d", round(active * 1000))
         except TimeoutError:
             await self._expire(job, bundle, defer=prepare_only)
         except asyncio.CancelledError:
@@ -245,7 +271,7 @@ class JobQueue:
                 self.database.status(job.id, "cancelled", error.code)
                 return
             remaining = self.database.request_remaining(job.id, self.settings.request_timeout)
-            delay = min(30, 2**job.attempts)
+            delay = max(min(30, 2**job.attempts), error.retry_after or 0)
             if error.code == "request_expired" or remaining <= 0 or (error.retryable and remaining <= delay):
                 await self._expire(job, bundle, defer=prepare_only)
                 return
@@ -293,7 +319,21 @@ class JobQueue:
             options["audio"] = True
         if job.render != RenderOptions():
             options["render"] = job.render
-        return await self.pipeline.fetch(job.url, **options)
+        started = time.monotonic()
+        outcome = "error"
+        try:
+            bundle = await self.pipeline.fetch(job.url, **options)
+            outcome = "ok"
+            return bundle
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        finally:
+            logger.info(
+                "media_stage stage=prepare outcome=%s elapsed_ms=%d",
+                outcome,
+                round((time.monotonic() - started) * 1000),
+            )
 
     async def _expire(self, job: Job, bundle=None, *, defer: bool = False) -> None:
         row = self.database.get_job(job.id)

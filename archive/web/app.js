@@ -176,8 +176,7 @@ const startupMarkup = root.innerHTML;
 const modal = document.querySelector("#modal");
 let toastTimer, searchTimer;
 let viewRequest, pollRequest, chatsRequest, timezoneRequest, statisticsView;
-let pageObserver, thumbnailObserver, detailRequest;
-const mediaRequests = new Map();
+let pageObserver, thumbnailReads, detailRequest;
 
 class UserError extends Error {
   constructor(message, supportCode = "") {
@@ -271,17 +270,21 @@ class Client {
     if (!data) throw new UserError(COPY.ACTION_FAILED);
     return data;
   }
-  async blob(media) {
+  async media(id, { preview, head, signal = S.reads.signal } = {}) {
     const epoch = S.epoch;
-    const response = await fetch(`/api/media/${media.id}/file`, {
-      headers: { Authorization: `Bearer ${S.token}` },
-      cache: "no-store",
-      credentials: "omit",
-      signal: S.reads.signal,
-    });
+    const response = await fetch(
+      `/api/media/${id}/${preview ? "preview" : "file"}`,
+      {
+        method: head ? "HEAD" : "GET",
+        headers: { Authorization: `Bearer ${S.token}` },
+        cache: "no-store",
+        credentials: "omit",
+        signal,
+      },
+    );
     if (!response.ok) {
       const result = await response.json().catch(() => ({}));
-      if (epoch !== S.epoch) {
+      if (epoch !== S.epoch || signal.aborted) {
         throw new DOMException("Stale response", "AbortError");
       }
       if (response.status === 423) showLock();
@@ -293,8 +296,9 @@ class Client {
       }
       throw apiError(response, result);
     }
+    if (head || response.status === 204) return null;
     const blob = await response.blob();
-    if (epoch !== S.epoch) {
+    if (epoch !== S.epoch || signal.aborted) {
       throw new DOMException("Stale response", "AbortError");
     }
     return blob;
@@ -370,9 +374,8 @@ function resetReads() {
   S.reads.abort();
   S.reads = new AbortController();
   pageObserver?.disconnect();
-  thumbnailObserver?.disconnect();
+  stopThumbnailReads();
   chatsRequest = timezoneRequest = null;
-  mediaRequests.clear();
   for (const id of S.urls.keys()) dropMedia(id);
 }
 function showLogin(
@@ -877,7 +880,7 @@ function appendPage(view, items, preceding) {
   sentinel.insertAdjacentHTML("afterend", more());
   sentinel.remove();
   watchPagination();
-  loadThumbnails();
+  loadThumbnails(true);
   return true;
 }
 function dateFieldText(value) {
@@ -1667,41 +1670,48 @@ function dropMedia(id) {
   if (cached) URL.revokeObjectURL(cached.url);
   S.urls.delete(id);
 }
-function getMedia(media) {
+async function getMedia(media, { preview, signal } = {}) {
   const cached = S.urls.get(media.id);
   if (cached) {
     S.urls.delete(media.id);
     S.urls.set(media.id, cached);
-    return Promise.resolve(cached);
+    return cached;
   }
-  if (mediaRequests.has(media.id)) return mediaRequests.get(media.id);
-  const epoch = S.epoch;
-  const request = api.blob(media).then((blob) => {
-    if (epoch !== S.epoch) throw new DOMException("Stale media", "AbortError");
-    const resource = {
-      url: URL.createObjectURL(blob),
-      type: blob.type,
-      bytes: blob.size,
-    };
-    S.urls.set(media.id, resource);
-    let bytes = [...S.urls.values()].reduce(
-      (total, item) => total + item.bytes,
-      0,
-    );
-    for (const [id, cached] of S.urls) {
-      if (bytes <= 24 * 1024 * 1024 && S.urls.size <= 20) break;
-      if (id === media.id || (modal.open && modal.dataset.media === id)) {
-        continue;
-      }
-      dropMedia(id);
-      bytes -= cached.bytes;
+  const blob = await api.media(media.id, { preview, signal });
+  if (!blob) return null;
+  // The gallery and an open attachment can finish reading the same preview.
+  if (S.urls.has(media.id)) return S.urls.get(media.id);
+  const resource = {
+    url: URL.createObjectURL(blob),
+    type: blob.type,
+    bytes: blob.size,
+  };
+  S.urls.set(media.id, resource);
+  let bytes = [...S.urls.values()].reduce(
+    (total, item) => total + item.bytes,
+    0,
+  );
+  for (const [id, cached] of S.urls) {
+    if (bytes <= 24 * 1024 * 1024 && S.urls.size <= 48) break;
+    if (id === media.id || (modal.open && modal.dataset.media === id)) {
+      continue;
     }
-    return resource;
-  }).finally(() => {
-    if (mediaRequests.get(media.id) === request) mediaRequests.delete(media.id);
-  });
-  mediaRequests.set(media.id, request);
-  return request;
+    dropMedia(id);
+    bytes -= cached.bytes;
+  }
+  return resource;
+}
+function isVideo(media) {
+  return media.mime_type?.startsWith("video/") ||
+    ["video", "live_photo", "video_note"].includes(media.kind);
+}
+function mediaImage(target, resource) {
+  if (!target?.isConnected || !resource?.type.startsWith("image/")) return;
+  const image = new Image();
+  image.src = resource.url;
+  image.alt = "";
+  image.decoding = "async";
+  target.replaceChildren(image);
 }
 function showUnavailableMedia(media, message) {
   const actions = media.protected || media.status === "protected" ||
@@ -1745,33 +1755,44 @@ async function previewMedia(id) {
   }
   const controller = new AbortController();
   detailRequest = controller;
+  const send = media.protected
+    ? ""
+    : `<button class="button primary" data-action="send-media" data-id="${id}">${
+      e(COPY.SEND_TO_TELEGRAM)
+    }</button>`;
+  const info = `<p>${e(attachmentName(media.kind))} · ${
+    e(size(media.size))
+  }</p>`;
+  if (isVideo(media)) {
+    openModal(
+      media.filename,
+      '<div class="archive-video-preview"></div>' + info,
+      send,
+    );
+    modal.dataset.media = id;
+    const placeholder = modal.querySelector(".archive-video-preview");
+    getMedia(media, { preview: true, signal: controller.signal })
+      .then((image) => {
+        if (!controller.signal.aborted && modal.open) {
+          mediaImage(placeholder, image);
+        }
+      }).catch(() => {});
+    return;
+  }
   try {
-    const { url, type } = await getMedia(media);
+    const { url, type } = await getMedia(media, { signal: controller.signal });
     if (controller.signal.aborted) return;
     const element = media.kind === "document"
-      ? `<p>${e(attachmentName(media.kind))} · ${e(size(media.size))}</p>`
+      ? info
       : type.startsWith("image/")
       ? `<img class="full-media" src="${url}" alt="${e(media.filename)}">`
-      : type.startsWith("video/")
-      ? `<video class="full-media ${
-        media.kind === "video_note" ? "round-video" : ""
-      }" src="${url}" controls playsinline preload="metadata"></video>`
       : type.startsWith("audio/")
       ? `<audio class="full-media" src="${url}" controls preload="metadata"></audio>`
-      : `<p>${e(attachmentName(media.kind))}</p>`;
+      : info;
     const download = `<a class="button" href="${url}" download="${
       e(media.filename)
     }">${e(COPY.DOWNLOAD_ATTACHMENT)}</a>`;
-    openModal(
-      media.filename,
-      element,
-      download +
-        (media.protected
-          ? ""
-          : `<button class="button primary" data-action="send-media" data-id="${id}">${
-            e(COPY.SEND_TO_TELEGRAM)
-          }</button>`),
-    );
+    openModal(media.filename, element, download + send);
     modal.dataset.media = id;
   } catch (error) {
     if (controller.signal.aborted || S.locked || error.name === "AbortError") {
@@ -1780,39 +1801,63 @@ async function previewMedia(id) {
     showUnavailableMedia(media, error.message);
   }
 }
-function loadThumbnails() {
-  thumbnailObserver?.disconnect();
+function stopThumbnailReads() {
+  thumbnailReads?.observer.disconnect();
+  thumbnailReads?.controller.abort();
+  thumbnailReads = null;
+}
+function loadThumbnails(append = false) {
+  if (!append) stopThumbnailReads();
   if (S.view !== "gallery" || !window.IntersectionObserver) return;
-  const candidates = new Map(
-    S.items.filter((media) =>
-      media.kind === "photo" && media.status === "ready" &&
-      media.size <= 1024 * 1024
-    ).map((media) => [media.id, media]),
-  );
-  thumbnailObserver = new IntersectionObserver((entries, observer) => {
-    for (const { target, isIntersecting } of entries) {
-      if (!isIntersecting) continue;
-      observer.unobserve(target);
-      const media = candidates.get(target.dataset.id);
-      if (!media || target.querySelector("img")) continue;
-      const epoch = S.epoch;
-      getMedia(media).then(({ url, type }) => {
-        if (
-          S.epoch !== epoch || !target.isConnected || !type.startsWith("image/")
-        ) return;
-        const image = new Image();
-        image.src = url;
-        image.alt = "";
-        target.replaceChildren(image);
-      }).catch(() => {});
+  if (!thumbnailReads) {
+    const controller = new AbortController();
+    const candidates = new Map();
+    const observed = new WeakSet();
+    const pending = new Set();
+    let active = 0;
+    const drain = () => {
+      for (const target of pending) {
+        if (controller.signal.aborted || active >= 2) return;
+        pending.delete(target);
+        observer.unobserve(target);
+        const media = candidates.get(target.dataset.id);
+        if (!media || !target.isConnected) continue;
+        active++;
+        getMedia(media, { preview: isVideo(media), signal: controller.signal })
+          .then((resource) => {
+            if (!controller.signal.aborted) mediaImage(target, resource);
+          }).catch(() => {}).finally(() => {
+            active--;
+            drain();
+          });
+      }
+    };
+    const observer = new IntersectionObserver((entries) => {
+      for (const { target, isIntersecting } of entries) {
+        if (isIntersecting) pending.add(target);
+        else pending.delete(target);
+      }
+      drain();
+    }, { rootMargin: "160px" });
+    thumbnailReads = { controller, candidates, observed, observer };
+  }
+  const { candidates, observed, observer } = thumbnailReads;
+  for (const media of S.items) {
+    if (
+      media.status === "ready" &&
+      ((media.kind === "photo" && media.size <= 1024 * 1024) || isVideo(media))
+    ) {
+      candidates.set(media.id, media);
     }
-  }, { rootMargin: "160px" });
-  document.querySelectorAll(
-    ".gallery .media-preview",
-  ).forEach((target) => {
-    if (candidates.has(target.dataset.id)) thumbnailObserver.observe(target);
+  }
+  document.querySelectorAll(".gallery .media-preview").forEach((target) => {
+    if (!observed.has(target) && candidates.has(target.dataset.id)) {
+      observed.add(target);
+      observer.observe(target);
+    }
   });
 }
+
 const taskActions = new Map();
 
 function showTaskProgress() {
@@ -1917,11 +1962,13 @@ async function retryArchiveMedia(button) {
       const epoch = S.epoch;
       dropMedia(id);
       try {
-        await getMedia({ id });
+        await api.media(id, { head: true });
       } catch {
         if (epoch === S.epoch) toast(COPY.MEDIA_COPY_UNAVAILABLE);
         return;
       }
+      const attachment = S.openMessage?.media?.find((item) => item.id === id);
+      if (attachment) attachment.status = "ready";
       await load();
       if (epoch === S.epoch && modal.contains(button) && modal.open) {
         await previewMedia(id);
@@ -2664,7 +2711,10 @@ setInterval(async () => {
   }
 }, 10000);
 modal.addEventListener("cancel", () => detailRequest?.abort());
-modal.addEventListener("close", showTaskProgress);
+modal.addEventListener("close", () => {
+  if (!modal.open) detailRequest?.abort();
+  showTaskProgress();
+});
 window.visualViewport?.addEventListener("resize", fitViewport);
 window.visualViewport?.addEventListener("scroll", fitViewport);
 document.addEventListener("focusin", fitViewport);

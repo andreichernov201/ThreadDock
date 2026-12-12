@@ -28,9 +28,20 @@ class ConfigurationTests(unittest.TestCase):
             {"REQUEST_TIMEOUT_SECONDS": "0"},
             {"ENABLE_BUSINESS": "maybe"},
             {"ALLOWED_GROUP_IDS": "text"},
+            {"DOWNLOAD_NETWORK_PROCESSES": "0"},
+            {"MEDIA_COMPUTE_PROCESSES": "17"},
+            {"FFMPEG_VIDEO_ENCODER": "incompatible"},
         ):
             with self.subTest(environment=environment), self.assertRaises(ValueError):
                 self.settings(environment)
+
+    def test_process_slots_and_encoder_are_configurable(self):
+        settings = self.settings(
+            {"DOWNLOAD_NETWORK_PROCESSES": "3", "MEDIA_COMPUTE_PROCESSES": "2", "FFMPEG_VIDEO_ENCODER": "h264_nvenc"}
+        )
+        self.assertEqual(
+            (settings.network_processes, settings.compute_processes, settings.video_encoder), (3, 2, "h264_nvenc")
+        )
 
     def test_cloud_upload_limit_is_checked(self):
         with self.assertRaises(ValueError):

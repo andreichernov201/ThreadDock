@@ -5,6 +5,7 @@ copied into this MIT project and no user configuration is loaded. TikTok's
 optional public motion discovery is shared with the direct page adapter.
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -16,7 +17,7 @@ from config import Settings
 from core import texts as T
 from core.errors import MediaError
 from core.models import Asset, MediaBundle
-from services.http import PublicHttp
+from services.http import DownloadBudget, PublicHttp
 from services.links import VideoLink, normalize_url
 from services.media import MediaTools
 from services.network import SafeProxy
@@ -93,7 +94,7 @@ class GalleryAdapter:
                 "--retries",
                 "0",
                 "--http-timeout",
-                "15",
+                "8",
                 "--range",
                 f"1-{self.settings.max_photos + 1}",
                 "-o",
@@ -112,6 +113,7 @@ class GalleryAdapter:
             result = await run_process(
                 command + ["--", target],
                 timeout=min(self.settings.download_timeout, self.settings.extractor_timeout),
+                resource="network",
                 cwd=directory,
                 output_limit=16 * 1024**2,
             )
@@ -119,6 +121,22 @@ class GalleryAdapter:
             raise source_error(result.stderr)
         entries = parse_gallery(result.stdout, self.settings.max_photos, story_id)
         return await self.render_entries(link, directory, entries)
+
+    async def _download_entry(self, url: str, directory: Path, index: int, metadata: dict, budget: DownloadBudget):
+        extension = str(metadata.get("extension", "")).lower()
+        is_music = metadata.get("type") == "audio" or extension in {"mp3", "m4a", "aac", "ogg", "opus", "wav"}
+        suffix = extension if extension.isalnum() and len(extension) < 8 else "bin"
+        source = directory / f"gallery-{index:03}.{suffix}"
+        if url.startswith("http://"):
+            url = "https://" + url[7:]
+        try:
+            await self.http.get(url, self.settings.max_download_bytes, destination=source, budget=budget)
+        except (MediaError, TimeoutError) as error:
+            if not is_music:
+                raise
+            logger.info("optional_gallery_audio code=%s", getattr(error, "code", "timeout"))
+            return None
+        return source, extension, is_music, metadata
 
     async def render_entries(self, link: VideoLink, directory: Path, entries: list[tuple[str, dict]]) -> MediaBundle:
         # The same motion discovery/rendering must run when the independent
@@ -146,38 +164,44 @@ class GalleryAdapter:
         audio = None
         has_audio = False
         title = link.platform
-        for index, (url, metadata) in enumerate(entries):
-            extension = str(metadata.get("extension", "")).lower()
-            is_music = metadata.get("type") == "audio" or extension in {"mp3", "m4a", "aac", "ogg", "opus", "wav"}
-            source = (
-                directory / f"gallery-{index:03}.{extension if extension.isalnum() and len(extension) < 8 else 'bin'}"
-            )
+        budget = DownloadBudget(self.settings.max_download_bytes * 3)
+        for offset in range(0, len(entries), 3):
+            downloads = [
+                asyncio.create_task(self._download_entry(url, directory, offset + index, metadata, budget))
+                for index, (url, metadata) in enumerate(entries[offset : offset + 3])
+            ]
             try:
-                if url.startswith("http://"):
-                    url = "https://" + url[7:]
-                await self.http.get(url, self.settings.max_download_bytes, destination=source)
-                info = await self.tools.probe(source)
-                if is_music:
-                    audio = await self.tools.extract_audio(source, directory)
-                elif info.duration > 0 and (
-                    info.video_codec in {"h264", "hevc", "vp8", "vp9", "gif"}
-                    or extension not in {"jpg", "jpeg", "png", "webp", "avif", "heic"}
-                ):
-                    # Each conversion has its own output name, preserving mixed-post order.
-                    asset, sound = await self.tools.compatible_video(source, directory)
-                    has_audio = has_audio or sound
-                    output = directory / f"media-{index:03}.mp4"
-                    asset.path(directory).replace(output)
-                    assets.append(Asset(output.name, "video", asset.duration, asset.width, asset.height))
-                else:
-                    assets.append(await self.tools.photo(source, directory))
-                title = str(metadata.get("title") or metadata.get("description") or title)[:500]
-            except (MediaError, TimeoutError) as error:
-                if not is_music:
-                    raise
-                logger.info("optional_gallery_audio code=%s", getattr(error, "code", "timeout"))
-            if directory_size(directory) > self.settings.max_download_bytes * 3:
-                raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
+                for index, download in enumerate(downloads, offset):
+                    entry = await download
+                    if entry is None:
+                        continue
+                    source, extension, is_music, metadata = entry
+                    try:
+                        info = await self.tools.probe(source)
+                        if is_music:
+                            audio = await self.tools.extract_audio(source, directory)
+                        elif info.duration > 0 and (
+                            info.video_codec in {"h264", "hevc", "vp8", "vp9", "gif"}
+                            or extension not in {"jpg", "jpeg", "png", "webp", "avif", "heic"}
+                        ):
+                            asset, sound = await self.tools.compatible_video(source, directory, info=info)
+                            has_audio = has_audio or sound
+                            output = directory / f"media-{index:03}.mp4"
+                            asset.path(directory).replace(output)
+                            assets.append(Asset(output.name, "video", asset.duration, asset.width, asset.height))
+                        else:
+                            assets.append(await self.tools.photo(source, directory, info=info))
+                        title = str(metadata.get("title") or metadata.get("description") or title)[:500]
+                    except (MediaError, TimeoutError) as error:
+                        if not is_music:
+                            raise
+                        logger.info("optional_gallery_audio code=%s", getattr(error, "code", "timeout"))
+                    if directory_size(directory) > self.settings.max_download_bytes * 3:
+                        raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
+            finally:
+                for download in downloads:
+                    download.cancel()
+                await asyncio.gather(*downloads, return_exceptions=True)
         if not assets:
             raise MediaError(T.SERVICES_YTDLP_UNAVAILABLE, code="unavailable")
         photos = tuple(asset for asset in assets if asset.kind == "photo")

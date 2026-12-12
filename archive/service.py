@@ -26,6 +26,7 @@ from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarku
 from archive.config import PREFETCH_TTL, ArchiveSettings
 from archive.content import message_payload
 from archive.exports import bundle_export, write_export
+from archive.previews import VideoPreviews
 from archive.repository import RETAINED_MESSAGE, ArchiveRepository
 from archive.timezones import zone_info, zoned_quiet_delay
 from core import texts as T
@@ -66,6 +67,7 @@ class ArchiveService:
         self.settings, self.database, self.bot = settings, database, bot
         self.config = config or ArchiveSettings.from_environment()
         self.repository = ArchiveRepository(database)
+        self.previews = VideoPreviews(settings.ffmpeg)
         self.root = settings.data_dir / "archive"
         self.blobs, self.exports, self.uploads = (self.root / name for name in ("blobs", "exports", "uploads"))
         self.prefetch_cache = self.root / "cache"
@@ -969,6 +971,7 @@ class ArchiveService:
             ):
                 self.safe_path(path.relative_to(self.root).as_posix(), folder).unlink()
         self._clean_prefetch_orphans(owner_id)
+        self.previews.forget_missing(folder)
 
     def _clean_prefetch_orphans(self, owner_id: int | None = None) -> None:
         query = """SELECT a.owner_id,a.id FROM archive_media_cache p JOIN archive_media a ON a.id=p.media_id
@@ -1119,6 +1122,7 @@ class ArchiveService:
                 and path.stat().st_mtime < now - 3600
             ):
                 path.unlink()
+        self.previews.forget_missing()
         for parent in (self.exports, self.uploads):
             for path in parent.glob("*/*"):
                 if path.stat().st_mtime < now - 86400:

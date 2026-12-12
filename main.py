@@ -16,6 +16,7 @@ from core.logging import configure_logging
 from handlers import archive, business, callbacks, commands, inline_video, links, preferences, start
 from services.application import Application
 from services.http import PublicHttp
+from services.processes import process_limits
 from services.runtime import check_configuration, validate_runtime
 from services.telegram_setup import configure_telegram, localize_update
 from storage.database import Database
@@ -28,7 +29,10 @@ async def main() -> None:
     settings = load_settings()
     configure_logging(settings.data_dir / "logs")
     validate_runtime(settings)
-    with InstanceLock(settings.data_dir / "app.lock"):
+    with (
+        InstanceLock(settings.data_dir / "app.lock"),
+        process_limits(network=settings.network_processes, compute=settings.compute_processes),
+    ):
         database = Database(settings.data_dir / "threaddock.sqlite3", settings.data_dir)
         session = (
             AiohttpSession(api=TelegramAPIServer.from_base(settings.api_base, is_local=True))

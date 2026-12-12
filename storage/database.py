@@ -31,6 +31,10 @@ CREATE INDEX IF NOT EXISTS jobs_route ON jobs(business_id, chat_id, id, status);
 CREATE TABLE IF NOT EXISTS cache (
  key TEXT PRIMARY KEY, bundle TEXT NOT NULL, expires_at REAL NOT NULL, accessed_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS cache_aliases (
+ alias_key TEXT PRIMARY KEY, cache_key TEXT NOT NULL, canonical_url TEXT NOT NULL, resolved_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS cache_aliases_target ON cache_aliases(cache_key);
 CREATE TABLE IF NOT EXISTS telegram_cache (
  key TEXT PRIMARY KEY, bundle TEXT NOT NULL, accessed_at REAL NOT NULL
 );
@@ -151,6 +155,7 @@ class Database(BusinessDedup):
                 WHERE status='queued' AND EXISTS (
                   SELECT 1 FROM jobs delivered WHERE delivered.status='done'
                   AND delivered.cache_key=jobs.cache_key AND delivered.chat_id=jobs.chat_id
+                  AND delivered.message_id=jobs.message_id
                   AND delivered.business_id=jobs.business_id AND delivered.mode=jobs.mode
                   AND (jobs.business_request_id=0 OR jobs.business_request_id=delivered.business_request_id)
                   AND delivered.updated_at>=jobs.created_at)""")
@@ -324,6 +329,11 @@ class Database(BusinessDedup):
             )
             return self._job(self.get_job(row["id"]))
 
+    def retry_poll_interval(self) -> float:
+        now = time.time()
+        due = self.connection.execute("SELECT min(available_at) FROM jobs WHERE status='queued'").fetchone()[0]
+        return min(1.0, max(0.001, due - now)) if due is not None else 1.0
+
     def claim_ready(self) -> Job | None:
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
@@ -399,8 +409,38 @@ class Database(BusinessDedup):
         with self.connection:
             self.connection.execute("UPDATE jobs SET retryable=1 WHERE id=? AND status='failed'", (job_id,))
 
+    def has_matching_delivery(self, job_id: int) -> bool:
+        row = self.get_job(job_id)
+        if row is None or row["progress"]:
+            return False
+        # Two aliases may have been admitted before their shared identity was
+        # resolved. Check the original message and its mirrored Business routes.
+        return (
+            self.connection.execute(
+                """WITH candidates AS (
+                SELECT p.* FROM jobs p WHERE p.business_id=? AND p.chat_id=? AND p.message_id=?
+                UNION ALL
+                SELECT p.* FROM business_requests current
+                JOIN business_requests related ON related.event_id=current.event_id
+                JOIN jobs p ON p.business_request_id=related.id WHERE current.id=?
+            ) SELECT 1 FROM candidates p LEFT JOIN cache_aliases a ON a.alias_key=p.cache_key
+            WHERE p.id!=? AND p.mode=? AND coalesce(a.cache_key,p.cache_key)=?
+            AND (p.status IN ('done','uncertain') OR p.progress>0) LIMIT 1""",
+                (
+                    row["business_id"],
+                    row["chat_id"],
+                    row["message_id"],
+                    row["business_request_id"],
+                    job_id,
+                    row["mode"],
+                    self.canonical_cache_key(row["cache_key"]),
+                ),
+            ).fetchone()
+            is not None
+        )
+
     def complete_job(self, job_id: int) -> None:
-        """A confirmed delivery supersedes queued retries of the same media in this chat."""
+        """A confirmed delivery supersedes queued retries of the same message and media."""
         with self.connection:
             row = self.get_job(job_id)
             if row is None:
@@ -413,7 +453,7 @@ class Database(BusinessDedup):
             self._business_transition(job_id, "done")
             self.connection.execute(
                 """UPDATE jobs SET status='cancelled',retryable=0,error_code='duplicate_delivered',updated_at=?
-                WHERE id!=? AND cache_key=? AND chat_id=? AND business_id=? AND mode=?
+                WHERE id!=? AND cache_key=? AND chat_id=? AND message_id=? AND business_id=? AND mode=?
                 AND (business_request_id=0 OR business_request_id=?)
                 AND status IN ('queued','failed')""",
                 (
@@ -421,6 +461,7 @@ class Database(BusinessDedup):
                     job_id,
                     row["cache_key"],
                     row["chat_id"],
+                    row["message_id"],
                     row["business_id"],
                     row["mode"],
                     row["business_request_id"],
@@ -460,7 +501,31 @@ class Database(BusinessDedup):
             )
         }
 
+    def get_cache_alias(self, key: str) -> tuple[str, str] | None:
+        row = self.connection.execute(
+            "SELECT cache_key,canonical_url FROM cache_aliases WHERE alias_key=?", (key,)
+        ).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def remember_cache_alias(self, alias: str, key: str, canonical_url: str) -> None:
+        if alias == key:
+            return
+        with self.connection:
+            # Older manifests may have a live job or Telegram file IDs using the
+            # original key. Their retention and delivery behavior remain intact.
+            self.connection.execute(
+                """INSERT OR IGNORE INTO cache_aliases
+                SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM cache WHERE key=?)
+                AND NOT EXISTS (SELECT 1 FROM telegram_cache WHERE key=?)""",
+                (alias, key, canonical_url, time.time(), alias, alias),
+            )
+
+    def canonical_cache_key(self, key: str) -> str:
+        alias = self.get_cache_alias(key)
+        return alias[0] if alias else key
+
     def get_cache(self, key: str) -> MediaBundle | None:
+        key = self.canonical_cache_key(key)
         row = self.connection.execute(
             "SELECT bundle FROM cache WHERE key=? AND expires_at>?", (key, time.time())
         ).fetchone()
@@ -475,6 +540,7 @@ class Database(BusinessDedup):
             return None
 
     def put_cache(self, key: str, bundle: MediaBundle, ttl: int) -> None:
+        key = self.canonical_cache_key(key)
         now = time.time()
         with self.connection:
             self.connection.execute(
@@ -487,6 +553,7 @@ class Database(BusinessDedup):
             )
 
     def delete_cache(self, key: str) -> None:
+        key = self.canonical_cache_key(key)
         with self.connection:
             self.connection.execute("DELETE FROM cache WHERE key=?", (key,))
             # Telegram file IDs outlive the disk cache. Their manifest is separate;
@@ -494,6 +561,7 @@ class Database(BusinessDedup):
 
     def update_cache_bundle(self, key: str, bundle: MediaBundle) -> None:
         # A derived track must not renew even a cache that expired during extraction.
+        key = self.canonical_cache_key(key)
         with self.connection:
             self.connection.execute(
                 "UPDATE cache SET bundle=?,accessed_at=? WHERE key=?",
@@ -511,6 +579,7 @@ class Database(BusinessDedup):
             return claim.rowcount == 1
 
     def remember_delivery(self, key: str, bundle: MediaBundle) -> None:
+        key = self.canonical_cache_key(key)
         with self.connection:
             self.connection.execute(
                 "INSERT OR REPLACE INTO telegram_cache VALUES (?,?,?)",
@@ -518,6 +587,7 @@ class Database(BusinessDedup):
             )
 
     def get_delivery_cache(self, bot_id: int, key: str, mode: str) -> MediaBundle | None:
+        key = self.canonical_cache_key(key)
         row = self.connection.execute("SELECT bundle FROM telegram_cache WHERE key=?", (key,)).fetchone()
         if row is None:
             return None
@@ -536,7 +606,9 @@ class Database(BusinessDedup):
 
     def cache_candidates(self):
         return self.connection.execute("""SELECT key,bundle,expires_at FROM cache c
-            WHERE NOT EXISTS(SELECT 1 FROM jobs j WHERE j.cache_key=c.key AND j.status IN ('running','ready','sending'))
+            WHERE NOT EXISTS(SELECT 1 FROM jobs j WHERE j.status IN ('running','ready','sending')
+            AND (j.cache_key=c.key OR j.cache_key IN
+              (SELECT alias_key FROM cache_aliases WHERE cache_key=c.key)))
             ORDER BY accessed_at""").fetchall()
 
     def cache_keys(self) -> set[Path]:
@@ -549,6 +621,7 @@ class Database(BusinessDedup):
         return paths
 
     def file_id(self, bot_id: int, key: str, filename: str, kind: str) -> str | None:
+        key = self.canonical_cache_key(key)
         row = self.connection.execute(
             "SELECT file_id FROM telegram_files WHERE bot_id=? AND cache_key=? AND filename=? AND kind=?",
             (bot_id, key, filename, kind),
@@ -556,12 +629,14 @@ class Database(BusinessDedup):
         return row[0] if row else None
 
     def save_file_id(self, bot_id: int, key: str, filename: str, kind: str, file_id: str) -> None:
+        key = self.canonical_cache_key(key)
         with self.connection:
             self.connection.execute(
                 "INSERT OR REPLACE INTO telegram_files VALUES (?,?,?,?,?)", (bot_id, key, filename, kind, file_id)
             )
 
     def forget_file_id(self, bot_id: int, key: str, filename: str, kind: str) -> None:
+        key = self.canonical_cache_key(key)
         with self.connection:
             self.connection.execute(
                 "DELETE FROM telegram_files WHERE bot_id=? AND cache_key=? AND filename=? AND kind=?",
@@ -696,12 +771,19 @@ class Database(BusinessDedup):
             self.connection.execute("DELETE FROM business_chats WHERE incoming_at<?", (cutoff,))
             self.connection.execute(
                 """DELETE FROM telegram_cache WHERE accessed_at<? AND NOT EXISTS
-                (SELECT 1 FROM jobs j WHERE j.cache_key=telegram_cache.key
-                AND j.status IN ('queued','running','ready','sending'))""",
+                (SELECT 1 FROM jobs j WHERE j.status IN ('queued','running','ready','sending')
+                AND (j.cache_key=telegram_cache.key OR j.cache_key IN
+                  (SELECT alias_key FROM cache_aliases WHERE cache_key=telegram_cache.key)))""",
                 (time.time() - 30 * 86400,),
             )
             self.connection.execute(
                 """DELETE FROM telegram_files WHERE cache_key NOT IN
                 (SELECT key FROM cache UNION SELECT key FROM telegram_cache)"""
+            )
+            self.connection.execute(
+                """DELETE FROM cache_aliases
+                WHERE resolved_at<? AND NOT EXISTS (SELECT 1 FROM jobs j
+                    WHERE j.cache_key=cache_aliases.alias_key AND j.status IN ('queued','running','ready','sending'))""",
+                (time.time() - 30 * 86400,),
             )
             self._business_prune()
