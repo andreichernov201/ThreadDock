@@ -47,9 +47,24 @@ class RemoteMedia:
         if profile and (not settings.media_auth_socket or profile != remote_profile(settings.media_auth_profile)):
             raise MediaError(T.text("SERVICES_DELIVERY_PERMISSION_REVOKED"), code="permission_revoked")
         self.socket = settings.media_auth_socket if profile else settings.media_socket
+        self.sockets = (self.socket,) if profile else (self.socket, *settings.extra_media_sockets)
+        self.cursor = 0
         self.profile = profile
         self.limits = {key: getattr(settings, key) for key in wire.LIMITS}
         self.timeout = settings.request_timeout
+
+    async def _connect(self, attempt: str):
+        # Only fail over before dispatch. Invalid handshakes fail closed.
+        start = self.cursor
+        self.cursor = (start + 1) % len(self.sockets)
+        for offset in range(len(self.sockets)):
+            path = self.sockets[(start + offset) % len(self.sockets)]
+            try:
+                return await connect(path, attempt, self.profile)
+            except (ConnectionRefusedError, FileNotFoundError):
+                if offset + 1 == len(self.sockets):
+                    raise
+        raise ConnectionError
 
     @asynccontextmanager
     async def _request(self, op: str, request: dict, source: Path | None = None):
@@ -60,7 +75,7 @@ class RemoteMedia:
         attempt = uuid.uuid4().hex
         try:
             async with asyncio.timeout_at(deadline):
-                reader, writer = await connect(self.socket, attempt, self.profile)
+                reader, writer = await self._connect(attempt)
                 try:
                     if source:
                         request["size"] = wire.file_size(source, self.limits["max_download_bytes"])

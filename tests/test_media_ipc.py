@@ -17,7 +17,7 @@ from core.models import Asset, CacheScope, Destination, MediaBundle, RenderOptio
 from services import media_wire as wire
 from services.cookies import private_scope, remote_profile
 from services.links import normalize_url
-from services.media_ipc import RemoteMedia, media_budget
+from services.media_ipc import RemoteMedia, connect, media_budget
 from services.pipeline import MediaPipeline
 from tests.support import DatabaseFixture
 from worker.server import Server
@@ -56,6 +56,32 @@ class MediaIpcTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(server.wait_closed)
         self.addCleanup(server.close)
         return server
+
+    async def test_pool_only_retries_absent_public_socket_before_dispatch(self):
+        missing = str(self.root / "missing.sock")
+        settings = replace(
+            self.settings,
+            media_socket=missing,
+            extra_media_sockets=(self.settings.media_socket,),
+            media_auth_profile="epoch",
+            media_auth_socket=str(self.root / "private.sock"),
+        )
+        public = RemoteMedia(settings)
+        private = RemoteMedia(settings, remote_profile("epoch"))
+        self.assertEqual(private.sockets, (settings.media_auth_socket,))
+        with self.assertRaises(FileNotFoundError):
+            await private._connect("0" * 32)
+        with self.assertRaises(ValueError):
+            replace(settings, extra_media_sockets=(settings.media_auth_socket,))
+        with patch("services.media_ipc.connect", wraps=connect) as opened:
+            for digit in "12":
+                _, writer = await public._connect(digit * 32)
+                writer.close()
+                await writer.wait_closed()
+            self.assertEqual(
+                [call.args[0] for call in opened.await_args_list],
+                [missing, self.settings.media_socket, self.settings.media_socket],
+            )
 
     async def test_bundle_roles_comment_short_link_and_cache_without_local_adapters(self):
         self.assertFalse(hasattr(self.pipeline, "tools"))
