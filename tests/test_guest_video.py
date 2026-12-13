@@ -24,8 +24,8 @@ class GuestVideoTests(unittest.IsolatedAsyncioTestCase):
     async def test_guest_update_prepares_video_and_answers_original_query(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            media = root / "media"
-            media.mkdir()
+            media = root / "cache" / "media"
+            media.mkdir(parents=True)
             (media / "video.mp4").write_bytes(b"synthetic fixture")
             bundle = MediaBundle(media, VIDEO_URL, "YouTube", "Test", Asset("video.mp4", "video"))
             pipeline = SimpleNamespace(fetch=AsyncMock(return_value=bundle), using=lambda _: nullcontext())

@@ -850,7 +850,7 @@ class ArchiveRepository:
                 AND NOT EXISTS(SELECT 1 FROM archive_media a WHERE a.message_id=archive_events.message_id AND a.ephemeral=1)"""
             )
             rows = self.db.execute(
-                f"SELECT a.id,a.local_path FROM archive_media a JOIN archive_messages m ON m.id=a.message_id WHERE NOT ({RETAINED_MESSAGE}) AND a.status!='staged'"
+                f"SELECT a.id,a.owner_id,a.local_path FROM archive_media a JOIN archive_messages m ON m.id=a.message_id WHERE NOT ({RETAINED_MESSAGE}) AND a.status!='staged'"
             ).fetchall()
             self.db.executemany(
                 "UPDATE archive_media SET status='staged',local_path=NULL WHERE id=?",
@@ -870,7 +870,11 @@ class ArchiveRepository:
             ).fetchall()
             for row in live_photos:
                 self._activate_media(row["owner_id"], row["message_id"], ["live_photo"], urgent=bool(row["urgent"]))
-        return [row["local_path"] for row in rows if row["local_path"]]
+        return [
+            row["local_path"]
+            for row in rows
+            if row["local_path"] and row["local_path"].startswith(f"blobs/{row['owner_id']}/")
+        ]
 
     def previous_version(self, owner_id: int, message_id: int, version_id: int) -> dict | None:
         return _dict(

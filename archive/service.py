@@ -31,6 +31,7 @@ from archive.repository import RETAINED_MESSAGE, ArchiveRepository
 from archive.timezones import zone_info, zoned_quiet_delay
 from core import texts as T
 from core.errors import MediaError
+from core.paths import local_path
 from services.processes import remove_directory
 
 logger = logging.getLogger(__name__)
@@ -68,11 +69,11 @@ class ArchiveService:
         self.config = config or ArchiveSettings.from_environment()
         self.repository = ArchiveRepository(database)
         self.previews = VideoPreviews(settings.ffmpeg)
-        self.root = settings.data_dir / "archive"
+        self.root = local_path(settings.data_dir, "archive")
         self.blobs, self.exports, self.uploads = (self.root / name for name in ("blobs", "exports", "uploads"))
         self.prefetch_cache = self.root / "cache"
         for path in (self.blobs, self.exports, self.uploads, self.prefetch_cache):
-            path.mkdir(parents=True, exist_ok=True)
+            local_path(self.root, path.name).mkdir(parents=True, exist_ok=True)
         self.stopping = asyncio.Event()
         self._urgent_ready = asyncio.Event()
         self.task: asyncio.Task | None = None
@@ -381,7 +382,7 @@ class ArchiveService:
                     elif task["kind"] == "reply":
                         self.repository.task_status(identifier, "failed", code="reply_retired")
                         if upload := task["payload"].get("upload"):
-                            self.safe_path(upload, self.uploads).unlink(missing_ok=True)
+                            self.safe_path(upload, self.uploads / str(owner["owner_id"])).unlink(missing_ok=True)
                         return
                     elif task["kind"] == "vault_prompt":
                         await self._vault_prompt(task, owner)
@@ -599,15 +600,16 @@ class ArchiveService:
             if budget > 0 and budget >= media["size"]:
                 path = self._media_path(media, self.prefetch_cache if prefetch else self.blobs)
                 path.parent.mkdir(parents=True, exist_ok=True)
-                partial = path.with_suffix(".part")
+                partial = path.with_name(f"{path.name}.{uuid.uuid4().hex}.part")
                 self._reserved_bytes += reserved
                 try:
-                    with partial.open("wb") as output:
+                    with partial.open("xb") as output:
                         await self.bot.download(
                             media["file_id"],
                             destination=LimitedWriter(output, reserved),
                             timeout=30 if task["payload"].get("urgent") else 60,
                         )
+                    self.safe_path(partial.relative_to(self.root), path.parent)
                     # An event or an opt-out may have arrived while the file was downloading.
                     current = self.repository.media(owner["owner_id"], media["id"])
                     if current:
@@ -625,7 +627,7 @@ class ArchiveService:
                     self._media_status(media, "protected" if media["protected"] else "remote", prefetch)
                 finally:
                     self._reserved_bytes -= reserved
-                    partial.unlink(missing_ok=True)
+                    self.safe_path(partial.relative_to(self.root), path.parent).unlink(missing_ok=True)
             else:
                 self._media_status(media, "storage_full", prefetch)
         elif media["size"] > self.config.media_download_bytes:
@@ -712,7 +714,7 @@ class ArchiveService:
         ).fetchall()
         now = time.time()
         for media in rows:
-            legacy = self.safe_path(media["local_path"], self.blobs)
+            legacy = self.safe_path(media["local_path"], self.blobs / str(media["owner_id"]))
             cached = self._media_path(media, self.prefetch_cache)
             source = legacy if legacy.is_file() else cached
             with self.repository.db:
@@ -803,7 +805,9 @@ class ArchiveService:
 
             options["reply_parameters"] = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
         kind, value = media["kind"], media["file_id"]
-        local = self.safe_path(media["local_path"], self.blobs) if media["local_path"] else None
+        local = (
+            self.safe_path(media["local_path"], self.blobs / str(media["owner_id"])) if media["local_path"] else None
+        )
         if kind == "live_photo":
             if not local or not local.is_file():
                 raise MediaError(T.text("ARCHIVE_WEB_REMOTE_MEDIA"), code="live_photo_unavailable")
@@ -874,13 +878,14 @@ class ArchiveService:
         if media["protected"]:
             raise MediaError(T.text("ARCHIVE_WEB_PROTECTED_MEDIA"), code="protected_media")
         if media["ephemeral"] and (
-            not media["local_path"] or not self.safe_path(media["local_path"], self.blobs).is_file()
+            not media["local_path"]
+            or not self.safe_path(media["local_path"], self.blobs / str(media["owner_id"])).is_file()
         ):
             raise MediaError(T.text("ARCHIVE_WEB_EPHEMERAL_COPY_MISSING"), code="ephemeral_copy_missing")
 
     async def _export(self, task: dict, owner: dict) -> dict:
         owner_id = owner["owner_id"]
-        folder = self.exports / str(owner_id) / uuid.uuid4().hex
+        folder = self.safe_path(Path("exports") / str(owner_id) / uuid.uuid4().hex, self.exports)
         format_name = task["payload"].get("format", "json")
         chat_id = self.repository.chat_id_for(owner_id, task["payload"].get("chat_id", 0))
         limit = self.settings.max_upload_bytes
@@ -905,7 +910,7 @@ class ArchiveService:
             for row in rows:
                 item = dict(row)
                 relative = item.pop("local_path")
-                path = self.safe_path(relative, self.blobs) if relative else None
+                path = self.safe_path(relative, self.blobs / str(owner_id)) if relative else None
                 item["path"] = path if path and path.is_file() else None
                 item["status"] = "included" if item["path"] else "missing_local_file" if path else row["status"]
                 attachments.append(item)
@@ -948,9 +953,9 @@ class ArchiveService:
 
     def safe_path(self, relative: str, parent: Path | None = None) -> Path:
         parent = parent or self.root
-        original = self.root / relative
-        path = original.resolve()
-        if not path.is_relative_to(parent.resolve()) or path == parent.resolve() or original.is_symlink():
+        local_path(self.root.parent, self.root.name)
+        path = local_path(self.root, relative)
+        if not path.is_relative_to(parent) or path == parent:
             raise ValueError("Invalid archive path")
         return path
 
@@ -967,7 +972,7 @@ class ArchiveService:
                 path.is_file()
                 and not path.is_symlink()
                 and path.relative_to(self.root).as_posix() not in known
-                and path.stem not in self._media_in_flight
+                and path.name.split(".", 1)[0] not in self._media_in_flight
             ):
                 self.safe_path(path.relative_to(self.root).as_posix(), folder).unlink()
         self._clean_prefetch_orphans(owner_id)
@@ -982,7 +987,7 @@ class ArchiveService:
             if (
                 not path.is_symlink()
                 and path.is_file()
-                and path.stem not in self._media_in_flight
+                and path.name.split(".", 1)[0] not in self._media_in_flight
                 and (path.parent.name, path.name) not in known
             ):
                 self.safe_path(path.relative_to(self.root), self.prefetch_cache).unlink(missing_ok=True)
@@ -1121,10 +1126,13 @@ class ArchiveService:
                 and path.relative_to(self.root).as_posix() not in known
                 and path.stat().st_mtime < now - 3600
             ):
-                path.unlink()
+                self.safe_path(path.relative_to(self.root), self.blobs).unlink()
         self.previews.forget_missing()
         for parent in (self.exports, self.uploads):
             for path in parent.glob("*/*"):
+                if path.is_symlink() or path.parent.is_symlink():
+                    continue
+                path = self.safe_path(path.relative_to(self.root), parent)
                 if path.stat().st_mtime < now - 86400:
                     if path.is_dir():
                         remove_directory(path, parent)

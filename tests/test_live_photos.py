@@ -214,8 +214,8 @@ class MotionBundleTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(post.is_public)
 
     async def test_render_uses_motion_and_original_retains_native_pair(self):
-        directory = self.root / "bundle"
-        directory.mkdir()
+        directory = self.root / "cache" / "bundle"
+        directory.mkdir(parents=True)
 
         async def download(urls, target, limit):
             target.write_bytes(b"fixture")
