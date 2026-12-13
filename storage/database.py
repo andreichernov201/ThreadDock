@@ -9,10 +9,12 @@ import hashlib
 import json
 import sqlite3
 import time
+from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
 from core.errors import QueueFull
+from core.fairness import RequesterRotation
 from core.models import CacheScope, Destination, Job, MediaBundle, RenderOptions
 from storage.business import BUSINESS_READY, BUSINESS_SCHEMA, BusinessDedup
 
@@ -72,6 +74,8 @@ class Database(BusinessDedup):
     def __init__(self, path: Path, data_root: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.data_root = data_root.resolve()
+        self._rotation = RequesterRotation()
+        self._transient: Counter[int] = Counter()
         self.connection = sqlite3.connect(path, timeout=1)
         self.connection.row_factory = sqlite3.Row
         self.connection.create_function(
@@ -185,6 +189,29 @@ class Database(BusinessDedup):
             )
         return result.rowcount
 
+    def _check_capacity(self, requester: int, count: int, capacity: int, user_capacity: int | None) -> None:
+        if not count:
+            return
+        total, personal = self.connection.execute(
+            """SELECT count(*), count(*) FILTER (WHERE requester_id=?) FROM jobs
+               WHERE status IN ('queued','running','ready','sending')""",
+            (requester,),
+        ).fetchone()
+        if total + self._transient.total() + count > capacity:
+            raise QueueFull()
+        if user_capacity is not None and personal + self._transient[requester] + count > user_capacity:
+            raise QueueFull()
+
+    def reserve_reply(self, requester: int, capacity: int, user_capacity: int) -> None:
+        """Inline and guest replies share the same event loop as persistent admissions."""
+        self._check_capacity(requester, 1, capacity, user_capacity)
+        self._transient[requester] += 1
+
+    def release_reply(self, requester: int) -> None:
+        self._transient[requester] -= 1
+        if not self._transient[requester]:
+            del self._transient[requester]
+
     def enqueue(
         self,
         requests: list[tuple[str, str, str]],
@@ -194,12 +221,15 @@ class Database(BusinessDedup):
         render: RenderOptions = RenderOptions(),
         *,
         business_event: str = "",
+        user_capacity: int | None = None,
     ) -> int:
         """Admit the entire message atomically, preserving URL order."""
         now = time.time()
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             event_id = self._business_event(destination, business_event)
+            if event_id is None:
+                return 0
             new = [
                 (*item, self._business_request(event_id, slot))
                 for slot, item in enumerate(requests)
@@ -222,11 +252,24 @@ class Database(BusinessDedup):
                     (item[3],),
                 ).fetchone()
             ]
-            count = self.connection.execute(
-                "SELECT count(*) FROM jobs WHERE status IN ('queued','running','ready','sending')"
-            ).fetchone()[0]
-            if count + len(new) > capacity:
-                raise QueueFull()
+            try:
+                self._check_capacity(destination.requester_id, len(new), capacity, user_capacity)
+            except QueueFull:
+                if not event_id:
+                    raise
+                # Keep the route binding without charging twice for links that
+                # are already in progress on the other side of this event.
+                covered = {
+                    row[0]
+                    for row in self.connection.execute(
+                        """SELECT r.id FROM business_requests r JOIN jobs j ON j.business_request_id=r.id
+                        WHERE r.event_id=? AND j.business_id!=? AND j.status IN ('queued','running','ready','sending')
+                        AND (j.status!='ready' OR j.error_code IS NULL)""",
+                        (event_id, destination.business_id),
+                    )
+                }
+                new = [item for item in new if item[3] not in covered]
+                self._check_capacity(destination.requester_id, len(new), capacity, user_capacity)
             self.connection.executemany(
                 "INSERT INTO jobs(request_key,url,cache_key,chat_id,message_id,requester_id,thread_id,business_id,mode,created_at,updated_at,requested_at,render_options,business_request_id,language) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 [
@@ -252,7 +295,7 @@ class Database(BusinessDedup):
             )
         return len(new)
 
-    def request_media(self, source_id: int, mode: str, capacity: int) -> str:
+    def request_media(self, source_id: int, mode: str, capacity: int, *, user_capacity: int | None = None) -> str:
         """Reuse a failed job or admit one alternative format, atomically per source."""
         now = time.time()
         with self.connection:
@@ -268,11 +311,7 @@ class Database(BusinessDedup):
             ).fetchone()
             if row and row["status"] in {"queued", "running", "ready", "sending", "done", "uncertain"}:
                 return row["status"]
-            active = self.connection.execute(
-                "SELECT count(*) FROM jobs WHERE status IN ('queued','running','ready','sending')"
-            ).fetchone()[0]
-            if active >= capacity:
-                raise QueueFull()
+            self._check_capacity((row or source)["requester_id"], 1, capacity, user_capacity)
             if row:
                 # Keep accepted album checkpoints: retry only the remaining pieces.
                 self.connection.execute(
@@ -327,21 +366,24 @@ class Database(BusinessDedup):
     def claim(self, *, parallel: bool = False) -> Job | None:
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
-            row = self.connection.execute(
-                """SELECT j.* FROM jobs j WHERE j.status='queued' AND j.available_at<=?
+            heads = dict(
+                self.connection.execute(
+                    """SELECT j.requester_id, min(j.id) FROM jobs j WHERE j.status='queued' AND j.available_at<=?
                 AND (? OR NOT EXISTS (SELECT 1 FROM jobs p WHERE p.chat_id=j.chat_id
                   AND p.business_id=j.business_id AND p.status IN ('queued','running','ready','sending') AND p.id<j.id))
-                ORDER BY j.id LIMIT 1""",
-                (time.time(), int(parallel)),
-            ).fetchone()
-            if row is None:
+                GROUP BY j.requester_id ORDER BY min(j.id)""",
+                    (time.time(), int(parallel)),
+                )
+            )
+            if not heads:
                 return None
+            job_id = heads[self._rotation.choose(heads)]
             now = time.time()
             self.connection.execute(
                 "UPDATE jobs SET status='running',phase='prepare',attempts=attempts+1,updated_at=?,active_since=CASE WHEN active_since=0 THEN ? ELSE active_since END WHERE id=?",
-                (now, now, row["id"]),
+                (now, now, job_id),
             )
-            return self._job(self.get_job(row["id"]))
+            return self._job(self.get_job(job_id))
 
     def retry_poll_interval(self) -> float:
         now = time.time()
@@ -470,7 +512,7 @@ class Database(BusinessDedup):
                 ),
             )
 
-    def retry_job(self, job_id: int, attempt: int, capacity: int) -> bool:
+    def retry_job(self, job_id: int, attempt: int, capacity: int, *, user_capacity: int | None = None) -> bool:
         """Consume one failure's retry button atomically; keep delivery checkpoints."""
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
@@ -480,11 +522,7 @@ class Database(BusinessDedup):
             business = self.business_state(job_id)
             if business["business_request_id"] and business["winner"] not in (0, job_id):
                 return False
-            count = self.connection.execute(
-                "SELECT count(*) FROM jobs WHERE status IN ('queued','running','ready','sending')"
-            ).fetchone()[0]
-            if count >= capacity:
-                raise QueueFull()
+            self._check_capacity(row["requester_id"], 1, capacity, user_capacity)
             self.connection.execute(
                 "UPDATE jobs SET status='queued',retryable=0,error_code=NULL,available_at=0,active_elapsed=0,active_since=0,updated_at=?,requested_at=? WHERE id=?",
                 (time.time(), time.time(), job_id),

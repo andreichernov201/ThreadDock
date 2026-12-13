@@ -303,7 +303,9 @@ class InlineSelectionTests(unittest.IsolatedAsyncioTestCase):
                 await videos.close()
 
     async def test_query_waits_for_selection_then_edits_the_sent_message(self):
-        settings = SimpleNamespace(inline_cache_chat_id=-100123, queue_capacity=4, request_timeout=5)
+        settings = SimpleNamespace(
+            inline_cache_chat_id=-100123, queue_capacity=4, queue_user_capacity=2, request_timeout=5
+        )
         database = Mock()
         database.preferences.return_value = {"photo_seconds": 3, "live_limit": 0}
         database.get_delivery_cache.return_value = None

@@ -15,6 +15,7 @@ from aiogram.types import (
 )
 
 from core import texts as T
+from core.errors import QueueFull
 from core.models import DeliveryMode
 from services.application import Application
 from services.inline_media import MODE_TITLE
@@ -126,7 +127,12 @@ async def start_inline_help(message: Message) -> None:
 async def start_inline(message: Message, command: CommandObject, app: Application) -> None:
     if not message.from_user or not command.args:
         return
-    ticket = app.inline_videos.consume(message.from_user.id, command.args)
+    destination = await app.destination(message)
+    if destination is None:
+        return
+    # Look up, admit and consume without yielding. A rejected admission must
+    # leave this user's ticket valid until its original expiry.
+    ticket = app.inline_videos.lookup_ticket(message.from_user.id, command.args)
     if ticket is None:
         await message.answer(T.text("INLINE_EXPIRED"))
         return
@@ -135,13 +141,15 @@ async def start_inline(message: Message, command: CommandObject, app: Applicatio
     if not link:
         await message.answer(T.text("INLINE_EXPIRED"))
         return
-    destination = await app.destination(message)
-    if destination is None:
+    try:
+        _, errors = app.submit(destination, link.url, mode=mode)
+    except QueueFull as error:
+        await message.answer(str(error))
         return
-    _, errors = app.submit(destination, link.url, mode=mode)
     if errors:
         await message.answer("\n".join(errors))
         return
+    app.inline_videos.consume(message.from_user.id, command.args)
     await message.answer(
         T.text("INLINE_QUEUED"),
         reply_markup=InlineKeyboardMarkup(
