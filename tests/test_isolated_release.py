@@ -169,7 +169,6 @@ class IsolatedReleaseTests(unittest.TestCase):
                     "ATTACHMENT_KEY_VERSION": "2",
                     "STORAGE_EXPECTED_GENERATION": "9",
                 },
-                tmpfs=[f"{release.SCRATCH}:size=192m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec,noswap"],
                 volumes=[
                     {
                         "type": "bind",
@@ -186,6 +185,12 @@ class IsolatedReleaseTests(unittest.TestCase):
                         "bind": {},
                     },
                     {"type": "volume", "source": "candidate-data", "target": "/app/data", "volume": {"nocopy": True}},
+                    {
+                        "type": "volume",
+                        "source": "protected-scratch",
+                        "target": release.SCRATCH,
+                        "volume": {"nocopy": True},
+                    },
                 ],
             )
             for name in ("media", "preview", "egress", "backup"):
@@ -204,6 +209,11 @@ class IsolatedReleaseTests(unittest.TestCase):
                 for k in ("public-ipc", "gateway", "offline-ipc")
             }
             self.model["volumes"]["candidate-data"] = {"external": True, "name": VOLUME}
+            self.model["volumes"]["protected-scratch"] = {
+                "driver": "local",
+                "name": "protected-scratch",
+                "driver_opts": dict(release.SCRATCH_VOLUME_OPTIONS),
+            }
         self.fake_config()
 
     def fake_config(self):
@@ -334,9 +344,10 @@ class IsolatedReleaseTests(unittest.TestCase):
 
     def test_protected_render_refuses_unsafe_effective_overrides(self):
         for role, changes in (
-            ("bot", {"tmpfs": []}),
+            ("bot", {"tmpfs": [release.SCRATCH + ":size=192m"]}),
             ("media", {"volumes": [{"type": "bind", "source": "$ISOLATED_KEY_DIRECTORY"}]}),
             ("preview", {"volumes": [{"type": "volume", "source": "candidate-data"}]}),
+            ("preview", {"volumes": [{"type": "volume", "source": "protected-scratch"}]}),
             ("egress", {"volumes_from": ["bot"]}),
             ("backup", {"entrypoint": ["python", "-m", "scripts.backup"]}),
             ("backup", {"volumes": [{"type": "volume", "source": "candidate-data", "read_only": True}]}),
@@ -346,7 +357,7 @@ class IsolatedReleaseTests(unittest.TestCase):
                 self.model["services"][role].update(changes)
                 self.fake_config()
                 self.invoke(profile=PROTECTED_ARGS)
-        for target in ("volume", "key", "generation", "mode", "ipc"):
+        for target in ("volume", "key", "generation", "mode", "ipc", "swap"):
             with self.subTest(target=target):
                 self.set_packet(1, protected=True)
                 bot = self.model["services"]["bot"]
@@ -358,6 +369,8 @@ class IsolatedReleaseTests(unittest.TestCase):
                     bot["environment"]["STORAGE_EXPECTED_GENERATION"] = "8"
                 elif target == "ipc":
                     self.model["volumes"]["gateway"]["name"] = VOLUME
+                elif target == "swap":
+                    self.model["volumes"]["protected-scratch"]["driver_opts"]["o"] = "size=192m"
                 else:
                     bot["environment"]["STORAGE_MODE"] = "plaintext"
                 self.fake_config()

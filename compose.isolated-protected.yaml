@@ -12,9 +12,11 @@ services:
       ATTACHMENT_KEY_VERSION: ${ATTACHMENT_KEY_VERSION:?Set the pinned attachment key version}
       MEDIA_SCRATCH_MIN_FREE_MB: "16"
       CACHE_MAX_MB: "32"
-    tmpfs:
-      - "/run/threaddock-media:size=192m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec,noswap"
     volumes:
+      - type: volume
+        source: protected-scratch
+        target: /run/threaddock-media
+        volume: {nocopy: true}
       - type: bind
         source: ${ISOLATED_KEY_DIRECTORY:?Set the separate dedicated stand key directory}
         target: /run/threaddock-keys
@@ -31,6 +33,13 @@ services:
     command: []
     volumes: !reset []
 volumes:
+  # The local volume driver passes noswap through to the Linux mount syscall.
+  protected-scratch:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=192m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec,noswap"
   candidate-data:
     name: ${ISOLATED_PROTECTED_VOLUME:?Set the separate migrated stand volume name}
     external: true

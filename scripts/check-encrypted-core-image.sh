@@ -2,10 +2,30 @@
 # Only an already built isolated Core on CI, with synthetic disposable tmpfs.
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true && $# -eq 0 ]]
+# Moby's container tmpfs option list does not include noswap. The local
+# volume driver passes the options to the kernel instead. Never retry without it.
+nonce=$(python3 -c 'import secrets; print(secrets.token_hex(12))')
+created=()
+cleanup() {
+  local status=$?
+  trap - EXIT
+  for volume in "${created[@]}"; do
+    docker volume rm "$volume" >/dev/null || status=1
+  done
+  exit "$status"
+}
+trap cleanup EXIT
+for role in fixture scratch; do
+  volume="threaddock-crypto-ci-$nonce-$role"
+  docker volume create --driver local --label "threaddock.crypto-ci=$nonce" \
+    --opt type=tmpfs --opt device=tmpfs \
+    --opt o=size=32m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec,noswap "$volume" >/dev/null
+  created+=("$volume")
+done
 docker run --rm --pull never --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges:true \
-  --tmpfs /fixture:size=32m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec,noswap \
-  --tmpfs /run/td-crypto-ci:size=32m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec,noswap \
+  --mount "type=volume,source=${created[0]},target=/fixture,volume-nocopy" \
+  --mount "type=volume,source=${created[1]},target=/run/td-crypto-ci,volume-nocopy" \
   -i --entrypoint python threaddock:core-isolated -B - <<'PY'
 import hashlib
 import os
@@ -18,11 +38,12 @@ from pathlib import Path
 import sqlcipher3
 
 from archive.repository import ArchiveRepository
+from services.media_scratch import require_media_scratch
 from storage.database import Database
 from storage.keys import STORAGE_BINDING, CoreKeys, FileKeyProvider
 
 os.umask(0o077)
-root = Path("/fixture")
+root = require_media_scratch(Path("/fixture"), Path("/app/data"))
 data, pins = root / "data", root / "pins"
 data.mkdir()
 (data / "archive").mkdir()

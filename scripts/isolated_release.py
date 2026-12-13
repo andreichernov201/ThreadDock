@@ -21,6 +21,11 @@ BASE = "threaddock.isolated-go.v1"
 PROTECTED = "threaddock.isolated-go.v2"
 KEY_DIRECTORY = "/run/threaddock-keys"
 SCRATCH = "/run/threaddock-media"
+SCRATCH_VOLUME_OPTIONS = {
+    "type": "tmpfs",
+    "device": "tmpfs",
+    "o": "size=192m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec,noswap",
+}
 ROLES = {"bot": "core", "media": "minimal_worker", "preview": "minimal_worker", "egress": "gateway", "backup": "backup"}
 GATES = {"ci", "review", "image_scan", "isolation", "offsite", "restore", "rollback"}
 GO_FIELDS = {
@@ -173,7 +178,11 @@ def check_protected_model(model: dict, env: dict[str, str]) -> None:
     require(volumes["candidate-data"]["external"] is True)
     require(volumes["candidate-data"]["name"] == env["ISOLATED_PROTECTED_VOLUME"])
     ipc = {"public-ipc", "offline-ipc", "gateway"}
-    require(volumes.keys() == ipc | {"candidate-data"})
+    require(volumes.keys() == ipc | {"candidate-data", "protected-scratch"})
+    scratch = volumes["protected-scratch"]
+    require(scratch["driver"] == "local" and not scratch.get("external"))
+    require(scratch["name"] and all(scratch["name"] != volumes[name]["name"] for name in ipc | {"candidate-data"}))
+    require(scratch["driver_opts"] == SCRATCH_VOLUME_OPTIONS)
     for name in ipc:
         volume = volumes[name]
         require(volume["driver"] == "local" and volume["driver_opts"]["type"] == "tmpfs" and not volume.get("external"))
@@ -182,7 +191,7 @@ def check_protected_model(model: dict, env: dict[str, str]) -> None:
     require(core["environment"]["DATA_DIR"] == "/app/data" and core["environment"]["STORAGE_MODE"] == "sqlcipher")
     require(core["environment"]["STORAGE_KEY_DIRECTORY"] == KEY_DIRECTORY)
     require(core["environment"]["STORAGE_MEDIA_SCRATCH"] == SCRATCH)
-    require(f"{SCRATCH}:size=192m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec,noswap" in core["tmpfs"])
+    require(not any(entry.partition(":")[0] == SCRATCH for entry in core.get("tmpfs", [])))
     versions = {"DATABASE_KEY_VERSION", "ATTACHMENT_KEY_VERSION", "STORAGE_EXPECTED_GENERATION"}
     require(all(core["environment"][key] == env[key] for key in versions))
     mounts = {v["target"]: v for v in core["volumes"]}
@@ -191,6 +200,9 @@ def check_protected_model(model: dict, env: dict[str, str]) -> None:
         mount = mounts[target]
         require(mount["type"] == "bind" and mount["source"] == env[source] and mount["read_only"] is True)
         require(mount["bind"].get("create_host_path", False) is False)
+    scratch_mount = mounts[SCRATCH]
+    require(scratch_mount["type"] == "volume" and scratch_mount["source"] == "protected-scratch")
+    require(scratch_mount["volume"]["nocopy"] is True and not scratch_mount.get("read_only"))
     data = mounts["/app/data"]
     require(data["type"] == "volume" and data["source"] == "candidate-data" and data["volume"]["nocopy"] is True)
     for name, service in services.items():
@@ -200,7 +212,7 @@ def check_protected_model(model: dict, env: dict[str, str]) -> None:
                 not (versions | {"STORAGE_KEY_DIRECTORY", "STORAGE_MODE"}).intersection(service.get("environment", {}))
             )
         for mount in service.get("volumes", []):
-            if name == "bot" and mount["target"] in {KEY_DIRECTORY, "/app/.env", "/app/data"}:
+            if name == "bot" and mount["target"] in {KEY_DIRECTORY, "/app/.env", "/app/data", SCRATCH}:
                 continue
             require(mount["type"] == "volume" and mount["source"] in ipc)
     backup = services["backup"]
