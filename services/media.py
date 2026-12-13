@@ -184,7 +184,9 @@ class MediaTools:
         self.strategy = strategy
         self.settings = settings
         cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-        self.encoder_threads = min(6, max(1, cpu_count // settings.compute_processes))
+        self.encoder_threads = min(
+            cpu_count, getattr(settings, "threads", 0) or min(6, max(1, cpu_count // settings.compute_processes))
+        )
 
     async def probe(self, path: Path) -> MediaInfo:
         result = await run_process(

@@ -1,7 +1,8 @@
-"""Single-slot Unix worker. The connection is the lease, never a delivery receipt."""
+"""Bounded Unix worker. The connection is the lease, never a delivery receipt."""
 
 import asyncio
 import hashlib
+import shutil
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -17,6 +18,7 @@ from services.media import MediaTools
 from services.pipeline import LocalMedia
 from services.preview import PREVIEW_BYTES, VIDEO_FORMATS, preview_command
 from services.processes import run_process
+from services.resources import Governor
 from worker.settings import WorkerSettings
 
 
@@ -96,7 +98,8 @@ async def _race(operation, watchdog):
 class Server:
     def __init__(self, settings: WorkerSettings):
         self.settings = settings
-        self.slot = asyncio.Semaphore(1)
+        self.slot = asyncio.Semaphore(settings.slots)
+        self.governor = Governor(settings.slots)
         self.active = set()
         self.clients = set()
 
@@ -163,7 +166,9 @@ class Server:
                 )
 
     async def _lease(self, reader, writer, attempt, settings, op, params, streaming):
-        async with self.slot:
+        async with self.slot, self.governor.admit(Path(tempfile.gettempdir())) as limit:
+            if limit < settings.slots:
+                settings = replace(settings, threads=1)
             with tempfile.TemporaryDirectory(prefix="media-") as tmp:
                 directory = Path(tmp)
                 if op in {"audio", "preview"}:
@@ -173,6 +178,8 @@ class Server:
                     else:
                         wire.fields(params, "size")
                     size = wire.integer(params["size"], settings.max_download_bytes, 1)
+                    if shutil.disk_usage(directory).free < size + 16 * 1024**2:
+                        raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full")
                     await wire.send(writer, attempt, "upload", {})
                     await wire.receive_file(reader, directory / "input", size)
                 body, files = await _race(execute(settings, op, params, directory), _watch_disconnect(reader))
