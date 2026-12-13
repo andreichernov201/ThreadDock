@@ -39,7 +39,7 @@ async def benchmark() -> dict:
         prepared, sent = {}, {}
         changed = asyncio.Event()
 
-        async def fetch(url):
+        async def fetch(url, *, scope=None):
             await asyncio.sleep(0.005)
             return bundle
 

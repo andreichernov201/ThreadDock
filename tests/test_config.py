@@ -30,6 +30,7 @@ class ConfigurationTests(unittest.TestCase):
     def test_bad_numbers_boolean_and_ids(self):
         for environment in (
             {"DOWNLOAD_WORKERS": "0"},
+            {"QUEUE_USER_CAPACITY": "0"},
             {"DOWNLOAD_TIMEOUT_SECONDS": "nan"},
             {"REQUEST_TIMEOUT_SECONDS": "61"},
             {"REQUEST_TIMEOUT_SECONDS": "0"},
@@ -41,6 +42,10 @@ class ConfigurationTests(unittest.TestCase):
         ):
             with self.subTest(environment=environment), self.assertRaises(ValueError):
                 self.settings(environment)
+
+    def test_personal_queue_limit_is_configurable(self):
+        self.assertEqual(self.settings({}).queue_user_capacity, 20)
+        self.assertEqual(self.settings({"QUEUE_USER_CAPACITY": "3"}).queue_user_capacity, 3)
 
     def test_process_slots_and_encoder_are_configurable(self):
         settings = self.settings(

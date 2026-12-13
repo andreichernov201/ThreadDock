@@ -150,6 +150,7 @@ class Application:
                 self.settings.queue_capacity,
                 render,
                 business_event=event,
+                user_capacity=self.settings.queue_user_capacity,
             )
             if requests
             else 0

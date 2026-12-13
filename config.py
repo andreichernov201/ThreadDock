@@ -74,6 +74,7 @@ class Settings:
     network_processes: int = 2
     compute_processes: int = 1
     video_encoder: str = "libx264"
+    queue_user_capacity: int = 20
 
     def __post_init__(self) -> None:
         if any(user_id <= 0 for user_id in self.cookies_allowed_user_ids):
@@ -81,6 +82,7 @@ class Settings:
         positive = (
             self.workers,
             self.queue_capacity,
+            self.queue_user_capacity,
             self.download_timeout,
             self.extractor_timeout,
             self.request_timeout,
@@ -119,6 +121,7 @@ def load_settings(*, require_token: bool = True) -> Settings:
         data_dir=data_dir.resolve(),
         workers=_integer("DOWNLOAD_WORKERS", 2, maximum=16),
         queue_capacity=_integer("QUEUE_CAPACITY", 200),
+        queue_user_capacity=_integer("QUEUE_USER_CAPACITY", 20),
         download_timeout=_integer("DOWNLOAD_TIMEOUT_SECONDS", 300, maximum=7200),
         extractor_timeout=_integer("EXTRACTOR_TIMEOUT_SECONDS", 45, maximum=300),
         request_timeout=_integer("REQUEST_TIMEOUT_SECONDS", 60, maximum=60),
