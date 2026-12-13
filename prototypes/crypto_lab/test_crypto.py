@@ -228,3 +228,108 @@ class AttachmentTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
                 with ZipFile(parts[0]) as archive:
                     self.assertEqual(archive.read(f"attachments/{ref.identifier}/fixture.mp4"), data)
             self.assertFalse(path.exists())
+
+
+class SnapshotTests(ArchiveFixture, unittest.TestCase):
+    def test_promotion_rejects_mismatched_plaintext_before_signing(self):
+        from unittest.mock import Mock, patch
+
+        from prototypes.crypto_lab.snapshot import SnapshotKeys, seal_fixture
+
+        message = self.ingest(archived=True, media=[self.photo()])
+        identifier = self.repo.message(10, message)["media"][0]["id"]
+        cached = self.service.root / "cache" / "10" / identifier
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        cached.write_bytes(b"test")
+        with self.repo.db:
+            self.repo.db.execute("INSERT INTO archive_media_cache VALUES (?,4,0,1)", (identifier,))
+        self.database.close()
+        signer = Mock()
+        with (
+            patch.object(EncryptedBlobs, "read_range", return_value=iter([b"diff"])),
+            self.assertRaisesRegex(ValueError, "Attachment verification failed"),
+        ):
+            seal_fixture(
+                self.root / self.database_name,
+                self.service.blob_store,
+                self.root / "incomplete",
+                generation=1,
+                key_version=1,
+                keys=SnapshotKeys(secrets.token_bytes(32), secrets.token_bytes(32)),
+                signer=signer,
+            )
+        signer.sign.assert_not_called()
+        self.assertEqual(cached.read_bytes(), b"test")
+
+    def test_signed_restore_with_pending_attachment_and_hidden_history(self):
+        import shutil
+
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        from prototypes.crypto_lab.snapshot import SnapshotKeys, check_restored, seal_fixture
+
+        self.ingest(20, body="hiddenfixture")
+        job = self.job()
+        self.database.status(job.id, "uncertain")
+        staged = self.ingest(telegram_id=3, media=[self.photo("unretained")])
+        with self.repo.db:
+            self.repo.db.execute(
+                "INSERT INTO archive_media_cache SELECT id,4,0,0 FROM archive_media WHERE message_id=?", (staged,)
+            )
+        self.assertEqual(self.repo.db.execute("SELECT COUNT(*) FROM archive_media_cache").fetchone()[0], 1)
+        for index in (1, 2):
+            message = self.ingest(telegram_id=index, archived=True, media=[self.photo(str(index))])
+            ref = BlobRef(10, self.repo.message(10, message)["media"][0]["id"], 4)
+            if index == 1:
+                self.service.blob_store.write_stream(ref, [b"test"])
+                self.service._store_archive_file(self.repo.media(10, ref.identifier), self.service.root / ref.relative)
+            else:
+                cached = self.service.root / "cache" / "10" / ref.identifier
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                cached.write_bytes(b"test")
+                with self.repo.db:
+                    self.repo.db.execute("INSERT INTO archive_media_cache VALUES (?,4,0,1)", (ref.identifier,))
+        self.database.close()
+        signer = Ed25519PrivateKey.generate()
+        keys = SnapshotKeys(secrets.token_bytes(32), secrets.token_bytes(32))
+        sealed = self.root / "sealed"
+        receipt = seal_fixture(
+            self.root / self.database_name,
+            self.service.blob_store,
+            sealed,
+            generation=7,
+            key_version=3,
+            keys=keys,
+            signer=signer,
+        )
+        recovered = self.root / "restore"
+        shutil.copytree(sealed, recovered)
+        opts = dict(expected_generation=7, keyring={3: keys}, trusted=signer.public_key())
+        self.assertEqual(check_restored(recovered, receipt, **opts), 2)
+        with encrypted_connection(recovered / "archive.db", keys.database) as db:
+            repo = ArchiveRepository(SimpleNamespace(connection=db))
+            self.assertEqual(repo.events(20)["items"], [])
+            self.assertIsNone(db.execute("SELECT 1 FROM archive_media_cache").fetchone())
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM archive_versions WHERE payload LIKE '%hiddenfixture%'").fetchone()[0],
+                1,
+            )
+            self.assertIsNone(repo.media(20, ref.identifier))
+            self.assertEqual(db.execute("SELECT status FROM jobs WHERE id=?", (job.id,)).fetchone()[0], "uncertain")
+        for changes in (dict(expected_generation=8), dict(keyring={})):
+            with self.assertRaises(ValueError):
+                check_restored(sealed, receipt, **(opts | changes))
+        with self.assertRaises(InvalidSignature):
+            check_restored(sealed, replace(receipt, generation=8), **(opts | dict(expected_generation=8)))
+        with self.assertRaises(InvalidSignature):
+            check_restored(sealed, receipt, **(opts | dict(trusted=Ed25519PrivateKey.generate().public_key())))
+        for path in (sealed / ref.relative, sealed / "archive.db"):
+            raw = path.read_bytes()
+            path.unlink()
+            with self.assertRaises(InvalidSignature):
+                check_restored(sealed, receipt, **opts)
+            path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+            with self.assertRaises(InvalidSignature):
+                check_restored(sealed, receipt, **opts)
+            path.write_bytes(raw)
