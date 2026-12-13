@@ -54,6 +54,7 @@ class SharedAdmissionTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             self.settings,
             media_mode="isolated",
             media_socket=str(self.root / "public.sock"),
+            preview_socket=str(self.root / "preview.sock"),
             extra_media_sockets=(str(self.root / "second.sock"),),
             media_auth_socket=str(self.root / "private.sock"),
             media_auth_profile="generation",

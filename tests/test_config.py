@@ -1,6 +1,8 @@
 import logging
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from config import Settings, load_settings
@@ -56,7 +58,35 @@ class ConfigurationTests(unittest.TestCase):
         for value in ("-1", "17", "bad"):
             with self.assertRaises(ValueError):
                 self.settings({"MEDIA_MODE": "isolated", "MEDIA_SHARED_SLOTS": value})
-        self.assertEqual(self.settings({"MEDIA_MODE": "isolated", "MEDIA_SHARED_SLOTS": "2"}).media_shared_slots, 2)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            environment = {
+                "MEDIA_MODE": "isolated",
+                "MEDIA_SHARED_SLOTS": "2",
+                "MEDIA_SOCKET": str(root / "media.sock"),
+                "MEDIA_PREVIEW_SOCKET": str(root / "preview.sock"),
+            }
+            settings = self.settings(environment)
+            self.assertEqual(settings.media_shared_slots, 2)
+            self.assertEqual(settings.preview_socket, environment["MEDIA_PREVIEW_SOCKET"])
+
+    def test_isolated_socket_paths_must_be_absolute_and_distinct(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            environment = {
+                "MEDIA_MODE": "isolated",
+                "MEDIA_SOCKET": str(root / "media.sock"),
+                "MEDIA_PREVIEW_SOCKET": str(root / "preview.sock"),
+                "MEDIA_AUTH_SOCKET": str(root / "auth.sock"),
+                "MEDIA_AUTH_PROFILE": "test",
+                "MEDIA_EXTRA_SOCKETS": str(root / "extra.sock"),
+            }
+            self.assertEqual(self.settings(environment).media_mode, "isolated")
+            for name in ("MEDIA_SOCKET", "MEDIA_PREVIEW_SOCKET", "MEDIA_AUTH_SOCKET", "MEDIA_EXTRA_SOCKETS"):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Invalid MEDIA_EXTRA_SOCKETS"):
+                    self.settings({**environment, name: "relative.sock"})
+            with self.assertRaisesRegex(ValueError, "Invalid MEDIA_EXTRA_SOCKETS"):
+                self.settings({**environment, "MEDIA_EXTRA_SOCKETS": str(root / "unused" / ".." / "preview.sock")})
 
     def test_process_slots_and_encoder_are_configurable(self):
         settings = self.settings(

@@ -95,14 +95,16 @@ class Settings:
         if self.media_mode == "local":
             image_policy.require_local_media()
         if self.extra_media_sockets or self.media_mode == "isolated":
-            paths = [self.preview_socket, self.media_socket, *self.extra_media_sockets]
+            paths = [Path(path) for path in (self.preview_socket, self.media_socket, *self.extra_media_sockets)]
             if self.media_auth_socket:
-                paths.append(self.media_auth_socket)
+                paths.append(Path(self.media_auth_socket))
+            # Use the runtime filesystem's rules before resolving aliases. In particular,
+            # a root-only path such as /run/media.sock has no drive on Windows.
             if (
                 self.media_mode != "isolated"
                 or len(self.extra_media_sockets) > 15
-                or any(not Path(path).is_absolute() for path in paths)
-                or len({Path(path).resolve() for path in paths}) != len(paths)
+                or any(not path.is_absolute() for path in paths)
+                or len({path.resolve() for path in paths}) != len(paths)
             ):
                 raise ValueError("Invalid MEDIA_EXTRA_SOCKETS")
         if self.media_mode == "isolated":
@@ -162,6 +164,7 @@ def load_settings(*, require_token: bool = True) -> Settings:
         media_shared_slots=_integer("MEDIA_SHARED_SLOTS", 0, minimum=0, maximum=16),
         extra_media_sockets=tuple(filter(None, os.getenv("MEDIA_EXTRA_SOCKETS", "").split(","))),
         media_socket=os.getenv("MEDIA_SOCKET", "/run/media/public.sock"),
+        preview_socket=os.getenv("MEDIA_PREVIEW_SOCKET", "/run/preview/offline.sock"),
         media_auth_socket=os.getenv("MEDIA_AUTH_SOCKET", ""),
         media_auth_profile=os.getenv("MEDIA_AUTH_PROFILE", ""),
         data_dir=data_dir.resolve(),
