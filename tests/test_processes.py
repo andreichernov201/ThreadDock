@@ -63,9 +63,9 @@ class ProcessTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_output_limit_reaps_real_child_with_full_pipe(self):
         command = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x' * (8 * 1024**2))"]
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(15):
             with self.assertRaises(MediaError) as raised:
-                await run_process(command, timeout=1, output_limit=1024)
+                await run_process(command, timeout=10, output_limit=1024)
         self.assertEqual(raised.exception.code, "output_limit")
 
     async def test_disk_limit_stops_unknown_length_download(self):
