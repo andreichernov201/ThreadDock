@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -95,9 +96,9 @@ def arguments(shared: Path, generation=GENERATION):
     ]
 
 
-def seal(shared: Path, private: Path):
+def seal(shared: Path, private: Path, *, source: Path | None = None):
     # This custodian creates all public pins. Never derive them from the backup.
-    source = shared / "source"
+    source = source if source is not None else shared / "source"
     files = inventory(source)
     require(set(files) == {DATABASE, BLOB} and sum(v[0] for v in files.values()) < LIMIT // 2)
     require(all(MARKER not in (source / name).read_bytes() for name in files))
@@ -159,12 +160,68 @@ def prepare(shared: Path, private: Path) -> None:
     seal(shared, private)
 
 
-def snapshot(shared: Path) -> bytes:
+def stopped_fixture(shared: Path, private: Path, offline: Path) -> None:
+    """Isolate a synthetic, checkpointed working copy and only the two Core keys."""
+    keys, source = offline / "core-keys", offline / "source"
+    keys.mkdir(mode=0o700)
+    provider = FileKeyProvider(private / "keys", shared / "source")
+    for role in (DB_KEY, BLOB_KEY):
+        write_key(keys, role, provider.read(role))
+    shutil.copytree(shared / "source", source)
+    (source / "app.lock").touch()
+    for folder in ("logs", "archive/exports", "archive/uploads", "archive/cache/10"):
+        (source / folder).mkdir(parents=True)
+    (source / "logs/app.log").write_bytes(b"synthetic-diagnostics")
+    (source / BLOB).rename(source / "archive/cache/10" / REF.identifier)
+    with closing(core_keys(keys, source).open_existing(source / DATABASE)) as db:
+        require(db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal")
+        db.executescript("""
+            CREATE TABLE archive_events(owner_id INTEGER, message_id TEXT, kind TEXT);
+            INSERT INTO archive_events VALUES(10,'message','deleted');
+            UPDATE archive_media SET local_path=NULL, status='pending', size=1;
+            INSERT INTO archive_media_cache SELECT id,0,1 FROM archive_media;
+        """)
+        db.execute("UPDATE archive_media_cache SET size=?", (REF.size,))
+        db.commit()
+
+
+def seal_arguments(offline: Path, output: Path):
+    return [
+        offline / "source",
+        output,
+        "--key-directory",
+        offline / "core-keys",
+        "--stopped",
+        "--storage-generation",
+        str(STORAGE_GENERATION),
+        "--database-version",
+        str(VERSION),
+        "--attachment-version",
+        str(VERSION),
+    ]
+
+
+def seal_trial(offline: Path, destination: Path) -> None:
+    """The CLI must work on an actual read-only mount, not a chmod substitute."""
+    require(os.statvfs(offline).f_flag & os.ST_RDONLY)
+    verify_tmpfs(destination.parent)
+    args = seal_arguments(offline, destination)
+    report = json.loads(cli("seal", *args))
+    files = inventory(destination / "sealed")
+    require(set(files) == {DATABASE, BLOB})
+    require(report == {"storage_generation": STORAGE_GENERATION, "tree_sha256": fingerprint(files), "promoted": 1})
+    cli("seal", *args, fail=True)
+    require((offline / "source/archive/cache/10" / REF.identifier).is_file())
+    print("Sealed read-only SQLCipher copy OK: pinned ciphertext, receipts, FTS and no overwrite.")
+
+
+def snapshot(shared: Path, *, source: Path | None = None) -> bytes:
     """Only ciphertext, a backup MAC key, the public recipient and detached public evidence."""
+    source = source if source is not None else shared / "source"
     pins = json.loads((shared / "pins").read_bytes())
     with tempfile.TemporaryDirectory() as work:
         destination = Path(work) / "snapshot.tar.age"
-        params = [shared / "source", destination, *arguments(shared), *pins, "--key-directory", shared / "auth"]
+        params = [source, destination, *arguments(shared), *pins, "--key-directory", shared / "auth"]
         receipt = json.loads(cli("snapshot", *params))
         cli("snapshot", *params, fail=True)  # Existing ciphertext cannot be replaced.
         encrypted = destination.read_bytes()
@@ -200,7 +257,8 @@ def verify_contents(root: Path, keys: Path) -> None:
     require(b"".join(store.read_range(REF, start=start, stop=stop)) == CONTENT[start:stop])
 
 
-def verify(shared: Path, private: Path, frame: bytes) -> None:
+def verify(shared: Path, private: Path, frame: bytes, *, source: Path | None = None) -> None:
+    source = source if source is not None else shared / "source"
     keys, identity = private / "keys", private / "identity"
     pins = json.loads((private / "pins").read_bytes())
     tag, encrypted = frame[:32], frame[32:]
@@ -254,12 +312,10 @@ def verify(shared: Path, private: Path, frame: bytes) -> None:
         other.mkdir(mode=0o700)
         for role in (DB_KEY, BLOB_KEY, BACKUP_KEY):
             write_key(
-                other, role, os.urandom(32) if bad == role else FileKeyProvider(keys, shared / "source").read(role)
+                other, role, os.urandom(32) if bad == role else FileKeyProvider(keys, source).read(role)
             )
         trial(keydir=other)
-    require(
-        fingerprint(inventory(shared / "source")) == pins[1] and hashlib.sha256(path.read_bytes()).hexdigest() == sha
-    )
+    require(fingerprint(inventory(source)) == pins[1] and hashlib.sha256(path.read_bytes()).hexdigest() == sha)
     print("Encrypted vault OK: SQLCipher, FTS, queue, receipt, two-block attachment; six invalid restores rejected.")
 
 
@@ -274,13 +330,21 @@ def main():
     # CI pipes this file to python inside disposable networkless containers.
     require(sys.argv[0] == "-" and len(sys.argv) == 2 and os.getuid() == 10001)
     shared, private = Path("/fixture/vault"), Path("/tmp/offline")
+    handoff = Path("/handoff/trial/sealed")
     if sys.argv[1] == "prepare":
         prepare(shared, private)
+    elif sys.argv[1] == "prepare-seal":
+        stopped_fixture(shared, private, Path("/stopped"))
+    elif sys.argv[1] == "seal":
+        seal_trial(Path("/stopped"), handoff.parent)
+    elif sys.argv[1] == "sign-sealed":
+        seal(shared, private, source=handoff)
     elif sys.argv[1] == "snapshot":
-        require(not private.exists())
-        sys.stdout.buffer.write(snapshot(shared))
+        require(not private.exists() and not Path("/stopped").is_mount())
+        require(os.statvfs(handoff).f_flag & os.ST_RDONLY)
+        sys.stdout.buffer.write(snapshot(shared, source=handoff))
     elif sys.argv[1] == "verify":
-        verify(shared, private, (private / "frame").read_bytes())
+        verify(shared, private, (private / "frame").read_bytes(), source=handoff)
     else:
         raise ValueError("Unknown synthetic phase")
 

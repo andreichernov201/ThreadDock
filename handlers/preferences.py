@@ -39,7 +39,7 @@ def panel(scope: str, subject: int, app: Application):
         ]
 
     rows = [
-        choices("mode", [("slideshow", T.PREF_SLIDESHOW), ("photos", T.text("PREF_PHOTOS"))]),
+        choices("mode", [("slideshow", T.text("PREF_SLIDESHOW")), ("photos", T.text("PREF_PHOTOS"))]),
         choices("photo_seconds", [(value, T.text("PREF_SECONDS").format(n=value)) for value in (2, 3, 5, 10)]),
         choices(
             "live_limit",

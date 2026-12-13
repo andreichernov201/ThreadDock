@@ -63,7 +63,7 @@ def media_permitted(settings: Settings, destination: Destination, media_key: str
 
 
 def cookie_path(settings: Settings, scope: CacheScope | None) -> Path | None:
-    """No scope, public scope, or bare Settings can grant access to the jar."""
+    """Return a cookie path only for a matching profile and an authorized user or local scope."""
     if not scope or not scope.cookie_profile:
         return None
     if (

@@ -1,7 +1,8 @@
-"""Локальный HTTPS-прокси: DNS проверяется при каждом CONNECT, IP фиксируется.
+"""Локальный прокси принимает только CONNECT на порт 443.
 
-yt-dlp и HTTP-адаптеры получают этот прокси. HTTP, внутренние сети и другие
-порты закрыты. FFmpeg читает только локальные файлы с ограничением протоколов.
+Прокси проверяет все адреса в ответе DNS и подключается к публичному IP.
+Если задан MEDIA_EGRESS_SOCKET, эту проверку выполняет шлюз. FFmpeg
+читает только локальные файлы и не использует прокси.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ async def resolve_public_addresses(host: str, port: int) -> list[tuple[int, str]
         raise UnsafeAddressError(T.SERVICES_NETWORK_HTTPS_REQUIRED)
     results = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     addresses: list[tuple[int, str]] = []
+    # Один запрещённый адрес делает недействительным весь ответ DNS.
     for family, _, _, _, sockaddr in results:
         check_public_ip(sockaddr[0])
         item = (family, sockaddr[0])
@@ -46,7 +48,6 @@ async def resolve_public_addresses(host: str, port: int) -> list[tuple[int, str]
             addresses.append(item)
     if not addresses:
         raise UnsafeAddressError(T.SERVICES_NETWORK_DNS_FAILED)
-    # Если DNS вернул смесь публичных и приватных IP, отклоняется весь ответ.
     return addresses
 
 
@@ -105,7 +106,7 @@ class SafeProxy:
         last_error: OSError | None = None
         for family, address in addresses:
             try:
-                # Соединяемся с проверенным ЧИСЛОВЫМ IP: повторного DNS нет.
+                # Передаём проверенный IP, чтобы не запрашивать DNS повторно.
                 return await asyncio.open_connection(address, port, family=family)
             except OSError as error:
                 last_error = error

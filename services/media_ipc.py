@@ -1,4 +1,4 @@
-"""Application adapter. One connection leases one attempt. Closing it cancels work."""
+"""Core opens one connection per attempt. Disconnecting signals cancellation but does not wait for worker cleanup."""
 
 import asyncio
 import hashlib
@@ -130,7 +130,7 @@ class RemoteMedia:
                         wire.check(loop.time() < deadline)
                         return
                 finally:
-                    # Full duplex EOF is an unambiguous cancellation signal, including during upload.
+                    # Discard queued bytes so cancellation does not flush a pending upload.
                     writer.transport.abort()
         except (TimeoutError, ConnectionError, FileNotFoundError, asyncio.IncompleteReadError) as exc:
             raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="worker_unavailable", retryable=True) from exc

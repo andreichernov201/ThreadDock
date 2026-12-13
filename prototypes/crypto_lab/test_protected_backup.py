@@ -1,5 +1,6 @@
 """Synthetic Linux/age tests for the separate, offline Backup Image CLI."""
 
+import fcntl
 import hashlib
 import io
 import json
@@ -7,6 +8,8 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -117,6 +120,179 @@ class MigratedVault(migration.OfflineTransition):
         self.assertEqual(archive.read_bytes(), prior)
         self.assertFalse(list(scratch.iterdir()))
         self.assertEqual(migration.fingerprint(stage), source_hash)
+
+
+class SealedWorkingCopy(unittest.TestCase):
+    def setUp(self):
+        tree = tempfile.TemporaryDirectory(dir="/dev/shm")
+        self.addCleanup(tree.cleanup)
+        base = Path(tree.name)
+        self.shared, self.private, self.offline = base / "shared", base / "private", base / "stopped"
+        self.offline.mkdir(mode=0o700)
+        drill.prepare(self.shared, self.private)
+        drill.stopped_fixture(self.shared, self.private, self.offline)
+        self.source = self.offline / "source"
+        self.keys = self.offline / "core-keys"
+        self.cache = self.source / "archive/cache/10" / drill.REF.identifier
+        self.output = base / "candidate"
+        self.args = SimpleNamespace(
+            source=self.source,
+            destination=self.output,
+            stopped=True,
+            key_directory=self.keys,
+            storage_generation=drill.STORAGE_GENERATION,
+            database_version=drill.VERSION,
+            attachment_version=drill.VERSION,
+        )
+
+    def seal(self):
+        # The real, positive read-only mount check is run separately in check-backup-image.sh.
+        with patch.object(backup.os, "statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+            return backup.seal(self.args)
+
+    def test_require_stopped_readonly_unlocked_input_and_nonoverlapping_roles(self):
+        drill.cli("seal", *drill.seal_arguments(self.offline, self.output), fail=True)
+        with patch.object(self.args, "stopped", False), self.assertRaises(ValueError):
+            self.seal()
+        for unsafe in (self.source / "trial", self.keys / "trial"):
+            with patch.object(self.args, "destination", unsafe), self.assertRaises(ValueError):
+                self.seal()
+        with patch.object(self.args, "key_directory", self.private / "keys"), self.assertRaises(ValueError):
+            self.seal()
+        with (self.source / "app.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError):
+                self.seal()
+        self.assertFalse(self.output.exists())
+
+    def test_pinned_copy_roundtrip_with_receipts_and_no_overwrite(self):
+        previous = self.cache.read_bytes()
+        database = (self.source / backup.DATABASE).read_bytes()
+        report = self.seal()
+        root = self.output / "sealed"
+        self.assertEqual(self.cache.read_bytes(), previous)
+        self.assertEqual((self.source / backup.DATABASE).read_bytes(), database)
+        self.assertEqual((root / drill.BLOB).read_bytes(), previous)
+        self.assertEqual(report["promoted"], 1)
+        self.assertEqual(set(backup.inventory(root)), {backup.DATABASE, drill.BLOB})
+        self.assertEqual(report["tree_sha256"], backup.fingerprint(backup.inventory(root)))
+        with self.assertRaises(FileExistsError):
+            self.seal()
+        # Run the existing age + signature + restore pipeline on this new generation alone.
+        drill.seal(self.shared, self.private, source=root)
+        frame = drill.snapshot(self.shared, source=root)
+        drill.verify(self.shared, self.private, frame, source=root)
+
+    def test_post_rename_and_unpinned_cache(self):
+        self.cache.rename(self.source / drill.BLOB)
+        core = drill.core_keys(self.keys, self.source)
+        with drill.closing(core.open_existing(self.source / backup.DATABASE)) as db:
+            ref = drill.BlobRef(10, "b" * 32, len(drill.CONTENT))
+            db.execute("INSERT INTO archive_media VALUES(10,?,1,NULL,'message','staged')", (ref.identifier,))
+            db.execute("INSERT INTO archive_media_cache VALUES(?,?,0)", (ref.identifier, ref.size))
+            db.commit()
+        store = drill.EncryptedBlobs(self.source / "archive", drill.VERSION, core.attachment_key)
+        store.write_stream(ref, [drill.CONTENT])
+        cached = store.encrypted_path(ref, cached=True)
+        store.encrypted_path(ref).rename(cached)
+        self.assertEqual(self.seal()["promoted"], 1)
+        self.assertTrue(cached.exists())
+        root = self.output / "sealed"
+        self.assertEqual(set(backup.inventory(root)), {backup.DATABASE, drill.BLOB})
+        with drill.closing(core.open_existing(root / backup.DATABASE)) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM archive_media_cache").fetchone())
+            self.assertEqual(db.execute("SELECT count(*) FROM archive_media WHERE status='staged'").fetchone()[0], 1)
+
+    def test_reject_sidecars_nested_mount_unknown_file_and_extra_ciphertext(self):
+        for name in (backup.DATABASE + "-wal", backup.DATABASE + "-journal", backup.DATABASE + "-shm", "unknown"):
+            extra = self.source / name
+            extra.touch()
+            with self.assertRaises(ValueError):
+                self.seal()
+            extra.unlink()
+        with patch.object(backup, "_mount", side_effect=lambda path: 2 if path == self.cache else 1):
+            with self.assertRaises(ValueError):
+                self.seal()
+        self.assertFalse(self.output.exists())
+        (self.source / drill.BLOB).write_bytes(self.cache.read_bytes())
+        with self.assertRaises(ValueError):
+            self.seal()
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_reject_metadata_change_or_wrong_generation(self):
+        original = backup._prepare_copy
+
+        def changed(*args):
+            result = original(*args)
+            info = self.cache.stat()
+            os.utime(self.cache, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+            return result
+
+        with patch.object(backup, "_prepare_copy", changed), self.assertRaises(ValueError):
+            self.seal()
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.args.destination = self.output.with_name("wrong-generation")
+        self.args.storage_generation += 1
+        with self.assertRaises(ValueError):
+            self.seal()
+        self.assertEqual(list(self.args.destination.iterdir()), [])
+
+    def test_permanent_requires_retained_event_for_same_message_and_owner(self):
+        blob = self.source / drill.BLOB
+        self.cache.rename(blob)
+        previous = blob.read_bytes()
+        database = self.source / backup.DATABASE
+        core = drill.core_keys(self.keys, self.source)
+        with drill.closing(core.open_existing(database)) as db, db:
+            db.execute("DELETE FROM archive_media_cache")
+            db.execute(
+                "UPDATE archive_media SET local_path=?,size=?,status='ready'", (drill.REF.relative, drill.REF.size)
+            )
+            db.execute("DELETE FROM archive_events")
+            db.executemany(
+                "INSERT INTO archive_events VALUES(?,?,?)",
+                [
+                    (10, "message", "profile"),
+                    (10, "message", "unknown"),
+                    (20, "message", "deleted"),
+                    (10, "different", "edited"),
+                ],
+            )
+        before = database.read_bytes()
+        with self.assertRaises(ValueError):
+            self.seal()
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.assertEqual(database.read_bytes(), before)
+        self.assertEqual(blob.read_bytes(), previous)
+
+        with drill.closing(core.open_existing(database)) as db, db:
+            db.execute("INSERT INTO archive_events VALUES(10,'message','edited')")
+        before = database.read_bytes()
+        self.args.destination = self.output.with_name("retained")
+        self.assertEqual(self.seal()["promoted"], 0)
+        sealed = self.args.destination / "sealed"
+        self.assertEqual((sealed / drill.BLOB).read_bytes(), previous)
+        self.assertEqual(database.read_bytes(), before)
+        self.assertEqual(blob.read_bytes(), previous)
+        drill.verify_contents(sealed, self.keys)
+
+    def test_reject_unretained_pins_and_bad_final_block(self):
+        core = drill.core_keys(self.keys, self.source)
+        with drill.closing(core.open_existing(self.source / backup.DATABASE)) as db:
+            db.execute("DELETE FROM archive_events")
+            db.commit()
+        with self.assertRaises(ValueError):
+            self.seal()
+        self.assertEqual(list(self.output.iterdir()), [])
+        with drill.closing(core.open_existing(self.source / backup.DATABASE)) as db:
+            db.execute("INSERT INTO archive_events VALUES(10,'message','deleted')")
+            db.commit()
+        self.args.destination = self.output.with_name("bad-final-block")
+        data = self.cache.read_bytes()
+        self.cache.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        with self.assertRaises(backup.InvalidTag):
+            self.seal()
+        self.assertEqual(list(self.args.destination.iterdir()), [])
 
 
 class StrictTests(unittest.TestCase):

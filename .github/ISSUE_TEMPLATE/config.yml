@@ -1,1 +1,8 @@
 blank_issues_enabled: false
+contact_links:
+  - name: Закрыто сообщить об уязвимости
+    url: https://github.com/andreichernov201/ThreadDock/security/advisories/new
+    about: Не помещайте сведения об уязвимостях или приватные данные в публичные Issues.
+  - name: Документация и инструкции
+    url: https://github.com/andreichernov201/ThreadDock/blob/main/docs/README.md
+    about: Настройка, архив, восстановление и порядок проверки релиза.

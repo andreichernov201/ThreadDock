@@ -1,4 +1,4 @@
-"""Archive-local time with a fixed offset for existing profiles."""
+"""Use the owner's named time zone, or the saved UTC offset if no zone is set."""
 
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError

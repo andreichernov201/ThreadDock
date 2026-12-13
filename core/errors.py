@@ -2,7 +2,7 @@ from core import texts as T
 
 
 class MediaError(Exception):
-    """Safe to display; never contains upstream URLs or credentials."""
+    """Callers must supply a display-safe message without upstream URLs or credentials."""
 
     def __init__(
         self, message: str, *, code: str = "media_error", retryable: bool = False, retry_after: float | None = None

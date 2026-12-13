@@ -1,4 +1,4 @@
-"""Read-only cgroup v2 telemetry. Missing controllers leave hard limits in charge."""
+"""Each worker limits concurrent jobs based on cgroup v2 pressure and free space in its temporary directory."""
 
 import asyncio
 import shutil

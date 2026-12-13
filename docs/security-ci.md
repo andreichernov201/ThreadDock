@@ -8,9 +8,9 @@
 - pip-audit проверяет зафиксированные зависимости запуска Linux с media из uv.lock
   без установки проекта. Имена публичных пакетов и версии передаются в PyPI.
   Найденная уязвимость останавливает проверку. Обновите lock и проверьте интеграцию.
-- Trivy проверяет именно собранный образ перед входом в реестр. Видны HIGH и CRITICAL.
-  Исправимые CRITICAL блокируют публикацию. Остальные требуют оценки достижимости
-  и обновления базового образа. Ошибка получения базы также прерывает сборку.
+- Trivy проверяет собранные образы перед входом в реестр. Отчёт показывает High
+  и Critical, включая находки без исправлений. Допуск определяется порогом ниже;
+  ошибка получения базы также прерывает проверку.
 - CodeQL анализирует Python и JavaScript. Просматривайте новые предупреждения
   в Security → Code scanning. Успех задания означает завершение анализа.
   Блокировка слияния по уровню предупреждений настраивается в правилах репозитория.
@@ -19,14 +19,18 @@
 Для обновления Gitleaks и Trivy сверяйте версии и SHA-256 с релизами издателей.
 Эти проверки не покрывают конфигурацию реального сервера, права оператора и ключи.
 
-## Release gates
+## Условия выпуска
 
-The main ruleset is tracked in [.github/policy/main.json](../.github/policy/main.json).
-All compatibility, media, development, dependency and CodeQL jobs must pass before
-the image job. Coverage.py enforces 70% line coverage for the listed Python packages.
-Trivy blocks fixable critical issues in PRs. Publication also blocks fixable high
-issues and open high/critical code scanning alerts on main. API errors fail closed.
-The CycloneDX SBOM is a CI artifact. On main the workflow signs the GHCR digest and
-attests the SBOM with Cosign OIDC. Deployment receives the digest only after both
-verifications. A signing failure can leave an unpublished-to-production registry tag.
-Only the owner's push to current main is eligible for automatic delivery.
+Политика защиты `main` описана в [.github/policy/main.json](../.github/policy/main.json).
+Сборка образов идёт параллельно. Для публикации должны пройти сборка,
+совместимость, тесты, Dev Container, проверки зависимостей и CodeQL. Coverage.py проверяет порог
+70% для заданных Python-пакетов. В PR строгая проверка isolated-образов блокирует
+любые Critical и исправимые High; перед публикацией действует тот же порог для
+выбранного набора. Открытые High/Critical в CodeQL на `main` и ошибки API блокируют
+публикацию. Список находок и CycloneDX SBOM остаются доступными для аудита в CI.
+
+При разрешённом [ручном выпуске](deployment.md) workflow подписывает GHCR digest
+через Cosign OIDC, прикрепляет SBOM и проверяет обе подписи. Для isolated также
+проверяется происхождение комплекта. Ошибка подписи может оставить тег в реестре,
+но не разрешает handoff или deploy. Сам по себе push в `main` не публикует и не
+деплоит; GitHub deploy сейчас подключён только к legacy.

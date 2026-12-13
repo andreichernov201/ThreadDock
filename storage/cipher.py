@@ -38,7 +38,7 @@ class SqlCipher:
             if readonly:
                 db.execute("PRAGMA query_only=ON")
             # SQLCipher defers key validation until the first page is read.
-            # Require the expected schema before any mutating application setup.
+            # Check for the state and jobs tables before application setup. This is not a full schema check.
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
             if not {"state", "jobs"}.issubset(tables):
                 raise ValueError("Expected an existing ThreadDock database")

@@ -1,4 +1,4 @@
-"""Archive persistence. Every read and mutation is explicitly scoped to owner_id."""
+"""Scope archive access by owner_id. Author opt-outs and maintenance can affect multiple owners."""
 
 import hashlib
 import json
@@ -8,7 +8,7 @@ import time
 import uuid
 
 from archive.auth import new_token, token_hash
-from archive.categories import FEED_CATEGORIES, event_category
+from archive.categories import FEED_CATEGORIES, RECORD_KINDS, RETAINED_MESSAGE, event_category
 from archive.config import PREFETCH_TTL
 from archive.content import keyword_matches, visible_content, word_diff
 from archive.outbox import ArchiveOutbox
@@ -32,17 +32,7 @@ BOOLEAN_SETTINGS = {
     "auto_delete_disconnected",
 }
 MEDIA_TYPES = set(DEFAULT_MEDIA_TYPES)
-RECORD_KINDS = repr(
-    tuple(kind for category, kinds in FEED_CATEGORIES.items() if category != "profile" for kind in kinds)
-)
 FEED_KINDS = RECORD_KINDS[:-1] + ",'profile')"
-RETAINED_MESSAGE = (
-    """EXISTS (SELECT 1 FROM archive_events retained
- WHERE retained.message_id=m.id AND retained.owner_id=m.owner_id
- AND retained.kind IN """
-    + RECORD_KINDS
-    + ")"
-)
 
 
 def _dict(row):

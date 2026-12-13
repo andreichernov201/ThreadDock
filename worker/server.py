@@ -1,4 +1,4 @@
-"""Bounded Unix worker. The connection is the lease, never a delivery receipt."""
+"""Each Unix socket connection serves at most one media request. Core tracks delivery to Telegram."""
 
 import asyncio
 import hashlib

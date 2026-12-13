@@ -104,9 +104,9 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv PATH="/opt/venv/bin:$PATH"
 COPY pyproject.toml uv.lock ./
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
     uv sync --locked --only-group crypto-lab --no-install-project --no-build --no-python-downloads
-COPY scripts/backup.py scripts/restore.py scripts/protected_backup.py scripts/
+COPY scripts/backup.py scripts/restore.py scripts/protected_backup.py scripts/protected_migrate.py scripts/
 COPY core/paths.py core/
-COPY archive/blobs.py archive/encrypted_blobs.py archive/
+COPY archive/blobs.py archive/categories.py archive/encrypted_blobs.py archive/
 COPY storage/keys.py storage/cipher.py storage/
 ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1
 USER 10001:10001
@@ -114,6 +114,7 @@ RUN --network=none age --version \
     && python -B -m scripts.backup --help >/dev/null \
     && python -B -m scripts.restore --help >/dev/null \
     && python -B -m scripts.protected_backup --help >/dev/null \
+    && python -B -m scripts.protected_migrate --help >/dev/null \
     && python -B -c "import sqlcipher3; from storage.keys import CoreKeys, FileKeyProvider, KeyID; from archive.encrypted_blobs import EncryptedBlobs; assert sqlcipher3.connect(':memory:').execute('PRAGMA cipher_version').fetchone()[0]" \
     && python -B -c "import shutil; from importlib.util import find_spec; assert not any(map(shutil.which, ('ffmpeg', 'ffprobe', 'yt-dlp', 'gallery-dl', 'deno', 'uv'))); assert not any(map(find_spec, ('aiogram', 'yt_dlp', 'gallery_dl', 'worker', 'storage.database', 'archive.service', 'main')))"
 CMD ["python", "-B", "-m", "scripts.backup", "--help"]

@@ -58,7 +58,7 @@ class EncryptedBlobs:
             raise ValueError("Invalid attachment key")
 
     def _cipher(self, ref: BlobRef, salt: bytes) -> tuple[AESGCM, bytes]:
-        # Keep the exact v1 domain separator: changing it invalidates existing test snapshots.
+        # The v1 domain separator is part of the file format. Changing it breaks decryption of existing attachments.
         binding = b"ThreadDock.blob.lab.v1" + struct.pack(
             ">Q16sQQII",
             ref.owner_id,
@@ -84,7 +84,7 @@ class EncryptedBlobs:
         return LocalBlobStore(self.root).path(ref.owner_id, ref.relative)
 
     def verify_existing(self, db) -> int:
-        """Before startup, authenticate the header and logical binding, not every content block."""
+        """Check file sizes and authenticate headers against database records. Reads verify the requested blocks."""
         count = 0
         for owner, identifier, size, relative, parent, status in db.execute(
             """SELECT a.owner_id,a.id,a.size,a.local_path,m.owner_id,a.status FROM archive_media a

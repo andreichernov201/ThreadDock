@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# Linux Docker: rehearse a disposable, encrypted full backup and offline restore.
+# Hosted Linux CI: rehearse a disposable encrypted backup and offline restore.
 # No host binds, operator environment files, registry access or production data.
 set -euo pipefail
 umask 077
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]] || exit 2
+docker() {
+  env -i PATH=/usr/bin:/bin HOME=/nonexistent DOCKER_CONFIG=/nonexistent \
+    /usr/bin/docker --host=unix:///var/run/docker.sock "$@"
+}
 [[ $# -le 1 ]] || exit 2
 tag=${1:-threaddock:backup}
 [[ "$tag" != -* ]] || exit 2
@@ -11,11 +16,15 @@ image=$(docker image inspect --format '{{.Id}}' "$tag")
 [[ $(docker image inspect --format '{{.Config.User}}' "$image") == 10001:10001 ]] || exit 1
 
 volume=
+stopped=
+handoff=
 custodian=
 cleanup() {
   local result=$?
   trap - EXIT INT TERM
   if [[ -n $custodian ]]; then docker rm -f "$custodian" >/dev/null || result=1; fi
+  if [[ -n $stopped ]]; then docker volume rm "$stopped" >/dev/null || result=1; fi
+  if [[ -n $handoff ]]; then docker volume rm "$handoff" >/dev/null || result=1; fi
   if [[ -n $volume ]]; then docker volume rm "$volume" >/dev/null || result=1; fi
   exit "$result"
 }
@@ -27,11 +36,18 @@ trap 'exit 143' TERM
 # only on the offline custodian's PRIVATE tmpfs, never on this shared volume.
 volume=$(docker volume create --driver local --opt type=tmpfs --opt device=tmpfs \
   --opt o=size=16m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec)
+stopped=$(docker volume create --driver local --opt type=tmpfs --opt device=tmpfs \
+  --opt o=size=8m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec)
+handoff=$(docker volume create --driver local --opt type=tmpfs --opt device=tmpfs \
+  --opt o=size=8m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec,noswap)
+stopped_mount="type=volume,src=$stopped,dst=/stopped,volume-nocopy"
+handoff_mount="type=volume,src=$handoff,dst=/handoff,volume-nocopy"
 run=(docker run --rm --pull never --network none --read-only --log-driver none
   --cap-drop ALL --security-opt no-new-privileges:true --pids-limit 32
   --memory 128m --memory-swap 128m)
 mount="type=volume,src=$volume,dst=/fixture,volume-nocopy"
-custodian=$("${run[@]}" -d --mount "$mount" --tmpfs /tmp:size=16m,mode=1777,nosuid,nodev,noexec \
+custodian=$("${run[@]}" -d --mount "$mount" --mount "$stopped_mount" --mount "$handoff_mount" \
+  --tmpfs /tmp:size=16m,mode=1777,nosuid,nodev,noexec \
   "$image" python -B -c 'import time; time.sleep(300)')
 docker exec -i "$custodian" python -B - <<'PY'
 import hashlib
@@ -85,7 +101,14 @@ PY
 # fixture and provisioning code are injected only by this test, not shipped.
 drill=prototypes/crypto_lab/backup_image.py
 docker exec -i "$custodian" python -B - prepare < "$drill"
-"${run[@]}" -i --mount "$mount,readonly" --tmpfs /tmp:size=16m,mode=1777,nosuid,nodev,noexec \
+# Only this read-only synthetic sealer can see the extra volume with disposable Core keys.
+# Neither the writer nor the offsite transport receives this mount.
+docker exec -i "$custodian" python -B - prepare-seal < "$drill"
+"${run[@]}" -i --mount "$stopped_mount,readonly" --mount "$handoff_mount" \
+  "$image" python -B - seal < "$drill"
+docker exec -i "$custodian" python -B - sign-sealed < "$drill"
+"${run[@]}" -i --mount "$mount,readonly" --mount "$handoff_mount,readonly" \
+  --tmpfs /tmp:size=16m,mode=1777,nosuid,nodev,noexec \
   "$image" python -B - snapshot < "$drill" \
   | docker exec -i "$custodian" python -B -c '
 import sys

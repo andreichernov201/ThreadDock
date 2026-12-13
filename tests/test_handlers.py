@@ -1,3 +1,4 @@
+import re
 import unittest
 from datetime import UTC, datetime
 from string import Formatter
@@ -94,6 +95,13 @@ class HandlerTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[-2].args[0][0].description, "Start")
         self.assertEqual(calls[-1].args[0][0].description, "Enable automatic downloads")
         self.assertEqual(bot.set_my_short_description.await_count, 3)
+        for call in bot.set_my_commands.await_args_list:
+            for entry in call.args[0]:
+                self.assertTrue(1 <= len(entry.description) <= 256)
+        for call in bot.set_my_description.await_args_list:
+            self.assertTrue(1 <= len(call.args[0]) <= 512)
+        for call in bot.set_my_short_description.await_args_list:
+            self.assertTrue(1 <= len(call.args[0]) <= 120)
 
     def test_telegram_translations_preserve_template_parameters(self):
         for key, english in T.TELEGRAM_EN.items():
@@ -102,6 +110,10 @@ class HandlerTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     sorted(field for _, field, _, _ in Formatter().parse(russian) if field),
                     sorted(field for _, field, _, _ in Formatter().parse(english) if field),
+                )
+                self.assertEqual(
+                    sorted(re.findall(r"(?<![\w<])/[a-z_]+", russian)),
+                    sorted(re.findall(r"(?<![\w<])/[a-z_]+", english)),
                 )
         self.assertNotEqual(T.text("HANDLERS_START_WELCOME", "en"), T.text("HANDLERS_START_WELCOME", "ru"))
 

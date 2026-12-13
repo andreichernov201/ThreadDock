@@ -3,9 +3,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from core import texts as T
 from core.errors import MediaError
 from core.models import RenderOptions
-from handlers.preferences import change_preference
+from handlers.preferences import change_preference, panel
 from services.application import Application
 from services.delivery import TelegramDelivery
 from tests.support import DatabaseFixture
@@ -22,6 +23,16 @@ class PreferenceTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             get_chat_member=AsyncMock(return_value=SimpleNamespace(status="member")),
         )
         self.app = Application(self.settings, self.database, self.bot, None)
+
+    def test_photo_mode_buttons_follow_the_current_language_without_changing_actions(self):
+        for language, labels in (("ru", ["Слайдшоу", "Фото"]), ("en", ["Slideshow", "Photos"])):
+            with self.subTest(language=language), T.use_language(language):
+                _, keyboard = panel("user", 99, self.app)
+                modes = keyboard.inline_keyboard[0]
+                self.assertEqual([button.text.removeprefix("✓ ") for button in modes], labels)
+                self.assertEqual(
+                    [button.callback_data for button in modes], ["pref:mode:slideshow", "pref:mode:photos"]
+                )
 
     async def test_default_render_preserves_separate_private_group_and_business_caches(self):
         self.database.set_group(-123, True)

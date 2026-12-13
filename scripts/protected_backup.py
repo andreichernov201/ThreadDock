@@ -11,14 +11,15 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import sqlcipher3
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from archive.blobs import BlobRef
+from archive.blobs import BlobRef, new_blob, sync_directory
+from archive.categories import RETAINED_MESSAGE
 from archive.encrypted_blobs import EncryptedBlobs
 from core.paths import local_path
 from scripts.backup import DATABASE, age_environment
@@ -28,6 +29,9 @@ from storage.keys import CoreKeys, FileKeyProvider, KeyID, _private_directory
 MAX_FILES = 50_000
 CHUNK = 1024**2
 BLOB = re.compile(r"archive/blobs/[1-9][0-9]{0,18}/[0-9a-f]{32}")
+WORKING_DIR = re.compile(r"(?:archive/(?:cache(?:/[1-9][0-9]{0,18})?|exports|uploads)|cache|work|logs)")
+WORKING_CACHE = re.compile(r"archive/cache/[1-9][0-9]{0,18}/[0-9a-f]{32}")
+DIAGNOSTIC = re.compile(r"app\.lock|logs/app\.log(?:\.[1-4])?")
 DIRECTORY = re.compile(r"archive(?:/blobs(?:/[1-9][0-9]{0,18})?)?")
 
 
@@ -60,7 +64,45 @@ def recipient(path: Path) -> bytes:
 
 def inventory(root: Path) -> dict[str, tuple[int, bytes]]:
     """Only stopped, canonical generations. Even empty sidecars, temporary files and caches block export."""
+    return _inventory(root)
+
+
+def _mount(path: Path) -> int:
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines():
+            if line.startswith("mnt_id:"):
+                return int(line.split()[1])
+    finally:
+        os.close(fd)
+    raise ValueError("Unidentified mount")
+
+
+def _stamp(path: Path) -> tuple:
+    info = path.lstat()
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_uid,
+        info.st_gid,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def _inventory(
+    root: Path, *, working_metadata: dict | None = None, plaintext: bool = False
+) -> dict[str, tuple[int, bytes]]:
     private(root)
+    working = working_metadata is not None
+    require(not plaintext or working)
+    if working:
+        require(os.statvfs(root).f_flag & os.ST_RDONLY)
+        mount = _mount(root)
+        working_metadata["."] = (mount, _stamp(root))
     files = {}
     total = entries = 0
 
@@ -72,16 +114,23 @@ def inventory(root: Path) -> dict[str, tuple[int, bytes]]:
                 require(entries <= MAX_FILES * 2 + 2)
                 name = Path(child.path).relative_to(root).as_posix()
                 path = local_path(root, name)
+                if working:
+                    require(_mount(path) == mount)
+                    working_metadata[name] = _stamp(path)
+                    if DIAGNOSTIC.fullmatch(name):
+                        require(child.is_file(follow_symlinks=False))
+                        continue  # Never read or copy log contents or the instance lock.
                 if child.is_dir(follow_symlinks=False):
-                    require(DIRECTORY.fullmatch(name))
+                    require(DIRECTORY.fullmatch(name) or (working and WORKING_DIR.fullmatch(name)))
                     visit(path)
                     continue
-                require(len(files) < MAX_FILES and (name == DATABASE or BLOB.fullmatch(name)))
+                require(len(files) < MAX_FILES)
+                require(name == DATABASE or BLOB.fullmatch(name) or (working and WORKING_CACHE.fullmatch(name)))
                 size = regular(path, MAX_BYTES - total)
                 total += size
                 with path.open("rb") as stream:
                     if name == DATABASE:
-                        require(size >= 4096 and stream.read(16) != b"SQLite format 3\0")
+                        require(size >= 4096 and (stream.read(16) == b"SQLite format 3\0") == plaintext)
                         stream.seek(0)
                     files[name] = (size, transfer(stream, None, size))
                     require(not stream.read(1))
@@ -239,22 +288,26 @@ def snapshot(args, key, signature, public) -> dict:
     }
 
 
+def _check_database(db) -> None:
+    db.execute("PRAGMA trusted_schema=OFF")
+    require(not db.execute("PRAGMA cipher_integrity_check").fetchone())
+    require([r[0] for r in db.execute("PRAGMA integrity_check")] == ["ok"])
+    require(not db.execute("PRAGMA foreign_key_check").fetchone())
+    db.execute("BEGIN")
+    db.execute("INSERT INTO archive_search(archive_search) VALUES('integrity-check')")
+    db.rollback()
+    # The exact signed DB pages include queue state and delivery receipts.
+    require(
+        not db.execute("""SELECT 1 FROM deliveries d LEFT JOIN jobs j ON j.id=d.job_id
+                               WHERE j.id IS NULL OR d.piece<0 OR NOT json_valid(d.message_ids)
+                               OR json_type(d.message_ids)!='array' OR j.status IS NULL""").fetchone()
+    )
+
+
 def check_contents(root: Path, keys: CoreKeys, files) -> None:
     store = EncryptedBlobs(root / "archive", keys.attachment_version, keys.attachment_key)
     with closing(keys.open_existing(root / DATABASE)) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        require(not db.execute("PRAGMA cipher_integrity_check").fetchone())
-        require([r[0] for r in db.execute("PRAGMA integrity_check")] == ["ok"])
-        require(not db.execute("PRAGMA foreign_key_check").fetchone())
-        db.execute("BEGIN")
-        db.execute("INSERT INTO archive_search(archive_search) VALUES('integrity-check')")
-        db.rollback()
-        # The exact signed DB pages include queue state and delivery receipts.
-        require(
-            not db.execute("""SELECT 1 FROM deliveries d LEFT JOIN jobs j ON j.id=d.job_id
-                                   WHERE j.id IS NULL OR d.piece<0 OR NOT json_valid(d.message_ids)
-                                   OR json_type(d.message_ids)!='array' OR j.status IS NULL""").fetchone()
-        )
+        _check_database(db)
         require(not db.execute("SELECT 1 FROM archive_media_cache").fetchone())
         require(store.verify_existing(db) == len(files) - 1)
         remaining = set(files) - {DATABASE}
@@ -265,6 +318,120 @@ def check_contents(root: Path, keys: CoreKeys, files) -> None:
             remaining.remove("archive/" + ref.relative)
             require(sum(map(len, store.read_range(ref))) == size)
         require(not remaining)
+
+
+def require_retained_media(db) -> None:
+    """Reject stale permanent files and promotions before copying any attachments.
+
+    This is a working-tree policy, not a retroactive change to signed restore verification.
+    Never mutate the source or silently discard a file that needs offline reconciliation.
+    """
+    require(
+        not db.execute(
+            f"""SELECT 1 FROM archive_media a
+                LEFT JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id
+                LEFT JOIN archive_media_cache p ON p.media_id=a.id
+                WHERE (a.local_path IS NOT NULL OR p.pinned=1) AND NOT ({RETAINED_MESSAGE})
+                LIMIT 1"""
+        ).fetchone()
+    )
+
+
+def _prepare_copy(source: Path, root: Path, files: dict, keys: CoreKeys) -> int:
+    remaining = set(files)
+    store = EncryptedBlobs(source / "archive", keys.attachment_version, keys.attachment_key)
+
+    def copy(name, target):
+        remaining.remove(name)
+        size, expected = files[name]
+        with local_path(source, name).open("rb") as stream, new_blob(local_path(root, target)) as output:
+            require(transfer(stream, output, size) == expected and not stream.read(1))
+
+    copy(DATABASE, DATABASE)
+    promoted = 0
+    with closing(keys.open_existing(root / DATABASE)) as db:
+        _check_database(db)
+        require_retained_media(db)
+        require(store.verify_existing(db) == len(remaining))
+        for owner, identifier, size in db.execute(
+            "SELECT owner_id,id,size FROM archive_media WHERE local_path IS NOT NULL"
+        ):
+            name = "archive/" + BlobRef(owner, identifier, size).relative
+            copy(name, name)
+        # Reconcile the copy only. Never let a trigger mutate the queue or other unrelated records.
+        db.set_authorizer(
+            lambda op, table, column, schema, origin: sqlcipher3.SQLITE_DENY if origin else sqlcipher3.SQLITE_OK
+        )
+        rows = db.execute(
+            """SELECT a.owner_id,a.id,p.size,p.pinned,a.status FROM archive_media_cache p
+               JOIN archive_media a ON a.id=p.media_id"""
+        ).fetchall()
+        with db:
+            for owner, identifier, size, pinned, status in rows:
+                ref = BlobRef(owner, identifier, size)
+                cached = store.encrypted_path(ref, cached=True)
+                name = cached.relative_to(source).as_posix()
+                target = "archive/" + ref.relative
+                if pinned == 1 and status == "pending":
+                    # verify_existing excludes a missing or double publication, even after an interrupted rename.
+                    copy(name if name in remaining else target, target)
+                    updated = db.execute(
+                        """UPDATE archive_media SET local_path=?,size=?,status='ready'
+                           WHERE owner_id=? AND id=? AND local_path IS NULL AND status='pending'""",
+                        (ref.relative, ref.size, owner, identifier),
+                    )
+                    require(updated.rowcount == 1)
+                    promoted += 1
+                else:
+                    # An unretained prefetch must not enter the sealed inventory, even temporarily.
+                    require(pinned == 0 and status == "staged")
+                    remaining.remove(name)
+                    require(sum(map(len, store._read(ref, cached, 0, size))) == size)
+                deleted = db.execute("DELETE FROM archive_media_cache WHERE media_id=?", (identifier,))
+                require(deleted.rowcount == 1)
+            require(not remaining)
+    # Includes the full AEAD payloads, not just the headers checked on the stopped volume.
+    check_contents(root, keys, inventory(root))
+    with (root / DATABASE).open("rb") as database:
+        os.fsync(database.fileno())
+    sync_directory(root)
+    return promoted
+
+
+def seal(args) -> dict:
+    """A read-only mount is necessary but cannot prove that other writers are stopped."""
+    import fcntl
+
+    src, dest = args.source, args.destination
+    require(args.stopped and dest.is_absolute() and dest.name not in ("", ".."))
+    private(src)
+    private(dest.parent)
+    private(args.key_directory)
+    require(not dest.is_relative_to(src) and not dest.is_relative_to(args.key_directory))
+    provider = FileKeyProvider(args.key_directory, src)
+    provider.require_only(KeyID("database", args.database_version), KeyID("attachments", args.attachment_version))
+    keys = CoreKeys.load(
+        provider,
+        database_version=args.database_version,
+        attachment_version=args.attachment_version,
+        expected_generation=args.storage_generation,
+    )
+    before, after = {}, {}
+    with ExitStack() as stack:
+        files = _inventory(src, working_metadata=before)
+        if "app.lock" in before:
+            lock = stack.enter_context(local_path(src, "app.lock").open("rb"))
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        dest.mkdir(mode=0o700)  # No overwrite; even a failed attempt reserves this name.
+        sync_directory(dest.parent)
+        with tempfile.TemporaryDirectory(dir=dest, prefix=".pending-") as work:
+            root = Path(work)
+            promoted = _prepare_copy(src, root, files, keys)
+            tree = fingerprint(inventory(root))
+            require(files == _inventory(src, working_metadata=after) and before == after)
+            root.rename(dest / "sealed")
+            sync_directory(dest)
+    return {"storage_generation": args.storage_generation, "tree_sha256": tree, "promoted": promoted}
 
 
 def verify(args, key, signature) -> dict:
@@ -312,6 +479,9 @@ def verify(args, key, signature) -> dict:
 
 def run(args) -> None:
     require(sys.platform == "linux")
+    if args.command == "seal":
+        print(json.dumps(seal(args), sort_keys=True))
+        return
     if args.command == "inventory":
         sys.stdout.buffer.write(
             declaration(
@@ -358,6 +528,17 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
+    prepare = commands.add_parser(
+        "seal", allow_abbrev=False, help="Prepare a new candidate from a stopped read-only copy"
+    )
+    prepare.add_argument("source", type=Path)
+    prepare.add_argument("destination", type=Path)
+    prepare.add_argument(
+        "--stopped", action="store_true", help="All writers stopped and checkpoint confirmed externally"
+    )
+    prepare.add_argument("--key-directory", type=Path, required=True)
+    for option in ("storage-generation", "database-version", "attachment-version"):
+        prepare.add_argument("--" + option, type=int, required=True)
     for name in ("inventory", "snapshot", "verify"):
         command = commands.add_parser(name, allow_abbrev=False)
         command.add_argument("source", type=Path)

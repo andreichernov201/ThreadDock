@@ -335,7 +335,7 @@ Mini App по настройкам устройства. Фиксированн�
 ## Модернизация
 
 [Исходное состояние](modernization/baseline.md) · [Архитектурные решения](modernization/adr.md) ·
-[Модель угроз](modernization/threat-model.md) · [Этапы и критерии приёмки](modernization/roadmap.md).
+[Модель угроз](modernization/threat-model.md) · [Текущая приёмка Phase 4.5](phase45-acceptance.md).
 Целевые границы из ADR вводятся поэтапно. Здесь описаны действующие контракты.
 
 ### Archive sessions, outbox and readiness

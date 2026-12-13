@@ -131,8 +131,10 @@ jobs:
       - run: uv run --locked --extra media python scripts/check.py --full
       - name: Test synthetic SQLCipher and encrypted media
         run: |
-          uv run --locked --python 3.13 --group crypto-lab python -m unittest -v prototypes.crypto_lab.test_crypto prototypes.crypto_lab.test_protected_backup tests.test_storage_keys
-          uv run --locked --python 3.15 --group crypto-lab python -m unittest -v prototypes.crypto_lab.test_crypto tests.test_storage_keys
+          suites=(prototypes.crypto_lab.test_crypto prototypes.crypto_lab.test_protected_backup
+                  prototypes.crypto_lab.test_protected_migrate tests.test_storage_keys)
+          uv run --locked --python 3.13 --group crypto-lab python -m unittest -v "${suites[@]}"
+          uv run --locked --python 3.15 --group crypto-lab python -m unittest -v "${suites[@]}"
           uv run --locked --python 3.15 --group crypto-lab python -B -m prototypes.crypto_lab.migration_rehearsal
       - name: Save archive screenshots
         if: always()
@@ -163,6 +165,8 @@ jobs:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      isolated_proof: ${{ steps.isolated_export.outputs.proof }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -209,6 +213,14 @@ jobs:
       - name: Build the backup image
         if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
         run: docker build --target backup -t threaddock:backup .
+      - name: Pin isolated image IDs before scanning
+        id: isolated_pin
+        if: >-
+          github.event_name == 'pull_request' ||
+          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_profile == 'isolated')
+        run: |
+          pin=$(python3 -B -m scripts.isolated_transfer pin)
+          printf 'pin=%s\n' "$pin" >> "$GITHUB_OUTPUT"
       - name: Trivy scan of the verified runtime image
         if: '!cancelled()'
         shell: bash
@@ -268,6 +280,9 @@ jobs:
           docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
             --entrypoint python threaddock:backup -B -m scripts.restore --help
           bash scripts/check-backup-image.sh threaddock:backup
+      - name: Rehearse offline migration with the exact Core and Backup images
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        run: bash scripts/check-protected-migration.sh
       - name: Exercise standalone isolated Compose without Telegram
         if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
         run: bash scripts/check-candidate-compose.sh
@@ -305,7 +320,38 @@ jobs:
         with:
           name: hosted-cgroup-rehearsal
           path: ${{ runner.temp }}/hosted-cgroup-rehearsal/*.json
-          if-no-files-found: ignore
+          if-no-files-found: error
+      - name: Measure protected Core under separate worker cgroup pressure
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        shell: bash
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          results=$(mktemp -d "$RUNNER_TEMP/split-pressure.XXXXXX")
+          trap 'rm -rf -- "$results"' EXIT
+          failed=0
+          for profile in small medium; do
+            if python3 -B -m scripts.split_pressure --profile "$profile" >"$results/$profile.json" \
+              && jq -es --arg profile "$profile" --arg sha "$GITHUB_SHA" \
+                --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+                'length == 1 and (.[0] | .profile == $profile and .checkout_sha == $sha and
+                 .run_id == $run and .run_attempt == $attempt and .image_ids.core != .image_ids.worker and
+                 .archive_writes > 0 and .conversions > 0)' "$results/$profile.json" >/dev/null; then
+              mkdir -p "$RUNNER_TEMP/split-pressure-results"
+              mv -- "$results/$profile.json" "$RUNNER_TEMP/split-pressure-results/$profile.json"
+              cat -- "$RUNNER_TEMP/split-pressure-results/$profile.json"
+            else
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Retain isolated Core pressure measurements
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: isolated-core-pressure
+          path: ${{ runner.temp }}/split-pressure-results/*.json
+          if-no-files-found: error
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
         with:
           cosign-release: v3.1.6
@@ -321,8 +367,23 @@ jobs:
             ./trivy image --image-src docker --scanners vuln --severity CRITICAL --exit-code 1 --no-progress "threaddock:$target"
             ./trivy image --image-src docker --scanners vuln --severity HIGH --ignore-unfixed --exit-code 1 --no-progress "threaddock:$target"
           done <<< "$plan"
+      - name: Seal the isolated image and SBOM transfer
+        id: isolated_export
+        if: >-
+          github.event_name == 'pull_request' ||
+          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_profile == 'isolated')
+        env:
+          IMAGE_PIN: ${{ steps.isolated_pin.outputs.pin }}
+        run: |
+          proof=$(python3 -B -m scripts.isolated_transfer seal "$IMAGE_PIN")
+          printf 'proof=%s\n' "$proof" >> "$GITHUB_OUTPUT"
+      - name: Rehearse the isolated transfer without registry access
+        if: github.event_name == 'pull_request'
+        env:
+          TRANSFER: ${{ steps.isolated_export.outputs.proof }}
+        run: python3 -B -m scripts.isolated_transfer rehearse "$TRANSFER"
       - name: Export scanned image for publication
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && inputs.release_profile != 'isolated'
         env:
           RELEASE_PROFILE: ${{ inputs.release_profile || 'legacy' }}
         run: |
@@ -368,7 +429,13 @@ jobs:
         with:
           name: image-sbom
           path: ${{ runner.temp }}
+      - name: Verify the isolated transfer before registry login
+        if: inputs.release_profile == 'isolated'
+        env:
+          TRANSFER: ${{ needs.image.outputs.isolated_proof }}
+        run: python3 -B -m scripts.isolated_transfer load "$TRANSFER"
       - run: docker load -i "$RUNNER_TEMP/runtime.tar"
+        if: inputs.release_profile == 'legacy'
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
         with:
           cosign-release: v3.1.6
