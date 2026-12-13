@@ -18,7 +18,7 @@ from archive.config import PREFETCH_TTL
 from archive.exports import bundle_export
 from archive.service import ArchiveService
 from archive.web import create_web_app
-from scripts.backup import backup
+from scripts.backup import DATABASE, backup
 from storage.database import Database
 from tests.test_archive import ArchiveFixture, signed_data
 
@@ -168,6 +168,8 @@ class PrefetchLifecycleTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
 
 
 class ArchiveRestorationTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
+    database_name = DATABASE
+
     async def test_full_backup_restores_text_versions_search_and_archive_file(self):
         at = int(time.time()) - 100
         attachment = self.photo(filename="Contract.pdf")
@@ -189,7 +191,7 @@ class ArchiveRestorationTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             with tarfile.open(copy) as archive:
                 self.assertNotIn(f"archive/cache/10/{cached}", archive.getnames())
                 archive.extractall(restored_root, filter="data")
-            restored_db = Database(restored_root / "test.sqlite3", restored_root)
+            restored_db = Database(restored_root / DATABASE, restored_root)
             try:
                 service = ArchiveService(replace(self.settings, data_dir=restored_root), restored_db, self.bot)
                 service._maintain_prefetch_cache(time.time(), reconcile=True)

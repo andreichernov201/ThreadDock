@@ -110,7 +110,7 @@ jobs:
           node-version: "24"
           cache: npm
       - run: uv sync --locked --extra media
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg age
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: uv run --locked --extra media python scripts/check.py --full
@@ -281,7 +281,7 @@ jobs:
           printf '%s' "$REGISTRY_TOKEN" | ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "cd /opt/threaddock/releases/$GITHUB_SHA; bash scripts/deploy.sh $GITHUB_SHA $IMAGE_REFERENCE $REGISTRY_USER $VPS_HOST"
           archive_url=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "cat /opt/threaddock/shared/web-origin")
           [[ "$archive_url" =~ ^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(:443)?$ ]] || fail 'Invalid archive HTTPS origin.'
-          curl --fail --silent --show-error --max-time 20 --retry 3 --retry-delay 3 "$archive_url/healthz"
+          curl --fail --silent --show-error --max-time 20 --retry 3 --retry-delay 3 "$archive_url/healthz" -o /dev/null
           curl --fail --silent --show-error --max-time 20 "$archive_url/" -o "$RUNNER_TEMP/archive.html"
           grep -q '/assets/app.js' "$RUNNER_TEMP/archive.html" || fail 'Archive HTML did not load.'
           for asset in app.js style.css texts.js; do

@@ -8,6 +8,8 @@ from storage.database import Database
 
 
 class DatabaseFixture:
+    database_name = "test.sqlite3"
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         # Match load_settings: normalize macOS /var and Windows short-path aliases.
@@ -18,7 +20,7 @@ class DatabaseFixture:
             min_free_bytes=1,
             max_download_bytes=1024**2,
         )
-        self.database = Database(self.root / "test.sqlite3", self.root)
+        self.database = Database(self.root / self.database_name, self.root)
         self.addCleanup(self.temp.cleanup)
         self.addCleanup(self.database.close)
 
