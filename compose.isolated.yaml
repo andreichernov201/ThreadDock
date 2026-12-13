@@ -1,0 +1,63 @@
+x-limits: &limits
+  restart: unless-stopped
+  init: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  read_only: true
+  logging:
+    driver: local
+    options: {max-size: 2m, max-file: "2"}
+services:
+  bot:
+    environment:
+      MEDIA_MODE: isolated
+      MEDIA_SOCKET: /run/media/public.sock
+      COOKIES_FILE: ""
+      MAX_DOWNLOAD_MB: "64"
+    cpus: 0.25
+    mem_limit: 384m
+    pids_limit: 96
+    volumes:
+      - public-ipc:/run/media:ro
+    depends_on:
+      media: {condition: service_healthy}
+  egress:
+    <<: *limits
+    build: {context: ., target: egress}
+    networks: [outbound]
+    cpus: 0.05
+    mem_limit: 64m
+    pids_limit: 32
+    volumes:
+      - gateway:/run/egress
+    healthcheck:
+      test: ["CMD", "python", "-B", "-c", "import socket; socket.socket(socket.AF_UNIX).connect('/run/egress/connect.sock')"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+  media:
+    <<: *limits
+    build: {context: ., target: media-worker}
+    command: ["--socket", "/run/media/public.sock"]
+    environment:
+      MEDIA_EGRESS_SOCKET: /run/egress/connect.sock
+    network_mode: none
+    cpus: 0.65
+    mem_limit: 768m
+    pids_limit: 96
+    tmpfs: ["/tmp:size=256m,mode=1777,nosuid,nodev"]
+    volumes:
+      - gateway:/run/egress:ro
+      - public-ipc:/run/media
+    depends_on:
+      egress: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-m", "worker", "--socket", "/run/media/public.sock", "--check"]
+      interval: 20s
+      timeout: 8s
+      retries: 3
+volumes:
+  gateway:
+  public-ipc:
+networks:
+  outbound:

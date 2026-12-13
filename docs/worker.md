@@ -109,3 +109,28 @@ Core атомарно переименовывает проверенное по
 `uv run --locked --extra media python scripts/check.py --full`.
 Сетевые ограничения контейнеров, пик памяти и диска под нагрузкой, доступность
 источников и живую доставку Telegram следует проверять отдельно.
+
+### Container profiles
+
+Use the local Compose project with `-f compose.yaml -f compose.isolated.yaml`.
+Remove legacy cookie configuration and user IDs from the public-only environment.
+For authorized requests append `-f compose.authorized.yaml`, set an explicit
+COOKIES_ALLOWED_USER_IDS list, MEDIA_AUTH_PROFILE epoch and WORKER_COOKIE_PATH
+pointing to a file outside the build tree readable by UID 10002. Rotate epoch
+on credential changes. Never combine with compose.cookies.yaml. The authorization
+file is only mounted on the dedicated worker. Build all targets on a trusted host.
+The production compose file remains on the existing route pending acceptance.
+
+Workers have no network interfaces except loopback. SafeProxy uses a Unix relay
+that accepts only numeric or DNS destinations validated as public on port 443.
+No direct fallback on relay errors. This allows public HTTPS destinations and
+does not prevent exfiltration by compromised code to an attacker-controlled
+public host. The relay sees destination names. It has no access to media or Core.
+Treat the authorized worker as trusted for its single credential. Only ephemeral
+per-job data is sent to workers, including selected video bytes for preview.
+
+Each media process has one slot, a 256 MiB tmpfs, 96 PID ceiling and a 64 MiB
+input ceiling. Public-only limits total 0.95 CPU and 1216 MiB, dual profile
+1 CPU and 1536 MiB including Core and relay. Memory includes tmpfs. Docker,
+the OS, web proxy, page cache and persistent data require additional headroom.
+Monitor OOM, storage and queue age before increasing file limits.
