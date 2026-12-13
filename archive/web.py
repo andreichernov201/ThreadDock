@@ -412,7 +412,9 @@ def create_web_app(service) -> web.Application:
         body = await body_json(request, repository)
         async with credential_lock(request):
             await check_pin(request, body.get("current_pin", ""))
-            new_pin = body.get("new_pin", "")
+            new_pin = body.get("new_pin")
+            if not isinstance(new_pin, str):
+                raise ValueError(T.ARCHIVE_AUTH_PIN_LENGTH)
             encoded, salt = await asyncio.to_thread(hash_pin, new_pin) if new_pin else (None, None)
             owner, session = current_owner(request, repository), request["session"]
             with repository.db:
@@ -547,7 +549,10 @@ def create_web_app(service) -> web.Application:
         owner = request["owner"]["owner_id"]
         async with service.owner_lock(owner):
             current_owner(request, repository)
-            repository.purge_message(owner, int(request.match_info["id"]))
+            identifier = int(request.match_info["id"])
+            if not repository.retained(owner, identifier):
+                raise LookupError()
+            repository.purge_message(owner, identifier)
             service.cleanup_owner_blobs(owner)
         return web.json_response({"ok": True, **repository.deletion_status(owner)})
 

@@ -314,6 +314,32 @@ class ArchiveIsolationTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             response = await self.client.get(f"/api/chats/{chat}/messages?mode={mode}", headers=self.sessions[10])
             self.assertEqual((await response.json())["items"], [])
 
+    async def test_hidden_message_deletion_is_not_a_public_operation(self):
+        message = self.ingest(media=[self.photo()])
+        self.assertFalse(self.repo.retained(10, message))
+        original = self.repo.message(10, message)
+        self.assertIsNotNone(original)
+        for owner in (10, 20):
+            response = await self.client.post(
+                f"/api/messages/{message}/delete", headers=self.sessions[owner], json={"confirmation": "delete_message"}
+            )
+            self.assertEqual(response.status, 404)
+            self.assertEqual(self.repo.message(10, message), original)
+
+    async def test_only_explicit_empty_string_disables_pin(self):
+        headers = self.sessions[10]
+        route = "/api/pin"
+        self.assertEqual((await self.client.post(route, headers=headers, json={"new_pin": "123456"})).status, 200)
+        original = self.repo.owner(10)["pin_hash"]
+        self.assertTrue(original)
+        for payload in ({}, {"new_pin": None}, {"new_pin": False}, {"new_pin": []}, {"new_pin": 0}):
+            response = await self.client.post(route, headers=headers, json={"current_pin": "123456", **payload})
+            self.assertEqual(response.status, 400)
+            self.assertTrue(self.repo.owner(10)["pin_hash"] == original)
+        response = await self.client.post(route, headers=headers, json={"current_pin": "123456", "new_pin": ""})
+        self.assertEqual(response.status, 200)
+        self.assertIsNone(self.repo.owner(10)["pin_hash"])
+
     async def test_inconsistent_index_and_attachment_owner_fail_closed(self):
         own = self.ingest(archived=True)
         other = self.ingest(owner=20, archived=True, body="uniqueindex", media=[self.photo()])
