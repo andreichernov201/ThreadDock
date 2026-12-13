@@ -16,6 +16,7 @@ from config import Settings
 from core import texts as T
 from core.errors import MediaError
 from core.models import Asset
+from core.scheduling import Estimate
 from services.processes import run_process
 from services.quality import MediaInfo, Strategy, plan_quality
 
@@ -179,6 +180,16 @@ def _faststart_mp4(path: Path, size: int) -> bool:
         return False
 
 
+def video_estimate(info: MediaInfo, *, transcode: bool) -> Estimate:
+    return Estimate(
+        duration=info.duration,
+        pixels=info.width * info.height,
+        fps=info.frame_rate or 30,
+        codec=info.video_codec,
+        transcode=transcode,
+    )
+
+
 class MediaTools:
     def __init__(self, settings: Settings, *, strategy: Strategy = Strategy.BALANCED):
         self.strategy = strategy
@@ -195,7 +206,7 @@ class MediaTools:
                 "-v",
                 "error",
                 "-threads",
-                "2",
+                str(min(2, self.encoder_threads)),
                 *LOCAL_INPUT,
                 "-show_entries",
                 "format=format_name,duration:format_tags:"
@@ -208,12 +219,15 @@ class MediaTools:
             timeout=min(30, self.settings.process_timeout),
             output_limit=1024**2,
             resource="compute",
+            estimate=Estimate(interactive=True),
         )
         if result.returncode:
             raise MediaError(T.SERVICES_MEDIA_INVALID_FILE, code="invalid_media")
         return parse_probe(result.stdout)
 
-    async def ffmpeg(self, arguments: list[str], directory: Path, *, hardware: bool = False) -> None:
+    async def ffmpeg(
+        self, arguments: list[str], directory: Path, *, hardware: bool = False, estimate: Estimate = Estimate()
+    ) -> None:
         try:
             result = await run_process(
                 [
@@ -224,7 +238,7 @@ class MediaTools:
                     "error",
                     "-y",
                     "-threads",
-                    "2",
+                    str(min(2, self.encoder_threads)),
                     "-filter_threads",
                     "1",
                     *arguments,
@@ -234,6 +248,7 @@ class MediaTools:
                 watch_directory=directory,
                 max_disk_bytes=self.settings.max_download_bytes * 4,
                 resource="compute",
+                estimate=estimate,
             )
         except MediaError as error:
             if error.code == "timeout":
@@ -261,7 +276,12 @@ class MediaTools:
             raise MediaError(T.SERVICES_MEDIA_PREPARATION_FAILED, code="conversion_failed")
 
     def _transcode_options(self, info: MediaInfo, fit: bool, fraction: float, hardware: bool) -> list[str]:
-        plan = plan_quality(info, self.settings.max_upload_bytes, fraction, fit, self.strategy)
+        strategy = self.strategy
+        if strategy == Strategy.BALANCED and (fit or not info.copy_video):
+            # Cost units approximate 720p30 frame-seconds. Scale with the available encoder budget.
+            if video_estimate(info, transcode=True).cost > self.settings.process_timeout * self.encoder_threads:
+                strategy = Strategy.FAST
+        plan = plan_quality(info, self.settings.max_upload_bytes, fraction, fit, strategy)
         video_bitrate = plan.video_bitrate
         if plan.copy_video:
             options = ["-c:v", "copy"]
@@ -320,10 +340,14 @@ class MediaTools:
                 options += ["-c:a", "aac", "-b:a", str(plan.audio_bitrate), "-ac", channels]
         return options
 
-    async def _verify_decode(self, path: Path, directory: Path, *, video: bool, audio: bool) -> None:
+    async def _verify_decode(self, path: Path, directory: Path, info: MediaInfo, *, video: bool, audio: bool) -> None:
         if video or audio:
             mapping = (["-map", "0:V:0"] if video else []) + (["-map", "0:a:0"] if audio else [])
-            await self.ffmpeg([*STRICT_DECODE, *LOCAL_INPUT, "-i", str(path), *mapping, "-f", "null", "-"], directory)
+            await self.ffmpeg(
+                [*STRICT_DECODE, *LOCAL_INPUT, "-i", str(path), *mapping, "-f", "null", "-"],
+                directory,
+                estimate=video_estimate(info, transcode=video),
+            )
 
     async def _render_video(
         self, source: Path, target: Path, directory: Path, info: MediaInfo, *, fit: bool, fraction: float
@@ -345,17 +369,23 @@ class MediaTools:
             "-1",
         ]
         output_args = ["-movflags", "+faststart", str(target)]
+        estimate = video_estimate(info, transcode=fit or not info.copy_video)
         try:
             await self.ffmpeg(
                 input_args + self._transcode_options(info, fit, fraction, hardware) + output_args,
                 directory,
                 hardware=hardware,
+                estimate=estimate,
             )
         except MediaError as error:
             if error.code != "encoder_unavailable":
                 raise
             logger.info("video_encoder_fallback encoder=h264_nvenc")
-            await self.ffmpeg(input_args + self._transcode_options(info, fit, fraction, False) + output_args, directory)
+            await self.ffmpeg(
+                input_args + self._transcode_options(info, fit, fraction, False) + output_args,
+                directory,
+                estimate=estimate,
+            )
             hardware = False
         if not fit and info.copy_video:
             return "copy"
@@ -385,7 +415,7 @@ class MediaTools:
             and not source.is_symlink()
             and _faststart_mp4(source, source_size)
         ):
-            await self._verify_decode(source, directory, video=True, audio=bool(info.audio_codec))
+            await self._verify_decode(source, directory, info, video=True, audio=bool(info.audio_codec))
             try:
                 if source != target:
                     target.hardlink_to(source)
@@ -435,6 +465,7 @@ class MediaTools:
             await self._verify_decode(
                 candidate,
                 directory,
+                verified,
                 video=not fit and info.copy_video,
                 audio=plan_quality(info, self.settings.max_upload_bytes, fraction, fit, self.strategy).copy_audio,
             )
