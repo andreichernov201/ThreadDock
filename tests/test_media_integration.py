@@ -162,6 +162,38 @@ class FFmpegIntegrationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mux[mux.index("-c:v") + 1], "copy")
         self.assertEqual((await tools.probe(asset.path(self.root))).stream_count, 2)
 
+    async def test_fit_preserves_aac_packets_and_timing(self):
+        source = self.video_fixture("large.mp4", extra=("-crf", "0"))
+        limit = source.stat().st_size * 2 // 3
+        tools = MediaTools(replace(self.settings, max_upload_bytes=limit))
+        asset, _ = await tools.compatible_video(source, self.root)
+        target = asset.path(self.root)
+        self.assertLessEqual(target.stat().st_size, limit)
+        before, after = await tools.probe(source), await tools.probe(target)
+        self.assertAlmostEqual(before.audio_duration, after.audio_duration, delta=0.03)
+        self.assertAlmostEqual(after.video_duration, after.audio_duration, delta=0.05)
+
+        def audio(path):
+            return subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a", "-c", "copy", "-f", "hash", "-"],
+                capture_output=True,
+                check=True,
+                timeout=20,
+            ).stdout
+
+        self.assertEqual(audio(source), audio(target))
+
+    async def test_pq_tagged_source_tone_maps_to_bt709(self):
+        filters = subprocess.run(["ffmpeg", "-filters"], capture_output=True, timeout=20).stdout
+        if b"zscale" not in filters or b"tonemap " not in filters:
+            self.skipTest("FFmpeg lacks SDR conversion filters")
+        source = self.video_fixture(
+            "pq.mp4", extra=("-x264-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc")
+        )
+        self.assertTrue((await self.tools.probe(source)).hdr)
+        asset, _ = await self.tools.compatible_video(source, self.root)
+        self.assertEqual((await self.tools.probe(asset.path(self.root))).transfer, "bt709")
+
     async def test_incompatible_audio_preserves_compatible_video(self):
         source = self.video_fixture("opus.mkv", audio="libopus")
         self.tools.ffmpeg = AsyncMock(wraps=self.tools.ffmpeg)
