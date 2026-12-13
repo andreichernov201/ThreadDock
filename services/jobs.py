@@ -24,6 +24,7 @@ from core.models import Job, RenderOptions
 from services.cookies import job_permitted
 from services.delivery import TelegramDelivery
 from services.links import LinkError, normalize_url
+from services.media_ipc import media_budget
 from services.pipeline import KeyedLocks, MediaPipeline
 from services.ports import JobQueueStore, JobState
 
@@ -219,7 +220,7 @@ class JobQueue:
             if remaining <= 0:
                 await self._expire(job, defer=prepare_only)
                 return
-            async with asyncio.timeout(remaining):
+            async with media_budget(remaining):
                 if not job_permitted(self.settings, job) or not self.delivery.permitted(job.destination):
                     raise MediaError(T.text("SERVICES_JOBS_CHAT_DISABLED"), code="permission_revoked")
                 bundle = bundle or self.delivery.cached(job)

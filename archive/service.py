@@ -33,6 +33,7 @@ from archive.timezones import zone_info, zoned_quiet_delay
 from core import texts as T
 from core.errors import MediaError
 from core.paths import local_path
+from services.media_ipc import RemoteMedia
 from services.processes import remove_directory
 
 logger = logging.getLogger(__name__)
@@ -77,7 +78,9 @@ class ArchiveService:
         self.settings, self.database, self.bot = settings, database, bot
         self.config = config or ArchiveSettings.from_environment()
         self.repository = ArchiveRepository(database)
-        self.previews = VideoPreviews(settings.ffmpeg)
+        self.previews = VideoPreviews(
+            settings.ffmpeg, RemoteMedia(settings) if settings.media_mode == "isolated" else None
+        )
         self.root = local_path(settings.data_dir, "archive")
         self.blob_store = blob_store if blob_store is not None else LocalBlobStore(self.root)
         self.blobs, self.exports, self.uploads = (self.root / name for name in ("blobs", "exports", "uploads"))

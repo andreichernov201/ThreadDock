@@ -1,0 +1,63 @@
+"""Media-only configuration. Never call load_settings() or dotenv in this process."""
+
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from config import _boolean, _integer
+from services.cookies import remote_profile
+
+
+@dataclass(frozen=True)
+class WorkerSettings:
+    request_timeout: int = 60
+    download_timeout: int = 300
+    extractor_timeout: int = 45
+    process_timeout: int = 300
+    max_download_bytes: int = 64 * 1024**2
+    max_upload_bytes: int = 49_000_000
+    max_duration: int = 1800
+    max_photos: int = 100
+    video_encoder: str = "libx264"
+    tiktok_live_photos: bool = True
+    cookies_file: Path | None = None
+    profile: str = ""
+    ytdlp: str = "yt-dlp"
+    gallerydl: str = "gallery-dl"
+    ffmpeg: str = "ffmpeg"
+    ffprobe: str = "ffprobe"
+    deno: str = "deno"
+    compute_processes: int = 1
+    live_photo_limit: int = 0
+    slideshow_seconds: int = 3
+    media_mode: str = "local"
+
+
+def load_worker(authorized: bool) -> WorkerSettings:
+    if {"BOT_TOKEN", "COOKIES_FILE", "BOT_API_BASE_URL", "DATA_DIR"}.intersection(os.environ):
+        raise ValueError("Unexpected Core configuration")
+    path = os.getenv("WORKER_COOKIES_FILE", "")
+    epoch = os.getenv("MEDIA_AUTH_PROFILE", "")
+    if authorized:
+        if not (Path(path).is_absolute() and Path(path).is_file() and re.fullmatch("[A-Za-z0-9_-]{1,64}", epoch)):
+            raise ValueError("Missing authorized worker configuration")
+    elif path or epoch:
+        raise ValueError("Unexpected public worker credentials")
+    encoder = os.getenv("FFMPEG_VIDEO_ENCODER", "libx264")
+    if encoder not in {"libx264", "h264_nvenc"}:
+        raise ValueError("Invalid encoder")
+    return WorkerSettings(
+        request_timeout=_integer("REQUEST_TIMEOUT_SECONDS", 60, maximum=60),
+        download_timeout=_integer("DOWNLOAD_TIMEOUT_SECONDS", 300, maximum=7200),
+        extractor_timeout=_integer("EXTRACTOR_TIMEOUT_SECONDS", 45, maximum=300),
+        process_timeout=_integer("PROCESS_TIMEOUT_SECONDS", 300, maximum=7200),
+        max_download_bytes=_integer("MAX_DOWNLOAD_MB", 64) * 1024**2,
+        max_upload_bytes=_integer("MAX_UPLOAD_MB", 49, maximum=2000) * 1_000_000,
+        max_duration=_integer("MAX_DURATION_SECONDS", 1800),
+        max_photos=_integer("MAX_PHOTOS", 100, maximum=1000),
+        video_encoder=encoder,
+        tiktok_live_photos=_boolean("TIKTOK_LIVE_PHOTOS", True),
+        cookies_file=Path(path) if path else None,
+        profile=remote_profile(epoch),
+    )

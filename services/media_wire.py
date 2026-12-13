@@ -1,0 +1,234 @@
+"""IPC v1. Strict JSON control records and bounded binary bodies, no shared filesystem."""
+
+import asyncio
+import hashlib
+import json
+import math
+import re
+import stat
+import struct
+import uuid
+from dataclasses import asdict
+from pathlib import Path
+
+from core.models import Asset, MediaBundle
+from services.links import VideoLink
+
+HEADER_LIMIT = 1024 * 1024
+CHUNK = 64 * 1024
+IDLE = 6
+EXTENSIONS = {
+    "photo": {".jpeg", ".jpg", ".png"},
+    "video": {".mp4"},
+    "live_photo": {".mp4"},
+    "audio": {".m4a"},
+}
+LIMITS = {"max_download_bytes": 2**40, "max_upload_bytes": 2_000_000_000, "max_duration": 10**9, "max_photos": 1000}
+ERRORS = frozenset(
+    """
+media_error file_too_large duration_limit photo_count disk_full processing_timeout worker_unavailable
+conversion_failed invalid_output live_unsupported permission_revoked source_rate_limited no_audio timeout
+encoder_unavailable format_unavailable gallery_metadata instagram_embed_missing invalid_media invalid_image no_video
+photo_metadata photo_metadata_missing source_blocked source_temporary source_http extractor_failed authentication download_failed unavailable private restricted unsupported unsupported_url
+""".split()
+)
+
+
+def check(condition) -> None:
+    if not condition:
+        raise ValueError("Invalid IPC record")
+
+
+def fields(data, *keys) -> dict:
+    check(type(data) is dict and data.keys() == set(keys))
+    return data
+
+
+def integer(value, maximum: int, minimum: int = 0) -> int:
+    check(type(value) is int and minimum <= value <= maximum)
+    return value
+
+
+def number(value, maximum: float) -> float:
+    check(type(value) in (int, float) and 0 <= value <= maximum and math.isfinite(value))
+    return value
+
+
+def string(value, limit: int) -> str:
+    check(type(value) is str and len(value.encode()) <= limit and "\0" not in value)
+    return value
+
+
+def flag(value) -> bool:
+    check(type(value) is bool)
+    return value
+
+
+def _unique(items):
+    data = dict(items)
+    check(len(data) == len(items))
+    return data
+
+
+def _reject(value):
+    raise ValueError("Nonfinite number")
+
+
+async def send(writer: asyncio.StreamWriter, attempt: str, kind: str, body: dict) -> None:
+    data = json.dumps(
+        {"version": 1, "attempt_id": attempt, "type": kind, "body": body},
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode()
+    check(len(data) <= HEADER_LIMIT)
+    writer.write(struct.pack("!I", len(data)) + data)
+    async with asyncio.timeout(IDLE):
+        await writer.drain()
+
+
+async def receive(reader: asyncio.StreamReader, expected: str | None = None):
+    async with asyncio.timeout(IDLE):
+        size = struct.unpack("!I", await reader.readexactly(4))[0]
+        check(0 < size <= HEADER_LIMIT)
+        message = json.loads(
+            (await reader.readexactly(size)).decode(), object_pairs_hook=_unique, parse_constant=_reject
+        )
+    fields(message, "version", "attempt_id", "type", "body")
+    integer(message["version"], 1, 1)
+    attempt = string(message["attempt_id"], 32)
+    check(re.fullmatch("[a-f0-9]{32}", attempt) and (expected is None or attempt == expected))
+    check(type(message["body"]) is dict)
+    return attempt, string(message["type"], 32), message["body"]
+
+
+def file_size(path: Path, limit: int) -> int:
+    info = path.lstat()
+    check(stat.S_ISREG(info.st_mode))
+    return integer(info.st_size, limit, 1)
+
+
+async def send_file(writer, path: Path, size: int):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while size:
+            part = stream.read(min(size, CHUNK))
+            check(part)
+            digest.update(part)
+            writer.write(part)
+            size -= len(part)
+            async with asyncio.timeout(IDLE):
+                await writer.drain()
+        check(not stream.read(1))
+    writer.write(digest.digest())
+    async with asyncio.timeout(IDLE):
+        await writer.drain()
+
+
+def check_signature(path: Path, header: bytes):
+    # The renderer emits only MP4/M4A and JPEG/PNG. Never decode media in Core.
+    if path.suffix in EXTENSIONS["photo"]:
+        check(header.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")))
+    else:
+        check(len(header) >= 12 and header[4:8] == b"ftyp")
+
+
+async def receive_file(reader, path: Path, size: int, *, output: bool = False):
+    digest = hashlib.sha256()
+    with path.open("xb") as stream:
+        while size:
+            async with asyncio.timeout(IDLE):
+                part = await reader.readexactly(min(CHUNK, size))
+            digest.update(part)
+            if output and stream.tell() == 0:
+                check_signature(path, part)
+            stream.write(part)
+            size -= len(part)
+        async with asyncio.timeout(IDLE):
+            check(await reader.readexactly(32) == digest.digest())
+
+
+def encode_bundle(bundle: MediaBundle, settings) -> tuple[dict, list[Path]]:
+    paths = list(dict.fromkeys(asset.path(bundle.directory) for asset in bundle.assets))
+    indices = {path.name: index for index, path in enumerate(paths)}
+
+    def encode(asset):
+        if not asset:
+            return None
+        data = asdict(asset)
+        data["filename"] = indices[asset.filename]
+        data["photo_filename"] = indices[asset.photo_filename] if asset.photo_filename else None
+        return data
+
+    data = {
+        "title": bundle.title,
+        "comment": bundle.comment,
+        "video": encode(bundle.video),
+        "audio": encode(bundle.audio),
+        "originals": list(map(encode, bundle.originals)),
+        "media": list(map(encode, bundle.media)),
+        "has_audio": bundle.has_audio,
+        "motion_pending": bundle.motion_pending,
+        "files": [[path.suffix.lower(), file_size(path, settings.max_upload_bytes)] for path in paths],
+    }
+    return data, paths
+
+
+def decode_bundle(
+    data: dict, limits: dict, link: VideoLink, directory: Path
+) -> tuple[MediaBundle, list[tuple[Path, int]]]:
+    fields(data, "title", "comment", "video", "audio", "originals", "media", "has_audio", "motion_pending", "files")
+    files = data["files"]
+    check(type(files) is list and 1 <= len(files) <= 4 * limits["max_photos"] + 2)
+    generation = uuid.uuid4().hex
+    bodies = []
+    for pair in files:
+        check(type(pair) is list and len(pair) == 2)
+        ext = string(pair[0], 5)
+        check(any(ext in formats for formats in EXTENSIONS.values()))
+        bodies.append(
+            (directory / f"asset-{generation}-{len(bodies):04}{ext}", integer(pair[1], limits["max_upload_bytes"], 1))
+        )
+    check(sum(size for _, size in bodies) <= limits["max_download_bytes"] * 2)
+    used = {}
+
+    def name(index, kind):
+        path, _ = bodies[integer(index, len(files) - 1)]
+        check(path.suffix in EXTENSIONS[kind] and used.setdefault(index, kind) == kind)
+        return path.name
+
+    def asset(raw, allowed):
+        fields(raw, "kind", "duration", "width", "height", "filename", "photo_filename")
+        kind = string(raw["kind"], 10)
+        check(kind in allowed)
+        photo = raw["photo_filename"]
+        check((photo is not None) == (kind == "live_photo"))
+        check(integer(raw["width"], 65536) * integer(raw["height"], 65536) <= 80_000_000)
+        return Asset(
+            name(raw["filename"], kind),
+            kind,
+            number(raw["duration"], limits["max_duration"] + 1),
+            raw["width"],
+            raw["height"],
+            name(photo, "photo") if photo is not None else "",
+        )
+
+    def sequence(raw):
+        check(type(raw) is list and len(raw) <= limits["max_photos"])
+        return tuple(asset(item, {"photo", "live_photo", "video"}) for item in raw)
+
+    bundle = MediaBundle(
+        directory,
+        link.url,
+        link.platform,
+        string(data["title"], 16384),
+        asset(data["video"], {"video"}) if data["video"] is not None else None,
+        sequence(data["originals"]),
+        asset(data["audio"], {"audio"}) if data["audio"] is not None else None,
+        flag(data["has_audio"]),
+        sequence(data["media"]),
+        flag(data["motion_pending"]),
+        string(data["comment"], 32768),
+    )
+    check(len(used) == len(files) and bundle.items("video"))
+    return bundle, bodies

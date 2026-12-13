@@ -23,6 +23,12 @@ def validate_runtime(settings: Settings, *, require_token: bool = True) -> None:
             validate_token(settings.token)
         except TokenValidationError as error:
             raise ValueError(T.SERVICES_RUNTIME_INVALID_TOKEN) from error
+    if settings.media_mode == "local":
+        validate_tools(settings)
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+
+
+def validate_tools(settings):
     for name, executable, flag in (
         ("yt-dlp", settings.ytdlp, "--version"),
         ("gallery-dl", settings.gallerydl, "--version"),
@@ -47,7 +53,6 @@ def validate_runtime(settings: Settings, *, require_token: bool = True) -> None:
             raise ValueError(T.SERVICES_RUNTIME_EXECUTABLE_START_FAILED.format(name=name)) from error
         if result.returncode:
             raise ValueError(T.SERVICES_RUNTIME_EXECUTABLE_CHECK_FAILED.format(name=name))
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
     if settings.cookies_file and not settings.cookies_file.is_file():
         raise ValueError(T.SERVICES_RUNTIME_COOKIE_FILE_MISSING)
 

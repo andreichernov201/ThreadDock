@@ -2,6 +2,7 @@
 
 import math
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -75,8 +76,26 @@ class Settings:
     compute_processes: int = 1
     video_encoder: str = "libx264"
     queue_user_capacity: int = 20
+    media_mode: str = "local"
+    media_socket: str = "/run/media/public.sock"
+    media_auth_socket: str = ""
+    media_auth_profile: str = ""
 
     def __post_init__(self) -> None:
+        if self.media_mode not in {"local", "isolated"}:
+            raise ValueError("Invalid MEDIA_MODE")
+        if self.media_mode == "isolated":
+            if self.cookies_file or not Path(self.media_socket).is_absolute():
+                raise ValueError("Isolated Core requires absolute MEDIA_SOCKET and no COOKIES_FILE")
+            if self.media_auth_socket:
+                if (
+                    not Path(self.media_auth_socket).is_absolute()
+                    or Path(self.media_socket).resolve() == Path(self.media_auth_socket).resolve()
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.media_auth_profile)
+                ):
+                    raise ValueError("Invalid MEDIA_AUTH_SOCKET or MEDIA_AUTH_PROFILE")
+            elif self.media_auth_profile or self.cookies_allowed_user_ids:
+                raise ValueError("Missing MEDIA_AUTH_SOCKET")
         if any(user_id <= 0 for user_id in self.cookies_allowed_user_ids):
             raise ValueError(T.CONFIG_ID_LIST_REQUIRED.format(name="COOKIES_ALLOWED_USER_IDS"))
         positive = (
@@ -118,6 +137,10 @@ def load_settings(*, require_token: bool = True) -> Settings:
     cookies = os.getenv("COOKIES_FILE", "").strip()
     return Settings(
         token=token,
+        media_mode=os.getenv("MEDIA_MODE", "local"),
+        media_socket=os.getenv("MEDIA_SOCKET", "/run/media/public.sock"),
+        media_auth_socket=os.getenv("MEDIA_AUTH_SOCKET", ""),
+        media_auth_profile=os.getenv("MEDIA_AUTH_PROFILE", ""),
         data_dir=data_dir.resolve(),
         workers=_integer("DOWNLOAD_WORKERS", 2, maximum=16),
         queue_capacity=_integer("QUEUE_CAPACITY", 200),

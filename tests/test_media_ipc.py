@@ -1,0 +1,308 @@
+"""Loopback Unix protocol, synthetic artifacts only. No Telegram connections."""
+
+import asyncio
+import hashlib
+import os
+import shutil
+import struct
+import sys
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from archive.previews import VideoPreviews
+from core.errors import MediaError
+from core.models import Asset, CacheScope, Destination, MediaBundle, RenderOptions
+from services import media_wire as wire
+from services.cookies import private_scope, remote_profile
+from services.links import normalize_url
+from services.media_ipc import RemoteMedia, media_budget
+from services.pipeline import MediaPipeline
+from tests.support import DatabaseFixture
+from worker.server import Server
+from worker.settings import WorkerSettings, load_worker
+
+URL = "https://youtu.be/abc"
+MP4 = b"\x00\x00\x00\x18ftypisom"
+JPEG = b"\xff\xd8\xff"
+
+
+async def synthetic(link, directory, render, prefer, scope):
+    for name in ("clip.mp4", "moving.mp4", "still.jpg", "sound.m4a"):
+        (directory / name).write_bytes((JPEG if name.endswith(".jpg") else MP4) + name.encode() * 20000)
+    return MediaBundle(
+        directory,
+        link.url,
+        link.platform,
+        "Title",
+        Asset("clip.mp4", "video", 3, 320, 240),
+        (Asset("moving.mp4", "live_photo", 1, 320, 240, "still.jpg"),),
+        Asset("sound.m4a", "audio", 2),
+        motion_pending=True,
+    )
+
+
+@unittest.skipUnless(hasattr(asyncio, "start_unix_server"), "Requires Unix sockets")
+class MediaIpcTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.settings = replace(self.settings, media_mode="isolated", media_socket=str(self.root / "public.sock"))
+        self.worker = Server(WorkerSettings())
+        self.public = await self.listen(self.worker.handle, self.settings.media_socket)
+        self.pipeline = MediaPipeline(self.settings, self.database, None)
+
+    async def listen(self, callback, path):
+        server = await asyncio.start_unix_server(callback, path=path)
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(server.close)
+        return server
+
+    async def test_bundle_roles_comment_short_link_and_cache_without_local_adapters(self):
+        self.assertFalse(hasattr(self.pipeline, "tools"))
+        canonical = normalize_url("https://www.tiktok.com/@fixture/video/123?comment_id=456")
+        with (
+            patch("services.comments.TikTokComments.resolve", return_value=canonical) as resolve,
+            patch("services.comments.TikTokComments.text", return_value="synthetic") as comment,
+            patch("worker.server.LocalMedia._prepare_local", side_effect=synthetic) as prepare,
+        ):
+            result = await self.pipeline.fetch("https://vm.tiktok.com/fixture", render=RenderOptions(5, 10))
+        resolve.assert_awaited_once()
+        comment.assert_awaited_once_with(canonical)
+        self.assertEqual(prepare.await_args.args[0], canonical.without_comment)
+        self.assertEqual(prepare.await_args.args[2], RenderOptions(5, 10))
+        self.assertEqual(result.source_url, canonical.url)
+        self.assertEqual(result.comment, "synthetic")
+        self.assertTrue(result.motion_pending)
+        self.assertEqual(result.audio.duration, 2)
+        self.assertEqual(result.video.path(result.directory).read_bytes(), MP4 + b"clip.mp4" * 20000)
+        still = result.originals[0].parts[1]
+        self.assertEqual(still.path(result.directory).read_bytes(), JPEG + b"still.jpg" * 20000)
+        self.assertNotEqual(still.filename, "still.jpg")
+        self.assertFalse(list(self.pipeline.work.iterdir()))
+
+    async def test_profile_mismatch_fails_before_any_request_and_no_fallback(self):
+        settings = replace(
+            self.settings,
+            media_auth_socket=str(self.root / "auth.sock"),
+            media_auth_profile="generation",
+            cookies_allowed_user_ids=frozenset({20}),
+        )
+        scope = private_scope(settings, Destination(20, 1, 20))
+        self.assertEqual(scope.cookie_profile, remote_profile("generation"))
+        pipeline = MediaPipeline(settings, self.database, None)
+        wrong = Server(WorkerSettings())
+        await self.listen(wrong.handle, settings.media_auth_socket)
+        with patch("worker.server.execute") as execute, self.assertRaises(MediaError):
+            await pipeline.fetch(URL, scope=scope)
+        execute.assert_not_awaited()
+        with self.assertRaises(MediaError):
+            await pipeline.fetch(URL, scope=replace(scope, subject=30))
+        self.assertFalse(list(pipeline.cache.iterdir()))
+        with self.assertRaises(ValueError):
+            replace(settings, cookies_file=self.root / "forbidden")
+
+    async def test_authorized_job_and_cached_audio_use_private_worker(self):
+        settings = replace(
+            self.settings,
+            media_auth_socket=str(self.root / "auth.sock"),
+            media_auth_profile="g1",
+            cookies_allowed_user_ids=frozenset({20}),
+        )
+        scope = private_scope(settings, Destination(20, 1, 20))
+        jar = self.root / "synthetic"
+        jar.touch()
+        private = Server(WorkerSettings(cookies_file=jar, profile=scope.cookie_profile))
+        await self.listen(private.handle, settings.media_auth_socket)
+        pipeline = MediaPipeline(settings, self.database, None)
+        profiles = []
+
+        async def prepare(link, directory, render, prefer, local):
+            profiles.append(bool(local.cookie_profile))
+            return replace(await synthetic(link, directory, render, prefer, local), motion_pending=False, audio=None)
+
+        async def extract(source, directory):
+            self.assertEqual(source.read_bytes(), MP4 + b"clip.mp4" * 20000)
+            self.assertTrue(private.active)
+            self.assertFalse(self.worker.active)
+            (directory / "track.m4a").write_bytes(MP4 + b"track")
+            return Asset("track.m4a", "audio", 3)
+
+        with (
+            patch("worker.server.LocalMedia._prepare_local", side_effect=prepare),
+            patch("worker.server.MediaTools.extract_audio", side_effect=extract),
+        ):
+            first = await pipeline.fetch(URL, scope=scope)
+            second = await pipeline.fetch(URL, scope=scope, audio=True)
+            public = await pipeline.fetch(URL, scope=CacheScope.user(20))
+        self.assertEqual(first.directory, second.directory)
+        self.assertNotEqual(public.directory, second.directory)
+        self.assertEqual(second.audio.path(second.directory).read_bytes(), MP4 + b"track")
+        self.assertEqual(profiles, [True, False])
+
+    async def test_cancellation_releases_lease_after_heartbeat_then_recovery(self):
+        started = asyncio.Event()
+        finished = asyncio.Event()
+
+        async def hang(*args):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                finished.set()
+
+        with patch("worker.server.execute", side_effect=hang):
+            task = asyncio.create_task(self.pipeline.fetch(URL))
+            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.sleep(1.1)
+            self.assertFalse(task.done())
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            await asyncio.wait_for(finished.wait(), 2)
+        self.assertFalse(list(self.pipeline.work.iterdir()))
+        self.assertFalse(list(self.pipeline.cache.iterdir()))
+        with patch("worker.server.LocalMedia._prepare_local", side_effect=synthetic):
+            recovered = await self.pipeline.fetch(URL)
+        self.assertTrue(recovered.video.path(recovered.directory).is_file())
+
+    async def test_reject_malformed_or_unbound_result_before_publication(self):
+        sample = self.bundle()
+        sample.video.path(sample.directory).write_bytes(MP4 + b"synthetic")
+        for fault in (
+            "attempt",
+            "path",
+            "type",
+            "size",
+            "signature",
+            "checksum",
+            "extra",
+            "duplicate",
+            "oversized",
+            "truncated",
+        ):
+            with self.subTest(fault=fault):
+
+                async def malicious(reader, writer):
+                    try:
+                        attempt, _, hello = await wire.receive(reader)
+                        await wire.send(writer, attempt, "ready", hello)
+                        _, _, request = await wire.receive(reader, attempt)
+                        self.assertEqual(set(request), {"params", "limits", "budget_ms"})
+                        self.assertLessEqual(request["budget_ms"], 3000)
+                        data, paths = wire.encode_bundle(sample, self.settings)
+                        if fault == "duplicate":
+                            raw = b'{"version":1,"version":2}'
+                            writer.write(struct.pack("!I", len(raw)) + raw)
+                            return
+                        if fault == "oversized":
+                            writer.write(struct.pack("!I", wire.HEADER_LIMIT + 1))
+                            return
+                        if fault == "attempt":
+                            attempt = "a" * 32
+                        elif fault == "path":
+                            data["video"]["filename"] = "../other.mp4"
+                        elif fault == "type":
+                            data["video"]["kind"] = "document"
+                        elif fault == "size":
+                            data["files"][0][1] = self.settings.max_upload_bytes + 1
+                        await wire.send(writer, attempt, "result", data)
+                        content = paths[0].read_bytes()
+                        if fault == "signature":
+                            content = bytes(len(content))
+                        if fault == "truncated":
+                            writer.write(content[:2])
+                        else:
+                            writer.write(
+                                content + (bytes(32) if fault == "checksum" else hashlib.sha256(content).digest())
+                            )
+                            if fault == "extra":
+                                writer.write(b"!")
+                    finally:
+                        writer.close()
+
+                path = str(self.root / (fault + ".sock"))
+                await self.listen(malicious, path)
+                pipeline = MediaPipeline(replace(self.settings, media_socket=path), self.database, None)
+                async with media_budget(3):
+                    with self.assertRaises(MediaError):
+                        await pipeline.fetch(URL)
+                self.assertFalse(list(pipeline.work.iterdir()))
+                self.assertEqual(list(pipeline.cache.iterdir()), [sample.directory])
+
+    async def test_worker_environment_and_expiry(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(hasattr(load_worker(False), "token"))
+            os.environ["DATA_DIR"] = "unused"
+            with self.assertRaises(ValueError):
+                load_worker(False)
+        with patch(
+            "worker.server.execute", side_effect=MediaError("suppressed", code="source_rate_limited", retry_after=3)
+        ):
+            with self.assertRaises(MediaError) as error:
+                await self.pipeline.fetch(URL)
+            self.assertEqual(error.exception.retry_after, 3)
+            self.assertNotIn("suppressed", str(error.exception))
+        with self.assertRaises((TimeoutError, MediaError)):
+            async with media_budget(0.05):
+                async with self.worker.slot:
+                    await self.pipeline.fetch(URL)
+        self.assertFalse(list(self.pipeline.cache.iterdir()))
+
+    @unittest.skipUnless(
+        all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe", "yt-dlp", "gallery-dl", "deno")),
+        "Requires media toolchain",
+    )
+    async def test_worker_process_without_archive_or_storage_active_check_preview_audio(self):
+        image = self.root / "worker-image"
+        image.mkdir()
+        root = Path(__file__).resolve().parents[1]
+        for name in ("services", "core", "worker"):
+            (image / name).mkdir()
+            for file in (root / name).glob("*.py"):
+                shutil.copyfile(file, image / name / file.name)
+        shutil.copyfile(root / "config.py", image / "config.py")
+        path = str(self.root / "child.sock")
+        env = {"PATH": os.environ["PATH"], "TMPDIR": str(self.root), "HOME": str(image)}
+        command = [sys.executable, "-m", "worker", "--socket", path]
+        process = await asyncio.create_subprocess_exec(*command, env=env, cwd=image)
+        try:
+            async with asyncio.timeout(30):
+                while not Path(path).exists():
+                    self.assertIsNone(process.returncode)
+                    await asyncio.sleep(0.05)
+                check = await asyncio.create_subprocess_exec(*command, "--check", env=env, cwd=image)
+                self.assertEqual(await check.wait(), 0)
+                self.assertEqual(Path(path).stat().st_mode & 0o777, 0o660)
+                source = self.root / "input.mp4"
+                generate = await asyncio.create_subprocess_exec(
+                    "ffmpeg",
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=64x64:r=8:d=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=d=1",
+                    "-threads",
+                    "1",
+                    "-c:v",
+                    "libx264",
+                    "-c:a",
+                    "aac",
+                    str(source),
+                )
+                self.assertEqual(await generate.wait(), 0)
+                remote = RemoteMedia(replace(self.settings, media_socket=path))
+                result = await VideoPreviews("disabled", remote).get(source, "video/mp4")
+                self.assertEqual(result[8:12], b"WEBP")
+                asset = await remote.extract_audio(source, self.root)
+                self.assertGreater(asset.path(self.root).stat().st_size, 0)
+        finally:
+            if process.returncode is None:
+                process.terminate()
+            await asyncio.wait_for(process.wait(), 5)
+        self.assertEqual(process.returncode, 0)

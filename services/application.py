@@ -31,7 +31,7 @@ class Application:
         settings: Settings,
         database: Database,
         bot: Bot,
-        http: PublicHttp,
+        http: PublicHttp | None,
         *,
         executor: MediaExecutor | None = None,
     ):
