@@ -25,6 +25,7 @@ from services.cookies import job_permitted
 from services.delivery import TelegramDelivery
 from services.links import LinkError, normalize_url
 from services.media_ipc import media_budget
+from services.phase_metrics import KEY, PhaseMetrics
 from services.pipeline import KeyedLocks, MediaPipeline
 from services.ports import JobQueueStore, JobState
 
@@ -36,6 +37,7 @@ class JobQueue:
         self, settings: Settings, database: JobQueueStore, pipeline: MediaPipeline, delivery: TelegramDelivery
     ):
         self.settings, self.database, self.pipeline, self.delivery = settings, database, pipeline, delivery
+        self.metrics = PhaseMetrics()
         self.stopping = asyncio.Event()
         self.changed = asyncio.Event()
         self.tasks: list[asyncio.Task] = []
@@ -208,7 +210,11 @@ class JobQueue:
                 attempt=job.attempts,
             ),
         ):
-            await self._run_job(job, prepare_only=prepare_only, bundle=bundle)
+            start = time.monotonic()
+            try:
+                await self._run_job(job, prepare_only=prepare_only, bundle=bundle)
+            finally:
+                self.metrics.observe(prepare_only, time.monotonic() - start)
 
     async def _run_job(self, job: Job, *, prepare_only: bool = False, bundle=None) -> None:
         started = time.monotonic()
@@ -224,6 +230,10 @@ class JobQueue:
                 if not job_permitted(self.settings, job) or not self.delivery.permitted(job.destination):
                     raise MediaError(T.text("SERVICES_JOBS_CHAT_DISABLED"), code="permission_revoked")
                 bundle = bundle or self.delivery.cached(job)
+                if prepare_only:
+                    self.metrics.counts["prepared"] += 1
+                    self.metrics.counts["telegram_hits"] += int(bool(bundle))
+                    self.metrics.counts["retried"] += int(job.attempts > 1)
                 logger.info("download_start cache=%s progress=%s", "telegram" if bundle else "miss", job.progress)
                 if bundle is None:
                     stage = "download"
@@ -422,5 +432,6 @@ class JobQueue:
             if any(task.done() for task in self.tasks if task is not asyncio.current_task()):
                 raise RuntimeError("A download worker stopped unexpectedly")
             self.database.set_state("heartbeat", str(time.time()))
+            self.database.set_state(KEY, self.metrics.snapshot())
             self.pipeline.maintain()
             await self._idle(10)

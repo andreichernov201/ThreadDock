@@ -5,9 +5,21 @@ import unittest
 from pathlib import Path
 
 from health import inspect
+from services.phase_metrics import PhaseMetrics, render
 
 
 class MetricsTest(unittest.TestCase):
+    def test_metrics_use_only_known_labels_and_bounded_samples(self):
+        metrics = PhaseMetrics()
+        for value in range(300):
+            metrics.observe(True, value)
+        self.assertEqual(len(metrics.samples["prepare"]), 256)
+        self.assertIn(
+            'threaddock_phase_seconds{phase="prepare",quantile="0.95"} 287.000000', list(render(metrics.snapshot()))
+        )
+        for payload in ('{"secret":1,"retried":"private"}', "[]", "{"):
+            self.assertEqual(list(render(payload)), [])
+
     def test_stale_missing_private_labels(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root).resolve() / "fixture.db"
