@@ -46,7 +46,7 @@ class MaintenanceTests(unittest.TestCase):
             ):
                 path = source / filename
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"fixture")
+                path.touch()
             destination = root / "backup.tar.gz"
             backup(source, destination)
             with tarfile.open(destination) as archive:
