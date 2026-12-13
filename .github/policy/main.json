@@ -1,0 +1,88 @@
+{
+  "name": "ThreadDock main quality and security",
+  "target": "branch",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": {
+    "ref_name": {
+      "include": [
+        "refs/heads/main"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "deletion"
+    },
+    {
+      "type": "non_fast_forward"
+    },
+    {
+      "type": "pull_request",
+      "parameters": {
+        "dismiss_stale_reviews_on_push": true,
+        "require_code_owner_review": false,
+        "require_last_push_approval": false,
+        "required_approving_review_count": 0,
+        "required_review_thread_resolution": true
+      }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": true,
+        "required_status_checks": [
+          {
+            "context": "Python 3.12 / ubuntu-latest",
+            "integration_id": 15368
+          },
+          {
+            "context": "Python 3.13 / ubuntu-latest",
+            "integration_id": 15368
+          },
+          {
+            "context": "Python 3.14 / ubuntu-latest",
+            "integration_id": 15368
+          },
+          {
+            "context": "Python 3.15 / ubuntu-latest",
+            "integration_id": 15368
+          },
+          {
+            "context": "Python 3.14 / macos-26-intel",
+            "integration_id": 15368
+          },
+          {
+            "context": "Python 3.14 / windows-latest",
+            "integration_id": 15368
+          },
+          {
+            "context": "Media and web integration",
+            "integration_id": 15368
+          },
+          {
+            "context": "Development container",
+            "integration_id": 15368
+          },
+          {
+            "context": "image",
+            "integration_id": 15368
+          },
+          {
+            "context": "CodeQL / python",
+            "integration_id": 15368
+          },
+          {
+            "context": "CodeQL / javascript-typescript",
+            "integration_id": 15368
+          },
+          {
+            "context": "Gitleaks and pip-audit",
+            "integration_id": 15368
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -122,6 +122,10 @@ jobs:
           path: ${{ runner.temp }}/threaddock-ui/*.png
           if-no-files-found: ignore
           retention-days: 7
+      - name: Measure Python coverage
+        run: |
+          uv run --locked --extra media --with coverage==7.18.0 coverage run --source=archive,services,storage,handlers,core -m unittest discover -s tests
+          uv run --locked --extra media --with coverage==7.18.0 coverage report --fail-under=70
       - run: for file in scripts/*.sh; do bash -n "$file"; done
       - run: cp .env.example .env
       - run: docker compose config --quiet
@@ -129,13 +133,15 @@ jobs:
       - run: THREDDOCK_IMAGE=threaddock:ci docker compose -f compose.production.yaml config --quiet
       - run: ARCHIVE_DOMAIN=archive.example.org THREDDOCK_IMAGE=threaddock:ci docker compose -f compose.production.yaml --profile web config --quiet
   image:
-    needs: [security, codeql]
+    needs: [security, codeql, compatibility, test, development]
     concurrency:
       group: image-${{ github.ref }}
       cancel-in-progress: true
     permissions:
       contents: read
       packages: write
+      security-events: read
+      id-token: write
     outputs:
       reference: ${{ steps.publish.outputs.reference }}
     runs-on: ubuntu-latest
@@ -166,6 +172,25 @@ jobs:
           tar xzf trivy.tgz trivy
           ./trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL --no-progress threaddock:ci
           ./trivy image --image-src docker --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress threaddock:ci
+          ./trivy image --image-src docker --format cyclonedx --output "$RUNNER_TEMP/sbom.cdx.json" threaddock:ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: image-sbom
+          path: ${{ runner.temp }}/sbom.cdx.json
+          if-no-files-found: error
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: v3.1.6
+      - run: cosign version
+      - name: Require clean release scans
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          ./trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress threaddock:ci
+          alerts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/code-scanning/alerts?state=open&ref=refs/heads/main" --jq '.[] | select(.rule.security_severity_level=="high" or .rule.security_severity_level=="critical") | .number')
+          test -z "$alerts"
       - name: Sign in to GitHub Container Registry
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -185,6 +210,12 @@ jobs:
           docker push "$tag"
           reference=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" | awk -v prefix="$repository@" 'index($0,prefix)==1 {print;exit}')
           [[ "$reference" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/pipeline.yml@refs/heads/main"
+          verify=(--certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com)
+          cosign sign --yes "$reference"
+          cosign attest --yes --type cyclonedx --predicate "$RUNNER_TEMP/sbom.cdx.json" "$reference"
+          cosign verify "${verify[@]}" "$reference" >/dev/null
+          cosign verify-attestation "${verify[@]}" --type cyclonedx "$reference" >/dev/null
           printf 'reference=%s\n' "$reference" >> "$GITHUB_OUTPUT"
   development:
     name: Development container
@@ -217,7 +248,9 @@ jobs:
   deploy:
     needs: [compatibility, test, image, development, security, codeql]
     if: >-
-      github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.repository == 'andreichernov201/ThreadDock' &&
+      github.event.sender.id == 109844848 && github.actor == 'andreichernov201' && github.triggering_actor == 'andreichernov201' &&
       vars.DEPLOY_ENABLED == 'true'
     environment: production
     permissions:
@@ -232,6 +265,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Reject superseded runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
       - name: Deploy the tested commit
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
