@@ -10,6 +10,8 @@ import asyncio
 import base64
 import hmac
 import ipaddress
+import os
+import re
 import secrets
 import socket
 from urllib.parse import urlsplit
@@ -81,6 +83,24 @@ class SafeProxy:
         self._server = None
 
     async def _connect(self, host: str, port: int):
+        gateway = os.getenv("MEDIA_EGRESS_SOCKET")
+        if not gateway:
+            return await self.connect_public(host, port)
+        if port != 443 or not re.fullmatch(r"[A-Za-z0-9.:_-]{1,253}", host):
+            raise UnsafeAddressError(T.SERVICES_NETWORK_HTTPS_REQUIRED)
+        reader, writer = await asyncio.open_unix_connection(gateway)
+        try:
+            writer.write(host.encode("ascii") + b"\n")
+            await writer.drain()
+            if await reader.read(1) != b"+":
+                raise OSError(T.SERVICES_NETWORK_CONNECTION_FAILED)
+            return reader, writer
+        except BaseException:
+            writer.close()
+            raise
+
+    @staticmethod
+    async def connect_public(host: str, port: int):
         addresses = await resolve_public_addresses(host, port)
         last_error: OSError | None = None
         for family, address in addresses:

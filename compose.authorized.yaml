@@ -1,0 +1,50 @@
+services:
+  bot:
+    environment:
+      MEDIA_AUTH_SOCKET: /run/media-auth/authorized.sock
+      MEDIA_AUTH_PROFILE: ${MEDIA_AUTH_PROFILE:?Specify credential epoch}
+      COOKIES_ALLOWED_USER_IDS: ${COOKIES_ALLOWED_USER_IDS:?Specify trusted owners}
+    volumes:
+      - authorized-ipc:/run/media-auth:ro
+    depends_on:
+      media-auth: {condition: service_healthy}
+  media:
+    cpus: 0.35
+    mem_limit: 544m
+  media-auth:
+    build: {context: ., target: media-worker}
+    command: ["--socket", "/run/media-auth/authorized.sock", "--authorized"]
+    environment:
+      MEDIA_EGRESS_SOCKET: /run/egress/connect.sock
+      MEDIA_AUTH_PROFILE: ${MEDIA_AUTH_PROFILE:?Specify credential epoch}
+      WORKER_COOKIES_FILE: /run/secrets/cookies.txt
+    restart: unless-stopped
+    init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    network_mode: none
+    cpus: 0.35
+    mem_limit: 544m
+    pids_limit: 96
+    tmpfs: ["/tmp:size=256m,mode=1777,nosuid,nodev"]
+    logging:
+      driver: local
+      options: {max-size: 2m, max-file: "2"}
+    volumes:
+      - gateway:/run/egress:ro
+      - authorized-ipc:/run/media-auth
+      - type: bind
+        source: ${WORKER_COOKIE_PATH:?Specify dedicated read-only file}
+        target: /run/secrets/cookies.txt
+        read_only: true
+        bind: {create_host_path: false}
+    depends_on:
+      egress: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-m", "worker", "--socket", "/run/media-auth/authorized.sock", "--authorized", "--check"]
+      interval: 20s
+      timeout: 8s
+      retries: 3
+volumes:
+  authorized-ipc:
