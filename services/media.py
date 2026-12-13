@@ -9,7 +9,6 @@ import re
 import tempfile
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
@@ -18,6 +17,7 @@ from core import texts as T
 from core.errors import MediaError
 from core.models import Asset
 from services.processes import run_process
+from services.quality import MediaInfo, Strategy, plan_quality
 
 logger = logging.getLogger(__name__)
 MAX_FRAME_PIXELS = 80_000_000
@@ -44,33 +44,6 @@ MP4_CONTAINERS = {
 }
 MP4_BOX_HEADERS = {b"meta": 4, b"stsd": 8, b"avc1": 78, b"avc3": 78, b"mp4a": 28}
 LOCAL_MP4_REFERENCE = bytes.fromhex("00000000 00000001 0000000C 75726C20 00000001")
-
-
-@dataclass(frozen=True)
-class MediaInfo:
-    duration: float
-    width: int
-    height: int
-    video_codec: str
-    audio_codec: str
-    pixel_format: str = ""
-    audio_profile: str = ""
-    audio_channels: int = 0
-    frame_rate: float = 0
-    stream_count: int = 0
-    video_duration: float = 0
-    audio_duration: float = 0
-    mp4_metadata_safe: bool = False
-
-    @property
-    def copy_video(self) -> bool:
-        return self.video_codec == "h264" and self.pixel_format in {"yuv420p", "yuvj420p"}
-
-    @property
-    def copy_audio(self) -> bool:
-        return not self.audio_codec or (
-            self.audio_codec == "aac" and self.audio_profile == "LC" and 1 <= self.audio_channels <= 2
-        )
 
 
 def _duration(value: str | None) -> float:
@@ -117,6 +90,8 @@ def parse_probe(payload: bytes) -> MediaInfo:
             audio_channels=int(audio.get("channels", 0)),
             frame_rate=_frame_rate(video.get("avg_frame_rate", "")),
             stream_count=len(streams),
+            audio_bitrate=max(0, int(audio.get("bit_rate") or 0)) if audio.get("bit_rate") != "N/A" else 0,
+            transfer=video.get("color_transfer", ""),
             video_duration=video_duration,
             audio_duration=audio_duration,
             mp4_metadata_safe=(
@@ -205,7 +180,8 @@ def _faststart_mp4(path: Path, size: int) -> bool:
 
 
 class MediaTools:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, strategy: Strategy = Strategy.BALANCED):
+        self.strategy = strategy
         self.settings = settings
         cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
         self.encoder_threads = min(6, max(1, cpu_count // settings.compute_processes))
@@ -221,7 +197,7 @@ class MediaTools:
                 *LOCAL_INPUT,
                 "-show_entries",
                 "format=format_name,duration:format_tags:"
-                "stream=codec_type,codec_name,profile,pix_fmt,width,height,duration,channels,avg_frame_rate:"
+                "stream=codec_type,codec_name,profile,pix_fmt,width,height,duration,channels,avg_frame_rate,bit_rate,color_transfer:"
                 "stream_disposition=attached_pic",
                 "-of",
                 "json",
@@ -283,30 +259,18 @@ class MediaTools:
             raise MediaError(T.SERVICES_MEDIA_PREPARATION_FAILED, code="conversion_failed")
 
     def _transcode_options(self, info: MediaInfo, fit: bool, fraction: float, hardware: bool) -> list[str]:
-        budget = int(self.settings.max_upload_bytes * 8 * fraction / info.duration)
-        copy_video = info.copy_video and not fit
-        copy_audio = info.copy_audio and not fit
-        audio_bitrate = 0
-        if info.audio_codec:
-            audio_bitrate = 64000 if budget < 400000 or info.audio_channels == 1 else 128000
-        video_bitrate = min(12_000_000, budget - audio_bitrate)
-        if copy_video:
+        plan = plan_quality(info, self.settings.max_upload_bytes, fraction, fit, self.strategy)
+        video_bitrate = plan.video_bitrate
+        if plan.copy_video:
             options = ["-c:v", "copy"]
         else:
             if video_bitrate < 80000:
                 raise MediaError(T.SERVICES_MEDIA_VIDEO_TOO_LONG, code="file_too_large")
-            if video_bitrate < 250000:
-                long_edge, short_edge, fps = 640, 360, 24
-            elif video_bitrate < 600000:
-                long_edge, short_edge, fps = 854, 480, 24
-            elif video_bitrate < 1_500_000:
-                long_edge, short_edge, fps = 1280, 720, 30
-            else:
-                long_edge, short_edge, fps = 1920, 1080, 60
+            long_edge, short_edge, fps = plan.bounds
             scale = (
                 f"scale=w='min(iw,if(gte(iw,ih),{long_edge},{short_edge}))':"
                 f"h='min(ih,if(gte(iw,ih),{short_edge},{long_edge}))':"
-                "force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear"
+                "force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
             )
             filters = [f"fps={fps}"] if info.frame_rate > fps else []
             if (
@@ -316,6 +280,17 @@ class MediaTools:
                 or info.height % 2
             ):
                 filters.append(scale)
+            if info.hdr:
+                filters.extend(
+                    (
+                        "zscale=t=linear:npl=100",
+                        "format=gbrpf32le",
+                        "zscale=p=bt709",
+                        "tonemap=tonemap=mobius:desat=2",
+                        "zscale=t=bt709:m=bt709:r=tv",
+                        "format=yuv420p",
+                    )
+                )
             gop = round(2 * min(info.frame_rate or 30, fps))
             options = ["-vf", ",".join(filters)] if filters else []
             options += ["-pix_fmt", "yuv420p", "-g", str(max(1, gop))]
@@ -329,18 +304,18 @@ class MediaTools:
                     if min(short_edge, info.width, info.height) <= 360
                     else self.encoder_threads
                 )
-                options += ["-c:v", "libx264", "-preset", "veryfast", "-threads:v", str(threads)]
+                options += ["-c:v", "libx264", "-preset", plan.preset, "-threads:v", str(threads)]
                 if not fit:
-                    options += ["-crf", "20"]
+                    options += ["-crf", str(plan.crf)]
             if fit:
                 options += ["-b:v", str(video_bitrate)]
             options += ["-maxrate", str(video_bitrate), "-bufsize", str(video_bitrate * 2)]
         if info.audio_codec:
-            if copy_audio:
+            if plan.copy_audio:
                 options += ["-c:a", "copy"]
             else:
                 channels = str(1 if info.audio_channels == 1 else 2)
-                options += ["-c:a", "aac", "-b:a", str(audio_bitrate), "-ac", channels]
+                options += ["-c:a", "aac", "-b:a", str(plan.audio_bitrate), "-ac", channels]
         return options
 
     async def _verify_decode(self, path: Path, directory: Path, *, video: bool, audio: bool) -> None:
@@ -435,11 +410,13 @@ class MediaTools:
         with tempfile.NamedTemporaryFile(prefix=".video-", suffix=".mp4", dir=directory, delete=False) as file:
             candidate = Path(file.name)
         try:
-            encoder = await self._render_video(source, candidate, directory, info, fit=fit, fraction=0.90)
+            fraction = 0.90
+            encoder = await self._render_video(source, candidate, directory, info, fit=fit, fraction=fraction)
             if candidate.stat().st_size > self.settings.max_upload_bytes:
                 # Fit from the original, so a retry does not encode already converted frames.
                 fit = True
-                encoder = await self._render_video(source, candidate, directory, info, fit=True, fraction=0.80)
+                fraction = 0.80
+                encoder = await self._render_video(source, candidate, directory, info, fit=True, fraction=fraction)
             verified = await self.probe(candidate)
             if (
                 not verified.copy_video
@@ -457,7 +434,7 @@ class MediaTools:
                 candidate,
                 directory,
                 video=not fit and info.copy_video,
-                audio=not fit and bool(info.audio_codec) and info.copy_audio,
+                audio=plan_quality(info, self.settings.max_upload_bytes, fraction, fit, self.strategy).copy_audio,
             )
             candidate.replace(target)
         finally:
@@ -477,16 +454,22 @@ class MediaTools:
         if not info.audio_codec:
             return None
         target = directory / "audio.m4a"
+        # Preserve the old 192k envelope for longer tracks close to the upload limit.
+        bitrate = "256k" if 0 < info.duration * 32_000 <= self.settings.max_upload_bytes * 0.95 else "192k"
         await self.ffmpeg(
             [
                 *LOCAL_INPUT,
                 "-i",
                 str(source),
-                "-vn",
+                "-map",
+                "0:a:0",
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
                 "-c:a",
                 "copy" if info.audio_codec == "aac" else "aac",
-                "-b:a",
-                "192k",
+                *([] if info.audio_codec == "aac" else ["-b:a", bitrate]),
                 "-movflags",
                 "+faststart",
                 str(target),
