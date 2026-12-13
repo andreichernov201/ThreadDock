@@ -152,9 +152,11 @@ class AttachmentHttpTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         )
         try:
             await asyncio.wait_for(started.wait(), 5)
-            task.cancel()
-            await asyncio.sleep(0)
-            self.assertFalse(task.done())
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+                self.assertFalse(closed.is_set())
         finally:
             resume.set()
         with self.assertRaises(asyncio.CancelledError):

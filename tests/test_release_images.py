@@ -11,6 +11,8 @@ from scripts.release_images import (
     ISSUER,
     PLANS,
     REGISTRY,
+    REPOSITORY,
+    WORKFLOW,
     compose_environment,
     manifest,
     verify_isolated,
@@ -56,15 +58,36 @@ class ReleaseImageManifestTests(unittest.TestCase):
                 configured = verify_isolated(doc, bundle, COMMIT)
             calls = [call.args[0] for call in cosign.call_args_list]
             self.assertEqual(calls[0][:2], ["cosign", "verify-blob"])
-            self.assertEqual(len(calls), 9)
+            self.assertEqual(len(calls), 13)
             self.assertEqual(set(configured), set(COMPOSE_ENV.values()))
-            for args in calls:
+            for args in (args for args in calls if args[0] == "cosign"):
                 self.assertIn(IDENTITY, args)
                 self.assertIn(ISSUER, args)
             for ref in self.refs.values():
                 self.assertEqual([args[1] for args in calls if args[-1] == ref], ["verify", "verify-attestation"])
+                provenance = [args for args in calls if f"oci://{ref}" in args]
+                self.assertEqual(len(provenance), 1)
+                args = provenance[0]
+                self.assertEqual(args[:3], ["gh", "attestation", "verify"])
+                for flag, value in {
+                    "--repo": REPOSITORY,
+                    "--signer-workflow": WORKFLOW,
+                    "--source-ref": "refs/heads/main",
+                    "--source-digest": COMMIT,
+                    "--signer-digest": COMMIT,
+                }.items():
+                    self.assertEqual(args[args.index(flag) + 1], value)
+                self.assertIn("--deny-self-hosted-runners", args)
             with patch(
                 "scripts.release_images.subprocess.run", side_effect=subprocess.CalledProcessError(1, ["cosign"])
             ):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    verify_isolated(doc, bundle, COMMIT)
+
+            def no_provenance(args, **kwargs):
+                if args[0] == "gh":
+                    raise subprocess.CalledProcessError(1, args)
+
+            with patch("scripts.release_images.subprocess.run", side_effect=no_provenance):
                 with self.assertRaises(subprocess.CalledProcessError):
                     verify_isolated(doc, bundle, COMMIT)

@@ -11,7 +11,7 @@ from config import load_settings
 from services.phase_metrics import KEY, render
 from services.resources import metrics as resource_metrics
 from storage.cipher import SqlCipher
-from storage.keys import FileKeyProvider
+from storage.keys import CoreKeys, FileKeyProvider
 
 STATES = {
     "jobs": ("queued", "running", "ready", "sending", "uncertain"),
@@ -20,7 +20,7 @@ STATES = {
 }
 
 
-def inspect(path: Path, metrics: bool = False, *, cipher: SqlCipher | None = None) -> tuple[bool, list[str]]:
+def inspect(path: Path, metrics: bool = False, *, cipher: SqlCipher | CoreKeys | None = None) -> tuple[bool, list[str]]:
     lines = []
     connection = (
         sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)
@@ -51,15 +51,23 @@ def inspect(path: Path, metrics: bool = False, *, cipher: SqlCipher | None = Non
 
 
 def _probe(args: argparse.Namespace) -> tuple[bool, list[str]]:
-    data = load_settings(require_token=False).data_dir
+    settings = load_settings(require_token=False)
+    data = settings.data_dir
     path = data / "threaddock.sqlite3"
-    if args.storage_mode == "sqlite":
+    if settings.storage_mode == "sqlcipher":
+        from services.secure_storage import pinned_keys
+
+        if args.storage_mode is not None or args.key_directory is not None or args.key_version is not None:
+            raise ValueError("Cannot override the Core key policy")
+        cipher = pinned_keys(settings)
+    elif args.storage_mode in (None, "sqlite"):
         if args.key_directory is not None or args.key_version is not None:
             raise ValueError("Key options require explicit SQLCipher mode")
         return inspect(path, args.metrics)
-    if args.storage_mode != "sqlcipher" or args.key_directory is None or args.key_version is None:
-        raise ValueError("Expected an explicit SQLCipher key directory and version")
-    cipher = FileKeyProvider(args.key_directory, data).database(args.key_version)
+    else:
+        if args.storage_mode != "sqlcipher" or args.key_directory is None or args.key_version is None:
+            raise ValueError("Expected an explicit SQLCipher key directory and version")
+        cipher = FileKeyProvider(args.key_directory, data).database(args.key_version)
     # Native errors are not subclasses of sqlite3.Error. Keep this import optional.
     from sqlcipher3 import Error
 
@@ -72,7 +80,7 @@ def _probe(args: argparse.Namespace) -> tuple[bool, list[str]]:
 def main() -> int:
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--metrics", action="store_true")
-    parser.add_argument("--storage-mode", choices=("sqlite", "sqlcipher"), default="sqlite")
+    parser.add_argument("--storage-mode", choices=("sqlite", "sqlcipher"))
     parser.add_argument("--key-directory", type=Path)
     parser.add_argument("--key-version", type=int)
     args = parser.parse_args()

@@ -34,6 +34,40 @@ class PrefetchLifecycleTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
     def cached_row(self, media_id):
         return self.repo.db.execute("SELECT * FROM archive_media_cache WHERE media_id=?", (media_id,)).fetchone()
 
+    async def test_eviction_commits_before_unlink_and_rechecks_pinning(self):
+        message = self.ingest(media=[self.photo("file")])
+        await self.service._process(self.repo.claim())
+        row = self.media_row(message)
+        path = self.service.prefetch_cache / "10" / row["id"]
+        with self.repo.db:
+            self.repo.db.execute(
+                """CREATE TEMP TRIGGER stop_eviction BEFORE DELETE ON archive_media_cache
+                   BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END"""
+            )
+        with self.assertRaises(self.database.error_types):
+            self.service._discard_prefetch(row)
+        self.assertEqual(path.read_bytes(), b"file")
+        self.assertEqual(self.cached_row(row["id"])["pinned"], 0)
+        with self.repo.db:
+            self.repo.db.execute("DROP TRIGGER stop_eviction")
+        self.assertFalse(self.repo.drop_prefetch_cache(20, row["id"]))
+        self.repo.delete_messages(10, "connection-10", 30, [1], "Test chat")
+        self.assertFalse(self.service._discard_prefetch(row))
+        self.assertEqual(self.cached_row(row["id"])["pinned"], 1)
+        self.assertEqual(path.read_bytes(), b"file")
+
+    async def test_failed_eviction_unlink_leaves_only_a_recoverable_orphan(self):
+        message = self.ingest(media=[self.photo("file")])
+        await self.service._process(self.repo.claim())
+        row = self.media_row(message)
+        path = self.service.prefetch_cache / "10" / row["id"]
+        with patch.object(Path, "unlink", side_effect=OSError), self.assertRaises(OSError):
+            self.service._discard_prefetch(row)
+        self.assertIsNone(self.cached_row(row["id"]))
+        self.assertTrue(path.is_file())
+        self.service._clean_prefetch_orphans()
+        self.assertFalse(path.exists())
+
     async def test_ordinary_copy_expires_but_late_deletion_can_download_again(self):
         message = self.ingest(media=[self.photo("file")])
         media = self.media_row(message)
@@ -111,6 +145,8 @@ class PrefetchLifecycleTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         local.parent.mkdir()
         (self.service.prefetch_cache / "10" / media["id"]).replace(local)
         self.assertIsNone(self.media_row(message)["local_path"])
+        self.service.cleanup_owner_blobs(10)
+        self.assertEqual(local.read_bytes(), b"file")
         self.service._maintain_prefetch_cache(time.time(), reconcile=True)
         self.assertEqual(
             self.repo.media(10, media["id"])["local_path"], local.relative_to(self.service.root).as_posix()

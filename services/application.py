@@ -3,6 +3,8 @@
 import hashlib
 import json
 import logging
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from aiogram import Bot
 from aiogram.types import BusinessConnection, Message
@@ -22,6 +24,9 @@ from services.pipeline import MediaPipeline
 from services.ports import MediaExecutor
 from storage.database import Database
 
+if TYPE_CHECKING:
+    from archive.blobs import ProtectedBlobStore
+
 logger = logging.getLogger(__name__)
 
 
@@ -34,13 +39,22 @@ class Application:
         http: PublicHttp | None,
         *,
         executor: MediaExecutor | None = None,
+        media_root: Path | None = None,
+        blob_store: "ProtectedBlobStore | None" = None,
     ):
+        if settings.storage_mode == "sqlcipher":
+            from archive.encrypted_blobs import EncryptedBlobs
+
+            if not isinstance(blob_store, EncryptedBlobs) or media_root != blob_store.scratch:
+                raise ValueError("Encrypted storage requires a protected attachment store and scratch")
         self.settings, self.database, self.bot = settings, database, bot
-        self.pipeline = MediaPipeline(settings, database, http, executor=executor)
+        self.pipeline = MediaPipeline(settings, database, http, executor=executor, media_root=media_root)
         self.delivery = TelegramDelivery(bot, database, settings)
         self.inline_videos = InlineVideos(settings, database, bot, self.pipeline)
         self.queue = JobQueue(settings, database, self.pipeline, self.delivery)
-        self.archive = ArchiveService(settings, database, bot)
+        self.archive = ArchiveService(
+            settings, database, bot, blob_store=blob_store, media_admission=self.pipeline.admission
+        )
         self.accepting = True
 
     def telegram_language(self, user, *, private: bool = False) -> str:

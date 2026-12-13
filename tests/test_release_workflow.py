@@ -79,8 +79,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
         image = workflow.split("\n  image:\n", 1)[1].split("\n  release:\n", 1)[0]
         release = workflow.split("\n  release:\n", 1)[1].split("\n  development:\n", 1)[0]
         deploy = workflow.split("\n  deploy:\n", 1)[1]
-        self.assertIn("needs: [security, codeql, compatibility, test, development]", image)
-        self.assertTrue(release.startswith("    needs: image\n"))
+        self.assertNotRegex(image, r"(?m)^    needs:")
+        self.assertTrue(release.startswith("    needs: [security, codeql, compatibility, test, development, image]\n"))
+        self.assertLess(image.index("Trivy scan"), image.index("Exercise isolation"))
         self.assertRegex(deploy, r"(?m)^    needs: \[[^\n]*\brelease\b[^\n]*\]$")
         self.assertIn("\n    environment: production\n", deploy)
         for job in (release, deploy):

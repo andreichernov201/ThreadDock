@@ -1,11 +1,11 @@
 """One authenticated attachment response, independent of the store's physical format."""
 
-import asyncio
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 
 from aiohttp import web
 
 from archive.blobs import BLOCK_BYTES, BlobRef, StreamingBlobStore
+from archive.protected import finish_io
 
 
 def _selection(request: web.Request, response: web.StreamResponse, ref: BlobRef, created: int) -> tuple[int, int]:
@@ -50,16 +50,6 @@ def _selection(request: web.Request, response: web.StreamResponse, ref: BlobRef,
     return start, stop
 
 
-async def _next(chunks: Iterator[bytes]) -> bytes | None:
-    # Do not close a generator while its blocking read is still running in a thread.
-    task = asyncio.create_task(asyncio.to_thread(next, chunks, None))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await asyncio.gather(task, return_exceptions=True)
-        raise
-
-
 async def stream_attachment(
     request: web.Request,
     response: web.StreamResponse,
@@ -77,7 +67,7 @@ async def stream_attachment(
     try:
         chunks = store.read_range(ref, start=start, stop=stop)
         while True:
-            block = await _next(chunks)
+            block = await finish_io(next, chunks, None)
             recheck()
             if block is None:
                 if start != stop:

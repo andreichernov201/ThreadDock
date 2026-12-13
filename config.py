@@ -24,6 +24,15 @@ def _integer(name: str, default: int, minimum: int = 1, maximum: int = 10**9) ->
     return value
 
 
+def _storage_pin(name: str) -> int | None:
+    value = os.getenv(name)
+    if value is None:
+        return None
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", value):
+        raise ValueError(f"Invalid storage pin: {name}")
+    return int(value)
+
+
 def _boolean(name: str, default: bool) -> bool:
     value = os.getenv(name, str(default)).strip().lower()
     if value not in {"true", "false", "1", "0", "yes", "no"}:
@@ -84,8 +93,44 @@ class Settings:
     preview_socket: str = "/run/preview/offline.sock"
     extra_media_sockets: tuple[str, ...] = ()
     media_shared_slots: int = 0
+    storage_mode: str = "sqlite"
+    storage_expected_generation: int | None = None
+    storage_key_directory: Path | None = None
+    storage_media_scratch: Path | None = None
+    media_scratch_min_free_bytes: int | None = None
+    database_key_version: int | None = None
+    attachment_key_version: int | None = None
 
     def __post_init__(self) -> None:
+        if self.media_scratch_min_free_bytes is not None and (
+            self.storage_mode != "sqlcipher"
+            or type(self.media_scratch_min_free_bytes) is not int
+            or self.media_scratch_min_free_bytes <= 0
+        ):
+            raise ValueError("A separate media scratch reserve requires protected storage and a positive limit")
+        versions = (self.database_key_version, self.attachment_key_version)
+        if self.storage_mode == "sqlcipher":
+            if (
+                self.media_mode != "isolated"
+                or type(self.storage_expected_generation) is not int
+                or not 0 < self.storage_expected_generation < 2**63
+                or not self.storage_key_directory
+                or not self.storage_key_directory.is_absolute()
+                or not self.storage_media_scratch
+                or not self.storage_media_scratch.is_absolute()
+                or any(type(version) is not int or not 0 < version < 2**32 for version in versions)
+            ):
+                raise ValueError(
+                    "SQLCipher requires isolated media, private key and scratch paths, generation and key versions"
+                )
+        elif (
+            self.storage_mode != "sqlite"
+            or self.storage_expected_generation is not None
+            or self.storage_key_directory is not None
+            or self.storage_media_scratch is not None
+            or versions != (None, None)
+        ):
+            raise ValueError("Key settings require explicit STORAGE_MODE=sqlcipher")
         if self.media_mode not in {"local", "isolated"}:
             raise ValueError("Invalid MEDIA_MODE")
         if type(self.media_shared_slots) is not int or not 0 <= self.media_shared_slots <= 16:
@@ -148,6 +193,10 @@ class Settings:
         if self.video_encoder not in {"libx264", "h264_nvenc"}:
             raise ValueError(T.CONFIG_VIDEO_ENCODER_REQUIRED)
 
+    @property
+    def effective_media_min_free_bytes(self) -> int:
+        return self.min_free_bytes if self.media_scratch_min_free_bytes is None else self.media_scratch_min_free_bytes
+
 
 def load_settings(*, require_token: bool = True) -> Settings:
     load_dotenv(PROJECT_ROOT / ".env")
@@ -169,6 +218,16 @@ def load_settings(*, require_token: bool = True) -> Settings:
         media_auth_profile=os.getenv("MEDIA_AUTH_PROFILE", ""),
         data_dir=data_dir.resolve(),
         workers=_integer("DOWNLOAD_WORKERS", 2, maximum=16),
+        storage_mode=os.getenv("STORAGE_MODE", "sqlite"),
+        storage_expected_generation=_storage_pin("STORAGE_EXPECTED_GENERATION"),
+        storage_media_scratch=Path(os.environ["STORAGE_MEDIA_SCRATCH"])
+        if "STORAGE_MEDIA_SCRATCH" in os.environ
+        else None,
+        storage_key_directory=Path(os.environ["STORAGE_KEY_DIRECTORY"])
+        if "STORAGE_KEY_DIRECTORY" in os.environ
+        else None,
+        database_key_version=_storage_pin("DATABASE_KEY_VERSION"),
+        attachment_key_version=_storage_pin("ATTACHMENT_KEY_VERSION"),
         queue_capacity=_integer("QUEUE_CAPACITY", 200),
         queue_user_capacity=_integer("QUEUE_USER_CAPACITY", 20),
         download_timeout=_integer("DOWNLOAD_TIMEOUT_SECONDS", 300, maximum=7200),
@@ -182,6 +241,9 @@ def load_settings(*, require_token: bool = True) -> Settings:
         cache_ttl=min(72, _integer("CACHE_TTL_HOURS", 72)) * 3600,
         cache_max_bytes=_integer("CACHE_MAX_MB", 5120) * 1024**2,
         min_free_bytes=_integer("MIN_FREE_DISK_MB", 1024) * 1024**2,
+        media_scratch_min_free_bytes=_integer("MEDIA_SCRATCH_MIN_FREE_MB", 1) * 1024**2
+        if "MEDIA_SCRATCH_MIN_FREE_MB" in os.environ
+        else None,
         retries=_integer("DOWNLOAD_RETRIES", 2, minimum=0, maximum=10),
         retention_days=_integer("JOB_RETENTION_DAYS", 7),
         shutdown_timeout=_integer("SHUTDOWN_TIMEOUT_SECONDS", 30),

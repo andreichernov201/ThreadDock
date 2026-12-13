@@ -1061,15 +1061,13 @@ class ServiceTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         message = Message.model_validate(raw)
         self.assertTrue(message_payload(message)["ephemeral"])
         self.ingest(telegram_id=4, media=[self.photo("slow")], ephemeral=True)
-        started, release, saved = (asyncio.Event() for _ in range(3))
+        started, release = asyncio.Event(), asyncio.Event()
 
         async def download(file_id, *, destination, **kwargs):
             if file_id == "slow":
                 started.set()
                 await release.wait()
             destination.write(b"test")
-            if file_id == "file":
-                saved.set()
 
         self.bot.download.side_effect = download
         self.service.start()
@@ -1079,9 +1077,11 @@ class ServiceTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             event = self.repo.events(10)["items"][0]
             self.assertEqual(event["category"], "view_once")
             self.assertFalse(event["payload"]["from_reply"])
-            await asyncio.wait_for(saved.wait(), 3)
             media = self.repo.message(10, event["message_id"])["media"][0]
-            row = self.repo.media(10, media["id"])
+            # Completion of the download is not the durable archive receipt.
+            async with asyncio.timeout(3):
+                while (row := self.repo.media(10, media["id"]))["status"] == "pending":
+                    await asyncio.sleep(0.01)
             self.assertEqual(row["status"], "ready")
             self.assertEqual(self.service.safe_path(row["local_path"]).read_bytes(), b"test")
             self.assertFalse(self.repo.db.execute("SELECT 1 FROM archive_tasks WHERE kind='read'").fetchone())

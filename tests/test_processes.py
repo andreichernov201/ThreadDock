@@ -54,6 +54,47 @@ class ProcessTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                     await task
                 stop.assert_awaited_once_with(process)
 
+    async def test_repeated_cancellation_keeps_slot_until_spawn_and_reaping_finish(self):
+        spawned, pipes_ready, stopping, reaped = (asyncio.Event() for _ in range(4))
+        process = FakeProcess(delay=60)
+
+        async def launch(*args, **kwargs):
+            spawned.set()
+            await pipes_ready.wait()
+            return process
+
+        async def stop(child):
+            self.assertIs(child, process)
+            stopping.set()
+            await reaped.wait()
+
+        with (
+            process_limits(network=1, compute=1),
+            patch("services.processes.asyncio.create_subprocess_exec", side_effect=launch) as start,
+            patch("services.processes.stop_process", side_effect=stop) as cleanup,
+        ):
+            async with asyncio.timeout(3):
+                task = asyncio.create_task(run_process(["fixture"], timeout=10, resource="compute"))
+                try:
+                    await spawned.wait()
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    task.cancel()
+                    pipes_ready.set()
+                    await stopping.wait()
+                    task.cancel()
+                    with self.assertRaises(MediaError) as caught:
+                        await run_process(["waiting"], timeout=0.03, resource="compute")
+                    self.assertEqual(caught.exception.code, "timeout")
+                    self.assertFalse(task.done())
+                    self.assertEqual(start.await_count, 1)
+                finally:
+                    pipes_ready.set()
+                    reaped.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                cleanup.assert_awaited_once_with(process)
+
     async def test_output_limit_stops_noisy_process(self):
         process = FakeProcess(stdout=b"x" * 1024)
         with patch("services.processes.asyncio.create_subprocess_exec", AsyncMock(return_value=process)):

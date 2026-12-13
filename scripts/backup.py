@@ -133,18 +133,22 @@ def _members(source: Path, database_only: bool):
         yield from _pending_files(source)
 
 
+def _write_member(archive: tarfile.TarFile, path: Path, name: str, *, database_only: bool) -> None:
+    with path.open("rb") as stream:
+        entry = tarfile.TarInfo(name)
+        entry.size = os.fstat(stream.fileno()).st_size
+        entry.mode = 0o600
+        entry.pax_headers = {
+            "ThreadDock.scope": "database" if database_only else "full",
+            "ThreadDock.sha256": hashlib.file_digest(stream, "sha256").hexdigest(),
+        }
+        stream.seek(0)
+        archive.addfile(entry, stream)
+
+
 def _write_archive(archive: tarfile.TarFile, source: Path, database_only: bool) -> None:
     for path, name in _members(source, database_only):
-        with path.open("rb") as stream:
-            entry = tarfile.TarInfo(name)
-            entry.size = os.fstat(stream.fileno()).st_size
-            entry.mode = 0o600
-            entry.pax_headers = {
-                "ThreadDock.scope": "database" if database_only else "full",
-                "ThreadDock.sha256": hashlib.file_digest(stream, "sha256").hexdigest(),
-            }
-            stream.seek(0)
-            archive.addfile(entry, stream)
+        _write_member(archive, path, name, database_only=database_only)
 
 
 def _age_command(recipients: Path) -> list[str]:

@@ -187,6 +187,34 @@ async def _read_bounded(reader: asyncio.StreamReader, limit: int) -> bytes:
     return bytes(output)
 
 
+async def _reap(launch: asyncio.Task, tasks: list[asyncio.Task]) -> None:
+    async def finish():
+        # A child may exist before create_subprocess_exec finishes preparing pipes.
+        try:
+            process = await launch
+        except OSError:
+            return  # The launching task already reports the spawn failure.
+        try:
+            await stop_process(process)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    # A disconnect, worker timeout and shutdown can all cancel the same request.
+    # Keep the process permit until cleanup completes, including repeated cancels.
+    cleanup = asyncio.create_task(finish())
+    cancelled = None
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError as error:
+            cancelled = error
+    cleanup.result()
+    if cancelled is not None:
+        raise cancelled
+
+
 async def _run_process(
     command: list[str],
     *,
@@ -211,24 +239,14 @@ async def _run_process(
             **flags,
         )
     )
+    tasks = []
     try:
         process = await asyncio.shield(launch)
-    except asyncio.CancelledError:
-        # The OS may already have started the child before its pipes are ready.
-        try:
-            process = await launch
-        except OSError:
-            pass
-        else:
-            await stop_process(process)
-        raise
-
-    tasks = [
-        asyncio.create_task(_read_bounded(process.stdout, output_limit)),
-        asyncio.create_task(_read_bounded(process.stderr, output_limit)),
-        asyncio.create_task(process.wait()),
-    ]
-    try:
+        tasks = [
+            asyncio.create_task(_read_bounded(process.stdout, output_limit)),
+            asyncio.create_task(_read_bounded(process.stderr, output_limit)),
+            asyncio.create_task(process.wait()),
+        ]
         if watch_directory and max_disk_bytes:
             while not all(task.done() for task in tasks):
                 for task in tasks:
@@ -242,12 +260,7 @@ async def _run_process(
             raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
         return ProcessResult(returncode, stdout, stderr)
     finally:
-        try:
-            await stop_process(process)
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await _reap(launch, tasks)
 
 
 async def run_process(

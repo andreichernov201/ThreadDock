@@ -7,7 +7,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Protocol
+from typing import BinaryIO, Protocol, runtime_checkable
 
 from core.paths import local_path
 
@@ -56,10 +56,49 @@ class StreamingBlobStore(Protocol):
     def write_stream(self, ref: BlobRef, chunks: Iterable[bytes]) -> StoredBlob: ...
 
 
+@runtime_checkable
+class ProtectedBlobStore(StreamingBlobStore, Protocol):
+    root: Path
+    scratch: Path
+
+    def verify_existing(self, db) -> int: ...
+    def encrypted_path(self, ref: BlobRef, *, cached: bool = False) -> Path: ...
+    def seal_partial(self, ref: BlobRef, source: BinaryIO, target: Path) -> None: ...
+    def check_file(self, ref: BlobRef, path: Path) -> None: ...
+    def promote(self, ref: BlobRef, source: Path) -> StoredBlob: ...
+    def stored_size(self, size: int) -> int: ...
+
+
+def sync_directory(path: Path) -> None:
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def ensure_directory(path: Path) -> None:
+    """Persist each newly created ancestor, including an owner's first directory."""
+    if path.is_dir():
+        return
+    if path.parent != path:
+        ensure_directory(path.parent)
+    path.mkdir(exist_ok=True)
+    sync_directory(path.parent)
+
+
+def sync_publication(source: Path, target: Path) -> None:
+    """Persist the destination before recording a successful receipt in SQLite."""
+    sync_directory(target.parent)
+    if source.parent != target.parent:
+        sync_directory(source.parent)
+
+
 @contextmanager
 def new_blob(target: Path) -> Iterator[BinaryIO]:
     """Publish a new immutable stream only after its producer has finished."""
-    target.parent.mkdir(parents=True, exist_ok=True)
+    ensure_directory(target.parent)
     temporary = target.with_name(f"{target.name}.{uuid.uuid4().hex}.part")
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -70,6 +109,7 @@ def new_blob(target: Path) -> Iterator[BinaryIO]:
         os.link(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
+    sync_directory(target.parent)
 
 
 def bounded_chunks(chunks: Iterable[bytes], size: int) -> Iterator[bytes]:
@@ -120,8 +160,9 @@ class LocalBlobStore:
         if source != target:
             if source.name != identifier and not re.fullmatch(identifier + r"\.[0-9a-f]{32}\.part", source.name):
                 raise ValueError("Unexpected archive attachment")
-            target.parent.mkdir(parents=True, exist_ok=True)
+            ensure_directory(target.parent)
             source.replace(target)
+        sync_publication(source, target)
         return StoredBlob(relative, target.stat().st_size)
 
     def read_range(self, ref: BlobRef, *, start: int = 0, stop: int | None = None) -> Iterator[bytes]:

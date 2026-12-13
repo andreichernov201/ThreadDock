@@ -12,18 +12,17 @@ from services.http import PublicHttp
 from services.links import LinkError
 from services.pipeline import MediaPipeline
 from services.runtime import validate_runtime
-from storage.database import Database
 from storage.lock import InstanceLock
 
 
 async def download(url: str, *, use_cookies: bool = False) -> None:
     settings = load_settings(require_token=False)
-    validate_runtime(settings, require_token=False)
+    storage = validate_runtime(settings, require_token=False)
     with InstanceLock(settings.data_dir / "app.lock"):
-        database = Database(settings.data_dir / "threaddock.sqlite3", settings.data_dir)
+        database = storage.open_database(settings)
         try:
             async with PublicHttp() if settings.media_mode == "local" else nullcontext() as http:
-                pipeline = MediaPipeline(settings, database, http)
+                pipeline = MediaPipeline(settings, database, http, media_root=storage.media_root)
                 pipeline.clean_work()
                 bundle = await pipeline.fetch(url, scope=local_scope(settings, use_cookies=use_cookies))
                 for asset in bundle.items("video"):

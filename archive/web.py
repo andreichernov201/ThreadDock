@@ -19,6 +19,7 @@ from archive.blobs import BlobRef, LocalBlobStore, StreamingBlobStore
 from archive.dashboard import dashboard_for
 from archive.exports import FORMATS
 from archive.previews import VIDEO_FORMATS
+from archive.protected import bound_ref
 from archive.request_limits import RequestLimits
 from archive.sessions import ArchiveLocked, current_owner
 from archive.timezones import date_bounds
@@ -682,12 +683,25 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
         media = archive_media(request)
         if media["mime_type"] not in VIDEO_FORMATS or not media["local_path"]:
             raise LookupError()
-        path = local_media_file(media)
-        preview = await service.previews.get(path, media["mime_type"])
-        # Preview generation can yield while an owner deletes the media or locks the session.
-        current_owner(request, repository)
-        if archive_media(request)["local_path"] != media["local_path"]:
-            raise LookupError()
+
+        def authorize():
+            current_owner(request, repository)
+            current = archive_media(request)
+            if current["local_path"] != media["local_path"] or current["size"] != media["size"]:
+                raise LookupError()
+
+        if service.protected:
+            ref = bound_ref(media)
+            path = service.protected.encrypted_path(ref)
+            if not path.is_file():
+                raise LookupError()
+            preview = await service.previews.get(
+                path, media["mime_type"], materialize=lambda: service.scratch.preview(service.protected, ref, authorize)
+            )
+        else:
+            preview = await service.previews.get(local_media_file(media), media["mime_type"])
+        # Both decryption and rendering may yield while an owner deletes or locks the session.
+        authorize()
         if preview is None:
             return web.Response(status=204)
         return web.Response(body=preview, content_type="image/webp")

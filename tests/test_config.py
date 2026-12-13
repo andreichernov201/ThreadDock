@@ -88,6 +88,29 @@ class ConfigurationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid MEDIA_EXTRA_SOCKETS"):
                 self.settings({**environment, "MEDIA_EXTRA_SOCKETS": str(root / "unused" / ".." / "preview.sock")})
 
+    def test_scratch_reserve_cannot_lower_the_durable_archive_floor(self):
+        self.assertEqual(self.settings({}).effective_media_min_free_bytes, 1024 * 1024**2)
+        with self.assertRaises(ValueError):
+            self.settings({"MEDIA_SCRATCH_MIN_FREE_MB": "16"})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            settings = self.settings(
+                {
+                    "MEDIA_MODE": "isolated",
+                    "MEDIA_SOCKET": str(root / "media.sock"),
+                    "MEDIA_PREVIEW_SOCKET": str(root / "preview.sock"),
+                    "STORAGE_MODE": "sqlcipher",
+                    "STORAGE_KEY_DIRECTORY": str(root / "keys"),
+                    "STORAGE_MEDIA_SCRATCH": str(root / "ram"),
+                    "DATABASE_KEY_VERSION": "1",
+                    "ATTACHMENT_KEY_VERSION": "1",
+                    "STORAGE_EXPECTED_GENERATION": "2",
+                    "MEDIA_SCRATCH_MIN_FREE_MB": "16",
+                }
+            )
+            self.assertEqual(settings.min_free_bytes, 1024 * 1024**2)
+            self.assertEqual(settings.effective_media_min_free_bytes, 16 * 1024**2)
+
     def test_process_slots_and_encoder_are_configurable(self):
         settings = self.settings(
             {"DOWNLOAD_NETWORK_PROCESSES": "3", "MEDIA_COMPUTE_PROCESSES": "2", "FFMPEG_VIDEO_ENCODER": "h264_nvenc"}

@@ -40,6 +40,8 @@ services:
       ARCHIVE_PORT: "8080"
       MEDIA_MODE: isolated
       MEDIA_SOCKET: /run/media/public.sock
+      MEDIA_PREVIEW_SOCKET: /run/preview/offline.sock
+      MEDIA_SHARED_SLOTS: ${MEDIA_SHARED_SLOTS:-2}
       MEDIA_EXTRA_SOCKETS: ""
       MEDIA_AUTH_SOCKET: ""
       MEDIA_AUTH_PROFILE: ""

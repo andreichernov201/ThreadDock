@@ -44,6 +44,10 @@ jobs:
         run: |
           uv export --locked --no-dev --extra media --no-emit-project --no-hashes -o "$RUNNER_TEMP/runtime.txt" >/dev/null
           uvx --from pip-audit==2.10.1 pip-audit --disable-pip --no-deps -r "$RUNNER_TEMP/runtime.txt"
+      - name: Audit pinned SQLCipher runtime dependencies
+        run: |
+          uv export --locked --no-dev --group crypto-lab --no-emit-project --no-hashes -o "$RUNNER_TEMP/core-crypto.txt" >/dev/null
+          uvx --python 3.13 --from pip-audit==2.10.1 pip-audit --disable-pip --no-deps -r "$RUNNER_TEMP/core-crypto.txt"
   codeql:
     name: CodeQL / ${{ matrix.language }}
     runs-on: ubuntu-latest
@@ -126,7 +130,10 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: uv run --locked --extra media python scripts/check.py --full
       - name: Test synthetic SQLCipher and encrypted media
-        run: uv run --locked --python 3.13 --group crypto-lab python -m unittest -v prototypes.crypto_lab.test_crypto
+        run: |
+          uv run --locked --python 3.13 --group crypto-lab python -m unittest -v prototypes.crypto_lab.test_crypto prototypes.crypto_lab.test_protected_backup tests.test_storage_keys
+          uv run --locked --python 3.15 --group crypto-lab python -m unittest -v prototypes.crypto_lab.test_crypto tests.test_storage_keys
+          uv run --locked --python 3.15 --group crypto-lab python -B -m prototypes.crypto_lab.migration_rehearsal
       - name: Save archive screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -147,7 +154,8 @@ jobs:
       - run: THREDDOCK_IMAGE=threaddock:ci docker compose -f compose.production.yaml config --quiet
       - run: ARCHIVE_DOMAIN=archive.example.org THREDDOCK_IMAGE=threaddock:ci docker compose -f compose.production.yaml --profile web config --quiet
   image:
-    needs: [security, codeql, compatibility, test, development]
+    # Produce image evidence even if a separate compatibility job fails.
+    # Publication still depends on this job and all independent checks.
     concurrency:
       group: image-${{ github.ref }}
       cancel-in-progress: true
@@ -169,22 +177,26 @@ jobs:
           cache-from: type=gha,scope=threaddock-amd64
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=threaddock-amd64' || '' }}
       - name: Verify runtime as the container user
+        if: '!cancelled()'
         run: >-
-          docker run --rm --read-only --tmpfs /tmp:size=256m,mode=1777
+          docker run --rm --pull never --read-only --tmpfs /tmp:size=256m,mode=1777
           --cap-drop ALL --security-opt no-new-privileges:true
           threaddock:ci python main.py --check --no-token
       - name: Build isolated targets for verification
+        if: '!cancelled()'
         run: |
+          failed=0
           for target in media-worker egress; do
-            docker build --target "$target" -t "threaddock:$target" .
+            docker build --target "$target" -t "threaddock:$target" . || failed=1
           done
+          exit "$failed"
       - name: Check candidate Core without local media tools
-        if: github.event_name == 'pull_request' || inputs.release_profile == 'isolated'
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
         shell: bash
         run: |
           set -euo pipefail
           docker build --target core-isolated -t threaddock:core-isolated .
-          run=(docker run --rm --read-only --network none --tmpfs /tmp:size=64m,mode=1777
+          run=(docker run --rm --pull never --read-only --network none --tmpfs /tmp:size=64m,mode=1777
             --cap-drop ALL --security-opt no-new-privileges:true)
           "${run[@]}" threaddock:core-isolated python main.py --check --no-token
           if "${run[@]}" -e MEDIA_MODE=local threaddock:core-isolated python main.py --check --no-token; then
@@ -192,23 +204,13 @@ jobs:
             exit 1
           fi
       - name: Build opt-in media candidate
-        if: github.event_name == 'pull_request' || inputs.release_profile == 'isolated'
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
         run: docker build --build-arg MEDIA_VARIANT=minimal --target media-worker -t threaddock:media-worker-minimal .
-      - name: Exercise isolation with the built candidate images
-        if: github.event_name == 'pull_request' || inputs.release_profile == 'isolated'
-        run: |
-          cp .env.example .env
-          bash scripts/check-isolation.sh candidate
-      - name: Build and verify the backup image
-        if: github.event_name == 'pull_request' || inputs.release_profile == 'isolated'
-        run: |
-          docker build --target backup -t threaddock:backup .
-          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-            --entrypoint python threaddock:backup -B -m scripts.backup --help
-          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-            --entrypoint python threaddock:backup -B -m scripts.restore --help
-          bash scripts/check-backup-image.sh threaddock:backup
+      - name: Build the backup image
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        run: docker build --target backup -t threaddock:backup .
       - name: Trivy scan of the verified runtime image
+        if: '!cancelled()'
         shell: bash
         working-directory: ${{ runner.temp }}
         env:
@@ -223,26 +225,55 @@ jobs:
             plan+=$'\n'"$isolated"
           fi
           mapfile -t targets < <(awk '!seen[$2]++ {print $2}' <<< "$plan")
+          failed=0
           for target in "${targets[@]}"; do
             image="threaddock:$target"
-            ./trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL --no-progress "$image"
-            ./trivy image --image-src docker --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress "$image"
-            ./trivy image --image-src docker --format cyclonedx --output "$RUNNER_TEMP/$target.cdx.json" "$image"
+            if ! docker image inspect "$image" >/dev/null 2>&1; then
+              printf 'No local image to scan: %s\n' "$image" >&2
+              failed=1
+              continue
+            fi
+            ./trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL --no-progress "$image" || failed=1
+            ./trivy image --image-src docker --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress "$image" || failed=1
+            ./trivy image --image-src docker --format cyclonedx --output "$RUNNER_TEMP/$target.cdx.json" "$image" || failed=1
           done
+          exit "$failed"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: '!cancelled()'
         with:
           name: image-sbom
           path: ${{ runner.temp }}/*.cdx.json
           if-no-files-found: error
       - name: Apply the strict release threshold to opt-in images
-        if: github.event_name == 'pull_request'
+        if: '!cancelled() && github.event_name == ''pull_request'''
         working-directory: ${{ runner.temp }}
         run: |
           plan=$(python "$GITHUB_WORKSPACE/scripts/release_images.py" plan isolated)
+          failed=0
           while read -r role target _; do
-            ./trivy image --image-src docker --scanners vuln --severity CRITICAL --exit-code 1 --no-progress "threaddock:$target"
-            ./trivy image --image-src docker --scanners vuln --severity HIGH --ignore-unfixed --exit-code 1 --no-progress "threaddock:$target"
+            ./trivy image --image-src docker --scanners vuln --severity CRITICAL --exit-code 1 --no-progress "threaddock:$target" || failed=1
+            ./trivy image --image-src docker --scanners vuln --severity HIGH --ignore-unfixed --exit-code 1 --no-progress "threaddock:$target" || failed=1
           done <<< "$plan"
+          exit "$failed"
+      - name: Exercise isolation with the built candidate images
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        run: |
+          cp .env.example .env
+          bash scripts/check-isolation.sh candidate
+      - name: Verify the backup image
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        run: |
+          docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            --entrypoint python threaddock:backup -B -m scripts.backup --help
+          docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            --entrypoint python threaddock:backup -B -m scripts.restore --help
+          bash scripts/check-backup-image.sh threaddock:backup
+      - name: Exercise standalone isolated Compose without Telegram
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        run: bash scripts/check-candidate-compose.sh
+      - name: Verify the exact Core image with protected storage
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        run: bash scripts/check-encrypted-core-image.sh
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
         with:
           cosign-release: v3.1.6
@@ -275,7 +306,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
   release:
-    needs: image
+    needs: [security, codeql, compatibility, test, development, image]
     if: >-
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
       github.repository == 'andreichernov201/ThreadDock' &&
@@ -286,6 +317,7 @@ jobs:
       packages: write
       security-events: read
       id-token: write
+      attestations: write
     outputs:
       worker: ${{ steps.publish.outputs.worker }}
       gateway: ${{ steps.publish.outputs.gateway }}
@@ -339,6 +371,8 @@ jobs:
           plan=$(python "$GITHUB_WORKSPACE/scripts/release_images.py" plan "$RELEASE_PROFILE")
           verified="$RUNNER_TEMP/verified-images.txt"
           : > "$verified"
+          subjects="$RUNNER_TEMP/provenance-subjects.txt"
+          : > "$subjects"
           while read -r key target _target _variant repository; do
             tag="$repository:$GITHUB_SHA"
             docker tag "threaddock:$target" "$tag"
@@ -354,11 +388,24 @@ jobs:
             echo "$reference" >> "$GITHUB_STEP_SUMMARY"
             printf '%s=%s\n' "$key" "$reference" >> "$GITHUB_OUTPUT"
             printf '%s=%s\n' "$key" "$reference" >> "$verified"
+            printf '%s  %s\n' "${reference##*:}" "$repository" >> "$subjects"
           done <<< "$plan"
           python "$GITHUB_WORKSPACE/scripts/release_images.py" manifest "$RELEASE_PROFILE" "$GITHUB_SHA" \
             < "$verified" > "$RUNNER_TEMP/release-images.json"
           cosign sign-blob --yes --bundle "$RUNNER_TEMP/release-images.sigstore.json" "$RUNNER_TEMP/release-images.json"
           cosign verify-blob "$RUNNER_TEMP/release-images.json" --bundle "$RUNNER_TEMP/release-images.sigstore.json" "${verify[@]}" >/dev/null
+      - name: Attest the isolated image set to the build commit
+        if: inputs.release_profile == 'isolated'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/provenance-subjects.txt
+      - name: Verify the isolated image set before handing off
+        if: inputs.release_profile == 'isolated'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python scripts/release_images.py verify-isolated "$GITHUB_SHA"
+          "$RUNNER_TEMP/release-images.json" "$RUNNER_TEMP/release-images.sigstore.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: release-images
@@ -388,7 +435,7 @@ jobs:
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=threaddock-dev' || '' }}
       - name: Run checks inside the development environment
         run: |
-          docker run --rm -v "$PWD:/workspace" -w /workspace threaddock:dev sh -ec '
+          docker run --rm --pull never -v "$PWD:/workspace" -w /workspace threaddock:dev sh -ec '
             uv sync --locked --extra media
             npm ci --ignore-scripts
             npx playwright install --with-deps chromium

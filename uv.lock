@@ -1283,8 +1283,8 @@ media = [
 
 [package.dev-dependencies]
 crypto-lab = [
-    { name = "cryptography", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
-    { name = "sqlcipher3", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
+    { name = "cryptography", marker = "(python_full_version == '3.13.*' or python_full_version == '3.15.*') and sys_platform == 'linux'" },
+    { name = "sqlcipher3", marker = "(python_full_version == '3.13.*' or python_full_version == '3.15.*') and sys_platform == 'linux'" },
 ]
 dev = [
     { name = "ruff" },
@@ -1303,8 +1303,8 @@ provides-extras = ["media"]
 
 [package.metadata.requires-dev]
 crypto-lab = [
-    { name = "cryptography", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'", specifier = "==51.0.1" },
-    { name = "sqlcipher3", marker = "python_full_version == '3.13.*' and sys_platform == 'linux'", specifier = "==0.6.5" },
+    { name = "cryptography", marker = "(python_full_version == '3.13.*' or python_full_version == '3.15.*') and sys_platform == 'linux'", specifier = "==51.0.1" },
+    { name = "sqlcipher3", marker = "(python_full_version == '3.13.*' or python_full_version == '3.15.*') and sys_platform == 'linux'", specifier = "==0.6.5" },
 ]
 dev = [{ name = "ruff", specifier = "==0.17.6" }]
 

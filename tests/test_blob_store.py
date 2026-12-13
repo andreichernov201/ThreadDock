@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import create_autospec
+from unittest.mock import call, create_autospec, patch
 
 from archive.blobs import BLOCK_BYTES, ArchiveBlobStore, BlobRef, LocalBlobStore, StoredBlob
 from archive.service import ArchiveService
@@ -26,6 +26,29 @@ class BlobStoreTests(ArchiveFixture, unittest.TestCase):
         target = store.path(10, stored.relative)
         self.assertEqual(store.publish(10, identifier, target), stored)
         self.assertFalse(source.exists())
+
+    def test_cross_directory_promotion_syncs_both_before_receipt(self):
+        message = self.ingest(media=[self.photo()], archived=True)
+        identifier = self.repo.message(10, message)["media"][0]["id"]
+        media = self.repo.media(10, identifier)
+        source = self.service.prefetch_cache / "10" / identifier
+        target = self.service.blobs / "10" / identifier
+        source.parent.mkdir()
+        target.parent.mkdir()
+        source.write_bytes(b"test")
+
+        def barrier(directory):
+            self.assertTrue(target.is_file())
+            self.assertIsNone(self.repo.media(10, identifier)["local_path"])
+            if directory == source.parent:
+                raise OSError("synthetic directory sync failure")
+
+        with patch("archive.blobs.sync_directory", side_effect=barrier) as sync, self.assertRaises(OSError):
+            self.service._store_archive_file(media, source)
+        self.assertEqual(sync.call_args_list, [call(target.parent), call(source.parent)])
+        self.assertIsNone(self.repo.media(10, identifier)["local_path"])
+        self.service._store_archive_file(media, target)
+        self.assertEqual(self.repo.media(10, identifier)["local_path"], f"blobs/10/{identifier}")
 
     def test_service_writes_receipt_only_after_storage_success(self):
         store = create_autospec(ArchiveBlobStore, instance=True)

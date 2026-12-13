@@ -351,6 +351,7 @@ while an interrupted Telegram send enters uncertain status.
 on failure (exit 1). Collect on the host with a private textfile collector and
 atomic rename, never through the Mini App. Alert on stale samples, ready=0,
 growing oldest queued age or uncertain jobs. No owner, link or content labels.
-The [explicit SQLCipher probe](modernization/encrypted-adapters.md#health-cli)
-pins one file-backed database key on Linux. It does not change the bot,
-default healthcheck, attachment storage or backup format.
+The [isolated encrypted Core candidate](modernization/encrypted-adapters.md)
+requires both database and attachment key IDs, a previously bound database,
+and protected scratch. The separate database-only health CLI cannot override
+those settings. SQLite remains the compatibility default.

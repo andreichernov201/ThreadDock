@@ -17,6 +17,7 @@ from archive.service import ArchiveService
 from core.errors import MediaError
 from core.models import Asset, CacheScope, Destination, MediaBundle, RenderOptions
 from services import media_wire as wire
+from services.application import Application
 from services.cookies import private_scope, remote_profile
 from services.links import normalize_url
 from services.media_ipc import RemoteMedia, connect, media_budget
@@ -138,6 +139,29 @@ class SharedAdmissionTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await other, self.link)
                 await self.reply(first)
                 self.assertEqual(await public, self.link)
+
+    async def test_application_shares_admission_between_media_and_archive_preview(self):
+        self.clients(1)
+        settings = self.pipeline.settings
+        application = Application(settings, self.database, Mock(), None)
+        self.pipeline = application.pipeline
+        clip = self.root / "fixture.mp4"
+        clip.write_bytes(MP4)
+        with patch("services.media_ipc.connect", side_effect=self.open) as opened:
+            async with asyncio.timeout(5):
+                public = self.request()
+                first = await self.pending.get()
+                preview = asyncio.create_task(application.archive.previews.get(clip, "video/mp4"))
+                self.addCleanup(preview.cancel)
+                await asyncio.sleep(0)
+                self.assertEqual(opened.await_count, 1)
+                await self.reply(first)
+                self.assertEqual(await public, self.link)
+                second = await self.pending.get()
+                self.assertEqual(opened.await_args.args[0], settings.preview_socket)
+                self.assertEqual(opened.await_args.args[2], wire.OFFLINE)
+                await self.reply(second, error=True)
+                self.assertIsNone(await preview)
 
     async def test_disabled_limit_keeps_parallel_socket_pool(self):
         self.clients(0)

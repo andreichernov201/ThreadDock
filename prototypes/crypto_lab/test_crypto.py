@@ -483,6 +483,224 @@ class SnapshotTests(ArchiveFixture, unittest.TestCase):
             path.write_bytes(raw)
 
 
+class ProtectedArchiveTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        super().setUp()
+        from archive.encrypted_blobs import verify_tmpfs
+        from archive.service import ArchiveService
+        from storage.cipher import SqlCipher
+        from storage.database import Database
+
+        for candidate in (Path("/tmp"), Path("/dev/shm")):
+            try:
+                verify_tmpfs(candidate)
+                scratch = tempfile.TemporaryDirectory(dir=candidate)
+            except (OSError, ValueError):
+                continue
+            self.addCleanup(scratch.cleanup)
+            break
+        else:
+            self.fail("Synthetic protected archive tests require a writable tmpfs")
+        self.scratch = Path(scratch.name)
+        self.store = EncryptedBlobs(self.service.root, 3, secrets.token_bytes(32), scratch=self.scratch)
+        self.database.close()
+        key = secrets.token_bytes(32)
+        target = self.root / "protected.db"
+        copy_stopped(self.root / self.database_name, target, key)
+        self.database = Database(target, self.root, cipher=SqlCipher(key))
+        self.addCleanup(self.database.close)
+        self.service = ArchiveService(
+            self.settings, self.database, self.bot, self.service.config, blob_store=self.store
+        )
+        self.repo = self.service.repository
+        self.payload = b"synthetic-attachment-data" * 3000
+        self.bot.download.side_effect = lambda *_, destination, **__: destination.write(self.payload)
+
+    def check_cleanup(self):
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.assertEqual(self.service.scratch.reserved, 0)
+        self.assertEqual(self.service._reserved_bytes, 0)
+        self.assertFalse(list(self.service.root.rglob("*.part")))
+        for file in self.service.root.rglob("*"):
+            if file.is_file():
+                self.assertNotIn(self.payload[:32], file.read_bytes())
+
+    async def test_protected_prefetch_promotion_and_cleanup(self):
+        message = self.ingest(media=[self.photo(size=len(self.payload))])
+        await self.service._process(self.repo.claim())
+        row = self.repo.db.execute("SELECT id FROM archive_media WHERE message_id=?", (message,)).fetchone()
+        ref = BlobRef(10, row[0], len(self.payload))
+        cached = self.store.encrypted_path(ref, cached=True)
+        sealed = cached.read_bytes()
+        self.assertEqual(len(sealed), self.store.stored_size(ref.size))
+        self.assertEqual(self.store.verify_existing(self.repo.db), 1)
+        self.check_cleanup()
+        self.repo.delete_messages(10, "connection-10", 30, [1], "Test chat")
+        self.service.maintain()
+        self.assertFalse(cached.exists())
+        self.assertEqual(self.store.encrypted_path(ref).read_bytes(), sealed)
+        self.assertEqual(b"".join(self.store.read_range(ref)), self.payload)
+        self.bot.download.assert_awaited_once()
+        self.assertEqual(self.store.verify_existing(self.repo.db), 1)
+        self.repo.purge_message(10, message)
+        self.service.cleanup_owner_blobs(10)
+        self.assertFalse(self.store.encrypted_path(ref).exists())
+        self.assertEqual(self.store.verify_existing(self.repo.db), 0)
+        self.check_cleanup()
+
+    async def test_pinned_ciphertext_survives_interrupted_promotion_and_sweeps(self):
+        import os
+        from unittest.mock import patch
+
+        message = self.ingest(media=[self.photo(size=len(self.payload))])
+        await self.service._process(self.repo.claim())
+        row = self.repo.db.execute("SELECT id FROM archive_media WHERE message_id=?", (message,)).fetchone()
+        ref = BlobRef(10, row[0], len(self.payload))
+        cached = self.store.encrypted_path(ref, cached=True)
+        sealed = cached.read_bytes()
+        os.utime(cached, (1, 1))  # Old enough for the permanent-orphan sweep.
+        self.repo.delete_messages(10, "connection-10", 30, [1], "Test chat")
+        with patch("archive.encrypted_blobs.sync_publication", side_effect=OSError("synthetic sync failure")):
+            self.service.maintain()
+        self.assertFalse(cached.exists())
+        self.assertIsNone(self.repo.media(10, ref.identifier)["local_path"])
+        self.assertEqual(self.store.verify_existing(self.repo.db), 1)
+        self.service.cleanup_owner_blobs(10)
+        self.assertEqual(self.store.encrypted_path(ref).read_bytes(), sealed)
+        self.service.maintain()
+        self.assertEqual(self.repo.media(10, ref.identifier)["local_path"], ref.relative)
+        self.assertEqual(b"".join(self.store.read_range(ref)), self.payload)
+        self.bot.download.assert_awaited_once()
+        self.check_cleanup()
+
+    async def test_protected_preview_download_resend_and_export(self):
+        from unittest.mock import AsyncMock
+
+        self.payload = b"synthetic-video-data" * 4000
+        message = self.ingest(
+            media=[self.photo(kind="video", filename="clip.mp4", mime_type="video/mp4", size=len(self.payload))],
+            ephemeral=True,
+        )
+        await self.service._process(self.repo.claim(lane="urgent"))
+        item = self.repo.message(10, message)["media"][0]
+        ref = BlobRef(10, item["id"], len(self.payload))
+        self.assertEqual(item["status"], "ready")
+        self.assertEqual(self.store.verify_existing(self.repo.db), 1)
+        token, csrf = self.repo.create_session(10, 3600)
+        headers = {"Authorization": "Bearer " + token, "X-CSRF-Token": csrf}
+        webp = b"RIFF\x04\x00\x00\x00WEBP"
+
+        async def offline(path, mime):
+            self.assertTrue(path.is_relative_to(self.scratch))
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(path.read_bytes(), self.payload)
+            self.assertEqual(mime, "video/mp4")
+            return webp
+
+        self.service.previews.remote = SimpleNamespace(preview=AsyncMock(side_effect=offline))
+        async with TestClient(TestServer(create_web_app(self.service))) as client:
+            response = await client.get(f"/api/media/{ref.identifier}/file", headers=headers)
+            self.assertEqual(await response.read(), self.payload)
+            response = await client.get(f"/api/media/{ref.identifier}/preview", headers=headers)
+            self.assertEqual(await response.read(), webp)
+            self.service.previews.remote.preview.assert_awaited_once()
+            self.check_cleanup()
+
+            async def deliver(**kwargs):
+                self.assertEqual(kwargs["chat_id"], 10)
+                self.assertEqual(b"".join([part async for part in kwargs["video"].read(self.bot)]), self.payload)
+
+            self.bot.send_video = AsyncMock(side_effect=deliver)
+            send = await client.post(f"/api/media/{ref.identifier}/send", headers=headers, json={})
+            self.assertEqual(send.status, 202)
+            await self.service._send_media(
+                {"id": (await send.json())["task_id"], "payload": {"media_id": ref.identifier}}, self.repo.owner(10)
+            )
+            self.bot.send_video.assert_awaited_once()
+
+            async def export(owner, document, **kwargs):
+                self.assertEqual(owner, 10)
+                self.assertTrue(Path(document.path).is_relative_to(self.scratch))
+                with ZipFile(document.path) as part:
+                    self.assertEqual(part.read(f"attachments/{ref.identifier}/clip.mp4"), self.payload)
+                    self.assertNotIn(b"local_path", part.read("manifest.json"))
+
+            self.bot.send_document = AsyncMock(side_effect=export)
+            grant = await client.post("/api/export", headers=headers, json={"format": "json"})
+            self.assertEqual(grant.status, 202)
+            task = {"id": (await grant.json())["task_id"], "payload": {"format": "json"}}
+            self.assertEqual(await self.service._export(task, self.repo.owner(10)), {"parts": 1})
+            self.bot.send_document.assert_awaited_once()
+            self.check_cleanup()
+
+    async def test_incomplete_or_cancelled_download_does_not_publish(self):
+        import asyncio
+
+        message = self.ingest(archived=True, media=[self.photo(size=len(self.payload))])
+        identifier = self.repo.message(10, message)["media"][0]["id"]
+        task = {"kind": "media", "payload": {"media_id": identifier}}
+        owner = self.repo.owner(10)
+        self.bot.download.side_effect = lambda *_, destination, **__: destination.write(self.payload[:10])
+        await self.service._save_media(task, owner)
+        self.assertIsNone(self.repo.media(10, identifier)["local_path"])
+        self.check_cleanup()
+        self.bot.download.side_effect = asyncio.CancelledError
+        with self.assertRaises(asyncio.CancelledError):
+            await self.service._save_media(task, owner)
+        self.assertIsNone(self.repo.media(10, identifier)["local_path"])
+        self.check_cleanup()
+
+    async def test_cancel_twice_while_sealing_does_not_publish_or_close_early(self):
+        import asyncio
+        from unittest.mock import patch
+
+        message = self.ingest(archived=True, media=[self.photo(size=len(self.payload))])
+        identifier = self.repo.message(10, message)["media"][0]["id"]
+        task = {"kind": "media", "payload": {"media_id": identifier}}
+        original = EncryptedBlobs.seal_partial
+        started = asyncio.Event()
+        resume = threading.Event()
+        loop = asyncio.get_running_loop()
+        completed = []
+
+        def seal(store, ref, source, target):
+            loop.call_soon_threadsafe(started.set)
+            resume.wait(5)
+            original(store, ref, source, target)
+            completed.append(True)
+
+        with patch.object(EncryptedBlobs, "seal_partial", seal):
+            worker = asyncio.create_task(self.service._save_media(task, self.repo.owner(10)))
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                for _ in range(2):
+                    worker.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(worker.done())
+            finally:
+                resume.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await worker
+        self.assertEqual(completed, [True])
+        self.assertIsNone(self.repo.media(10, identifier)["local_path"])
+        self.assertEqual(self.store.verify_existing(self.repo.db), 0)
+        self.check_cleanup()
+
+    async def test_export_budget_aborts_before_upload_and_cleans_workspace(self):
+        from unittest.mock import AsyncMock, patch
+
+        message = self.ingest(archived=True, media=[self.photo(size=len(self.payload))])
+        identifier = self.repo.message(10, message)["media"][0]["id"]
+        await self.service._save_media({"kind": "media", "payload": {"media_id": identifier}}, self.repo.owner(10))
+        self.bot.send_document = AsyncMock()
+        task = self.repo.request_export(10, {"format": "json"}, session_hash=None)
+        with patch("archive.service.EXPORT_BYTES", 100_000), self.assertRaises(OSError):
+            await self.service._export({"id": task, "payload": {"format": "json"}}, self.repo.owner(10))
+        self.bot.send_document.assert_not_awaited()
+        self.assertEqual(self.store.verify_existing(self.repo.db), 1)
+        self.check_cleanup()
+
+
 class StorageAdapterTests(ArchiveFixture, unittest.TestCase):
     """Use real application database and health readers but only synthetic stopped input."""
 
@@ -631,3 +849,211 @@ class StorageAdapterTests(ArchiveFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "existing ThreadDock"):
             Database(target, self.root, cipher=SqlCipher(key))
         self.assertEqual(before, target.read_bytes())
+
+
+class EncryptedCoreTests(ArchiveFixture, unittest.TestCase):
+    """Cold start a synthetic working copy. Never touch Telegram or a configured volume."""
+
+    def setUp(self):
+        import time
+
+        from storage.keys import STORAGE_BINDING, CoreKeys, FileKeyProvider
+
+        super().setUp()
+        self.ingest(archived=True, body="encryptedstartup")
+        self.uncertain = self.job().id
+        self.database.status(self.uncertain, "uncertain")
+        self.database.set_state("heartbeat", str(time.time()))
+        self.database.close()
+        self.data = self.root / "working"
+        self.data.mkdir(mode=0o700)
+        (self.data / "archive").mkdir(mode=0o700)
+        self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/dev/shm")))
+        key_dir = self.root / "pins"
+        key_dir.mkdir(mode=0o700)
+        for purpose in ("database-v7", "attachments-v2"):
+            path = key_dir / (purpose + ".key")
+            path.write_bytes(secrets.token_bytes(32))
+            path.chmod(0o400)
+        self.provider = FileKeyProvider(key_dir, self.data)
+        self.pair = CoreKeys.load(self.provider, database_version=7, attachment_version=2, expected_generation=11)
+        self.path = self.data / "threaddock.sqlite3"
+        copy_stopped(self.root / self.database_name, self.path, self.pair.cipher.key)
+        with encrypted_connection(self.path, self.pair.cipher.key) as db, db:
+            db.execute("INSERT INTO state(key, value) VALUES (?, ?)", (STORAGE_BINDING, self.pair.binding))
+        self.env = {
+            "DATA_DIR": str(self.data),
+            "MEDIA_MODE": "isolated",
+            "STORAGE_MODE": "sqlcipher",
+            "STORAGE_EXPECTED_GENERATION": "11",
+            "STORAGE_KEY_DIRECTORY": str(key_dir),
+            "STORAGE_MEDIA_SCRATCH": str(self.scratch),
+            "DATABASE_KEY_VERSION": "7",
+            "ATTACHMENT_KEY_VERSION": "2",
+            "MAX_DOWNLOAD_MB": "1",
+            "MIN_FREE_DISK_MB": "1",
+            "PYTHON_DOTENV_DISABLED": "1",
+        }
+
+    def test_entry_points_reject_wrong_pins_downgrade_and_unverified_mount(self):
+        import sys
+
+        def run(*cmd):
+            return subprocess.run(
+                [sys.executable, "-B", *cmd],
+                cwd=Path(__file__).resolve().parents[2],
+                env=self.env,
+                capture_output=True,
+                timeout=45,
+            )
+
+        before = self.path.read_bytes()
+        # Real tmpfs subdirectory, not the dedicated no-swap mount required for startup.
+        self.assertEqual(run("main.py", "--check", "--no-token").returncode, 1)
+        self.assertEqual(run("health.py").returncode, 0)
+        self.assertEqual(run("health.py", "--storage-mode", "sqlite").returncode, 1)
+        self.env["STORAGE_EXPECTED_GENERATION"] = "12"
+        result = run("health.py", "--metrics")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"threaddock_ready 0\n", b""))
+        self.env["STORAGE_EXPECTED_GENERATION"] = "11"
+        wrong = self.provider.directory / "attachments-v3.key"
+        wrong.write_bytes(self.pair.attachment_key)
+        wrong.chmod(0o400)
+        self.env["ATTACHMENT_KEY_VERSION"] = "3"
+        result = run("health.py", "--metrics")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"threaddock_ready 0\n", b""))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse((self.data / "app.lock").exists())
+
+    def test_core_composition_and_native_ingestion_failure(self):
+        import asyncio
+        import os
+        from contextlib import closing
+        from unittest.mock import AsyncMock, patch
+
+        import main
+        from archive.encrypted_blobs import EncryptedBlobs
+        from core.models import Asset, MediaBundle
+        from services.runtime import check_configuration
+
+        bot = SimpleNamespace(
+            id=123456,
+            get_me=AsyncMock(return_value=SimpleNamespace(id=123456, username="fixture")),
+            get_webhook_info=AsyncMock(return_value=SimpleNamespace(url="")),
+            session=SimpleNamespace(close=AsyncMock()),
+        )
+        handlers = []
+
+        async def stop_after_composition(*args):
+            app = dispatcher.call_args.kwargs["app"]
+            self.assertIsInstance(app.database.connection, sql.Connection)
+            self.assertIsInstance(app.archive.blob_store, EncryptedBlobs)
+            self.assertEqual(app.pipeline.work.parent, self.scratch)
+            self.assertEqual(app.database.data_root, self.scratch)
+            self.assertEqual(app.archive.blob_store.scratch, self.scratch)
+            self.assertEqual(len(app.archive.repository.search(10, "encryptedstartup")["items"]), 1)
+            directory = self.scratch / "cache" / "fixture"
+            directory.mkdir()
+            (directory / "video.mp4").write_bytes(b"fixture")
+            bundle = MediaBundle(directory, "https://example.test/", "youtube", "title", Asset("video.mp4", "video", 1))
+            app.database.put_cache("fixture", bundle, 60)
+            self.assertEqual(app.database.get_cache("fixture").directory, directory)
+            app.database.set_state("syntheticmarker", "verifiedencryptedwriter")
+            # A native DB-API exception must pause ingestion, not acknowledge the update.
+            event = SimpleNamespace(exception=sql.OperationalError("synthetic"))
+            task = asyncio.create_task(handlers[0](event))
+            await asyncio.sleep(0)
+            try:
+                self.assertFalse(task.done())
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            raise RuntimeError("end synthetic startup")
+
+        # Keep actual tmpfs and SQLCipher; only the dedicated-mount gate is simulated.
+        with (
+            patch.dict(os.environ, self.env | {"BOT_TOKEN": self.settings.token}, clear=True),
+            patch("services.secure_storage.require_media_scratch", return_value=self.scratch),
+            patch("main.Bot", return_value=bot),
+            patch("main.AiohttpSession"),
+            patch("main.configure_logging"),
+            patch("main.Dispatcher") as dispatcher,
+            patch("main.configure_telegram", side_effect=stop_after_composition),
+            patch("main.logger"),
+        ):
+            dispatcher.return_value.errors.return_value = handlers.append
+            self.assertEqual(check_configuration(require_token=False), 0)
+            with self.assertRaisesRegex(RuntimeError, "end synthetic startup"):
+                asyncio.run(main.main())
+        with closing(self.pair.open_existing(self.path, readonly=True)) as db:
+            row = db.execute("SELECT value FROM state WHERE key='syntheticmarker'").fetchone()
+            self.assertEqual(row[0], "verifiedencryptedwriter")
+        self.assertNotIn(b"verifiedencryptedwriter", self.path.read_bytes())
+        self.assertFalse((self.data / "cache").exists())
+        self.assertFalse((self.data / "work").exists())
+
+    def test_generation_is_external_authenticated_and_rechecked_before_writes(self):
+        from contextlib import closing
+        from unittest.mock import patch
+
+        from config import load_settings
+        from services.runtime import validate_runtime
+        from storage.keys import STORAGE_BINDING
+
+        with (
+            patch.dict("os.environ", self.env, clear=True),
+            patch("services.secure_storage.require_media_scratch", return_value=self.scratch),
+        ):
+            settings = load_settings(require_token=False)
+            prepared = validate_runtime(settings, require_token=False)
+            for generation in (10, 12):
+                changed = replace(settings, storage_expected_generation=generation)
+                with self.assertRaises(RuntimeError):
+                    validate_runtime(changed, require_token=False)
+                with self.assertRaises(ValueError):
+                    prepared.open_database(changed)
+
+            old = replace(self.pair, expected_generation=10)
+            # A different valid generation may arrive after the initial probe.
+            # Relabeling just the generation must not make its tag valid either.
+            for marker in (old.binding, "11:" + old.binding.partition(":")[2]):
+                with closing(self.pair.cipher.open_existing(self.path)) as db, db:
+                    db.execute("UPDATE state SET value=? WHERE key=?", (marker, STORAGE_BINDING))
+                before = self.path.read_bytes()
+                with self.assertRaises(RuntimeError):
+                    validate_runtime(settings, require_token=False)
+                with self.assertRaises(ValueError):
+                    prepared.open_database(settings)
+                self.assertEqual(before, self.path.read_bytes())
+                with closing(self.pair.cipher.open_existing(self.path, readonly=True)) as db:
+                    status = db.execute("SELECT status FROM jobs WHERE id=?", (self.uncertain,)).fetchone()[0]
+                    self.assertEqual(status, "uncertain")
+
+    def test_absent_binding_wrong_secret_or_replaced_writer_never_bootstraps(self):
+        from contextlib import closing
+        from unittest.mock import patch
+
+        from config import load_settings
+        from services.runtime import validate_runtime
+        from storage.keys import STORAGE_BINDING
+
+        with (
+            patch.dict("os.environ", self.env, clear=True),
+            patch("services.secure_storage.require_media_scratch", return_value=self.scratch),
+        ):
+            settings = load_settings(require_token=False)
+            storage = validate_runtime(settings, require_token=False)
+            path = self.provider.directory / "attachments-v2.key"
+            path.chmod(0o600)
+            path.write_bytes(secrets.token_bytes(32))
+            with self.assertRaises(RuntimeError):
+                validate_runtime(settings, require_token=False)
+            path.write_bytes(self.pair.attachment_key)
+            with closing(self.pair.open_existing(self.path)) as db, db:
+                db.execute("DELETE FROM state WHERE key=?", (STORAGE_BINDING,))
+            before = self.path.read_bytes()
+            with self.assertRaises(RuntimeError):
+                validate_runtime(settings, require_token=False)
+            with self.assertRaises(ValueError):
+                storage.open_database(settings)
+            self.assertEqual(self.path.read_bytes(), before)

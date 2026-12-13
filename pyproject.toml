@@ -25,8 +25,8 @@ Issues = "https://github.com/andreichernov201/ThreadDock/issues"
 [dependency-groups]
 dev = ["ruff==0.17.6"]
 crypto-lab = [
-    "sqlcipher3==0.6.5; python_version == '3.13' and sys_platform == 'linux'",
-    "cryptography==51.0.1; python_version == '3.13' and sys_platform == 'linux'",
+    "sqlcipher3==0.6.5; (python_version == '3.13' or python_version == '3.15') and sys_platform == 'linux'",
+    "cryptography==51.0.1; (python_version == '3.13' or python_version == '3.15') and sys_platform == 'linux'",
 ]
 
 [tool.ruff]

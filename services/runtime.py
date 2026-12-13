@@ -2,21 +2,23 @@
 
 import shutil
 import subprocess
+from typing import TYPE_CHECKING
 
 from config import Settings
 from core import image_policy
 from core import texts as T
 from services.processes import worker_environment
 
+if TYPE_CHECKING:
+    from services.secure_storage import RuntimeStorage
 
-def validate_runtime(settings: Settings, *, require_token: bool = True) -> None:
-    import sqlite3
 
+def validate_runtime(settings: Settings, *, require_token: bool = True) -> "RuntimeStorage":
+    # Worker images use validate_tools, but must never depend on storage or archive code.
     from archive.config import ArchiveSettings
+    from services.secure_storage import RuntimeStorage
 
     ArchiveSettings.from_environment()
-    with sqlite3.connect(":memory:") as probe:
-        probe.execute("CREATE VIRTUAL TABLE archive_probe USING fts5(body)")
     if require_token:
         from aiogram.utils.token import TokenValidationError, validate_token
 
@@ -26,7 +28,7 @@ def validate_runtime(settings: Settings, *, require_token: bool = True) -> None:
             raise ValueError(T.SERVICES_RUNTIME_INVALID_TOKEN) from error
     if settings.media_mode == "local":
         validate_tools(settings)
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    return RuntimeStorage.prepare(settings)
 
 
 def validate_tools(settings):

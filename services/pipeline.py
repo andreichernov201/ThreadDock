@@ -244,35 +244,45 @@ class MediaPipeline(LocalMedia):
         http: PublicHttp | None,
         *,
         executor: MediaExecutor | None = None,
+        media_root: Path | None = None,
     ):
         self.settings, self.database, self.http = settings, database, http
+        self._operational_errors = (sqlite3.OperationalError,)
+        if settings.storage_mode == "sqlcipher":
+            import sqlcipher3
+
+            if media_root is None or media_root != settings.storage_media_scratch:
+                raise ValueError("Missing protected media scratch")
+            self._operational_errors += (sqlcipher3.OperationalError,)
+        self.admission: asyncio.BoundedSemaphore | None = None
         if settings.media_mode == "isolated":
             if executor is not None:
                 raise ValueError("Isolated mode requires IPC")
-            self._admission = (
+            self.admission = (
                 asyncio.BoundedSemaphore(settings.media_shared_slots) if settings.media_shared_slots else None
             )
-            self.executor = RemoteMedia(settings, admission=self._admission)
+            self.executor = RemoteMedia(settings, admission=self.admission)
         else:
             super().__init__(settings, http)
             self.executor = executor
         self.locks = KeyedLocks()
+        self.media_root = media_root if media_root is not None else settings.data_dir
         self.leases: dict[Path, int] = {}
-        self.work = local_path(settings.data_dir, "work")
-        self.cache = local_path(settings.data_dir, "cache")
+        self.work = local_path(self.media_root, "work")
+        self.cache = local_path(self.media_root, "cache")
         self.work.mkdir(parents=True, exist_ok=True)
         self.cache.mkdir(parents=True, exist_ok=True)
 
     def _check_roots(self) -> None:
-        local_path(self.settings.data_dir, "work")
-        local_path(self.settings.data_dir, "cache")
+        local_path(self.media_root, "work")
+        local_path(self.media_root, "cache")
 
     def clean_work(self) -> None:
         # Called once before workers start; no active jobs can own these directories.
-        local_path(self.settings.data_dir, "work")
+        local_path(self.media_root, "work")
         for directory in self.work.iterdir():
             if directory.is_dir() and not directory.is_symlink():
-                remove_directory(directory, local_path(self.settings.data_dir, "work"))
+                remove_directory(directory, local_path(self.media_root, "work"))
 
     @contextmanager
     def using(self, bundle: MediaBundle):
@@ -333,7 +343,7 @@ class MediaPipeline(LocalMedia):
             if error.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}:
                 raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True) from error
             raise MediaError(T.SERVICES_PIPELINE_SAVE_FAILED, code="storage_error", retryable=True) from error
-        except sqlite3.OperationalError as error:
+        except self._operational_errors as error:
             if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
                 raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True) from error
             raise
@@ -353,7 +363,7 @@ class MediaPipeline(LocalMedia):
 
     def _remote(self, scope: CacheScope) -> RemoteMedia:
         if scope.cookie_profile:
-            return RemoteMedia(self.settings, scope.cookie_profile, admission=self._admission)
+            return RemoteMedia(self.settings, scope.cookie_profile, admission=self.admission)
         return self.executor
 
     async def _fetch(
@@ -379,15 +389,10 @@ class MediaPipeline(LocalMedia):
         if comment_link:
             link = link.without_comment
         logger.info("media_fetch platform=%s force=%s", link.platform, force)
-        if (
-            shutil.disk_usage(self.settings.data_dir).free
-            < self.settings.min_free_bytes + self.settings.max_download_bytes * 2
-        ):
-            self.maintain(needed_free=self.settings.min_free_bytes + self.settings.max_download_bytes * 2)
-            if (
-                shutil.disk_usage(self.settings.data_dir).free
-                < self.settings.min_free_bytes + self.settings.max_download_bytes * 2
-            ):
+        needed_free = self.settings.effective_media_min_free_bytes + self.settings.max_download_bytes * 2
+        if shutil.disk_usage(self.media_root).free < needed_free:
+            self.maintain(needed_free=needed_free)
+            if shutil.disk_usage(self.media_root).free < needed_free:
                 raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True)
         self._check_roots()
         directory = Path(tempfile.mkdtemp(prefix="job-", dir=self.work))
@@ -431,7 +436,7 @@ class MediaPipeline(LocalMedia):
                     comment_task.cancel()
                 await asyncio.gather(comment_task, return_exceptions=True)
             if directory.exists():
-                remove_directory(directory, local_path(self.settings.data_dir, "work"))
+                remove_directory(directory, local_path(self.media_root, "work"))
 
     async def _audio(self, bundle: MediaBundle, cache_key: str, executor: MediaExecutor | None) -> MediaBundle:
         if bundle.audio and bundle.audio.path(bundle.directory).is_file():
@@ -457,15 +462,15 @@ class MediaPipeline(LocalMedia):
                 self.database.update_cache_bundle(cache_key, bundle)
                 return bundle
         finally:
-            remove_directory(directory, local_path(self.settings.data_dir, "work"))
+            remove_directory(directory, local_path(self.media_root, "work"))
 
     def maintain(self, *, needed_free: int = 0) -> None:
-        local_path(self.settings.data_dir, "cache")
+        local_path(self.media_root, "cache")
         total = directory_size(self.cache)
-        free = shutil.disk_usage(self.settings.data_dir).free
+        free = shutil.disk_usage(self.media_root).free
         for row in self.database.cache_candidates():
             try:
-                candidate = MediaBundle.deserialize(row["bundle"], self.settings.data_dir, cache_key=row["key"])
+                candidate = MediaBundle.deserialize(row["bundle"], self.media_root, cache_key=row["key"])
                 if candidate.directory in self.leases:
                     continue
             except (ValueError, KeyError, TypeError):
@@ -473,7 +478,7 @@ class MediaPipeline(LocalMedia):
             if row["expires_at"] > time.time() and total <= self.settings.cache_max_bytes and free >= needed_free:
                 continue
             try:
-                bundle = MediaBundle.deserialize(row["bundle"], self.settings.data_dir, cache_key=row["key"])
+                bundle = MediaBundle.deserialize(row["bundle"], self.media_root, cache_key=row["key"])
                 if bundle.directory.parent != self.cache.resolve():
                     raise ValueError("Invalid cache parent")
                 size = directory_size(bundle.directory)

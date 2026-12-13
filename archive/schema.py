@@ -93,6 +93,13 @@ CREATE TABLE IF NOT EXISTS archive_tasks (
 );
 CREATE INDEX IF NOT EXISTS archive_tasks_claim ON archive_tasks(status,available_at,id);
 CREATE INDEX IF NOT EXISTS archive_tasks_fair ON archive_tasks(owner_id,updated_at);
+-- Pending Telegram topic creations must outlive task pruning after an unknown outcome.
+CREATE TABLE IF NOT EXISTS archive_vault_topic_attempts (
+ owner_id INTEGER NOT NULL REFERENCES archive_owners(owner_id) ON DELETE CASCADE,
+ chat_id INTEGER NOT NULL REFERENCES archive_chats(id) ON DELETE CASCADE,
+ vault_id INTEGER NOT NULL, task_id INTEGER NOT NULL, task_created_at REAL NOT NULL,
+ PRIMARY KEY(owner_id,chat_id,vault_id)
+);
 CREATE TABLE IF NOT EXISTS archive_vault_copies (
  owner_id INTEGER NOT NULL, media_id TEXT NOT NULL, chat_id INTEGER NOT NULL, telegram_id INTEGER NOT NULL,
  state TEXT NOT NULL DEFAULT 'live', attempts INTEGER NOT NULL DEFAULT 0, available_at REAL NOT NULL DEFAULT 0,

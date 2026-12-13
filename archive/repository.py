@@ -1193,6 +1193,16 @@ class ArchiveRepository(ArchiveOutbox):
             ).fetchone()
         )
 
+    def drop_prefetch_cache(self, owner_id: int, identifier: str) -> bool:
+        """Commit removal of an unpinned receipt before the caller unlinks its file."""
+        with self.db:
+            deleted = self.db.execute(
+                """DELETE FROM archive_media_cache WHERE pinned=0
+                   AND media_id IN (SELECT id FROM archive_media WHERE owner_id=? AND id=?)""",
+                (owner_id, identifier),
+            )
+        return deleted.rowcount == 1
+
     def media_for_message(self, owner_id: int, identifier: int) -> list[dict]:
         # file_id and physical paths are deliberately excluded from API responses.
         return [

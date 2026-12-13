@@ -80,3 +80,19 @@ for root in (Path("/fixture/source"), Path("/tmp/restored")):
     assert (root / "archive/blobs/10" / ("a" * 32)).read_bytes() == b"synthetic"
 assert hashlib.sha256(Path("/fixture/source/threaddock.sqlite3").read_bytes()).digest() == digest
 PY
+
+# Repeat with a sealed SQLCipher + encrypted-attachment working fixture. The
+# fixture and provisioning code are injected only by this test, not shipped.
+drill=prototypes/crypto_lab/backup_image.py
+docker exec -i "$custodian" python -B - prepare < "$drill"
+"${run[@]}" -i --mount "$mount,readonly" --tmpfs /tmp:size=16m,mode=1777,nosuid,nodev,noexec \
+  "$image" python -B - snapshot < "$drill" \
+  | docker exec -i "$custodian" python -B -c '
+import sys
+from pathlib import Path
+frame = sys.stdin.buffer.read(4 * 1024**2 + 33)
+if not 32 < len(frame) <= 4 * 1024**2 + 32:
+    raise SystemExit("Incorrect synthetic backup length")
+with Path("/tmp/offline/frame").open("xb") as output:
+    output.write(frame)'
+docker exec -i "$custodian" python -B - verify < "$drill"

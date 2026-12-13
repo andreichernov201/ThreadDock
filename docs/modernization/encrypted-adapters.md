@@ -1,22 +1,77 @@
-# Encrypted storage adapter and opt-in read-only health probe
+# Opt-in encrypted Core storage and read-only health probe
 
-The optional SQLCipher driver is installed via the existing crypto-lab group on
-Linux/Python 3.13. Only the health CLI can select the file-backed provider.
-The bot, downloader, and default container healthcheck still use standard SQLite.
+SQLCipher and cryptography are locked in the crypto-lab group for Linux
+CPython 3.13 and 3.15. The isolated Core target includes these bindings and
+checks SQLCipher plus FTS5 at build time. There is no automatic conversion:
+without storage options the bot, downloader, and healthcheck still use SQLite.
 The new encrypted path requires an explicit SqlCipher instance and a populated,
 previously migrated database in a private directory. It does not provision a file,
 upgrade plaintext, guess keys or retry as SQLite. The key format is identical to
 the signed offline drill. The same instance can be injected into health.inspect
 for read-only probes. Do not log key material or use a user PIN as this key.
 
-The archive adapter implements StreamingBlobStore only. Preserve the existing v1
+The archive adapter implements ProtectedBlobStore. Preserve the existing v1
 domain separator until a separately reviewed format upgrade. BlobRef, revision
 and key version must come from trusted owner-scoped metadata. A successful range
 read only authenticates the header and accessed blocks, not the entire object.
 
+## Isolated Core candidate (not a deployment recipe)
+
+For a **previously migrated, independently verified working copy only**, the
+trusted launcher must set all of the following. Do not mount a signed snapshot
+as the writable working copy. These examples are identifiers, not credentials.
+
+| Setting | Example | Meaning |
+|---|---|---|
+| `MEDIA_MODE` | `isolated` | No local downloader tools in Core |
+| `STORAGE_MODE` | `sqlcipher` | Require the encrypted database and attachment adapter together |
+| `STORAGE_EXPECTED_GENERATION` | `11` | Independent, accepted storage generation, not a backup sequence |
+| `STORAGE_KEY_DIRECTORY` | `/run/core-keys` | Read-only private directory containing only the two pinned Core key files |
+| `DATABASE_KEY_VERSION` | `7` | `database-v7.key` |
+| `ATTACHMENT_KEY_VERSION` | `2` | `attachments-v2.key` |
+| `STORAGE_MEDIA_SCRATCH` | `/run/core-media` | Dedicated private tmpfs for work, cache and transient archive material |
+
+Use distinct random 32-byte keys. The provider also recognizes `backup-vN.key`
+for a separate symmetric backup role; Core never requests it. It is not an age
+identity, recipient, or signing key. Never mount those credentials in Core.
+The trusted launcher must pin a positive decimal generation below 2^63 from
+an independent acceptance record, never from the volume or candidate backup.
+Keep that record outside both the rollback set and the writer's authority.
+Key versions are positive decimals below 2^32. No signs or leading zeroes.
+
+Offline preparation alone writes `state.encrypted_storage_binding_v2` as
+`generation:tag`. The HMAC binds the generation, both key versions and the
+database key under the distinct attachment key. Startup, the writer before
+schema setup, and Core health reject missing, v1, stale, future or relabeled
+bindings. No automatic enrollment, counter advancement or fallback is provided.
+The storage generation may span multiple separately numbered backup receipts.
+
+**A pin does not detect rewind within one generation.** After a restore, keep
+intake and delivery stopped until an independent durable record reconciles
+messages, deletes, opt-outs, jobs and delivery acknowledgments since the copy.
+Never retry uncertain sends automatically. With missing evidence keep the copy
+offline: advancing the expected generation is not a substitute for recovery.
+
+Use a private 0700 mount owned by Core with nosuid, nodev, noexec and noswap.
+Provision enough free space for the scratch reserve plus `2 * MAX_DOWNLOAD_MB`
+before startup, plus concurrency, cache and archive headroom. An explicit
+`MEDIA_SCRATCH_MIN_FREE_MB` applies only to protected scratch and does not
+lower `MIN_FREE_DISK_MB` for persisted archive data. The downloader
+serializes cache paths relative to this same root. Reconcile nonempty legacy
+`DATA_DIR/work` and `DATA_DIR/cache` offline; startup never empties them.
+
+`python main.py --check --no-token` checks the mode, scratch, existing
+`threaddock.sqlite3`, binding, FTS and referenced attachment headers without
+starting Telegram. This is not a full data integrity or restore drill.
+`main.py` and `download.py` repeat the binding check on the writer before
+schema setup. A SQLCipher ingestion error suspends intake like a SQLite error.
+
 ## Health CLI
 
-For an already migrated **working copy** of a synthetic fixture, explicitly pin
+With the encrypted Core configuration, `health.py` uses that same key pair,
+checks its binding, and refuses overrides. It probes database readiness,
+not the scratch mount or every attachment. Without the Core configuration,
+for an already migrated **working copy** of a synthetic fixture, explicitly pin
 the mode and one version from a trusted launcher. Example argument shape:
 
     python health.py --storage-mode sqlcipher --key-directory /run/threaddock-health --key-version 3 --metrics
@@ -53,11 +108,10 @@ The tests neither start Telegram nor use an existing volume.
 
 ## Release gate: NO-GO
 
-Do not expose the adapters as a production switch yet. Require an external,
-authenticated storage-mode and generation policy, key version metadata and
-recovery, successful non-destructive rotation, and actual encrypted builds.
-Wire the driver into remaining processes, including ingestion exception handling,
-backup, restore and maintenance. Switch permanent-file consumers
-off local plaintext paths, including pending promotions, previews and exports;
-check encrypted temporary storage and crash cleanup. Verify the complete volume
-under load and independently rehearse rollback before any live migration.
+Do not enable on production. Require trusted mode and generation policy,
+independent key recovery, full migration and rollback drills, signed image
+verification, and encrypted backup/restore and maintenance compatibility.
+Test all archive consumers, scratch capacity, crash cleanup, worker isolation
+and complete-volume recovery under load. The positive synthetic runtime test
+uses actual tmpfs with a simulated dedicated-mount gate and mocked Telegram;
+it does not certify kernel mount options or live delivery.

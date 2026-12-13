@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import OrderedDict
+from contextlib import nullcontext
 from os import stat_result
 from pathlib import Path
 
@@ -22,7 +23,7 @@ class VideoPreviews:
         self._cached: OrderedDict[Path, tuple[int, int, bytes]] = OrderedDict()
         self._rendering: dict[Path, asyncio.Future[bytes | None]] = {}
 
-    async def get(self, path: Path, mime_type: str) -> bytes | None:
+    async def get(self, path: Path, mime_type: str, *, materialize=None) -> bytes | None:
         try:
             stat = path.stat()
         except FileNotFoundError:
@@ -39,20 +40,20 @@ class VideoPreviews:
         pending = self._rendering[path] = asyncio.get_running_loop().create_future()
         data = None
         try:
-            data = await self._render(path, mime_type, stat)
+            data = await self._render(path, mime_type, stat, materialize)
             return data
         finally:
             pending.set_result(data)
             del self._rendering[path]
 
-    async def _render(self, path: Path, mime_type: str, stat: stat_result) -> bytes | None:
+    async def _render(self, path: Path, mime_type: str, stat: stat_result, materialize=None) -> bytes | None:
         try:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(5), materialize() if materialize else nullcontext(path) as source:
                 if self.remote:
-                    data = await self.remote.preview(path, mime_type)
+                    data = await self.remote.preview(source, mime_type)
                 else:
                     result = await run_process(
-                        preview_command(self.ffmpeg, path, mime_type),
+                        preview_command(self.ffmpeg, source, mime_type),
                         timeout=4,
                         output_limit=PREVIEW_BYTES,
                         resource="compute",

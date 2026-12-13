@@ -1,7 +1,6 @@
 import argparse
 import asyncio
 import logging
-import sqlite3
 from contextlib import nullcontext
 
 from aiogram import Bot, Dispatcher
@@ -20,7 +19,6 @@ from services.http import PublicHttp
 from services.processes import process_limits
 from services.runtime import check_configuration, validate_runtime
 from services.telegram_setup import configure_telegram, localize_update
-from storage.database import Database
 from storage.lock import InstanceLock
 
 logger = logging.getLogger(__name__)
@@ -28,15 +26,13 @@ logger = logging.getLogger(__name__)
 
 async def main() -> None:
     settings = load_settings()
+    storage = validate_runtime(settings)
     configure_logging(settings.data_dir / "logs")
-    validate_runtime(settings)
     with (
         InstanceLock(settings.data_dir / "app.lock"),
         process_limits(network=settings.network_processes, compute=settings.compute_processes),
     ):
-        database = Database(
-            settings.data_dir / "threaddock.sqlite3", settings.data_dir, request_timeout=settings.request_timeout
-        )
+        database = storage.open_database(settings)
         session = (
             AiohttpSession(api=TelegramAPIServer.from_base(settings.api_base, is_local=True))
             if settings.api_base
@@ -50,7 +46,9 @@ async def main() -> None:
             if webhook.url:
                 raise RuntimeError(T.MAIN_WEBHOOK_CONFLICT)
             async with PublicHttp() if settings.media_mode == "local" else nullcontext() as http:
-                app = Application(settings, database, bot, http)
+                app = Application(
+                    settings, database, bot, http, blob_store=storage.blobs, media_root=storage.media_root
+                )
                 app.archive.bot_username = identity.username or ""
                 dispatcher = Dispatcher(app=app)
 
@@ -74,7 +72,7 @@ async def main() -> None:
                         type(event.exception).__name__,
                         exc_info=(type(event.exception), event.exception, event.exception.__traceback__),
                     )
-                    if isinstance(event.exception, sqlite3.Error) or (
+                    if isinstance(event.exception, database.error_types) or (
                         (
                             event.update.business_message
                             or event.update.edited_business_message

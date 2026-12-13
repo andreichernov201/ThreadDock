@@ -1,0 +1,113 @@
+name: Check isolated stand handoff
+
+on:
+  workflow_dispatch:
+    inputs:
+      accepted_sha:
+        description: 'Independently accepted main SHA (full lowercase SHA)'
+        type: string
+        required: true
+      release_run:
+        description: 'Successful isolated image publication run ID'
+        type: string
+        required: true
+      decision_b64:
+        description: 'Base64 of the signed non-secret go.json, never keys or data'
+        type: string
+        required: true
+      signature_b64:
+        description: 'Base64 of the detached Ed25519 decision signature'
+        type: string
+        required: true
+
+# Read-only verification. No environment, remote host, service start or artifact upload.
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+  packages: read
+
+jobs:
+  verify:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'andreichernov201/ThreadDock' &&
+      github.actor_id == github.repository_owner_id && github.actor == github.triggering_actor &&
+      github.run_attempt == '1' && inputs.accepted_sha == github.sha &&
+      vars.ISOLATED_STAND_VERIFY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Require independent pins and matching release metadata
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACCEPTED: ${{ inputs.accepted_sha }}
+          RUN: ${{ inputs.release_run }}
+          STAND: ${{ vars.ISOLATED_STAND_ID }}
+          PIN: ${{ vars.ISOLATED_STAND_KEY_SHA256 }}
+          PRIOR: ${{ vars.ISOLATED_STAND_PRIOR }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$ACCEPTED" == "$GITHUB_SHA" ]]
+          [[ "$RUN" =~ ^[1-9][0-9]{0,19}$ && "$STAND" =~ ^stand-[a-z0-9][a-z0-9-]{0,39}$ ]]
+          [[ "$PIN" =~ ^[0-9a-f]{64}$ && "$PRIOR" =~ ^(initial|[0-9a-f]{64})$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$ACCEPTED"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" |
+            jq -e --arg sha "$ACCEPTED" '.head_sha == $sha and .head_branch == "main" and
+              .event == "workflow_dispatch" and .path == ".github/workflows/pipeline.yml" and
+              .conclusion == "success" and .run_attempt == 1' > /dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run }}
+          name: release-images
+          path: ${{ runner.temp }}/stand-handoff
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: v3.1.6
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Check operator GO, image set and isolated Compose without starting services
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAND: ${{ vars.ISOLATED_STAND_ID }}
+          PIN: ${{ vars.ISOLATED_STAND_KEY_SHA256 }}
+          PRIOR: ${{ vars.ISOLATED_STAND_PRIOR }}
+          PROFILE: ${{ vars.ISOLATED_STAND_PROFILE }}
+          VOLUME: ${{ vars.ISOLATED_STAND_VOLUME }}
+          DB_VERSION: ${{ vars.ISOLATED_STAND_DATABASE_VERSION }}
+          ATTACHMENT_VERSION: ${{ vars.ISOLATED_STAND_ATTACHMENT_VERSION }}
+          STORAGE_GENERATION: ${{ vars.ISOLATED_STAND_STORAGE_GENERATION }}
+          OPERATOR_DER_B64: ${{ vars.ISOLATED_STAND_OPERATOR_DER_B64 }}
+          DECISION: ${{ inputs.decision_b64 }}
+          SIGNATURE: ${{ inputs.signature_b64 }}
+        run: |
+          set -euo pipefail
+          gh attestation verify --help >/dev/null
+          umask 077
+          set -o noclobber
+          packet="$RUNNER_TEMP/stand-handoff"
+          printf '%s' "$OPERATOR_DER_B64" | base64 --decode > "$packet/operator.der"
+          printf '%s' "$DECISION" | base64 --decode > "$packet/go.json"
+          printf '%s' "$SIGNATURE" | base64 --decode > "$packet/go.sig"
+          profile_args=()
+          case "$PROFILE" in
+            protected)
+              profile_args=(--protected --volume "$VOLUME" --database-version "$DB_VERSION"
+                            --attachment-version "$ATTACHMENT_VERSION" --storage-generation "$STORAGE_GENERATION")
+              ;;
+            base)
+              [[ -z "$VOLUME$DB_VERSION$ATTACHMENT_VERSION$STORAGE_GENERATION" ]]
+              ;;
+            *) exit 1 ;;
+          esac
+          python3 -m scripts.isolated_release "$packet" --commit "$GITHUB_SHA" \
+            --stand "$STAND" --key-sha256 "$PIN" --prior "$PRIOR" "${profile_args[@]}"

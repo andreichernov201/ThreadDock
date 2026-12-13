@@ -8,6 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+REPOSITORY = "andreichernov201/ThreadDock"
 REGISTRY = "ghcr.io/andreichernov201/threaddock"
 # Each row binds the local tag, build target, build variant and registry suffix.
 PLANS = {
@@ -30,7 +31,8 @@ COMPOSE_ENV = {
     "backup": "BACKUP_SHA256",
 }
 ISSUER = "https://token.actions.githubusercontent.com"
-IDENTITY = "https://github.com/andreichernov201/ThreadDock/.github/workflows/pipeline.yml@refs/heads/main"
+WORKFLOW = f"{REPOSITORY}/.github/workflows/pipeline.yml"
+IDENTITY = f"https://github.com/{WORKFLOW}@refs/heads/main"
 
 
 def manifest(profile: str, commit: str, refs: dict[str, str]) -> dict:
@@ -52,6 +54,31 @@ def compose_environment(document: dict, expected_commit: str) -> dict[str, str]:
         raise ValueError("Expected the pinned isolated manifest")
     verified = manifest("isolated", expected_commit, document["images"])
     return {name: verified["images"][role].rsplit(":", 1)[1] for role, name in COMPOSE_ENV.items()}
+
+
+def verify_provenance(reference: str, expected_commit: str) -> None:
+    subprocess.run(
+        [
+            "gh",
+            "attestation",
+            "verify",
+            f"oci://{reference}",
+            "--repo",
+            REPOSITORY,
+            "--signer-workflow",
+            WORKFLOW,
+            "--source-ref",
+            "refs/heads/main",
+            "--source-digest",
+            expected_commit,
+            "--signer-digest",
+            expected_commit,
+            "--deny-self-hosted-runners",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        timeout=90,
+    )
 
 
 def verify_isolated(document: Path, bundle: Path, expected_commit: str) -> dict[str, str]:
@@ -79,6 +106,7 @@ def verify_isolated(document: Path, bundle: Path, expected_commit: str) -> dict[
                 stdout=subprocess.DEVNULL,
                 timeout=90,
             )
+            verify_provenance(reference, expected_commit)
         return environment
 
 

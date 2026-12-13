@@ -68,8 +68,8 @@ class RemoteMedia:
         raise ConnectionError
 
     @classmethod
-    def offline_preview(cls, settings: Settings):
-        client = cls(settings)
+    def offline_preview(cls, settings: Settings, *, admission: asyncio.BoundedSemaphore | None = None):
+        client = cls(settings, admission=admission)
         client.profile = wire.OFFLINE
         client.socket = settings.preview_socket
         client.sockets = (client.socket,)
