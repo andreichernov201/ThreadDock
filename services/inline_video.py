@@ -24,6 +24,7 @@ from core.models import Asset, CacheScope, DeliveryMode, RenderOptions
 from services.delivery import send_group, send_single, sent_file_id
 from services.inline_media import InlineResult, edit_media, inline_result
 from services.links import LinkError, VideoLink, extract_urls, normalize_url
+from services.media_ipc import media_budget
 from services.reply_queue import ReplyQueue
 from storage.replies import MAX_TICKETS, TICKET_TTL, ReplyOutcome, ReplyRequest
 
@@ -435,7 +436,7 @@ class InlineVideos:
                 deadline = asyncio.get_running_loop().time() + self.settings.request_timeout
             if asyncio.get_running_loop().time() >= deadline:
                 return None
-            async with asyncio.timeout_at(deadline):
+            async with media_budget(deadline - asyncio.get_running_loop().time()):
                 if cached := self.result(link, context, mode, video_only=video_only):
                     return cached
                 bundle = await self.pipeline.fetch(

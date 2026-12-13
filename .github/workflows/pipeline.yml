@@ -114,6 +114,8 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: uv run --locked --extra media python scripts/check.py --full
+      - name: Test synthetic SQLCipher and encrypted media
+        run: uv run --locked --python 3.13 --group crypto-lab python -m unittest -v prototypes.crypto_lab.test_crypto
       - name: Save archive screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -124,7 +126,7 @@ jobs:
           retention-days: 7
       - name: Measure Python coverage
         run: |
-          uv run --locked --extra media --with coverage==7.18.0 coverage run --source=archive,services,storage,handlers,core -m unittest discover -s tests
+          uv run --locked --extra media --with coverage==7.18.0 coverage run --source=archive,services,storage,handlers,core,worker -m unittest discover -s tests
           uv run --locked --extra media --with coverage==7.18.0 coverage report --fail-under=70
       - run: for file in scripts/*.sh; do bash -n "$file"; done
       - run: cp .env.example .env
