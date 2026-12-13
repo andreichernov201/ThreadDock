@@ -468,6 +468,135 @@ class IsolatedReleaseTests(unittest.TestCase):
             release.publish(self.packet, self.state, self.decision)
         self.assertFalse(list(self.state.iterdir()))
 
+    def diagnose(self, *, ok=False, **changes):
+        policy = {
+            "operator-der": str(self.packet / "operator.der"),
+            "key-sha256": self.pin,
+            "go-sha256": release.sha((self.packet / "go.json").read_bytes()),
+            "bundle-sha256": release.sha((self.packet / release.BUNDLE).read_bytes()),
+            "commit": self.commit,
+            "stand": "stand-test",
+            "prior": self.prior,
+            "volume": VOLUME,
+            "database-version": "7",
+            "attachment-version": "2",
+            "storage-generation": "9",
+        }
+        args = [sys.executable, "-B", "-m", "scripts.isolated_preflight", str(self.state)]
+        for key, value in (policy | changes).items():
+            args.extend(["--" + key, value])
+        result = subprocess.run(
+            args,
+            cwd=ROOT,
+            timeout=40,
+            capture_output=True,
+            text=True,
+            check=False,
+            env={
+                "PATH": str(self.bin) + ":" + os.environ["PATH"],
+                "COMPOSE_PROJECT_NAME": "wrong",
+                "DOCKER_HOST": "unused",
+                "MEDIA_SHARED_SLOTS": "999",
+                "CORE_SHA256": "wrong",
+            },
+        )
+        self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
+        if ok:
+            self.assertIn("No runtime or deployment approval", result.stdout)
+        else:
+            self.assertFalse(result.stdout)
+
+    def test_offline_preflight_requires_the_accepted_protected_stage(self):
+        import fcntl
+
+        self.set_packet(1, protected=True)
+        self.invoke(profile=PROTECTED_ARGS, ok=True)
+        first = self.state / "0000000000000001"
+        before = {p.name: p.read_bytes() for p in first.iterdir()}
+        marker = self.root / "rendered"
+        self.tool("docker", f'touch "{marker}"\nexit 1\n')
+        for field in ("key-sha256", "go-sha256", "bundle-sha256", "commit", "stand", "prior", "storage-generation"):
+            with self.subTest(field=field):
+                self.diagnose(**{field: "untrusted"})
+        for name, original in before.items():
+            with self.subTest(file=name):
+                (first / name).write_bytes(original + b"\n")
+                self.diagnose()
+                (first / name).write_bytes(original)
+        (self.state / ".pending-interrupted").mkdir()
+        self.diagnose()
+        (self.state / ".pending-interrupted").rmdir()
+        locked = os.open(self.state, os.O_DIRECTORY)
+        try:
+            fcntl.flock(locked, fcntl.LOCK_EX)
+            self.diagnose()
+        finally:
+            os.close(locked)
+        (first / "unexpected").touch()
+        self.diagnose()
+        (first / "unexpected").unlink()
+        self.assertFalse(marker.exists())
+        self.assertEqual(before, {p.name: p.read_bytes() for p in first.iterdir()})
+
+    @unittest.skipUnless(shutil.which("docker"), "Compose CLI required")
+    def test_real_post_stage_render_and_topology(self):
+        from scripts import isolated_preflight
+
+        if subprocess.run(["docker", "compose", "version"], capture_output=True).returncode:
+            self.skipTest("Compose plugin missing")
+        self.set_packet(1, protected=True)
+        (self.bin / "docker").unlink()
+        self.invoke(profile=PROTECTED_ARGS, ok=True)
+        first = self.state / "0000000000000001"
+        before = {p.name: p.read_bytes() for p in first.iterdir()}
+        self.diagnose(ok=True)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in first.iterdir()})
+        work = self.root / "render"
+        work.mkdir()
+        for source in (release.TEMPLATE, release.OVERLAY):
+            shutil.copyfile(source, work / source.name)
+        manifest = json.loads(before[release.MANIFEST])
+        project = "threaddock-stand-test"
+        model = release.check_model(
+            work,
+            release_images.compose_environment(manifest, self.commit),
+            manifest["images"],
+            self.decision,
+            project=project,
+        )
+        isolated_preflight.topology(model, project)
+        for name, updates in (
+            ("bot", {"ports": []}),
+            ("media", {"memswap_limit": "0"}),
+            ("preview", {"volumes": model["services"]["media"]["volumes"]}),
+            ("egress", {"networks": {"core-outbound": None}}),
+            ("backup", {"profiles": ["isolated"]}),
+        ):
+            with (
+                self.subTest(service=name),
+                patch.dict(model["services"][name], updates),
+                self.assertRaises(ValueError),
+            ):
+                isolated_preflight.topology(model, project)
+        with self.assertRaises(ValueError):
+            isolated_preflight.topology(model, "threaddock-stand-other")
+        self.prior = release.sha(before["go.json"])
+        self.commit = "b" * 40
+        self.set_packet(2, protected=True)
+        (self.bin / "docker").unlink()
+        self.invoke(profile=PROTECTED_ARGS, ok=True)
+        self.diagnose(ok=True)
+        self.diagnose(ok=False, **{"go-sha256": self.prior})
+        (first / "go.json").write_bytes(before["go.json"] + b"\n")
+        self.diagnose(ok=False)
+        (first / "go.json").write_bytes(before["go.json"])
+        self.prior = release.sha((self.packet / "go.json").read_bytes())
+        self.commit = SHA
+        self.set_packet(3, action="rollback", protected=True)
+        (self.bin / "docker").unlink()
+        self.invoke(profile=PROTECTED_ARGS, ok=True)
+        self.diagnose(ok=False)  # rollback is never evidence of a current stage
+
     @unittest.skipUnless(shutil.which("docker"), "Compose CLI required")
     def test_actual_compose_config_without_a_daemon(self):
         if subprocess.run(["docker", "compose", "version"], capture_output=True).returncode:

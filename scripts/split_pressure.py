@@ -55,6 +55,64 @@ def validate(core, media, memory, tenths):
     }
 
 
+def validate_shared(core, media):
+    """Measure process residency in one worker cgroup; never attest delegated child slices."""
+    if (
+        core["group"] == media["group"]
+        or not 0 <= core["max_commit_gap_ms"] <= 500
+        or media["peak_bytes"] > 832 * MIB
+        or set(core["phases"]) != {"P", "A", "B"}
+    ):
+        raise RuntimeError("Missing Core isolation, responsiveness or bounded media pool")
+    phases = {}
+    last = core["start"]
+    for phase in ("P", "A", "B"):
+        window = core["phases"][phase]
+        begin, end = window["start"], window["end"]
+        if not (
+            last <= begin < end <= core["end"] and end - begin >= 6 and window["jobs"] >= 4 and window["writes"] >= 60
+        ):
+            raise RuntimeError("Incomplete shared Core workload: " + phase)
+        last = end
+        rows = [r for r in media["samples"] if r[0] == phase and begin <= r[1] <= end]
+        if len(rows) < 12 or not all(0 < right[1] - left[1] < 1 for left, right in zip(rows, rows[1:])):
+            raise RuntimeError("Missing simultaneous worker samples: " + phase)
+        seconds = rows[-1][1] - rows[0][1]
+        usec = rows[-1][2] - rows[0][2]
+        throttled = rows[-1][3] - rows[0][3]
+        if seconds < 4 or usec < seconds * 400_000 or throttled < 1:
+            raise RuntimeError("Missing sustained worker CPU pressure: " + phase)
+        roles = {}
+        for index, role in enumerate(("public", "authorized"), 5):
+            cpu = rows[-1][index][0] - rows[0][index][0]
+            resident = [row[index][1] for row in rows]
+            if phase == "B":
+                # Both submitted, one shared slot: do not infer simultaneous active encodes.
+                valid = cpu >= 100_000 and 128 * MIB <= min(resident) <= max(resident) < 416 * MIB
+            elif (phase == "P") == (role == "public"):
+                valid = cpu >= 100_000 and min(resident) > 416 * MIB and min(row[4] for row in rows) > 416 * MIB
+            else:
+                valid = 0 <= cpu <= 50_000 and max(resident) < 416 * MIB
+            if not valid:
+                raise RuntimeError(f"Unverified residency or CPU in {phase}: {role}")
+            roles[role] = {"cpu_usec": cpu, "min_anon_bytes": min(resident), "max_anon_bytes": max(resident)}
+        phases[phase] = {
+            "seconds_observed": round(seconds, 3),
+            "jobs": window["jobs"],
+            "archive_writes": window["writes"],
+            "pool_cpu_usec": usec,
+            "throttled_periods": throttled,
+            **roles,
+        }
+    return {
+        "scope": "two-processes-one-worker-cgroup",
+        "sampled_phases": phases,
+        "worker_peak_bytes": media["peak_bytes"],
+        "core_peak_bytes": core["peak_bytes"],
+        **{key: core[key] for key in ("archive_writes", "max_commit_gap_ms", "ingest_p95_ms", "conversions")},
+    }
+
+
 def checked(*args, **kwargs):
     result = local.docker(*args, **kwargs)
     if result.returncode:
@@ -91,11 +149,14 @@ def volume(stack, name, project, options):
     return "type=volume,source=" + name + ",volume-nocopy,target="
 
 
-def profile_run(profile, affinity, images):
+def profile_run(profile, affinity, images, *, shared_pool=False):
+    if shared_pool and profile != PROFILES["small"]:
+        raise RuntimeError("A shared media pool is bounded to Small only")
     limits = profile.limits(authorized=False)
     project = "tdpressure" + secrets.token_hex(12)
     label = LABEL + "=" + project
     source = local.regular(local.ROOT / "scripts/split_probe.py").decode()
+    worker_source = local.regular(local.ROOT / "scripts/shared_probe.py").decode() if shared_pool else source
     affinity = ",".join(map(str, affinity))
     with ExitStack() as stack:
         ipc = volume(stack, project + "-ipc", project, "size=1m,uid=10002,mode=0750")
@@ -134,7 +195,7 @@ def profile_run(profile, affinity, images):
                 images[role],
                 "-B",
                 "-c",
-                source,
+                source if is_core else worker_source,
                 role,
                 str(memory),
                 str(tenths),
@@ -163,6 +224,7 @@ def profile_run(profile, affinity, images):
                 limits["bot"],
                 10 * profile.cores,
                 [
+                    *(["--env=TD_CI_SHARED_POOL=1"] if shared_pool else []),
                     "--mount",
                     ipc + "/run/media,readonly",
                     "--mount",
@@ -172,7 +234,10 @@ def profile_run(profile, affinity, images):
                 ],
             )
         )
-        checked("stop", "--timeout=14", worker, timeout=20)
+        if shared_pool:
+            checked("wait", worker, timeout=20)
+        else:
+            checked("stop", "--timeout=14", worker, timeout=20)
         if checked("inspect", "-f", "{{.State.ExitCode}}:{{.State.OOMKilled}}", worker) != "0:false":
             raise RuntimeError("Worker did not stop cleanly")
         samples = json.loads(checked("logs", worker))
@@ -181,13 +246,14 @@ def profile_run(profile, affinity, images):
             "core_limit_mib": limits["bot"],
             "worker_limit_mib": limits["media"],
             "worker_cpu_quota": tenths / 10,
-            **validate(report, samples, limits["media"], tenths),
+            **(validate_shared(report, samples) if shared_pool else validate(report, samples, limits["media"], tenths)),
         }
 
 
-def launch(name):
+def launch(name, *, shared_pool=False):
     if (
         name not in ("small", "medium")
+        or (shared_pool and name != "small")
         or os.getenv("GITHUB_ACTIONS") != "true"
         or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"
         or platform.system() != "Linux"
@@ -216,15 +282,17 @@ def launch(name):
         images[role] = image
     if images["core"] == images["worker"]:
         raise RuntimeError("Missing separate images")
-    return {**metadata, "image_ids": images, **profile_run(profile, affinity, images)}
+    return {**metadata, "image_ids": images, **profile_run(profile, affinity, images, shared_pool=shared_pool)}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=["small", "medium"], required=True)
-    name = parser.parse_args().profile
+    parser.add_argument("--shared-pool", action="store_true", help="Small only: share a cgroup between two workers")
+    args = parser.parse_args()
+    name = args.profile
     try:
-        result = launch(name)
+        result = launch(name, shared_pool=args.shared_pool)
     except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"{name}: {error if isinstance(error, RuntimeError) else type(error).__name__}", file=sys.stderr)
         return 1

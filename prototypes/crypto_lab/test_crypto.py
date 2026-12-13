@@ -709,6 +709,8 @@ class StorageAdapterTests(ArchiveFixture, unittest.TestCase):
         import sys
         import time
 
+        from storage.keys import KeyID
+
         self.database.set_state("heartbeat", str(time.time()))
         self.database.close()
         source = self.root / self.database_name
@@ -716,10 +718,9 @@ class StorageAdapterTests(ArchiveFixture, unittest.TestCase):
         for directory in (data, plain, keys):
             directory.mkdir(mode=0o700)
         key = secrets.token_bytes(32)
-        for version, value in ((3, key), (4, secrets.token_bytes(32))):
-            path = keys / f"database-v{version}.key"
-            path.write_bytes(value)
-            path.chmod(0o400)
+        selected = keys / KeyID("database", 3).filename
+        selected.write_bytes(key)
+        selected.chmod(0o400)
         target = data / "threaddock.sqlite3"
         copy_stopped(source, target, key)
         shutil.copyfile(source, plain / target.name)
@@ -745,11 +746,26 @@ class StorageAdapterTests(ArchiveFixture, unittest.TestCase):
         pins = ["--key-directory", str(keys), "--key-version"]
         probe(plain, True)
         probe(data, True, *mode, *pins, "3")
+        for extra in (KeyID("database", 4), KeyID("attachments", 2), KeyID("backup", 1)):
+            with self.subTest(extra=extra):
+                path = keys / extra.filename
+                path.write_bytes(secrets.token_bytes(32))
+                path.chmod(0o400)
+                try:
+                    probe(data, False, *mode, *pins, "3")
+                finally:
+                    path.unlink()
+        probe(data, True, *mode, *pins, "3")
         probe(data, False, *mode, *pins, "4")
         probe(data, False, *mode, *pins, "5")
         probe(data, False, *mode)
         probe(plain, False, *pins, "3")
         probe(plain, False, *mode, *pins, "3")
+        selected.unlink()
+        wrong = keys / KeyID("database", 4).filename
+        wrong.write_bytes(secrets.token_bytes(32))
+        wrong.chmod(0o400)
+        probe(data, False, *mode, *pins, "4")
         self.assertEqual(target.read_bytes(), before)
 
     def test_migrated_database_health_and_reopen(self):
@@ -923,6 +939,32 @@ class EncryptedCoreTests(ArchiveFixture, unittest.TestCase):
         result = run("health.py", "--metrics")
         self.assertEqual((result.returncode, result.stdout, result.stderr), (1, b"threaddock_ready 0\n", b""))
         self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse((self.data / "app.lock").exists())
+
+    def test_legacy_plaintext_workspaces_block_encrypted_start_without_cleanup(self):
+        from unittest.mock import patch
+
+        from config import load_settings
+        from services.runtime import validate_runtime
+
+        before = self.path.read_bytes()
+        with (
+            patch.dict("os.environ", self.env, clear=True),
+            patch("services.secure_storage.require_media_scratch", return_value=self.scratch),
+        ):
+            settings = load_settings(require_token=False)
+            for name in ("work", "cache", "archive/exports", "archive/uploads"):
+                with self.subTest(name=name):
+                    folder = self.data / name
+                    folder.mkdir()
+                    validate_runtime(settings, require_token=False)
+                    residue = folder / "synthetic"
+                    residue.write_bytes(b"fixture")
+                    with self.assertRaises(RuntimeError):
+                        validate_runtime(settings, require_token=False)
+                    self.assertEqual(residue.read_bytes(), b"fixture")
+                    self.assertEqual(self.path.read_bytes(), before)
+                    residue.unlink()
         self.assertFalse((self.data / "app.lock").exists())
 
     def test_core_composition_and_native_ingestion_failure(self):

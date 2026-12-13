@@ -17,8 +17,9 @@
 В [журнале приёмки](phase45-acceptance.md) указано, что уже проверили и что мешает выпуску. Инструкция для legacy к этому профилю не подходит.
 
 - [Архитектурные решения (ADR)](modernization/adr.md), [модель угроз](modernization/threat-model.md) и [границы архива](modernization/archive-boundary.md).
-- [Изоляция медиапроцессов](worker.md), [ресурсные профили](modernization/deployment-profiles.md), [общая cgroup](modernization/shared-media-observation.md) и [тест отдельно запущенного Core](modernization/split-pressure.md).
-- [Шифрование активного хранилища](modernization/encrypted-adapters.md), [офлайн-миграция](modernization/protected-migrate.md), [проверка Backup Image](modernization/protected-backup.md), [изолированные образы](modernization/isolated-release.md) и [подписанный handoff](modernization/isolated-handoff.md).
+- [Изоляция медиапроцессов](worker.md), [ресурсные профили](modernization/deployment-profiles.md), [общая cgroup на стенде](modernization/shared-media-observation.md), [общий пул в GitHub CI](modernization/hosted-shared-pool.md) и [тест отдельно запущенного Core](modernization/split-pressure.md).
+- [Шифрование активного хранилища](modernization/encrypted-adapters.md), [офлайн-миграция](modernization/protected-migrate.md), [проверка Backup Image](modernization/protected-backup.md) и [репетиция отката](modernization/rollback-rehearsal.md).
+- [Изолированные образы](modernization/isolated-release.md) и [подписанный handoff и проверка конфигурации](modernization/isolated-handoff.md).
 - [Локальная репетиция](modernization/local-staging.md), [минимальный FFmpeg](modernization/phase45-media-candidate.md), [качество медиа](modernization/quality.md) и [узкие бенчмарки](modernization/worker-archive-benchmark.md).
 
 ## История, не эксплуатационные инструкции

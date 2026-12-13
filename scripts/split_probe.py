@@ -173,22 +173,55 @@ async def wait_ready(client):
         return
 
 
-async def exercise(repo, client, work):
+async def shared_phases(audio, public, private, written):
+    reader, writer = await asyncio.open_unix_connection("/run/media/pressure.sock")
+
+    async def command(code, expected):
+        writer.write(code)
+        await writer.drain()
+        if await reader.readexactly(1) != expected:
+            raise RuntimeError("Missing pressure transition acknowledgement")
+
+    phases = {}
+    try:
+        for code, clients in (("P", [public]), ("A", [private]), ("B", [public, private])):
+            await command(code.encode(), b"+")
+            before = len(written)
+            start = time.monotonic()
+            count = 0
+            while time.monotonic() - start < 6:
+                # The actual shared admission slot stays in force even in the paired phase.
+                async with asyncio.TaskGroup() as jobs:
+                    for current in clients:
+                        jobs.create_task(audio(current))
+                count += len(clients)
+            phases[code] = {"start": start, "end": time.monotonic(), "jobs": count, "writes": len(written) - before}
+            await command(b"-", b"-")
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    return phases
+
+
+async def exercise(repo, client, work, private=None):
     source = work / "synthetic.wav"
     tone(source)
     repo.ensure_owner(10)
     repo.update_owner(10, {"enabled": True})
     repo.save_connection("fixture", 10, True, {"can_reply": True})
 
-    async def audio():
+    async def audio(current):
         with tempfile.TemporaryDirectory(dir=work) as directory:
-            result = await client.extract_audio(source, Path(directory))
+            result = await current.extract_audio(source, Path(directory))
             if result is None or result.duration <= 0 or result.path(Path(directory)).stat().st_size <= 12:
                 raise RuntimeError("Failed synthetic IPC conversion")
 
     async with asyncio.timeout(45):
         await wait_ready(client)
-        await audio()
+        await audio(client)
+        if private is not None:
+            await wait_ready(private)
+            await audio(private)
     times, written = [], []
     began = time.monotonic()
 
@@ -224,12 +257,17 @@ async def exercise(repo, client, work):
             await asyncio.sleep(0.05)
 
     jobs = 0
+    phases = {}
     async with asyncio.timeout(30), asyncio.TaskGroup() as group:
         writer = group.create_task(ingest())
         try:
-            while time.monotonic() - began < 6:
-                await audio()
-                jobs += 1
+            if private is not None:
+                phases = await shared_phases(audio, client, private, written)
+                jobs = sum(phase["jobs"] for phase in phases.values())
+            else:
+                while time.monotonic() - began < 6:
+                    await audio(client)
+                    jobs += 1
         finally:
             writer.cancel()
     end = time.monotonic()
@@ -240,13 +278,14 @@ async def exercise(repo, client, work):
         "start": began,
         "end": end,
         "conversions": jobs,
+        "phases": phases,
         "archive_writes": len(written),
         "max_commit_gap_ms": round(1000 * max(b - a for a, b in zip(commits, commits[1:])), 3),
         "ingest_p95_ms": round(sorted(times)[math.ceil(len(times) * 0.95) - 1], 3),
     }
 
 
-def core():
+def core(shared=False):
     from archive.repository import ArchiveRepository
     from core.image_policy import ISOLATED_CORE
     from services.media_scratch import require_media_scratch
@@ -257,10 +296,27 @@ def core():
         raise RuntimeError("Wrong Core image")
     root = require_media_scratch(Path("/fixture"), Path("/app/data"))
     settings = protected_fixture(root, Path("/run/td-pressure"))
+    if shared:
+        from dataclasses import replace
+
+        settings = replace(
+            settings,
+            media_auth_socket="/run/media/authorized.sock",
+            media_auth_profile="fixture",
+            cookies_allowed_user_ids=frozenset({20}),
+        )
     storage = RuntimeStorage.prepare(settings)
     with closing(storage.open_database(settings)) as db:
         pipeline = MediaPipeline(settings, db, None, media_root=storage.media_root)
-        result = asyncio.run(exercise(ArchiveRepository(db), pipeline.executor, pipeline.work))
+        private = None
+        if shared:
+            from core.models import Destination
+            from services.cookies import private_scope
+
+            private = pipeline._remote(private_scope(settings, Destination(20, 1, 20)))
+            if not private.profile or private.admission is None or private.admission is not pipeline.executor.admission:
+                raise RuntimeError("Missing authorized IPC or shared admission")
+        result = asyncio.run(exercise(ArchiveRepository(db), pipeline.executor, pipeline.work, private))
     # Reopen through the actual generation-bound preflight, not a plaintext fallback.
     reopened = RuntimeStorage.prepare(settings)
     with closing(reopened.open_database(settings)) as db:
@@ -286,7 +342,7 @@ def main():
     os.umask(0o077)
     limits = int(memory), int(cpu_tenths), list(map(int, affinity.split(",")))
     verify_limits(*limits)
-    result = core() if role == "core" else supervise(int(memory))
+    result = core(os.getenv("TD_CI_SHARED_POOL") == "1") if role == "core" else supervise(int(memory))
     print(json.dumps({**result, **verify_limits(*limits)}))
 
 

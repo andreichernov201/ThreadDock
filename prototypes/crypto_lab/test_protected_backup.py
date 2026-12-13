@@ -88,6 +88,28 @@ class MigratedVault(migration.OfflineTransition):
                 "restored_sha256": receipt["snapshot_sha256"],
             },
         )
+        selector = self.pointer.read_bytes()
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as output:
+            dest = Path(output) / "run"
+            recovery = check.copy()
+            del recovery[recovery.index("--scratch") : recovery.index("--scratch") + 2]
+            report = json.loads(drill.cli("restore-quarantine", archive, dest, *recovery[1:]))
+            self.assertEqual(report["status"], "quarantined")
+            self.assertEqual(report["tree_sha256"], source_hash)
+            self.assertEqual(report["snapshot_sha256"], receipt["snapshot_sha256"])
+            candidate = dest / "quarantined"
+            self.assertEqual(migration.fingerprint(candidate), source_hash)
+            self.assertEqual(self.pointer.read_bytes(), selector)
+            with drill.closing(keys.open_existing(candidate / backup.DATABASE, readonly=True)) as db:
+                self.assertEqual(migration.receipts(db), self.legacy_rows)
+                result = db.execute(
+                    "SELECT owner_id FROM archive_search WHERE archive_search MATCH ?", (migration.SEARCH,)
+                )
+                self.assertEqual([row[0] for row in result], [10, 10])
+            store = drill.EncryptedBlobs(candidate / "archive", keys.attachment_version, keys.attachment_key)
+            for ref, content in self.parts.items():
+                self.assertEqual(b"".join(store.read_range(ref)), content)
+            self.assertEqual(self.pointer.read_bytes(), selector)
         prior = archive.read_bytes()
         damaged = base / "truncated.tar.age"
         damaged.write_bytes(prior[:-1])
@@ -303,6 +325,170 @@ class StrictTests(unittest.TestCase):
         drill.prepare(self.shared, self.private)
         self.root = self.shared / "source"
 
+    def recovery(self):
+        frame = drill.snapshot(self.shared)
+        source = self.private / "input.tar.age"
+        source.write_bytes(frame[32:])
+        source.chmod(0o400)
+        output = self.private.with_name("output")
+        output.mkdir(mode=0o700)
+        return [
+            source,
+            output / "trial",
+            *drill.arguments(self.shared),
+            *json.loads((self.private / "pins").read_bytes()),
+            "--identity",
+            self.private / "identity",
+            "--key-directory",
+            self.private / "keys",
+            "--mac",
+            frame[:32].hex(),
+            "--sha256",
+            hashlib.sha256(frame[32:]).hexdigest(),
+        ]
+
+    def test_quarantine_preserves_two_owner_bindings_without_activation(self):
+        core = drill.core_keys(self.private / "keys", self.root)
+        store = drill.EncryptedBlobs(self.root / "archive", drill.VERSION, core.attachment_key)
+        other = drill.BlobRef(20, "d" * 32, len(drill.CONTENT))
+        payload = drill.CONTENT[::-1]
+        store.write_stream(other, [payload])
+        with drill.closing(core.open_existing(self.root / backup.DATABASE)) as db, db:
+            db.execute("INSERT INTO archive_messages VALUES('other',20)")
+            db.execute("INSERT INTO archive_events VALUES(20,'other','edited')")
+            db.execute("INSERT INTO archive_search VALUES(20,'secondsyntheticowner')")
+            db.execute(
+                "INSERT INTO archive_media VALUES(?,?,?,?,'other','ready')",
+                (other.owner_id, other.identifier, other.size, other.relative),
+            )
+        drill.seal(self.shared, self.private, extra_blob="archive/" + other.relative)
+        args = self.recovery()
+        stamp = backup._stamp(args[0])
+        report = json.loads(drill.cli("restore-quarantine", *args))
+        self.assertEqual(backup._stamp(args[0]), stamp)
+        self.assertEqual(report["status"], "quarantined")
+        root = args[1] / "quarantined"
+        self.assertEqual(backup.inventory(root), backup.inventory(self.root))
+        self.assertEqual(backup.fingerprint(backup.inventory(root)), report["tree_sha256"])
+        restored = drill.EncryptedBlobs(root / "archive", drill.VERSION, core.attachment_key)
+        with drill.closing(core.open_existing(root / backup.DATABASE, readonly=True)) as db:
+            self.assertEqual(restored.verify_existing(db), 2)
+            for ref, content, query in (
+                (drill.REF, drill.CONTENT, drill.MARKER.decode()),
+                (other, payload, "secondsyntheticowner"),
+            ):
+                owners = db.execute("SELECT owner_id FROM archive_search WHERE archive_search MATCH ?", (query,))
+                self.assertEqual([row[0] for row in owners], [ref.owner_id])
+                self.assertEqual(b"".join(restored.read_range(ref)), content)
+                wrong_owner = other.owner_id if ref == drill.REF else drill.REF.owner_id
+                invalid = drill.BlobRef(wrong_owner, ref.identifier, ref.size)
+                with self.assertRaises(FileNotFoundError):
+                    list(restored.read_range(invalid))
+
+    def test_legacy_signed_unretained_media_verify_only(self):
+        core = drill.core_keys(self.private / "keys", self.root)
+        with drill.closing(core.open_existing(self.root / backup.DATABASE)) as db, db:
+            db.execute("UPDATE archive_events SET owner_id=20")
+        drill.seal(self.shared, self.private)
+        args = self.recovery()
+        source, dest = args[:2]
+        before = source.read_bytes()
+        # A historical signed snapshot still verifies. It is not a publishable recovery.
+        drill.cli("verify", source, *args[2:], "--scratch", dest.parent)
+        drill.cli("restore-quarantine", *args, fail=True)
+        self.assertFalse(list(dest.parent.iterdir()))
+        self.assertEqual(source.read_bytes(), before)
+
+    def test_quarantine_rejects_bad_evidence_unsafe_paths_aliases_and_excess_keys(self):
+        args = self.recovery()
+        source, dest = args[:2]
+        before = backup._stamp(source)
+        link = self.private / "alias.tar.age"
+        link.symlink_to(source)
+        alias = dest.parent.with_name("alias")
+        alias.symlink_to(dest.parent)
+        duplicate = self.private / "multiple"
+        duplicate.write_bytes((self.private / "identity").read_bytes() * 2)
+        duplicate.chmod(0o400)
+        for index, value in (
+            (0, link),
+            (0, self.private / ".." / self.private.name / source.name),
+            (1, alias / "trial"),
+            (1, self.root / "trial"),
+            (1, self.private / "keys" / "trial"),
+            ("--identity", duplicate),
+            ("--signature", "00" * 64),
+            ("--sha256", "0" * 64),
+            ("--tree-sha256", "1" * 64),
+        ):
+            wrong = args.copy()
+            wrong[index if isinstance(index, int) else args.index(index) + 1] = value
+            drill.cli("restore-quarantine", *wrong, fail=True)
+        self.assertEqual(backup._stamp(source), before)
+        self.assertEqual(backup.fingerprint(backup.inventory(self.root)), args[args.index("--tree-sha256") + 1])
+        extra = self.private / "keys" / "unexpected"
+        extra.touch()
+        drill.cli("restore-quarantine", *args, fail=True)
+        extra.unlink()
+        os.link(source, self.private / "hardlink")
+        drill.cli("restore-quarantine", *args, fail=True)
+        self.assertFalse(list(dest.parent.iterdir()))
+
+    def test_quarantine_refuses_file_change_sync_failure_or_late_collision(self):
+        args = self.recovery()
+        source, dest = args[:2]
+        before = source.read_bytes()
+        with backup._pinned(source, backup.MAX_BYTES) as stream:
+            self.assertEqual(stream.read(), before)
+        with self.assertRaises(ValueError), backup._pinned(source, backup.MAX_BYTES):
+            os.link(source, self.private / "second")
+        (self.private / "second").unlink()
+        original = backup.check_contents
+
+        def damaged(root, *values, **kwargs):
+            original(root, *values, **kwargs)
+            with (root / drill.BLOB).open("ab") as file:
+                file.write(b"x")
+
+        def collision(work, target):
+            target.mkdir(mode=0o700)
+            publish(work, target)
+
+        publish = backup._publish_once
+        sync = backup.sync_directory
+        self.addCleanup(os.umask, os.umask(0o077))
+
+        def sync_failure(directory):
+            if directory == dest.parent:
+                raise OSError("synthetic post-rename sync failure")
+            sync(directory)
+
+        # No successful receipt, even if the final fsync fails after rename.
+        for change, outcome in (
+            (patch.object(backup, "check_contents", damaged), "absent"),
+            (patch.object(backup.os, "fsync", side_effect=OSError("synthetic fsync failure")), "absent"),
+            (patch.object(backup, "_publish_once", collision), "reserved"),
+            (patch.object(backup, "sync_directory", sync_failure), "quarantined"),
+        ):
+            with (
+                change,
+                patch.object(backup.sys, "argv", ["vault", "restore-quarantine", *map(str, args)]),
+                patch.object(backup.sys, "stdout", io.StringIO()) as stdout,
+                patch.object(backup.sys, "stderr", io.StringIO()),
+                self.assertRaises(SystemExit) as result,
+            ):
+                backup.main()
+            self.assertEqual(result.exception.code, 1)
+            self.assertFalse(stdout.getvalue())
+            if outcome == "quarantined":
+                self.assertEqual(backup.inventory(dest / "quarantined"), backup.inventory(self.root))
+                continue
+            if outcome == "reserved":
+                self.assertEqual(list(dest.iterdir()), [])
+                dest.rmdir()
+            self.assertEqual(list(dest.parent.iterdir()), [])
+        self.assertEqual(source.read_bytes(), before)
+
     def test_inventory_and_stream_are_both_checked(self):
         files = backup.inventory(self.root)
         for extra in ("threaddock.sqlite3-wal", "threaddock.sqlite3-shm", "threaddock.sqlite3-journal", "config.ini"):
@@ -325,30 +511,11 @@ class StrictTests(unittest.TestCase):
         for folder in (self.shared, self.private):
             (folder / "pins").unlink()
         drill.seal(self.shared, self.private)
-        frame = drill.snapshot(self.shared)
-        path = self.private / "trial.tar.age"
-        path.write_bytes(frame[32:])
-        scratch = self.private / "scratch"
-        scratch.mkdir(mode=0o700)
-        pins = json.loads((self.private / "pins").read_bytes())
-        drill.cli(
-            "verify",
-            path,
-            *drill.arguments(self.shared),
-            *pins,
-            "--identity",
-            self.private / "identity",
-            "--key-directory",
-            self.private / "keys",
-            "--scratch",
-            scratch,
-            "--mac",
-            frame[:32].hex(),
-            "--sha256",
-            hashlib.sha256(frame[32:]).hexdigest(),
-            fail=True,
-        )
-        self.assertFalse(list(scratch.iterdir()))
+        args = self.recovery()
+        source, dest = args[:2]
+        drill.cli("verify", source, *args[2:], "--scratch", dest.parent, fail=True)
+        drill.cli("restore-quarantine", *args, fail=True)
+        self.assertFalse(list(dest.parent.iterdir()))
 
     def test_reject_incomplete_or_extra_archive_data(self):
         stream = io.BytesIO()

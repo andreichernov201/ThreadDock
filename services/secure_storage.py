@@ -40,10 +40,13 @@ def protected_scratch(settings: Settings) -> Path:
     key_root = settings.storage_key_directory.resolve(strict=True)
     if scratch.is_relative_to(key_root) or key_root.is_relative_to(scratch):
         raise ValueError("Scratch and key directories must be separate")
-    for name in ("work", "cache"):
+    # Do not let startup or later maintenance adopt or remove legacy plaintext.
+    # archive/cache is different: it holds tracked, encrypted prefetch receipts.
+    for name in ("work", "cache", "archive/exports", "archive/uploads"):
         previous = local_path(settings.data_dir, name)
-        if previous.exists() and any(previous.iterdir()):
+        if previous.exists() and (not previous.is_dir() or any(previous.iterdir())):
             raise ValueError("Legacy media requires offline reconciliation")
+    for name in ("work", "cache"):
         child = local_path(scratch, name)
         if child.exists() and (not child.is_dir() or child.stat().st_dev != scratch.stat().st_dev):
             raise ValueError("Unexpected scratch filesystem")

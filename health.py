@@ -11,7 +11,7 @@ from config import load_settings
 from services.phase_metrics import KEY, render
 from services.resources import metrics as resource_metrics
 from storage.cipher import SqlCipher
-from storage.keys import CoreKeys, FileKeyProvider
+from storage.keys import CoreKeys, FileKeyProvider, KeyID
 
 STATES = {
     "jobs": ("queued", "running", "ready", "sending", "uncertain"),
@@ -67,7 +67,9 @@ def _probe(args: argparse.Namespace) -> tuple[bool, list[str]]:
     else:
         if args.storage_mode != "sqlcipher" or args.key_directory is None or args.key_version is None:
             raise ValueError("Expected an explicit SQLCipher key directory and version")
-        cipher = FileKeyProvider(args.key_directory, data).database(args.key_version)
+        provider = FileKeyProvider(args.key_directory, data)
+        provider.require_only(KeyID("database", args.key_version))
+        cipher = provider.database(args.key_version)
     # Native errors are not subclasses of sqlite3.Error. Keep this import optional.
     from sqlcipher3 import Error
 

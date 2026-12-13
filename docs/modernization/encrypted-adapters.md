@@ -52,13 +52,24 @@ messages, deletes, opt-outs, jobs and delivery acknowledgments since the copy.
 Never retry uncertain sends automatically. With missing evidence keep the copy
 offline: advancing the expected generation is not a substitute for recovery.
 
+A verified snapshot is not a fresh authorization decision. Keep web access
+closed too: invalidate restored sessions and export grants, reconcile PIN
+changes, revoked devices, expired requests and owner permissions against
+independent evidence before accepting requests. These are recovery steps,
+not automatic effects of `verify` or `prepare`. Neither command activates a
+volume. User PIN verifiers, short-lived session tokens and Telegram or
+worker credentials are not storage keys. Do not copy them into the storage
+provider or use them to derive a database, attachment or backup key.
+
 Use a private 0700 mount owned by Core with nosuid, nodev, noexec and noswap.
 Provision enough free space for the scratch reserve plus `2 * MAX_DOWNLOAD_MB`
 before startup, plus concurrency, cache and archive headroom. An explicit
 `MEDIA_SCRATCH_MIN_FREE_MB` applies only to protected scratch and does not
 lower `MIN_FREE_DISK_MB` for persisted archive data. The downloader
 serializes cache paths relative to this same root. Reconcile nonempty legacy
-`DATA_DIR/work` and `DATA_DIR/cache` offline; startup never empties them.
+`work`, `cache`, `archive/exports` and `archive/uploads` under `DATA_DIR`
+offline. Protected startup refuses them without deleting their contents.
+This does not prohibit the encrypted, receipt-backed `archive/cache`.
 
 `python main.py --check --no-token` checks the mode, scratch, existing
 `threaddock.sqlite3`, binding, FTS and referenced attachment headers without
@@ -86,8 +97,9 @@ The Linux provider opens exactly `database-v3.key` for this example. Supply
 or 0700 directory outside the data tree. Use an absolute, symlink-free path.
 Directories and file must be owned by root or the effective user. No shared
 writable ancestors except trusted sticky directories. No hard links, key
-discovery or fallback versions. Mount only the selected database key, not
-attachment, signing or backup keys. Keep key material out of argv and the
+discovery or fallback versions. The standalone probe requires a directory
+with only the selected database key. Extra keys, other versions and unrelated
+files fail readiness. Keep key material out of argv and the
 environment. The operator must also prevent mount aliases into the data tree.
 
 Without storage options the existing SQLite probe is unchanged. Key options

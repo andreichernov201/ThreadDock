@@ -96,11 +96,12 @@ def arguments(shared: Path, generation=GENERATION):
     ]
 
 
-def seal(shared: Path, private: Path, *, source: Path | None = None):
+def seal(shared: Path, private: Path, *, source: Path | None = None, extra_blob: str | None = None):
     # This custodian creates all public pins. Never derive them from the backup.
     source = source if source is not None else shared / "source"
     files = inventory(source)
-    require(set(files) == {DATABASE, BLOB} and sum(v[0] for v in files.values()) < LIMIT // 2)
+    expected = {DATABASE, BLOB} if extra_blob is None else {DATABASE, BLOB, extra_blob}
+    require(set(files) == expected and sum(v[0] for v in files.values()) < LIMIT // 2)
     require(all(MARKER not in (source / name).read_bytes() for name in files))
     declaration = cli("inventory", source, *arguments(shared))
     require(json.loads(declaration)["tree_sha256"] == fingerprint(files))
@@ -145,6 +146,8 @@ def prepare(shared: Path, private: Path) -> None:
             CREATE VIRTUAL TABLE archive_search USING fts5(owner_id UNINDEXED, body);
             CREATE TABLE archive_messages(id TEXT PRIMARY KEY, owner_id INTEGER);
             INSERT INTO archive_messages VALUES ('message', 10);
+            CREATE TABLE archive_events(owner_id INTEGER, message_id TEXT, kind TEXT);
+            INSERT INTO archive_events VALUES(10,'message','deleted');
             CREATE TABLE archive_media(owner_id INTEGER, id TEXT, size INTEGER, local_path TEXT,
                 message_id TEXT REFERENCES archive_messages(id), status TEXT);
             CREATE TABLE archive_media_cache(media_id TEXT, size INTEGER, pinned INTEGER);
@@ -176,8 +179,6 @@ def stopped_fixture(shared: Path, private: Path, offline: Path) -> None:
     with closing(core_keys(keys, source).open_existing(source / DATABASE)) as db:
         require(db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal")
         db.executescript("""
-            CREATE TABLE archive_events(owner_id INTEGER, message_id TEXT, kind TEXT);
-            INSERT INTO archive_events VALUES(10,'message','deleted');
             UPDATE archive_media SET local_path=NULL, status='pending', size=1;
             INSERT INTO archive_media_cache SELECT id,0,1 FROM archive_media;
         """)
@@ -267,33 +268,53 @@ def verify(shared: Path, private: Path, frame: bytes, *, source: Path | None = N
     scratch.mkdir(mode=0o700)
     path = private / "copy.tar.age"
     with path.open("xb") as file:
+        os.fchmod(file.fileno(), 0o400)
         file.write(encrypted)
     sha = hashlib.sha256(encrypted).hexdigest()
 
     def trial(keydir=keys, use_identity=identity, generation=GENERATION, mac=tag, *, fail=True):
-        result = cli(
-            "verify",
-            path,
+        recovery = [
             *arguments(shared, generation),
             *pins,
             "--key-directory",
             keydir,
-            "--scratch",
-            scratch,
             "--identity",
             use_identity,
             "--sha256",
             sha,
             "--mac",
             mac.hex(),
-            fail=fail,
-        )
+        ]
+        result = cli("verify", path, *recovery, "--scratch", scratch, fail=fail)
         require(not list(scratch.iterdir()))
         if not fail:
             require(
                 json.loads(result)
                 == {"storage_generation": STORAGE_GENERATION, "snapshot_generation": GENERATION, "restored_sha256": sha}
             )
+
+        with tempfile.TemporaryDirectory(dir=private.parent) as output:
+            attempt = Path(output) / "attempt"
+            result = cli("restore-quarantine", path, attempt, *recovery, fail=fail)
+            if fail:
+                require(not list(Path(output).iterdir()))
+                return
+            require(
+                json.loads(result)
+                == {
+                    "status": "quarantined",
+                    "storage_generation": STORAGE_GENERATION,
+                    "snapshot_generation": GENERATION,
+                    "snapshot_sha256": sha,
+                    "tree_sha256": pins[1],
+                }
+            )
+            require([child.name for child in attempt.iterdir()] == ["quarantined"])
+            restored = attempt / "quarantined"
+            require(fingerprint(inventory(restored)) == pins[1])
+            verify_contents(restored, keys)
+            cli("restore-quarantine", path, attempt, *recovery, fail=True)
+            require(fingerprint(inventory(restored)) == pins[1])
 
     trial(fail=False)
     # Independently compare exact values, FTS, receipts and a cross-block range.
@@ -314,7 +335,9 @@ def verify(shared: Path, private: Path, frame: bytes, *, source: Path | None = N
             write_key(other, role, os.urandom(32) if bad == role else FileKeyProvider(keys, source).read(role))
         trial(keydir=other)
     require(fingerprint(inventory(source)) == pins[1] and hashlib.sha256(path.read_bytes()).hexdigest() == sha)
-    print("Encrypted vault OK: SQLCipher, FTS, queue, receipt, two-block attachment; six invalid restores rejected.")
+    print(
+        "Verify and quarantine OK: SQLCipher, FTS, uncertain receipt, two-block media; six refusals each, no overwrite."
+    )
 
 
 def main():

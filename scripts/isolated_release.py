@@ -228,7 +228,9 @@ def check_protected_model(model: dict, env: dict[str, str]) -> None:
     )
 
 
-def check_model(work: Path, pins: dict[str, str], images: dict[str, str], go: dict) -> None:
+def check_model(
+    work: Path, pins: dict[str, str], images: dict[str, str], go: dict, *, project: str | None = None
+) -> dict:
     # Config only: no Docker socket, shell overrides, checkout .env or real credential paths.
     env = {
         "PATH": os.environ["PATH"],
@@ -249,6 +251,7 @@ def check_model(work: Path, pins: dict[str, str], images: dict[str, str], go: di
             "compose",
             "--env-file",
             os.devnull,
+            *(["-p", project] if project else []),
             *files,
             "--profile",
             "isolated",
@@ -276,6 +279,7 @@ def check_model(work: Path, pins: dict[str, str], images: dict[str, str], go: di
         check_protected_model(model, env)
     else:
         require(all(v["read_only"] for v in services["backup"]["volumes"]))
+    return model
 
 
 def env_bytes(pins: dict[str, str]) -> bytes:

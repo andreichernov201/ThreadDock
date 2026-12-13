@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 import sqlcipher3
@@ -53,9 +53,9 @@ def regular(path: Path, limit: int) -> int:
     return info.st_size
 
 
-def recipient(path: Path) -> bytes:
+def recipient(path: Path, *, pinned: bool = False) -> bytes:
     regular(path, 128)
-    with path.open("rb") as stream:
+    with _pinned(path, 128) if pinned else path.open("rb") as stream:
         value = stream.read(129)
     # Restrict the sealed profile to one native X25519 recipient, no external plugins.
     require(re.fullmatch(rb"age1[023456789acdefghjklmnpqrstuvwxyz]{58}\n?", value))
@@ -78,8 +78,8 @@ def _mount(path: Path) -> int:
     raise ValueError("Unidentified mount")
 
 
-def _stamp(path: Path) -> tuple:
-    info = path.lstat()
+def _stamp(path: Path, fd: int | None = None) -> tuple:
+    info = path.lstat() if fd is None else os.fstat(fd)
     return (
         info.st_dev,
         info.st_ino,
@@ -94,11 +94,12 @@ def _stamp(path: Path) -> tuple:
 
 
 def _inventory(
-    root: Path, *, working_metadata: dict | None = None, plaintext: bool = False
+    root: Path, *, working_metadata: dict | None = None, plaintext: bool = False, durable: bool = False
 ) -> dict[str, tuple[int, bytes]]:
     private(root)
     working = working_metadata is not None
     require(not plaintext or working)
+    require(not durable or not working)
     if working:
         require(os.statvfs(root).f_flag & os.ST_RDONLY)
         mount = _mount(root)
@@ -134,6 +135,10 @@ def _inventory(
                         stream.seek(0)
                     files[name] = (size, transfer(stream, None, size))
                     require(not stream.read(1))
+                    if durable:
+                        os.fsync(stream.fileno())
+        if durable:
+            sync_directory(directory)
 
     visit(root)
     require(DATABASE in files)
@@ -240,7 +245,8 @@ def unpack(stream, root: Path) -> None:
         remaining -= size
         path = root / name
         path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        with path.open("xb") as output:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        with os.fdopen(os.open(path, flags, 0o600), "wb") as output:
             transfer(stream, output, size)
         padding = bytes(-size % tarfile.BLOCKSIZE)
         require(stream.read(len(padding)) == padding)
@@ -304,10 +310,12 @@ def _check_database(db) -> None:
     )
 
 
-def check_contents(root: Path, keys: CoreKeys, files) -> None:
+def check_contents(root: Path, keys: CoreKeys, files, *, retained: bool = False) -> None:
     store = EncryptedBlobs(root / "archive", keys.attachment_version, keys.attachment_key)
     with closing(keys.open_existing(root / DATABASE)) as db:
         _check_database(db)
+        if retained:
+            require_retained_media(db)
         require(not db.execute("SELECT 1 FROM archive_media_cache").fetchone())
         require(store.verify_existing(db) == len(files) - 1)
         remaining = set(files) - {DATABASE}
@@ -434,46 +442,142 @@ def seal(args) -> dict:
     return {"storage_generation": args.storage_generation, "tree_sha256": tree, "promoted": promoted}
 
 
-def verify(args, key, signature) -> dict:
-    private(args.scratch)
-    require(not args.identity.is_relative_to(args.scratch) and not args.source.is_relative_to(args.scratch))
+@contextmanager
+def _pinned(path: Path, limit: int):
+    """Read one canonical regular file. Reject even an in-place metadata change or a new alias."""
+    size = regular(path, limit)
+    before = _stamp(path)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+    with _private_directory(path.parent) as parent, os.fdopen(os.open(path.name, flags, dir_fd=parent), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and size == info.st_size)
+        require(before == _stamp(path, stream.fileno()))
+        yield stream
+        require(before == _stamp(path, stream.fileno()) == _stamp(path))
+
+
+def _identity(path: Path, public: bytes) -> bytes:
+    # Never invoke a plugin, authorize a second identity or reopen the identity by name.
+    with _pinned(path, 16 * 1024) as identity:
+        info = os.fstat(identity.fileno())
+        require(stat.S_IMODE(info.st_mode) in (0o400, 0o600) and info.st_uid in (0, os.geteuid()))
+        lines = [line for line in identity.read(16 * 1024 + 1).split(b"\n") if line and not line.startswith(b"#")]
+    require(len(lines) == 1 and re.fullmatch(rb"AGE-SECRET-KEY-1[023456789ACDEFGHJKLMNPQRSTUVWXYZ]{58}", lines[0]))
+    value = lines[0] + b"\n"
+    check = subprocess.run(
+        ["age-keygen", "-y"], env=age_environment(), input=value, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    )
+    require(check.returncode == 0 and check.stdout.rstrip(b"\n") == public.rstrip(b"\n"))
+    return value
+
+
+def _recover(args, key, signature, root: Path, *, public: bytes | None = None) -> str:
+    quarantine = public is not None
     size = regular(args.source, MAX_BYTES)
     regular(args.identity, 16 * 1024)
     require(stat.S_IMODE(args.identity.stat().st_mode) in (0o400, 0o600))
     require(args.identity.stat().st_uid in (0, os.geteuid()))
+    # Authenticate the unlinked copy before decryption. Keep the source descriptor
+    # pinned through extraction; neither archive nor identity is ever a working file.
+    source = _pinned(args.source, MAX_BYTES) if quarantine else args.source.open("rb")
+    with source as stream, tempfile.TemporaryFile(dir=root) as encrypted:
+        digest = transfer(stream, encrypted, size)
+        require(not stream.read(1) and hmac.compare_digest(args.sha256, digest.hex()))
+        require(hmac.compare_digest(args.mac, authenticate(key, signature, digest)))
+        encrypted.seek(0)
+        if quarantine:
+            identity = _identity(args.identity, public)
+            command = ["age", "--decrypt", "-i", "-", f"/proc/self/fd/{encrypted.fileno()}"]
+        else:
+            command = ["age", "--decrypt", "-i", str(args.identity)]
+        with subprocess.Popen(
+            command,
+            env=age_environment(),
+            stdin=subprocess.PIPE if quarantine else encrypted,
+            pass_fds=(encrypted.fileno(),) if quarantine else (),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as process:
+            if quarantine:
+                with process.stdin as pipe:
+                    require(pipe.write(identity) == len(identity))
+            with process.stdout as output:
+                unpack(output, root)
+            require(process.wait() == 0)
+    files = inventory(root)
+    require(fingerprint(files) == args.tree_sha256)
+    keys = CoreKeys.load(
+        FileKeyProvider(args.key_directory, root),
+        expected_generation=args.storage_generation,
+        database_version=args.database_version,
+        attachment_version=args.attachment_version,
+    )
+    require(key not in (keys.cipher.key, keys.attachment_key))
+    check_contents(root, keys, files, retained=quarantine)
+    if quarantine:
+        # Even the FTS integrity transaction must leave the exact signed pages,
+        # job states and receipts untouched. Flush files and directories bottom-up.
+        require(_inventory(root, durable=True) == files)
+    return digest.hex()
+
+
+def verify(args, key, signature) -> dict:
+    private(args.scratch)
+    require(not args.identity.is_relative_to(args.scratch) and not args.source.is_relative_to(args.scratch))
     with tempfile.TemporaryDirectory(dir=args.scratch) as work:
-        root = Path(work)
-        # Pin the exact authenticated input in a private, unlinked file before
-        # giving any bytes to age. Nothing from a mutable offsite path is reopened.
-        with tempfile.TemporaryFile(dir=root) as encrypted, args.source.open("rb") as source:
-            digest = transfer(source, encrypted, size)
-            require(not source.read(1) and hmac.compare_digest(args.sha256, digest.hex()))
-            require(hmac.compare_digest(args.mac, authenticate(key, signature, digest)))
-            encrypted.seek(0)
-            with subprocess.Popen(
-                ["age", "--decrypt", "-i", str(args.identity)],
-                env=age_environment(),
-                stdin=encrypted,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            ) as process:
-                with process.stdout as stream:
-                    unpack(stream, root)
-                require(process.wait() == 0)
-        files = inventory(root)
-        require(fingerprint(files) == args.tree_sha256)
-        keys = CoreKeys.load(
-            FileKeyProvider(args.key_directory, root),
-            expected_generation=args.storage_generation,
-            database_version=args.database_version,
-            attachment_version=args.attachment_version,
-        )
-        require(key not in (keys.cipher.key, keys.attachment_key))
-        check_contents(root, keys, files)
+        digest = _recover(args, key, signature, Path(work))
     return {
         "storage_generation": args.storage_generation,
         "snapshot_generation": args.generation,
-        "restored_sha256": digest.hex(),
+        "restored_sha256": digest,
+    }
+
+
+def _quarantine_inputs(args) -> bytes:
+    output = args.destination.parent
+    inputs = (args.source, args.identity, args.recipients)
+    require(len(set(inputs)) == len(inputs) and args.source.name.endswith(".tar.age"))
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}", args.destination.name))
+    for directory in (output, args.key_directory, *(path.parent for path in inputs)):
+        require(directory.anchor == "/" and ".." not in directory.parts)
+        with _private_directory(directory):
+            pass
+    require(not any(output.iterdir()) and not output.is_relative_to(args.key_directory))
+    for path in inputs:
+        require(path.name not in ("", "..") and not path.is_relative_to(args.key_directory))
+        require(not output.is_relative_to(path.parent))
+    return recipient(args.recipients, pinned=True)
+
+
+def _publish_once(work: Path, destination: Path) -> None:
+    """Linux RENAME_NOREPLACE. A plain rename can silently overwrite an empty directory."""
+    import ctypes
+
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    require(rename is not None and work.parent == destination.parent)
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    with _private_directory(work.parent) as parent:
+        if rename(parent, os.fsencode(work.name), parent, os.fsencode(destination.name), 1) != 0:
+            raise OSError(ctypes.get_errno(), "Quarantine publication failed")
+    sync_directory(destination.parent)
+
+
+def _quarantine(args, key, signature, public) -> dict:
+    # A wrapper rather than a data-volume root: never activate it or write a selector.
+    with tempfile.TemporaryDirectory(dir=args.destination.parent, prefix=".pending-") as work:
+        root = Path(work) / "quarantined"
+        root.mkdir(mode=0o700)
+        digest = _recover(args, key, signature, root, public=public)
+        sync_directory(Path(work))
+        _publish_once(Path(work), args.destination)
+    return {
+        "status": "quarantined",
+        "storage_generation": args.storage_generation,
+        "snapshot_generation": args.generation,
+        "snapshot_sha256": digest,
+        "tree_sha256": args.tree_sha256,
     }
 
 
@@ -495,7 +599,8 @@ def run(args) -> None:
             )
         )
         return
-    public = recipient(args.recipients)
+    quarantine = args.command == "restore-quarantine"
+    public = _quarantine_inputs(args) if quarantine else recipient(args.recipients)
     signature = bytes.fromhex(args.signature)
     trusted = Ed25519PublicKey.from_public_bytes(bytes.fromhex(args.public_key))
     trusted.verify(
@@ -510,7 +615,10 @@ def run(args) -> None:
             public,
         ),
     )
-    data = args.source if args.command == "snapshot" else args.scratch
+    if quarantine:
+        data = args.destination.parent
+    else:
+        data = args.source if args.command == "snapshot" else args.scratch
     provider = FileKeyProvider(args.key_directory, data)
     role = KeyID("backup", args.backup_version)
     if args.command == "snapshot":
@@ -520,7 +628,12 @@ def run(args) -> None:
             role, KeyID("database", args.database_version), KeyID("attachments", args.attachment_version)
         )
     key = provider.read(role)
-    result = snapshot(args, key, signature, public) if args.command == "snapshot" else verify(args, key, signature)
+    if quarantine:
+        result = _quarantine(args, key, signature, public)
+    elif args.command == "snapshot":
+        result = snapshot(args, key, signature, public)
+    else:
+        result = verify(args, key, signature)
     print(json.dumps(result, sort_keys=True))
 
 
@@ -539,8 +652,11 @@ def main():
     prepare.add_argument("--key-directory", type=Path, required=True)
     for option in ("storage-generation", "database-version", "attachment-version"):
         prepare.add_argument("--" + option, type=int, required=True)
-    for name in ("inventory", "snapshot", "verify"):
-        command = commands.add_parser(name, allow_abbrev=False)
+    for name in ("inventory", "snapshot", "verify", "restore-quarantine"):
+        options = {}
+        if name == "restore-quarantine":
+            options["help"] = "Recover to a new quarantine under an empty private parent; never activate"
+        command = commands.add_parser(name, allow_abbrev=False, **options)
         command.add_argument("source", type=Path)
         for option in ("generation", "storage-generation", "database-version", "attachment-version", "backup-version"):
             command.add_argument("--" + option, type=int, required=True)
@@ -550,11 +666,12 @@ def main():
             command.add_argument("--public-key", required=True, help="Externally pinned raw Ed25519 public key, hex")
             command.add_argument("--signature", required=True, help="Detached Ed25519 signature, hex")
             command.add_argument("--tree-sha256", required=True)
-        if name == "snapshot":
+        if name in ("snapshot", "restore-quarantine"):
             command.add_argument("destination", type=Path)
-        elif name == "verify":
+        if name in ("verify", "restore-quarantine"):
             command.add_argument("--identity", type=Path, required=True)
-            command.add_argument("--scratch", type=Path, required=True)
+            if name == "verify":
+                command.add_argument("--scratch", type=Path, required=True)
             command.add_argument("--sha256", required=True)
             command.add_argument("--mac", required=True)
     try:
