@@ -53,6 +53,45 @@ class QueueFairnessTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(self.database.claim(parallel=True).media_key, "a2")
         self.assertIsNone(self.database.claim_ready())
 
+    def test_active_preparations_are_summed_but_cannot_starve_the_head(self):
+        self.submit(10, "a1", "a2", "a3")
+        first = self.database.claim(parallel=True)
+        second = self.database.claim(parallel=True)
+        self.submit(20, "b1", "b2", "b3")
+        self.assertEqual(self.database.claim(parallel=True).media_key, "b1")
+        # Two running jobs for 10 versus one for 20. The cheaper owner
+        # overtakes once. A further new arrival must not cost 10 another turn.
+        self.assertEqual(self.database.claim(parallel=True).media_key, "b2")
+        self.submit(30, "c1")
+        self.assertEqual(self.database.claim(parallel=True).media_key, "a3")
+        self.database.status(second.id, "ready")
+        self.assertIsNone(self.database.claim_ready())
+        self.database.status(first.id, "ready")
+        self.assertEqual(self.database.claim_ready().id, first.id)
+
+    def test_late_arrival_during_expensive_preparation_and_release(self):
+        self.submit(10, "a1", "a2", "a3")
+        self.submit(20, "b1", "b2", "b3")
+        first = self.database.claim(parallel=True)
+        self.assertEqual(self.database.claim(parallel=True).media_key, "b1")
+        # Simulate a 12-second encode without sleeping or contacting Telegram.
+        with self.database.connection:
+            self.database.connection.execute("UPDATE jobs SET active_since=active_since-12 WHERE id=?", (first.id,))
+        self.assertEqual(self.database.claim(parallel=True).media_key, "b2")
+        self.database.status(first.id, "ready")
+        self.assertEqual(self.database.claim(parallel=True).media_key, "a2")
+        self.assertEqual(self.database.claim(parallel=True).media_key, "a3")
+
+    def test_delivery_does_not_count_as_active_preparation(self):
+        self.submit(10, "a1", "a2")
+        self.submit(20, "b1", "b2")
+        first = self.database.claim(parallel=True)
+        second = self.database.claim(parallel=True)
+        self.database.status(first.id, "ready")
+        self.assertEqual(self.database.claim_ready().id, first.id)
+        self.database.status(second.id, "ready")
+        self.assertEqual(self.database.claim(parallel=True).media_key, "a2")
+
     def test_atomic_admission_after_dedup_and_restart(self):
         self.submit(10, "a", limit=2)
         first = self.database.claim()

@@ -39,6 +39,31 @@ class ComputeAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.order([(HEAVY, 60), (LIGHT, 17)], wait=16), [0, 1])
         self.assertEqual(await self.order([(LIGHT, 60), (HEAVY, 4)]), [1, 0])
 
+    async def test_late_short_arrival_waits_for_running_encode_but_passes_queued_heavy(self):
+        slots = ComputeSlots(1)
+        running = asyncio.Event()
+        release = asyncio.Event()
+        order = []
+
+        async def render(name, cost):
+            async with slots.permit(cost, 60):
+                order.append(name)
+                if name == "running":
+                    running.set()
+                    await release.wait()
+
+        async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+            group.create_task(render("running", HEAVY))
+            await running.wait()
+            group.create_task(render("heavy", HEAVY))
+            await asyncio.sleep(0)
+            group.create_task(render("short", LIGHT))
+            await asyncio.sleep(0)
+            self.assertEqual((order, len(slots.waiting)), (["running"], 2))
+            release.set()
+        self.assertEqual(order, ["running", "short", "heavy"])
+        self.assertEqual((slots.free, slots.waiting), (1, []))
+
     async def test_cancel_before_and_immediately_after_grant(self):
         queue = ComputeSlots(1)
 

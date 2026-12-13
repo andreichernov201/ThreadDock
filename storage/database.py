@@ -408,7 +408,21 @@ class Database(BusinessDedup, ReplyStore):
             )
             if not heads:
                 return None
-            requester = self._rotation.choose(heads)
+            # Only active preparation competes for media work. Do not charge
+            # ordered delivery waits, cooldowns or already-completed attempts.
+            active_cost = None
+            if parallel and len(heads) > 1:
+                active_cost = dict(
+                    self.connection.execute(
+                        """SELECT requester_id, sum(
+                           CASE WHEN mode='album' THEN 2 ELSE 1 END +
+                           CASE WHEN active_since>0 THEN
+                           min(6, max(0, cast((?-active_since)/5 AS INTEGER))) ELSE 0 END
+                           ) FROM jobs WHERE status='running' AND phase='prepare' GROUP BY requester_id""",
+                        (now,),
+                    )
+                )
+            requester = self._rotation.choose(heads, active_cost=active_cost)
             job_id = self._prepare_turn(requester, now) if parallel else heads[requester]
             now = time.time()
             self.connection.execute(
