@@ -431,7 +431,7 @@ class MediaPipeline:
         free = shutil.disk_usage(self.settings.data_dir).free
         for row in self.database.cache_candidates():
             try:
-                candidate = MediaBundle.deserialize(row["bundle"], self.settings.data_dir)
+                candidate = MediaBundle.deserialize(row["bundle"], self.settings.data_dir, cache_key=row["key"])
                 if candidate.directory in self.leases:
                     continue
             except (ValueError, KeyError, TypeError):
@@ -439,7 +439,7 @@ class MediaPipeline:
             if row["expires_at"] > time.time() and total <= self.settings.cache_max_bytes and free >= needed_free:
                 continue
             try:
-                bundle = MediaBundle.deserialize(row["bundle"], self.settings.data_dir)
+                bundle = MediaBundle.deserialize(row["bundle"], self.settings.data_dir, cache_key=row["key"])
                 if bundle.directory.parent != self.cache.resolve():
                     raise ValueError("Invalid cache parent")
                 size = directory_size(bundle.directory)

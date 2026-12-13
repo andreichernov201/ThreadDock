@@ -536,7 +536,7 @@ class Database(BusinessDedup):
         with self.connection:
             self.connection.execute("UPDATE cache SET accessed_at=? WHERE key=?", (time.time(), key))
         try:
-            return MediaBundle.deserialize(row[0], self.data_root)
+            return MediaBundle.deserialize(row[0], self.data_root, cache_key=key)
         except (ValueError, KeyError, TypeError):
             self.delete_cache(key)
             return None
@@ -594,7 +594,7 @@ class Database(BusinessDedup):
         if row is None:
             return None
         try:
-            bundle = MediaBundle.deserialize(row[0], self.data_root)
+            bundle = MediaBundle.deserialize(row[0], self.data_root, cache_key=key)
         except (ValueError, KeyError, TypeError):
             return None
         if bundle.motion_pending and mode != "audio":
@@ -618,9 +618,9 @@ class Database(BusinessDedup):
 
     def cache_keys(self) -> set[Path]:
         paths = set()
-        for row in self.connection.execute("SELECT bundle FROM cache"):
+        for row, key in self.connection.execute("SELECT bundle,key FROM cache"):
             try:
-                paths.add(MediaBundle.deserialize(row[0], self.data_root).directory)
+                paths.add(MediaBundle.deserialize(row, self.data_root, cache_key=key).directory)
             except (ValueError, TypeError, KeyError):
                 continue
         return paths

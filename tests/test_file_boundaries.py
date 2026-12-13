@@ -1,5 +1,6 @@
 import json
 import unittest
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 from archive.service import ArchiveService
@@ -24,6 +25,32 @@ class FileBoundaryTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         data["video"]["filename"] = "../other"
         with self.assertRaises(ValueError):
             MediaBundle.deserialize(json.dumps(data), self.root)
+
+    def test_mismatched_rows_cannot_read_or_remove_a_different_generation(self):
+        public, private = "a" * 64, "b" * 64
+        pipeline = MediaPipeline(self.settings, self.database, None)
+        fixture = self.bundle()
+        for suffix in ("", "-" + "0" * 16):
+            directory = pipeline.cache / (private + suffix)
+            directory.mkdir()
+            bundle = replace(fixture, directory=directory)
+            self.database.put_cache(private, bundle, 600)
+            with self.database.connection as db:
+                db.execute(
+                    "INSERT OR REPLACE INTO cache SELECT ?,bundle,0,0,0 FROM cache WHERE key=?", (public, private)
+                )
+            pipeline.maintain()
+            self.assertTrue(directory.exists())
+            self.assertEqual(self.database.get_cache(private), bundle)
+            with self.database.connection as db:
+                db.execute(
+                    "INSERT OR REPLACE INTO cache SELECT ?,bundle,expires_at,0,0 FROM cache WHERE key=?",
+                    (public, private),
+                )
+            self.assertIsNone(self.database.get_cache(public))
+            self.database.remember_delivery(public, bundle)
+            self.database.save_file_id(123, public, "video.mp4", "video", "synthetic")
+            self.assertIsNone(self.database.get_delivery_cache(123, public, "video"))
 
     def test_cache_generation_and_storage_roots_cannot_redirect_to_archive(self):
         bundle = self.bundle()

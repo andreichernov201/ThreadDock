@@ -193,11 +193,16 @@ class MediaBundle:
         return directory
 
     @classmethod
-    def deserialize(cls, payload: str, data_root: Path) -> MediaBundle:
+    def deserialize(cls, payload: str, data_root: Path, *, cache_key: str | None = None) -> MediaBundle:
         data = json.loads(payload)
         if not isinstance(data, dict):
             raise ValueError("Invalid cache manifest")
         directory = cls._cache_directory(data_root, data.pop("directory"))
+        # Production generations are <sha256> or <sha256>-<nonce>.
+        # Aliases must pass the canonical key from the row, never the request key.
+        prefix = directory.name.partition("-")[0]
+        if cache_key is not None and len(prefix) == 64 and prefix != cache_key:
+            raise ValueError("Mismatched cache generation")
         data["video"] = Asset(**data["video"]) if data["video"] else None
         data["originals"] = tuple(Asset(**item) for item in data["originals"])
         data["audio"] = Asset(**data["audio"]) if data["audio"] else None
