@@ -4,6 +4,7 @@ import shutil
 import subprocess
 
 from config import Settings
+from core import image_policy
 from core import texts as T
 from services.processes import worker_environment
 
@@ -29,6 +30,7 @@ def validate_runtime(settings: Settings, *, require_token: bool = True) -> None:
 
 
 def validate_tools(settings):
+    image_policy.require_local_media()
     for name, executable, flag in (
         ("yt-dlp", settings.ytdlp, "--version"),
         ("gallery-dl", settings.gallerydl, "--version"),

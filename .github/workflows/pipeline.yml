@@ -168,13 +168,29 @@ jobs:
           for target in media-worker egress; do
             docker build --target "$target" -t "threaddock:$target" .
           done
+      - name: Check candidate Core without local media tools
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --target core-isolated -t threaddock:core-isolated .
+          run=(docker run --rm --read-only --network none --tmpfs /tmp:size=64m,mode=1777
+            --cap-drop ALL --security-opt no-new-privileges:true)
+          "${run[@]}" threaddock:core-isolated python main.py --check --no-token
+          if "${run[@]}" -e MEDIA_MODE=local threaddock:core-isolated python main.py --check --no-token; then
+            echo 'Core unexpectedly accepted local media mode' >&2
+            exit 1
+          fi
       - name: Trivy scan of the verified runtime image
+        shell: bash
         working-directory: ${{ runner.temp }}
         run: |
           curl -fsSL --retry 3 https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz -o trivy.tgz
           echo 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tgz' | sha256sum -c -
           tar xzf trivy.tgz trivy
-          for target in ci media-worker egress; do
+          targets=(ci media-worker egress)
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then targets+=(core-isolated); fi
+          for target in "${targets[@]}"; do
             image="threaddock:$target"
             ./trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL --no-progress "$image"
             ./trivy image --image-src docker --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress "$image"

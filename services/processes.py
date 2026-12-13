@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from core import image_policy
 from core import texts as T
 from core.errors import MediaError
 from core.scheduling import Candidate, Estimate
@@ -260,6 +261,8 @@ async def run_process(
     resource: Resource | None = None,
     estimate: Estimate = Estimate(),
 ) -> ProcessResult:
+    if image_policy.ISOLATED_CORE:
+        raise MediaError(T.SERVICES_PROCESSES_RESOURCE_UNAVAILABLE, code="worker_unavailable")
     slots = _slots.get()
     permit = nullcontext()
     if slots and resource == "compute":

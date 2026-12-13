@@ -8,6 +8,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from core import image_policy
 from core import texts as T
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -86,6 +87,8 @@ class Settings:
     def __post_init__(self) -> None:
         if self.media_mode not in {"local", "isolated"}:
             raise ValueError("Invalid MEDIA_MODE")
+        if self.media_mode == "local":
+            image_policy.require_local_media()
         if self.extra_media_sockets or self.media_mode == "isolated":
             paths = [self.preview_socket, self.media_socket, *self.extra_media_sockets]
             if self.media_auth_socket:
