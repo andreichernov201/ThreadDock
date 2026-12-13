@@ -13,7 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from core.errors import QueueFull
-from core.models import Destination, Job, MediaBundle, RenderOptions
+from core.models import CacheScope, Destination, Job, MediaBundle, RenderOptions
 from storage.business import BUSINESS_READY, BUSINESS_SCHEMA, BusinessDedup
 
 SCHEMA = """
@@ -74,6 +74,12 @@ class Database(BusinessDedup):
         self.data_root = data_root.resolve()
         self.connection = sqlite3.connect(path, timeout=1)
         self.connection.row_factory = sqlite3.Row
+        self.connection.create_function(
+            "scoped_key",
+            4,
+            lambda chat, requester, business, base: CacheScope.route(chat, requester, business).key(base),
+            deterministic=True,
+        )
         self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.execute("PRAGMA foreign_keys=ON")
         version = self.connection.execute("PRAGMA user_version").fetchone()[0]
@@ -409,35 +415,23 @@ class Database(BusinessDedup):
         with self.connection:
             self.connection.execute("UPDATE jobs SET retryable=1 WHERE id=? AND status='failed'", (job_id,))
 
-    def has_matching_delivery(self, job_id: int) -> bool:
+    def related_deliveries(self, job_id: int) -> list[Job]:
+        """Delivery evidence for this message and its mirrored Business routes only."""
         row = self.get_job(job_id)
-        if row is None or row["progress"]:
-            return False
-        # Two aliases may have been admitted before their shared identity was
-        # resolved. Check the original message and its mirrored Business routes.
-        return (
-            self.connection.execute(
-                """WITH candidates AS (
-                SELECT p.* FROM jobs p WHERE p.business_id=? AND p.chat_id=? AND p.message_id=?
-                UNION ALL
+        if row is None:
+            return []
+        rows = self.connection.execute(
+            """WITH candidates AS (
+                SELECT p.* FROM jobs p WHERE p.business_id=? AND p.chat_id=? AND p.message_id=? AND p.mode=?
+                UNION
                 SELECT p.* FROM business_requests current
                 JOIN business_requests related ON related.event_id=current.event_id
                 JOIN jobs p ON p.business_request_id=related.id WHERE current.id=?
-            ) SELECT 1 FROM candidates p LEFT JOIN cache_aliases a ON a.alias_key=p.cache_key
-            WHERE p.id!=? AND p.mode=? AND coalesce(a.cache_key,p.cache_key)=?
-            AND (p.status IN ('done','uncertain') OR p.progress>0) LIMIT 1""",
-                (
-                    row["business_id"],
-                    row["chat_id"],
-                    row["message_id"],
-                    row["business_request_id"],
-                    job_id,
-                    row["mode"],
-                    self.canonical_cache_key(row["cache_key"]),
-                ),
-            ).fetchone()
-            is not None
+            ) SELECT * FROM candidates
+            WHERE id!=? AND (status IN ('done','uncertain') OR progress>0)""",
+            (row["business_id"], row["chat_id"], row["message_id"], row["mode"], row["business_request_id"], job_id),
         )
+        return [self._job(other) for other in rows]
 
     def complete_job(self, job_id: int) -> None:
         """A confirmed delivery supersedes queued retries of the same message and media."""
@@ -606,9 +600,12 @@ class Database(BusinessDedup):
 
     def cache_candidates(self):
         return self.connection.execute("""SELECT key,bundle,expires_at FROM cache c
-            WHERE NOT EXISTS(SELECT 1 FROM jobs j WHERE j.status IN ('running','ready','sending')
-            AND (j.cache_key=c.key OR j.cache_key IN
-              (SELECT alias_key FROM cache_aliases WHERE cache_key=c.key)))
+            WHERE key NOT IN (
+                SELECT coalesce(a.cache_key, j.scoped) FROM (
+                    SELECT scoped_key(chat_id,requester_id,business_id,cache_key) AS scoped
+                    FROM jobs WHERE status IN ('running','ready','sending')
+                ) j LEFT JOIN cache_aliases a ON a.alias_key=j.scoped
+            )
             ORDER BY accessed_at""").fetchall()
 
     def cache_keys(self) -> set[Path]:
@@ -770,10 +767,12 @@ class Database(BusinessDedup):
             )
             self.connection.execute("DELETE FROM business_chats WHERE incoming_at<?", (cutoff,))
             self.connection.execute(
-                """DELETE FROM telegram_cache WHERE accessed_at<? AND NOT EXISTS
-                (SELECT 1 FROM jobs j WHERE j.status IN ('queued','running','ready','sending')
-                AND (j.cache_key=telegram_cache.key OR j.cache_key IN
-                  (SELECT alias_key FROM cache_aliases WHERE cache_key=telegram_cache.key)))""",
+                """DELETE FROM telegram_cache WHERE accessed_at<? AND key NOT IN (
+                    SELECT coalesce(a.cache_key, j.scoped) FROM (
+                        SELECT scoped_key(chat_id,requester_id,business_id,cache_key) AS scoped
+                        FROM jobs WHERE status IN ('queued','running','ready','sending')
+                    ) j LEFT JOIN cache_aliases a ON a.alias_key=j.scoped
+                )""",
                 (time.time() - 30 * 86400,),
             )
             self.connection.execute(
@@ -781,9 +780,13 @@ class Database(BusinessDedup):
                 (SELECT key FROM cache UNION SELECT key FROM telegram_cache)"""
             )
             self.connection.execute(
-                """DELETE FROM cache_aliases
-                WHERE resolved_at<? AND NOT EXISTS (SELECT 1 FROM jobs j
-                    WHERE j.cache_key=cache_aliases.alias_key AND j.status IN ('queued','running','ready','sending'))""",
+                """WITH evidence AS (
+                    SELECT chat_id,requester_id,business_id,cache_key FROM jobs
+                    WHERE status IN ('queued','running','ready','sending','done','uncertain') OR progress>0
+                ) DELETE FROM cache_aliases WHERE resolved_at<? AND alias_key NOT IN (
+                    SELECT scoped_key(chat_id,requester_id,business_id,cache_key) FROM evidence
+                    UNION ALL SELECT cache_key FROM evidence
+                )""",
                 (time.time() - 30 * 86400,),
             )
             self._business_prune()

@@ -251,6 +251,24 @@ class BusinessDedupTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.submit("b"), 0)
         self.assertEqual(self.database.connection.execute("SELECT count(*) FROM jobs").fetchone()[0], 1)
 
+    async def test_scoped_short_link_evidence_stops_replay_across_mirrors(self):
+        self.database.set_preference("user", 99, "photo_seconds", 10)
+        self.database.set_preference("user", 99, "mode", "photos")
+        text = "https://vt.tiktok.com/abc/ https://www.tiktok.com/@one/video/123"
+        await self.submit("a", text=text)
+        await self.submit("b", text=text)
+        first, canonical, mirror, other = [self.database.claim(parallel=True) for _ in range(4)]
+        self.assertNotEqual(first.cache_key, mirror.cache_key)
+        self.assertNotEqual(first.mode, other.mode)
+        self.assertNotEqual(first.render, other.render)
+        self.database.remember_cache_alias(first.cache_key, canonical.cache_key, canonical.url)
+        self.assertIsNone(self.database.get_cache_alias(mirror.cache_key))
+        self.database.status(first.id, "uncertain", "delivery_uncertain")
+        await self.prepare(other)
+        await self.deliver_next()
+        self.assertEqual(self.database.get_job(other.id)["status"], "cancelled")
+        self.bot.send_video.assert_not_awaited()
+
     async def test_multiple_links_keep_order_across_both_owners(self):
         text = "https://youtu.be/first https://youtu.be/second"
         await self.submit("a", text=text)

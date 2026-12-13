@@ -36,7 +36,7 @@ class RequestDeadlineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def test_timeout_cancels_processing_and_never_sends_a_late_result(self):
         cancelled = asyncio.Event()
 
-        async def slow(*args):
+        async def slow(*args, **kwargs):
             try:
                 await asyncio.sleep(10)
             finally:
@@ -88,7 +88,7 @@ class RequestDeadlineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.delivery.text.assert_not_awaited()
 
     async def test_successful_processing_does_not_extend_an_expired_delivery_window(self):
-        async def fetch(*args):
+        async def fetch(*args, **kwargs):
             self.database.connection.execute("UPDATE jobs SET active_elapsed=61 WHERE id=?", (job.id,))
             self.database.connection.commit()
             # This models a source client that returns after consuming its budget.

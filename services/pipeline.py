@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from config import Settings
 from core import texts as T
 from core.errors import MediaError
-from core.models import Asset, MediaBundle, RenderOptions
+from core.models import Asset, CacheScope, MediaBundle, RenderOptions
 from services.comments import TikTokComments
 from services.gallery import GalleryAdapter
 from services.http import PublicHttp
@@ -124,12 +124,18 @@ class MediaPipeline:
                 del self.leases[path]
 
     async def fetch(
-        self, url: str, *, force: bool = False, render: RenderOptions = RenderOptions(), audio: bool = False
+        self,
+        url: str,
+        *,
+        scope: CacheScope = CacheScope("local"),
+        force: bool = False,
+        render: RenderOptions = RenderOptions(),
+        audio: bool = False,
     ) -> MediaBundle:
         link = normalize_url(url)
         if link.is_live:
             raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
-        cache_key = render.cache_key(link.cache_key)
+        cache_key = scope.key(render.cache_key(link.cache_key))
         prefer_tiktok_page = link.is_short_tiktok or bool(link.comment_id)
         try:
             async with AsyncExitStack() as locks:
@@ -144,7 +150,7 @@ class MediaPipeline:
                             link = await self._resolve_short(link)
                         if link.is_live:
                             raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
-                        resolved_key = render.cache_key(link.cache_key)
+                        resolved_key = scope.key(render.cache_key(link.cache_key))
                         self.database.remember_cache_alias(cache_key, resolved_key, link.url)
                         if alias := self.database.get_cache_alias(cache_key):
                             cache_key = alias[0]

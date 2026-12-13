@@ -25,6 +25,31 @@ class RenderOptions:
 
 
 @dataclass(frozen=True)
+class CacheScope:
+    """A media audience, independent of the owner of the render preferences."""
+
+    kind: Literal["user", "group", "business", "local"]
+    subject: int = 0
+    business_id: str = ""
+
+    @classmethod
+    def user(cls, user_id: int) -> CacheScope:
+        return cls("user", user_id)
+
+    @classmethod
+    def route(cls, chat_id: int, requester_id: int, business_id: str) -> CacheScope:
+        if business_id:
+            return cls("business", chat_id, business_id)
+        if chat_id < 0:
+            return cls("group", chat_id)
+        return cls.user(requester_id)
+
+    def key(self, base: str) -> str:
+        identity = ["cache-v1", self.kind, self.subject, self.business_id, base]
+        return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
 class Destination:
     chat_id: int
     message_id: int
@@ -39,12 +64,23 @@ class Destination:
 class Job:
     id: int
     url: str
-    cache_key: str
+    media_key: str
     destination: Destination
     mode: DeliveryMode
     attempts: int
     progress: int = 0
     render: RenderOptions = RenderOptions()
+
+    @property
+    def cache_scope(self) -> CacheScope:
+        d = self.destination
+        return CacheScope.route(d.chat_id, d.requester_id, d.business_id)
+
+    @property
+    def cache_key(self) -> str:
+        # The persisted media identity predates audience isolation. Also scope
+        # jobs restored from old databases, including retries and callbacks.
+        return self.cache_scope.key(self.media_key)
 
 
 @dataclass(frozen=True)

@@ -22,6 +22,7 @@ from core.errors import MediaError, MissingAsset
 from core.logging import log_context
 from core.models import Job, RenderOptions
 from services.delivery import TelegramDelivery
+from services.links import LinkError, normalize_url
 from services.pipeline import KeyedLocks, MediaPipeline
 from storage.database import Database
 
@@ -106,6 +107,23 @@ class JobQueue:
             finally:
                 self.wake()
 
+    def _delivery_identity(self, job: Job) -> str:
+        # A mirrored route can have a different audience. Compare publication
+        # identities only, never use the other side's files or Telegram IDs.
+        # Older unscoped aliases are evidence only. A mirror may have different
+        # render preferences, so compare the publication before rendering.
+        alias = self.database.get_cache_alias(job.cache_key) or self.database.get_cache_alias(job.media_key)
+        return normalize_url(alias[1] if alias else job.url).cache_key
+
+    def _has_matching_delivery(self, job: Job) -> bool:
+        if job.progress:
+            return False
+        previous = self.database.related_deliveries(job.id)
+        if not previous:
+            return False
+        identity = self._delivery_identity(job)
+        return any(self._delivery_identity(other) == identity for other in previous)
+
     async def _deliver_ready(self, job: Job) -> None:
         with T.use_language(job.destination.language):
             self.database.pause_request(job.id)
@@ -115,7 +133,14 @@ class JobQueue:
                 if row["status"] == "cancelled":
                     self.prepared.pop(job.id, None)
                     return
-                if self.database.has_matching_delivery(job.id):
+                try:
+                    duplicate = self._has_matching_delivery(job)
+                except LinkError:
+                    # An obsolete alias cannot establish that this send is safe.
+                    self.prepared.pop(job.id, None)
+                    self.database.status(job.id, "cancelled", "invalid_delivery_identity")
+                    return
+                if duplicate:
                     self.prepared.pop(job.id, None)
                     self.database.status(job.id, "cancelled", "duplicate_delivered")
                     return
@@ -322,7 +347,7 @@ class JobQueue:
         started = time.monotonic()
         outcome = "error"
         try:
-            bundle = await self.pipeline.fetch(job.url, **options)
+            bundle = await self.pipeline.fetch(job.url, scope=job.cache_scope, **options)
             outcome = "ok"
             return bundle
         except asyncio.CancelledError:
