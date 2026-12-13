@@ -48,3 +48,8 @@ services:
       retries: 3
 volumes:
   authorized-ipc:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,nr_inodes=32,uid=10002,gid=10001,mode=0750,nosuid,nodev,noexec"

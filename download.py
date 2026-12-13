@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from contextlib import nullcontext
 
 from config import load_settings
 from core import texts as T
@@ -21,7 +22,7 @@ async def download(url: str, *, use_cookies: bool = False) -> None:
     with InstanceLock(settings.data_dir / "app.lock"):
         database = Database(settings.data_dir / "threaddock.sqlite3", settings.data_dir)
         try:
-            async with PublicHttp() as http:
+            async with PublicHttp() if settings.media_mode == "local" else nullcontext() as http:
                 pipeline = MediaPipeline(settings, database, http)
                 pipeline.clean_work()
                 bundle = await pipeline.fetch(url, scope=local_scope(settings, use_cookies=use_cookies))
