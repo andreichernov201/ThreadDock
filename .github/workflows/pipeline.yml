@@ -274,6 +274,38 @@ jobs:
       - name: Verify the exact Core image with protected storage
         if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
         run: bash scripts/check-encrypted-core-image.sh
+      - name: Exercise bounded shared cgroups on the hosted Linux runner
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=$(docker image inspect --format '{{.Id}}' threaddock:ci)
+          checkout_sha=$(git rev-parse HEAD)
+          mkdir -p "$RUNNER_TEMP/hosted-cgroup-rehearsal"
+          failed=0
+          for profile in small medium; do
+            target="$RUNNER_TEMP/hosted-cgroup-rehearsal/$profile.json"
+            if python3 -B -m scripts.staging_local --github-hosted-ci --run --profile "$profile" --image-id "$image" \
+              >"$target.partial" \
+              && jq -e --arg image "$image" --arg checkout "$checkout_sha" \
+                --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+                '. + {image_id:$image, checkout_sha:$checkout, run_id:$run, run_attempt:$attempt}' \
+                "$target.partial" >"$target.ready"; then
+              mv -- "$target.ready" "$target"
+              cat -- "$target"
+            else
+              failed=1
+            fi
+            rm -f -- "$target.partial" "$target.ready"
+          done
+          exit "$failed"
+      - name: Retain hosted cgroup measurements
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: hosted-cgroup-rehearsal
+          path: ${{ runner.temp }}/hosted-cgroup-rehearsal/*.json
+          if-no-files-found: ignore
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
         with:
           cosign-release: v3.1.6

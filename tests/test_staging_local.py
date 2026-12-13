@@ -37,6 +37,29 @@ class StagingTests(unittest.TestCase):
             local.launch("small", IMAGE, False)
         self.docker.assert_not_called()
 
+    def test_hosted_ci_requires_the_runner_and_limits_resources_and_gpu(self):
+        for env in ({}, {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"}):
+            with patch.dict(local.os.environ, env, clear=True), self.assertRaises(RuntimeError):
+                local.launch("small", IMAGE, False, hosted_ci=True)
+        for profile, nvenc in (("nas", False), ("medium", True)):
+            with self.assertRaises(ValueError):
+                local.launch(profile, IMAGE, nvenc, hosted_ci=True)
+        self.docker.assert_not_called()
+        self.info.return_value = {"ID": "ubuntu"}
+        self.docker.side_effect = [
+            result("null"),
+            result(json.dumps({"profile": "small", "nvenc": False})),
+            result(""),
+        ]
+        with patch.dict(
+            local.os.environ, {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}, clear=True
+        ):
+            self.assertEqual(local.launch("small", IMAGE, False, hosted_ci=True)["profile"], "small")
+        args = self.docker.call_args_list[1].args
+        self.assertIn("--network=none", args)
+        self.assertIn("--memory=2048m", args)
+        self.assertNotIn("--gpus=device=0", args)
+
     def test_isolated_no_pull_no_mount_and_explicit_gpu_only(self):
         compile(local.BOOT, "bootstrap", "exec")
         for nvenc in (False, True):

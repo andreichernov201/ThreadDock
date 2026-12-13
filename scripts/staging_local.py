@@ -1,4 +1,4 @@
-"""Plan or run a disposable, offline ThreadDock staging container on CachyOS."""
+"""Run a disposable offline ThreadDock probe on CachyOS or a hosted CI runner."""
 
 import argparse
 import hashlib
@@ -68,9 +68,14 @@ def docker(*args, **kwargs):
     )
 
 
-def check_local_image(image):
-    if platform.system() != "Linux" or os.geteuid() == 0 or platform.freedesktop_os_release().get("ID") != "cachyos":
-        raise RuntimeError("Run as a non-root operator on the authorized CachyOS stand only")
+def check_local_image(image, *, hosted_ci=False):
+    if platform.system() != "Linux" or os.geteuid() == 0:
+        raise RuntimeError("Use a non-root Linux staging operator")
+    if hosted_ci:
+        if os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted":
+            raise RuntimeError("Hosted cgroup probe requires a GitHub-hosted CI runner")
+    elif platform.freedesktop_os_release().get("ID") != "cachyos":
+        raise RuntimeError("Use the authorized CachyOS stand")
     if not re.fullmatch("sha256:[a-f0-9]{64}", image):
         raise ValueError("Expected an immutable local image ID")
     inspected = docker("image", "inspect", "--format={{json .Config.Volumes}}", image)
@@ -91,8 +96,10 @@ def cleanup(token, label):
         raise RuntimeError(f"Check cleanup for synthetic project {token}")
 
 
-def launch(profile, image, nvenc):
-    check_local_image(image)
+def launch(profile, image, nvenc, *, hosted_ci=False):
+    if hosted_ci and (profile not in {"small", "medium"} or nvenc):
+        raise ValueError("Hosted CI is limited to the small and medium CPU profiles")
+    check_local_image(image, hosted_ci=hosted_ci)
     token = "tdstage" + secrets.token_hex(12)
     label = "org.threaddock.staging=" + token
     limits = PROFILES[profile]
@@ -208,7 +215,12 @@ def main():
     parser.add_argument("--nvenc", action="store_true", help="Opt in to one synthetic encode on GPU 0 per profile")
     parser.add_argument("--nvenc-worker-id", help="Run only the NVENC probe against a trusted minimal worker image ID")
     parser.add_argument("--gpu-device", type=int, help="NVIDIA index for --nvenc-worker-id (default: 0)")
+    parser.add_argument("--github-hosted-ci", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.github_hosted_ci and (
+        not args.run or args.profile not in {"small", "medium"} or args.nvenc or args.nvenc_worker_id is not None
+    ):
+        parser.error("Hosted CI requires one explicit small or medium CPU run")
     if args.nvenc_worker_id is not None:
         if args.run or args.nvenc or args.image_id or args.profile != "all":
             parser.error("--nvenc-worker-id is a standalone probe")
@@ -227,7 +239,8 @@ def main():
             print(json.dumps(dict(plan=name, cores=limits.cores, ram_mib=limits.ram_mib, nvenc=args.nvenc)))
             continue
         try:
-            print(json.dumps(launch(name, args.image_id, args.nvenc), sort_keys=True), flush=True)
+            report = launch(name, args.image_id, args.nvenc, hosted_ci=args.github_hosted_ci)
+            print(json.dumps(report, sort_keys=True), flush=True)
         except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
             parser.exit(1, f"{error if isinstance(error, RuntimeError) else type(error).__name__}\n")
 
