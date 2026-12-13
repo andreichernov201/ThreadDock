@@ -327,3 +327,17 @@ Mini App по настройкам устройства. Фиксированн�
 [Исходное состояние](modernization/baseline.md) · [Архитектурные решения](modernization/adr.md) ·
 [Модель угроз](modernization/threat-model.md) · [Этапы и критерии приёмки](modernization/roadmap.md).
 Целевые границы из ADR вводятся поэтапно. Здесь описаны действующие контракты.
+
+### Archive sessions, outbox and readiness
+
+`archive.sessions.current_owner` validates the bearer, owner, CSRF and lock state
+on every invocation. Routes repeat the check after waiting for an owner lock.
+`ArchiveOutbox` shares the existing SQLite connection and exposes typed claims.
+Its conditional transition only consumes pending tasks. A running task is recoverable,
+while an interrupted Telegram send enters uncertain status.
+
+`python health.py` checks the local heartbeat and jobs schema in read-only mode.
+`python health.py --metrics` emits aggregate Prometheus samples on stdout, even
+on failure (exit 1). Collect on the host with a private textfile collector and
+atomic rename, never through the Mini App. Alert on stale samples, ready=0,
+growing oldest queued age or uncertain jobs. No owner, link or content labels.

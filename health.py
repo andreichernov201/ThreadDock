@@ -1,19 +1,54 @@
-"""Docker health check: local heartbeat, no Bot API requests."""
+"""Read-only readiness and local Prometheus textfile output. No public listener."""
 
+import argparse
+import math
 import sqlite3
 import time
+from contextlib import closing
+from pathlib import Path
 
 from config import load_settings
 
+STATES = {
+    "jobs": ("queued", "running", "ready", "sending", "uncertain"),
+    "archive_tasks": ("pending", "running", "sending", "uncertain"),
+    "reply_jobs": ("queued", "uploading", "sending", "uncertain"),
+}
+
+
+def inspect(path: Path, metrics: bool = False) -> tuple[bool, list[str]]:
+    lines = []
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)) as db:
+        row = db.execute("SELECT value FROM state WHERE key='heartbeat'").fetchone()
+        age = time.time() - float(row[0]) if row else -1
+        ready = math.isfinite(age) and 0 <= age < 60
+        db.execute("SELECT id FROM jobs LIMIT 1")
+        if metrics:
+            lines.append(f"threaddock_heartbeat_age_seconds {age if math.isfinite(age) else -1:.3f}")
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table, states in STATES.items():
+                if table not in tables:
+                    continue
+                counts = dict(db.execute(f"SELECT status,count(*) FROM {table} GROUP BY status"))
+                for state in states:
+                    lines.append(f'threaddock_jobs{{queue="{table}",state="{state}"}} {counts.get(state, 0)}')
+            oldest = db.execute("SELECT min(created_at) FROM jobs WHERE status='queued'").fetchone()[0]
+            lines.append(f"threaddock_oldest_queued_seconds {max(0, time.time() - oldest) if oldest else 0:.3f}")
+    return ready, lines
+
 
 def main() -> int:
-    path = load_settings(require_token=False).data_dir / "threaddock.sqlite3"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--metrics", action="store_true")
+    args = parser.parse_args()
     try:
-        with sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1) as database:
-            row = database.execute("SELECT value FROM state WHERE key='heartbeat'").fetchone()
-        return 0 if row and 0 <= time.time() - float(row[0]) < 60 else 1
-    except (OSError, sqlite3.Error, ValueError):
-        return 1
+        path = load_settings(require_token=False).data_dir / "threaddock.sqlite3"
+        ready, lines = inspect(path, args.metrics)
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        ready, lines = False, []
+    if args.metrics:
+        print(*lines, f"threaddock_ready {int(ready)}", sep="\n")
+    return int(not ready)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from archive.auth import new_token, token_hash
 from archive.categories import FEED_CATEGORIES, event_category
 from archive.config import PREFETCH_TTL
 from archive.content import keyword_matches, visible_content, word_diff
+from archive.outbox import ArchiveOutbox
 from archive.reconnect import LATEST_VERSION, version_order, version_position
 from archive.schema import DEFAULT_MEDIA_TYPES, DEFAULT_MEDIA_TYPES_JSON, migrate
 from archive.timezones import local_timestamp, zone_info
@@ -48,7 +49,7 @@ def _dict(row):
     return dict(row) if row is not None else None
 
 
-class ArchiveRepository:
+class ArchiveRepository(ArchiveOutbox):
     def __init__(self, database):
         self.database = database
         self.db = database.connection
@@ -1282,59 +1283,6 @@ class ArchiveRepository:
             ).fetchone()[0],
             "external_copies_require_manual_deletion": True,
         }
-
-    def recover(self) -> None:
-        with self.db:
-            self.db.execute("UPDATE archive_tasks SET status='pending' WHERE status='running'")
-            self.db.execute(
-                "UPDATE archive_tasks SET status='uncertain',error_code='interrupted_send' WHERE status='sending'"
-            )
-
-    def claim(self, *, lane: str = "all", busy_owners: set[int] | None = None) -> dict | None:
-        urgent = "(kind='media' AND coalesce(json_extract(payload,'$.urgent'),0)=1)"
-        conditions = {
-            "urgent": urgent,
-            "standard": f"NOT {urgent}",
-            "all": "1",
-        }
-        busy = tuple(busy_owners or ())
-        placeholders = ",".join("?" for _ in busy)
-        with self.db:
-            row = self.db.execute(
-                f"""SELECT * FROM archive_tasks t WHERE status='pending' AND available_at<=?
-                AND ({conditions[lane]}) AND owner_id NOT IN ({placeholders})
-                ORDER BY {"coalesce((SELECT max(updated_at) FROM archive_tasks recent WHERE recent.owner_id=t.owner_id AND recent.attempts>0),0)," if lane == "standard" else ""}
-                CASE WHEN {urgent} THEN -1 WHEN kind='media' THEN 0 WHEN kind='notify' THEN 1
-                     WHEN kind='prefetch' THEN 3 ELSE 2 END,id LIMIT 1""",
-                (time.time(), *busy),
-            ).fetchone()
-            if row is None:
-                return None
-            self.db.execute(
-                "UPDATE archive_tasks SET status='running',attempts=attempts+1,updated_at=? WHERE id=?",
-                (time.time(), row["id"]),
-            )
-        return {**dict(row), "payload": json.loads(row["payload"]), "attempts": row["attempts"] + 1}
-
-    def task_status(
-        self, identifier: int, status: str, *, code: str | None = None, delay: float = 0, result: dict | None = None
-    ):
-        with self.db:
-            self.db.execute(
-                "UPDATE archive_tasks SET status=?,error_code=?,available_at=?,updated_at=?,result=? WHERE id=?",
-                (status, code, time.time() + delay, time.time(), json.dumps(result) if result else None, identifier),
-            )
-
-    def task(self, owner_id: int, identifier: int) -> dict | None:
-        row = _dict(
-            self.db.execute(
-                "SELECT id,kind,status,error_code,result,created_at FROM archive_tasks WHERE owner_id=? AND id=?",
-                (owner_id, identifier),
-            ).fetchone()
-        )
-        if row and row["result"]:
-            row["result"] = json.loads(row["result"])
-        return row
 
     def reserve_unlock_attempt(self, owner_id: int) -> bool:
         """Charge before verification. Cancellation or restart leaves the charge in place."""
