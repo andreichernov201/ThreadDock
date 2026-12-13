@@ -8,7 +8,7 @@ import signal
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,17 +16,82 @@ from typing import Literal
 
 from core import texts as T
 from core.errors import MediaError
+from core.scheduling import Candidate, Estimate
 
 logger = logging.getLogger(__name__)
 Resource = Literal["network", "compute"]
-_slots: ContextVar[dict[Resource, asyncio.Semaphore] | None] = ContextVar("process_slots", default=None)
+
 DISK_ERRORS = {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}
 RESOURCE_ERRORS = DISK_ERRORS | {errno.ENOMEM, errno.EAGAIN, errno.EMFILE, errno.ENFILE}
 
 
+@dataclass
+class _Waiting:
+    position: int
+    entered: float
+    timeout: float
+    estimate: Estimate
+    ready: asyncio.Future[None]
+    bypasses: int = 0
+
+
+class ComputeSlots:
+    """Single-loop, non-preemptive admission. Never hold a slot during cooldown."""
+
+    def __init__(self, count: int):
+        self.free = count
+        self.waiting: list[_Waiting] = []
+        self.sequence = 0
+        self.fifo_until = 0.0
+
+    def _dispatch(self):
+        now = time.monotonic()
+        self.waiting = [w for w in self.waiting if not w.ready.cancelled()]
+        while self.free and self.waiting:
+            head = self.waiting[0]
+            index = 0
+            if head.bypasses >= 3:
+                # After a burst let the oldest jobs through before allowing overtaking again.
+                self.fifo_until = now + 1
+            elif now >= self.fifo_until:
+                candidates = [
+                    Candidate(w.position, now - w.entered, w.estimate, w.timeout - (now - w.entered))
+                    for w in self.waiting[:4]
+                ]
+                index = min(range(len(candidates)), key=lambda i: candidates[i].rank())
+            for older in self.waiting[:index]:
+                older.bypasses += 1
+            self.free -= 1
+            self.waiting.pop(index).ready.set_result(None)
+
+    @asynccontextmanager
+    async def permit(self, estimate: Estimate, timeout: float):
+        self.sequence += 1
+        ready = asyncio.get_running_loop().create_future()
+        self.waiting.append(_Waiting(self.sequence, time.monotonic(), timeout, estimate, ready))
+        self._dispatch()
+        try:
+            await ready
+            yield
+        finally:
+            # Cancellation between grant and wake-up must also return the permit.
+            if not ready.cancelled():
+                self.free += 1
+            self._dispatch()
+
+
+@dataclass
+class _Slots:
+    network: asyncio.Semaphore
+    compute: ComputeSlots
+
+
+_slots: ContextVar[_Slots | None] = ContextVar("process_slots", default=None)
+
+
 @contextmanager
 def process_limits(*, network: int, compute: int):
-    token = _slots.set({"network": asyncio.Semaphore(network), "compute": asyncio.Semaphore(compute)})
+    token = _slots.set(_Slots(asyncio.Semaphore(network), ComputeSlots(compute)))
     try:
         yield
     finally:
@@ -193,9 +258,14 @@ async def run_process(
     watch_directory: Path | None = None,
     max_disk_bytes: int | None = None,
     resource: Resource | None = None,
+    estimate: Estimate = Estimate(),
 ) -> ProcessResult:
     slots = _slots.get()
-    permit = slots[resource] if slots and resource else nullcontext()
+    permit = nullcontext()
+    if slots and resource == "compute":
+        permit = slots.compute.permit(estimate, timeout)
+    elif slots and resource == "network":
+        permit = slots.network
     started = time.monotonic()
     acquired = None
     outcome = "error"
