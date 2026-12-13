@@ -16,6 +16,7 @@ from core.fairness import RequesterRotation
 from core.models import CacheScope, Destination, Job, MediaBundle, RenderOptions
 from core.scheduling import Candidate, Estimate
 from storage.business import BUSINESS_READY, BUSINESS_SCHEMA, BusinessDedup
+from storage.cipher import SqlCipher
 from storage.replies import REPLY_SCHEMA, ReplyStore
 
 SCHEMA = """
@@ -71,13 +72,23 @@ CREATE INDEX IF NOT EXISTS guest_replies_expiry ON guest_replies(expires_at);
 
 
 class Database(BusinessDedup, ReplyStore):
-    def __init__(self, path: Path, data_root: Path, *, request_timeout: float = 60):
+    def __init__(self, path: Path, data_root: Path, *, request_timeout: float = 60, cipher: SqlCipher | None = None):
         self.request_timeout = request_timeout
-        path.parent.mkdir(parents=True, exist_ok=True)
         self.data_root = data_root.resolve()
         self._rotation = RequesterRotation()
-        self.connection = sqlite3.connect(path, timeout=1)
-        self.connection.row_factory = sqlite3.Row
+        if cipher is None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.connection = sqlite3.connect(path, timeout=1)
+            self.connection.row_factory = sqlite3.Row
+        else:
+            self.connection = cipher.open_existing(path)
+        try:
+            self._initialize()
+        except BaseException:
+            self.connection.close()
+            raise
+
+    def _initialize(self) -> None:
         self.connection.create_function(
             "scoped_key",
             4,

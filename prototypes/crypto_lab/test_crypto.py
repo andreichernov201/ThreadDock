@@ -307,6 +307,26 @@ class SnapshotTests(ArchiveFixture, unittest.TestCase):
         shutil.copytree(sealed, recovered)
         opts = dict(expected_generation=7, keyring={3: keys}, trusted=signer.public_key())
         self.assertEqual(check_restored(recovered, receipt, **opts), 2)
+        # Never mutate the signed restore candidate while proving the application can open its copy.
+        from contextlib import closing
+
+        from archive.encrypted_blobs import EncryptedBlobs as LiveBlobs
+        from storage.cipher import SqlCipher
+        from storage.database import Database
+
+        working = self.root / "isolated-working-copy"
+        shutil.copytree(recovered, working)
+        with closing(Database(working / "archive.db", working, cipher=SqlCipher(keys.database))) as restored_db:
+            restored_repo = ArchiveRepository(restored_db)
+            item = restored_repo.media(10, ref.identifier)
+            self.assertIsNone(restored_repo.media(20, ref.identifier))
+            restored_ref = BlobRef(item["owner_id"], item["id"], item["size"])
+            store = LiveBlobs(working, receipt.key_version, keys.attachments)
+            self.assertEqual(b"".join(store.read_range(restored_ref, start=1, stop=3)), b"es")
+            self.assertEqual(restored_db.recover(), 0)
+            status = restored_db.connection.execute("SELECT status FROM jobs WHERE id=?", (job.id,)).fetchone()[0]
+            self.assertEqual(status, "uncertain")
+        self.assertEqual(check_restored(recovered, receipt, **opts), 2)
         with encrypted_connection(recovered / "archive.db", keys.database) as db:
             repo = ArchiveRepository(SimpleNamespace(connection=db))
             self.assertEqual(repo.events(20)["items"], [])
@@ -333,3 +353,105 @@ class SnapshotTests(ArchiveFixture, unittest.TestCase):
             with self.assertRaises(InvalidSignature):
                 check_restored(sealed, receipt, **opts)
             path.write_bytes(raw)
+
+
+class StorageAdapterTests(ArchiveFixture, unittest.TestCase):
+    """Use real application database and health readers but only synthetic stopped input."""
+
+    def test_migrated_database_health_and_reopen(self):
+        import time
+        from contextlib import closing
+
+        from health import inspect
+        from storage.cipher import SqlCipher
+        from storage.database import Database
+
+        message = self.ingest(archived=True, body="syntheticadaptersearch")
+        self.ingest(20, body="synthetichiddenmessage")
+        job = self.job()
+        self.database.status(job.id, "uncertain")
+        self.database.close()
+        source = self.root / self.database_name
+        before = hashlib.sha256(source.read_bytes()).digest()
+        target = self.root / "restored.db"
+        key = secrets.token_bytes(32)
+        copy_stopped(source, target, key)
+        cipher = SqlCipher(key)
+        self.assertNotIn(key.hex(), repr(cipher))
+        with closing(Database(target, self.root, cipher=cipher)) as database:
+            db = database.connection
+            self.assertEqual(db.execute("PRAGMA temp_store").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            database.set_state("heartbeat", str(time.time()))
+            database.set_state("new_marker", "syntheticnewencryptedstate")
+            self.assertTrue(inspect(target, metrics=True, cipher=cipher)[0])
+            with closing(cipher.open_existing(target, readonly=True)) as reader:
+                self.assertEqual(reader.execute("PRAGMA query_only").fetchone()[0], 1)
+                with self.assertRaises(sql.DatabaseError):
+                    reader.execute("DELETE FROM state")
+            wal = Path(str(target) + "-wal").read_bytes()
+            self.assertGreater(len(wal), 32)
+            self.assertNotIn(b"syntheticnewencryptedstate", wal)
+            repo = ArchiveRepository(database)
+            self.assertEqual([x["id"] for x in repo.search(10, "syntheticadaptersearch")["items"]], [message])
+            self.assertEqual(repo.search(20, "syntheticadaptersearch")["items"], [])
+            self.assertEqual(repo.events(20)["items"], [])
+        with closing(Database(target, self.root, cipher=cipher)) as reopened:
+            db = reopened.connection
+            verify(db)
+            self.assertEqual(db.execute("SELECT status FROM jobs WHERE id=?", (job.id,)).fetchone()[0], "uncertain")
+            self.assertEqual(
+                db.execute("SELECT value FROM state WHERE key='new_marker'").fetchone()[0],
+                "syntheticnewencryptedstate",
+            )
+        self.assertEqual(before, hashlib.sha256(source.read_bytes()).digest())
+        for marker in (b"syntheticadaptersearch", b"synthetichiddenmessage", b"syntheticnewencryptedstate"):
+            self.assertNotIn(marker, target.read_bytes())
+
+    def test_no_creation_no_fallback_on_missing_empty_wrong_or_cleartext(self):
+        from health import inspect
+        from storage.cipher import SqlCipher
+        from storage.database import Database
+
+        self.database.close()
+        source = self.root / self.database_name
+        target = self.root / "restored.db"
+        wrong = SqlCipher(secrets.token_bytes(32))
+        with self.assertRaises(ValueError):
+            SqlCipher(b"")
+        missing = self.root / "absent" / "new.db"
+        with self.assertRaises(FileNotFoundError):
+            Database(missing, self.root, cipher=wrong)
+        self.assertFalse(missing.parent.exists())
+        empty = self.root / "empty.db"
+        empty.touch()
+        with self.assertRaises(ValueError):
+            Database(empty, self.root, cipher=wrong)
+        self.assertEqual(empty.stat().st_size, 0)
+        copy_stopped(source, target, secrets.token_bytes(32))
+        for path in (target, source):
+            before = hashlib.sha256(path.read_bytes()).digest()
+            with self.assertRaises(sql.DatabaseError):
+                Database(path, self.root, cipher=wrong)
+            with self.assertRaises(sql.DatabaseError):
+                inspect(path, cipher=wrong)
+            self.assertEqual(hashlib.sha256(path.read_bytes()).digest(), before)
+            for suffix in ("-wal", "-shm", "-journal"):
+                self.assertFalse(Path(str(path) + suffix).exists())
+
+    def test_foreign_schema_is_not_bootstrapped(self):
+        from storage.cipher import SqlCipher
+        from storage.database import Database
+
+        target = self.root / "other.db"
+        key = secrets.token_bytes(32)
+        target.touch()
+        with encrypted_connection(target, key) as db:
+            db.execute("CREATE TABLE unrelated(value TEXT)")
+            db.commit()
+        before = target.read_bytes()
+        with self.assertRaisesRegex(ValueError, "existing ThreadDock"):
+            Database(target, self.root, cipher=SqlCipher(key))
+        self.assertEqual(before, target.read_bytes())

@@ -10,6 +10,7 @@ from pathlib import Path
 from config import load_settings
 from services.phase_metrics import KEY, render
 from services.resources import metrics as resource_metrics
+from storage.cipher import SqlCipher
 
 STATES = {
     "jobs": ("queued", "running", "ready", "sending", "uncertain"),
@@ -18,9 +19,14 @@ STATES = {
 }
 
 
-def inspect(path: Path, metrics: bool = False) -> tuple[bool, list[str]]:
+def inspect(path: Path, metrics: bool = False, *, cipher: SqlCipher | None = None) -> tuple[bool, list[str]]:
     lines = []
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)) as db:
+    connection = (
+        sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=1)
+        if cipher is None
+        else cipher.open_existing(path, readonly=True)
+    )
+    with closing(connection) as db:
         row = db.execute("SELECT value FROM state WHERE key='heartbeat'").fetchone()
         age = time.time() - float(row[0]) if row else -1
         ready = math.isfinite(age) and 0 <= age < 60
