@@ -1,0 +1,17 @@
+[Unit]
+Description=Resume ThreadDock after an interrupted backup
+Requires=docker.service
+After=docker.service
+ConditionPathExists=/opt/threaddock/shared/offsite/restart-pending
+
+[Service]
+Type=oneshot
+User=threaddock-deploy
+SupplementaryGroups=docker
+ExecStart=/bin/bash /opt/threaddock/current/scripts/offsite-backup.sh --recover
+TimeoutStartSec=35min
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/threaddock/shared/offsite /opt/threaddock/deploy.lock
