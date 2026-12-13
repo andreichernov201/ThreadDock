@@ -215,6 +215,8 @@ jobs:
       security-events: read
       id-token: write
     outputs:
+      worker: ${{ steps.publish.outputs.worker }}
+      gateway: ${{ steps.publish.outputs.gateway }}
       reference: ${{ steps.publish.outputs.reference }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -238,6 +240,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         working-directory: ${{ runner.temp }}
         run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
           alerts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/code-scanning/alerts?state=open&ref=refs/heads/main" --jq '.[] | select(.rule.security_severity_level=="high" or .rule.security_severity_level=="critical") | .number')
           test -z "$alerts"
       - name: Sign in to GitHub Container Registry
@@ -268,9 +271,12 @@ jobs:
             cosign verify "${verify[@]}" "$reference" >/dev/null
             cosign verify-attestation "${verify[@]}" --type cyclonedx "$reference" >/dev/null
             echo "$reference" >> "$GITHUB_STEP_SUMMARY"
-            if [[ "$target" == ci ]]; then
-              printf 'reference=%s\n' "$reference" >> "$GITHUB_OUTPUT"
-            fi
+            case "$target" in
+              ci) key=reference ;;
+              media-worker) key=worker ;;
+              egress) key=gateway ;;
+            esac
+            printf '%s=%s\n' "$key" "$reference" >> "$GITHUB_OUTPUT"
           done
   development:
     name: Development container
@@ -296,7 +302,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/workspace" -w /workspace threaddock:dev sh -ec '
             uv sync --locked --extra media
-            npm ci
+            npm ci --ignore-scripts
             npx playwright install --with-deps chromium
             uv run --locked --extra media python scripts/check.py --full
           '
