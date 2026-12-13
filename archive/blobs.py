@@ -1,5 +1,6 @@
 """Owner-bound storage of permanent attachments. Temporary downloads belong to the service."""
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -30,15 +31,15 @@ class LocalBlobStore:
         return path
 
     def publish(self, owner_id: int, identifier: str, source: Path) -> StoredBlob:
+        if not re.fullmatch(r"[0-9a-f]{32}", identifier):
+            raise ValueError("Invalid attachment identifier")
         relative = f"blobs/{owner_id}/{identifier}"
         target = self.path(owner_id, relative)
         source = local_path(self.root, source.relative_to(self.root))
         if source.parent not in (target.parent, self.root / "cache" / str(owner_id)) or not source.is_file():
             raise ValueError("Invalid archive source")
         if source != target:
-            if source.name != identifier and not (
-                source.name.startswith(identifier + ".") and source.name.endswith(".part")
-            ):
+            if source.name != identifier and not re.fullmatch(identifier + r"\.[0-9a-f]{32}\.part", source.name):
                 raise ValueError("Unexpected archive attachment")
             target.parent.mkdir(parents=True, exist_ok=True)
             source.replace(target)
