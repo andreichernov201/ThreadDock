@@ -160,12 +160,9 @@ class JobQueue:
             T.use_language(job.destination.language),
             log_context(
                 job=job.id,
-                chat=job.destination.chat_id,
-                message=job.destination.message_id,
                 business=bool(job.destination.business_id),
                 mode=job.mode,
                 attempt=job.attempts,
-                media=job.cache_key[:12],
             ),
         ):
             await self._run_job(job, prepare_only=prepare_only, bundle=bundle)

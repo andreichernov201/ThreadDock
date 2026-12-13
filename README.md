@@ -7,6 +7,8 @@ Telegram-бот для скачивания медиа по ссылкам и л
 Python 3.12+, aiogram 3, SQLite, yt-dlp, gallery-dl, FFmpeg и Deno. Веб-интерфейс архива —
 Telegram Mini App без отдельной frontend-сборки.
 
+[Какие данные видит бот, как удалить историю и что может прочитать администратор](docs/privacy.md)
+
 ## Возможности
 
 - Видео: TikTok, Instagram Reels, YouTube/Shorts, VK Видео/Клипы, X/Twitter,
