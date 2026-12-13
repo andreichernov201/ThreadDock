@@ -40,9 +40,9 @@ def packages() -> None:
     require(["installed", "threaddock-ffmpeg", "ffmpeg", "7:7.1.6-0+deb13u1"] in installed, "Missing source metadata")
     for _, name, source, _ in installed:
         require(source not in {"libxml2", "librist", "mbedtls"}, f"Unexpected {name} from {source}")
-    doc = Path("/usr/share/doc/threaddock-ffmpeg")
-    subprocess.run(["sha256sum", "--check", doc / "binaries.sha256"], cwd="/", check=True)
-    subprocess.run(["sha256sum", "--check", "SHA256SUMS"], cwd=doc / "source", check=True)
+    data = Path("/usr/share/threaddock-ffmpeg")
+    subprocess.run(["sha256sum", "--check", data / "binaries.sha256"], cwd="/", check=True)
+    subprocess.run(["sha256sum", "--check", "SHA256SUMS"], cwd=data / "source", check=True)
 
 
 if __name__ == "__main__":

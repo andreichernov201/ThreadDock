@@ -14,13 +14,17 @@ for feature in DASH_DEMUXER IMF_DEMUXER; do
 done
 root=../package
 doc="$root/usr/share/doc/threaddock-ffmpeg"
-mkdir -p "$root/DEBIAN" "$root/usr/bin" "$doc/source"
+data="$root/usr/share/threaddock-ffmpeg"
+# Debian slim removes /usr/share/doc/* except copyright on installation.
+# Keep the source, license texts and mandatory verifier in package data.
+mkdir -p "$root/DEBIAN" "$root/usr/bin" "$doc" "$data/source"
 install -m 755 ffmpeg ffprobe "$root/usr/bin/"
-install -m 644 debian/copyright COPYING.GPLv2 LICENSE.md "$doc/"
+install -m 644 debian/copyright "$doc/"
+install -m 644 COPYING.GPLv2 LICENSE.md "$data/source/"
 # Ship the corresponding FFmpeg source, exact Debian series and local recipe.
-install -m 644 ../ffmpeg_*.dsc ../ffmpeg_*.tar.xz ../ffmpeg_*.tar.xz.asc "$doc/source/"
-install -m 644 "$recipe"/*.sh "$recipe"/check.py "$recipe"/SHA256SUMS "$doc/source/"
-(cd "$root" && sha256sum usr/bin/ffmpeg usr/bin/ffprobe) > "$doc/binaries.sha256"
+install -m 644 ../ffmpeg_*.dsc ../ffmpeg_*.tar.xz ../ffmpeg_*.tar.xz.asc "$data/source/"
+install -m 644 "$recipe"/*.sh "$recipe"/check.py "$recipe"/SHA256SUMS "$data/source/"
+(cd "$root" && sha256sum usr/bin/ffmpeg usr/bin/ffprobe) > "$data/binaries.sha256"
 cat > "$root/DEBIAN/control" <<EOF
 Package: threaddock-ffmpeg
 Source: ffmpeg ($source_version)

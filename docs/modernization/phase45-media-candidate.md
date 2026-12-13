@@ -44,7 +44,7 @@ for target in bot media-worker; do
   image="threaddock:check-minimal-$target"
   docker build --no-cache --platform linux/amd64 --build-arg MEDIA_VARIANT=minimal \
     --target "$target" -t "$image" .
-  "${run[@]}" "$image" -B /usr/share/doc/threaddock-ffmpeg/source/check.py
+  "${run[@]}" "$image" -B /usr/share/threaddock-ffmpeg/source/check.py
   trivy image --image-src docker --format cyclonedx --output "$out/$target.cdx.json" "$image"
   trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL "$image"
   trivy image --image-src docker --scanners vuln --severity CRITICAL --exit-code 1 "$image"

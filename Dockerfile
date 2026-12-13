@@ -30,7 +30,7 @@ FROM runtime AS media-minimal
 RUN --mount=from=ffmpeg-builder,source=/build/threaddock-ffmpeg.deb,target=/tmp/threaddock-ffmpeg.deb \
     apt-get update && apt-get install -y --no-install-recommends /tmp/threaddock-ffmpeg.deb ca-certificates age \
     && rm -rf /var/lib/apt/lists/*
-RUN --network=none python /usr/share/doc/threaddock-ffmpeg/source/check.py
+RUN --network=none python /usr/share/threaddock-ffmpeg/source/check.py
 
 FROM runtime AS media-debian
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates age \
