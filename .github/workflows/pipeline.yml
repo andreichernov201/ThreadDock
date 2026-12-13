@@ -10,6 +10,53 @@ permissions:
   contents: read
 
 jobs:
+  security:
+    name: Gitleaks and pip-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan commit history without publishing findings
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o gitleaks.tgz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tgz' | sha256sum -c -
+          tar xzf gitleaks.tgz gitleaks
+          ./gitleaks git --no-banner --redact=100 --log-opts=HEAD "$GITHUB_WORKSPACE"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          version: "0.13.10"
+      - name: Audit pinned Python dependencies including media
+        run: |
+          uv export --locked --no-dev --extra media --no-emit-project --no-hashes -o "$RUNNER_TEMP/runtime.txt" >/dev/null
+          uvx --from pip-audit==2.10.1 pip-audit --disable-pip --no-deps -r "$RUNNER_TEMP/runtime.txt"
+  codeql:
+    name: CodeQL / ${{ matrix.language }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, javascript-typescript]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: /language:${{ matrix.language }}
   compatibility:
     name: Python ${{ matrix.python }} / ${{ matrix.os }}
     strategy:
@@ -110,6 +157,14 @@ jobs:
           docker run --rm --read-only --tmpfs /tmp:size=256m,mode=1777
           --cap-drop ALL --security-opt no-new-privileges:true
           threaddock:ci python main.py --check --no-token
+      - name: Trivy scan of the verified runtime image
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz -o trivy.tgz
+          echo 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tgz' | sha256sum -c -
+          tar xzf trivy.tgz trivy
+          ./trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL --no-progress threaddock:ci
+          ./trivy image --image-src docker --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress threaddock:ci
       - name: Sign in to GitHub Container Registry
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -159,7 +214,7 @@ jobs:
             uv run --locked --extra media python scripts/check.py --full
           '
   deploy:
-    needs: [compatibility, test, image, development]
+    needs: [compatibility, test, image, development, security, codeql]
     if: >-
       github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
       vars.DEPLOY_ENABLED == 'true'
