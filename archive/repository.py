@@ -851,7 +851,7 @@ class ArchiveRepository(ArchiveOutbox):
                 AND NOT EXISTS(SELECT 1 FROM archive_media a WHERE a.message_id=archive_events.message_id AND a.ephemeral=1)"""
             )
             rows = self.db.execute(
-                f"SELECT a.id,a.owner_id,a.local_path FROM archive_media a JOIN archive_messages m ON m.id=a.message_id WHERE NOT ({RETAINED_MESSAGE}) AND a.status!='staged'"
+                f"SELECT a.id,a.owner_id,a.local_path FROM archive_media a JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id WHERE NOT ({RETAINED_MESSAGE}) AND a.status!='staged'"
             ).fetchall()
             self.db.executemany(
                 "UPDATE archive_media SET status='staged',local_path=NULL WHERE id=?",
@@ -864,7 +864,7 @@ class ArchiveRepository(ArchiveOutbox):
             )
             live_photos = self.db.execute(
                 f"""SELECT a.owner_id,a.message_id,max(a.ephemeral) AS urgent FROM archive_media a
-                JOIN archive_messages m ON m.id=a.message_id JOIN archive_owners o ON o.owner_id=a.owner_id
+                JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id JOIN archive_owners o ON o.owner_id=a.owner_id
                 WHERE a.kind='live_photo' AND a.status='staged' AND o.enabled=1 AND o.paused=0
                 AND EXISTS(SELECT 1 FROM json_each(o.media_types) WHERE value='live_photo') AND {RETAINED_MESSAGE}
                 GROUP BY a.owner_id,a.message_id"""
@@ -909,7 +909,7 @@ class ArchiveRepository(ArchiveOutbox):
             self.db.execute(
                 """SELECT m.*,c.title AS chat_title,c.username AS chat_username,c.connection_id,
                 c.telegram_id AS source_chat_id FROM archive_messages m
-                JOIN archive_chats c ON c.id=m.chat_id WHERE m.owner_id=? AND m.id=?""",
+                JOIN archive_chats c ON c.id=m.chat_id AND c.owner_id=m.owner_id WHERE m.owner_id=? AND m.id=?""",
                 (owner_id, identifier),
             ).fetchone()
         )
@@ -935,7 +935,7 @@ class ArchiveRepository(ArchiveOutbox):
             ]
             versions = self.db.execute(
                 f"""SELECT v.*, e.kind AS event_kind FROM archive_versions v LEFT JOIN archive_events e
-                ON e.version_id=v.id AND e.kind IN ('new','edited')
+                ON e.version_id=v.id AND e.owner_id=v.owner_id AND e.message_id=v.message_id AND e.kind IN ('new','edited')
                 WHERE v.owner_id=? AND v.message_id=?
                 ORDER BY {version_order("v")}""",
                 (owner_id, identifier),
@@ -964,8 +964,8 @@ class ArchiveRepository(ArchiveOutbox):
             raise LookupError("Chat not found")
         conditions = {
             "all": RETAINED_MESSAGE,
-            "deleted": "deleted_at IS NOT NULL",
-            "edited": "edited_at IS NOT NULL",
+            "deleted": f"deleted_at IS NOT NULL AND {RETAINED_MESSAGE}",
+            "edited": f"edited_at IS NOT NULL AND {RETAINED_MESSAGE}",
             "favorites": f"favorite=1 AND {RETAINED_MESSAGE}",
         }
         if mode not in conditions:
@@ -1033,7 +1033,7 @@ class ArchiveRepository(ArchiveOutbox):
             match_cte = f"""WITH matches AS (
                 SELECT s.message_id,v.body AS match_text,v.payload,
                 row_number() OVER (PARTITION BY s.message_id ORDER BY {version_order("v", descending=True)}) AS position
-                FROM archive_search s JOIN archive_versions v ON v.id=s.rowid AND v.owner_id=s.owner_id
+                FROM archive_search s JOIN archive_versions v ON v.id=s.rowid AND v.owner_id=s.owner_id AND v.message_id=s.message_id
                 WHERE archive_search MATCH ? AND s.owner_id=?
             )"""
             match_params = (" AND ".join('"' + word + '"*' for word in words), owner_id)
@@ -1064,7 +1064,7 @@ class ArchiveRepository(ArchiveOutbox):
             FROM archive_events e JOIN archive_chats c ON c.id=e.chat_id AND c.owner_id=e.owner_id
             {match_join}
             LEFT JOIN archive_messages m ON m.id=e.message_id AND m.owner_id=e.owner_id
-            LEFT JOIN archive_versions v ON v.id=e.version_id AND v.owner_id=e.owner_id {order}""",
+            LEFT JOIN archive_versions v ON v.id=e.version_id AND v.owner_id=e.owner_id AND v.message_id=e.message_id {order}""",
             (*match_params, *values, limit + 1),
         ).fetchall()
         items = [
@@ -1129,8 +1129,9 @@ class ArchiveRepository(ArchiveOutbox):
             f"""SELECT m.*,c.title AS chat_title,c.username,v.body AS match_text,
               (SELECT group_concat(json_extract(a.value,'$.filename'),', ')
                FROM json_each(v.payload,'$.media') a) AS match_filenames FROM archive_messages m
-            JOIN archive_chats c ON c.id=m.chat_id JOIN archive_versions v ON v.id=(
+            JOIN archive_chats c ON c.id=m.chat_id AND c.owner_id=m.owner_id JOIN archive_versions v ON v.id=(
               SELECT s.rowid FROM archive_search s JOIN archive_versions matched ON matched.id=s.rowid
+              AND matched.owner_id=s.owner_id AND matched.message_id=s.message_id
               WHERE archive_search MATCH ? AND s.owner_id=? AND s.message_id=m.id
               ORDER BY {version_order("matched", descending=True)} LIMIT 1)
             WHERE m.owner_id=? AND (?=0 OR m.chat_id=?) AND (?=0 OR m.id<?) AND ({where})
@@ -1175,8 +1176,8 @@ class ArchiveRepository(ArchiveOutbox):
             self.db.execute(
                 f"""SELECT a.*,m.chat_id,c.topic_id,c.telegram_id AS source_chat_id,c.title AS chat_title,c.connection_id,
                 p.pinned AS cache_pinned,p.expires_at AS cache_expires_at
-                FROM archive_media a JOIN archive_messages m ON m.id=a.message_id
-                JOIN archive_chats c ON c.id=m.chat_id LEFT JOIN archive_media_cache p ON p.media_id=a.id
+                FROM archive_media a JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id
+                JOIN archive_chats c ON c.id=m.chat_id AND c.owner_id=m.owner_id LEFT JOIN archive_media_cache p ON p.media_id=a.id
                 WHERE a.owner_id=? AND a.id=? AND a.status!='staged' AND {RETAINED_MESSAGE}""",
                 (owner_id, identifier),
             ).fetchone()
@@ -1197,7 +1198,7 @@ class ArchiveRepository(ArchiveOutbox):
         return [
             dict(row)
             for row in self.db.execute(
-                f"SELECT a.id,a.kind,a.filename,a.mime_type,a.size,a.status,a.protected,a.ephemeral,a.vault_message_id FROM archive_media a JOIN archive_messages m ON m.id=a.message_id WHERE a.owner_id=? AND a.message_id=? AND a.status!='staged' AND {RETAINED_MESSAGE} ORDER BY a.created_at,a.id",
+                f"SELECT a.id,a.kind,a.filename,a.mime_type,a.size,a.status,a.protected,a.ephemeral,a.vault_message_id FROM archive_media a JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id WHERE a.owner_id=? AND a.message_id=? AND a.status!='staged' AND {RETAINED_MESSAGE} ORDER BY a.created_at,a.id",
                 (owner_id, identifier),
             )
         ]
@@ -1206,7 +1207,7 @@ class ArchiveRepository(ArchiveOutbox):
         chat_id = self.chat_id_for(owner_id, chat_id)
         # A timestamp alone loses media when an album has identical creation times.
         rows = self.db.execute(
-            f"SELECT a.rowid AS position,a.id,a.kind,a.filename,a.mime_type,a.size,a.status,a.protected,a.ephemeral,a.created_at,a.message_id,m.chat_id,c.title AS chat_title FROM archive_media a JOIN archive_messages m ON m.id=a.message_id JOIN archive_chats c ON c.id=m.chat_id WHERE a.owner_id=? AND a.status!='staged' AND {RETAINED_MESSAGE} AND (?=0 OR m.chat_id=?) AND (?=0 OR a.rowid<?) ORDER BY a.rowid DESC LIMIT ?",
+            f"SELECT a.rowid AS position,a.id,a.kind,a.filename,a.mime_type,a.size,a.status,a.protected,a.ephemeral,a.created_at,a.message_id,m.chat_id,c.title AS chat_title FROM archive_media a JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id JOIN archive_chats c ON c.id=m.chat_id AND c.owner_id=m.owner_id WHERE a.owner_id=? AND a.status!='staged' AND {RETAINED_MESSAGE} AND (?=0 OR m.chat_id=?) AND (?=0 OR a.rowid<?) ORDER BY a.rowid DESC LIMIT ?",
             (owner_id, chat_id, chat_id, cursor, cursor, limit + 1),
         ).fetchall()
         items = [dict(row) for row in rows[:limit]]

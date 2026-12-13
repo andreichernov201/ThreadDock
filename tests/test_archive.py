@@ -1291,7 +1291,7 @@ class ServiceTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("FOREIGN", text)
             if format_name == "json":
                 self.assertEqual(len(json.loads(text)["records"]), 1)
-            if format_name == "html":
+            if format_name in {"html", "md"}:
                 self.assertNotIn("<script>", text)
             if format_name == "csv":
                 self.assertIn("'=SUM", text)

@@ -256,6 +256,110 @@ class ArchiveIsolationTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(auth["user"]["id"], owner)
             self.sessions[owner] = {"Authorization": "Bearer " + auth["token"], "X-CSRF-Token": auth["csrf"]}
 
+    async def test_logout_while_deletion_waits_for_owner_lock(self):
+        message = self.ingest(archived=True)
+        headers = self.sessions[10]
+        entered = asyncio.Event()
+        lock = self.service.owner_lock(10)
+
+        def observe_lock(owner_id):
+            self.assertEqual(owner_id, 10)
+            entered.set()
+            return lock
+
+        with patch.object(self.service, "owner_lock", side_effect=observe_lock):
+            async with lock:
+                request = asyncio.create_task(
+                    self.client.post("/api/delete-me", headers=headers, json={"confirmation": "delete_archive"})
+                )
+                await asyncio.wait_for(entered.wait(), 2)
+                self.assertEqual((await self.client.post("/api/logout", headers=headers)).status, 200)
+            self.assertEqual((await request).status, 401)
+        self.assertTrue(self.repo.owner(10)["enabled"])
+        self.assertTrue(self.repo.retained(10, message))
+
+    async def test_logout_during_body_read_invalidates_export(self):
+        headers = self.sessions[10]
+        reading = asyncio.Event()
+        release = asyncio.Event()
+        from aiohttp.web import Request
+
+        read = Request.read
+
+        async def paused(request):
+            if request.path == "/api/export":
+                reading.set()
+                await release.wait()
+            return await read(request)
+
+        with patch.object(Request, "read", paused):
+            job = asyncio.create_task(self.client.post("/api/export", headers=headers, json={}))
+            try:
+                await asyncio.wait_for(reading.wait(), 2)
+                self.assertEqual((await self.client.post("/api/logout", headers=headers)).status, 200)
+            finally:
+                release.set()
+            self.assertEqual((await job).status, 401)
+        self.assertFalse(self.repo.db.execute("SELECT 1 FROM archive_tasks WHERE kind='export'").fetchone())
+
+    async def test_hidden_history_stays_hidden_across_filters(self):
+        message = self.ingest()
+        chat = self.repo.message(10, message)["chat_id"]
+        with self.repo.db:
+            self.repo.db.execute(
+                "UPDATE archive_messages SET edited_at=1,deleted_at=2,favorite=1 WHERE id=?", (message,)
+            )
+        self.assertFalse(self.repo.retained(10, message))
+        for mode in ("all", "edited", "deleted", "favorites"):
+            response = await self.client.get(f"/api/chats/{chat}/messages?mode={mode}", headers=self.sessions[10])
+            self.assertEqual((await response.json())["items"], [])
+
+    async def test_inconsistent_index_and_attachment_owner_fail_closed(self):
+        own = self.ingest(archived=True)
+        other = self.ingest(owner=20, archived=True, body="uniqueindex", media=[self.photo()])
+        media = self.repo.message(20, other)["media"][0]["id"]
+        with self.repo.db:
+            self.repo.db.execute("UPDATE archive_search SET owner_id=?,message_id=? WHERE owner_id=?", (10, own, 20))
+            self.repo.db.execute("UPDATE archive_media SET owner_id=10 WHERE id=?", (media,))
+        for route in ("/api/search?q=uniqueindex", "/api/events?q=uniqueindex", "/api/gallery"):
+            result = await self.client.get(route, headers=self.sessions[10])
+            self.assertEqual((await result.json())["items"], [])
+        result = await self.client.get(f"/api/media/{media}/file", headers=self.sessions[10])
+        self.assertEqual(result.status, 404)
+
+    async def test_ambiguous_malformed_or_compressed_requests_fail_closed(self):
+        headers = {**self.sessions[10], "Content-Type": "application/json"}
+        for raw in (
+            b'{"format":"json","format":"csv"}',
+            b'{"chat_id":Infinity}',
+            b'{"chat_id":1e999}',
+            b'{"format":[]}',
+            b'{"chat_id":9223372036854775808}',
+            b'{"x":' + b"[" * 1500 + b"]" * 1500 + b"}",
+            b'{"x":"\xff"}',
+        ):
+            result = await self.client.post("/api/export", headers=headers, data=raw)
+            self.assertEqual(result.status, 400)
+        compressed = await self.client.post("/api/export", headers={**headers, "Content-Encoding": "gzip"}, data=b"{}")
+        self.assertEqual(compressed.status, 415)
+        duplicate = await self.client.post(
+            "/api/export", headers=[*headers.items(), ("Origin", "null"), ("Origin", "null")], data=b"{}"
+        )
+        self.assertEqual(duplicate.status, 400)
+        self.assertEqual((await self.client.get(f"/api/tasks/{2**63}", headers=headers)).status, 400)
+
+    async def test_internal_errors_do_not_log_exception_payload(self):
+        marker = "synthetic-private-marker"
+        with (
+            patch.object(self.repo, "chats", side_effect=RuntimeError(marker)),
+            self.assertLogs("archive.web", level="ERROR") as logs,
+        ):
+            response = await self.client.get("/api/chats", headers=self.sessions[10])
+        self.assertEqual(response.status, 500)
+        self.assertNotIn(marker, await response.text())
+        self.assertNotIn(marker, " ".join(logs.output))
+        self.assertFalse(any(record.exc_info for record in logs.records))
+
     async def test_bootstrap_filter_and_poll_data_stay_in_the_signed_in_archive(self):
         messages = {
             10: self.ingest(owner=10, title="Alpha contact", body="Alpha record", media=[self.photo()], archived=True),

@@ -5,6 +5,7 @@ import csv
 import html
 import io
 import json
+import string
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,8 +56,10 @@ def _render(record: dict, format_name: str) -> str:
     direction = "→" if record["outgoing"] else "←"
     state = " · " + T.text("ARCHIVE_EXPORTS_DELETED") if record["deleted_at"] else ""
     if format_name == "md":
-        title = str(record["chat"]).replace("\n", " ").replace("#", "\\#")
-        quoted = "\n".join("> " + line for line in record["text"].splitlines())
+        # Treat both title and text as literal data, including raw HTML and remote image syntax.
+        punctuation = str.maketrans({ch: f"&#{ord(ch)};" for ch in string.punctuation})
+        title = " ".join(str(record["chat"]).splitlines()).translate(punctuation)
+        quoted = "\n".join("> " + line.translate(punctuation) for line in record["text"].splitlines())
         return f"### {title} · {date} {direction}{state}\n\n{quoted}\n\n"
     return f"<article><header>{html.escape(record['chat'])} · {date} {direction}{state}</header><pre>{html.escape(record['text'])}</pre></article>\n"
 
