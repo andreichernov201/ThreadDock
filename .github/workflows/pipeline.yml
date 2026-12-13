@@ -129,6 +129,7 @@ jobs:
       - run: THREDDOCK_IMAGE=threaddock:ci docker compose -f compose.production.yaml config --quiet
       - run: ARCHIVE_DOMAIN=archive.example.org THREDDOCK_IMAGE=threaddock:ci docker compose -f compose.production.yaml --profile web config --quiet
   image:
+    needs: [security, codeql]
     concurrency:
       group: image-${{ github.ref }}
       cancel-in-progress: true
