@@ -65,11 +65,39 @@ docker volume create threaddock_threaddock-data >/dev/null
 docker run --rm --user 0:0 --network none \
   -v threaddock_threaddock-data:/app/data "$image" chown 10001:10001 /app/data
 
+# Resolve the backup policy and validate age with an empty input before downtime.
+backup="$base/backups/$(date -u +%Y%m%dT%H%M%SZ)-$sha.database.tar"
+backup_mount=()
+backup_args=()
+age_config="$base/shared/backup-age"
+age_required="$base/shared/backup-age.enabled"
+recipients="$age_config/recipients.txt"
+[[ -r "$base/backups" && -x "$base/backups" && ! -L "$age_required" ]] || exit 1
+if [[ -e "$age_required" || -L "$age_required" || -e "$age_config" || -L "$age_config" ]] ||
+    compgen -G "$base/backups/*.age" >/dev/null; then
+  if [[ ! -d "$age_config" || -L "$age_config" || ! -f "$recipients" || ! -s "$recipients" || -L "$recipients" ]]; then
+    echo 'Encrypted backups required. Check public recipients before deploying.' >&2
+    exit 1
+  fi
+  backup_mount=(--mount "type=bind,src=$recipients,dst=/recipients.txt,readonly")
+  backup_args=(--recipients /recipients.txt)
+  backup+=.age
+else
+  backup+=.gz
+fi
+backup_command=(docker run --rm --user 0:0 --network none
+  -v threaddock_threaddock-data:/source:ro -v "$base/backups:/backups" "${backup_mount[@]}"
+  "$image" python scripts/backup.py --database-only --keep 10 "${backup_args[@]}" /source "/backups/${backup##*/}")
+"${backup_command[@]}" --check
+if [[ "$backup" == *.age && ! -e "$age_required" ]]; then
+  # Keep enforcement independent of recipient rotation and backup retention.
+  (set -o noclobber; : > "$age_required")
+fi
+
 "${compose[@]}" stop -t 35 bot
 stage=backup
 on_failure() {
-  printf 'Deployment failed during %s. Recent bot logs:\n' "$stage" >&2
-  "${compose[@]}" logs --no-color --tail=30 bot >&2 || true
+  printf 'Deployment failed during %s. Inspect service logs on the host.\n' "$stage" >&2
   "${compose[@]}" stop -t 35 bot || true
   if [[ "$stage" == backup && "$old_release" == "$base/releases/"* && -f "$old_release/image.env" ]]; then
     # No new application has run yet, so its database cannot have migrated.
@@ -80,10 +108,7 @@ on_failure() {
   printf '%s\n' 'Deployment failed. Inspect logs and backups before retrying; no database was restored automatically.' >&2
 }
 trap on_failure ERR
-backup="$base/backups/$(date -u +%Y%m%dT%H%M%SZ)-$sha.database.tar.gz"
-docker run --rm --user 0:0 --network none \
-  -v threaddock_threaddock-data:/source:ro -v "$base/backups:/backups" \
-  "$image" python scripts/backup.py --database-only --keep 10 /source "/backups/$(basename "$backup")"
+"${backup_command[@]}"
 
 stage=starting
 "${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 180
@@ -93,8 +118,7 @@ trap - ERR
 if [[ -f "$base/shared/web.enabled" && -f "$base/shared/web-origin" ]]; then
   public_url=$(cat "$base/shared/web-origin")
   if ! curl --fail --silent --show-error --retry 12 --retry-delay 3 --retry-all-errors \
-    --max-time 10 "$public_url/healthz"; then
-    "${compose[@]}" logs --no-color --tail=30 caddy >&2 || true
+    --max-time 10 "$public_url/healthz" --output /dev/null; then
     printf '%s\n' 'The bot is healthy, but archive HTTPS is not reachable yet. Check ports 80/443 and DNS.' >&2
     exit 1
   fi
