@@ -1,0 +1,230 @@
+"""No configured paths, secrets, Telegram, network sources or production handlers."""
+
+import hashlib
+import secrets
+import subprocess
+import tempfile
+import threading
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from zipfile import ZipFile
+
+import sqlcipher3 as sql
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from cryptography.exceptions import InvalidTag
+
+from archive.blobs import BLOCK_BYTES, BlobRef, LocalBlobStore
+from archive.exports import bundle_export, write_export
+from archive.previews import VideoPreviews
+from archive.repository import ArchiveRepository
+from prototypes.crypto_lab.blobs import PREFIX, TAG, EncryptedBlobs, copy_verified
+from prototypes.crypto_lab.database import copy_stopped, encrypted_connection, verify
+from tests.test_archive import ArchiveFixture
+
+
+class CipherTests(ArchiveFixture, unittest.TestCase):
+    def test_copy_wal_fts_rotation_and_wrong_keys(self):
+        message = self.ingest(archived=True, body="syntheticsearchword")
+        self.ingest(20, archived=True, body="otherfixture")
+        job = self.job()
+        self.database.status(job.id, "uncertain")
+        version = self.repo.db.execute("PRAGMA user_version").fetchone()[0]
+        self.database.close()
+        original, first, second = (self.root / name for name in (self.database_name, "first", "second"))
+        before = hashlib.sha256(original.read_bytes()).digest()
+        key, new = secrets.token_bytes(32), secrets.token_bytes(32)
+        copy_stopped(original, first, key)
+        self.assertEqual(before, hashlib.sha256(original.read_bytes()).digest())
+        self.assertFalse(b"syntheticsearchword" in first.read_bytes())
+        marker = "synthetictransaction"
+        with encrypted_connection(first, key) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            db.execute("CREATE TABLE lab(value TEXT)")
+            db.execute("INSERT INTO lab VALUES (?)", (marker,))
+            db.commit()
+            wal = Path(str(first) + "-wal").read_bytes()
+            self.assertTrue(len(wal) > 32 and marker.encode() not in wal)
+            with encrypted_connection(first, key) as reader:
+                self.assertEqual(reader.execute("SELECT value FROM lab").fetchone()[0], marker)
+            with self.assertRaises(ValueError):
+                copy_stopped(first, second, new, previous=key)
+        with self.assertRaises(sql.DatabaseError):
+            copy_stopped(first, second, new, previous=new)
+        self.assertFalse(second.exists())
+        copy_stopped(first, second, new, previous=key)
+        with self.assertRaises(FileExistsError):
+            copy_stopped(first, second, new, previous=key)
+        for path, right, wrong in ((first, key, new), (second, new, key)):
+            with self.assertRaises(sql.DatabaseError), encrypted_connection(path, wrong):
+                self.fail("Opened ciphertext under the wrong key")
+            with encrypted_connection(path, right) as db:
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], version)
+                self.assertEqual(db.execute("SELECT value FROM lab").fetchone()[0], marker)
+                self.assertEqual(db.execute("SELECT status FROM jobs WHERE id=?", (job.id,)).fetchone()[0], "uncertain")
+                repo = ArchiveRepository(SimpleNamespace(connection=db))
+                self.assertEqual([x["id"] for x in repo.search(10, "syntheticsearchword")["items"]], [message])
+                self.assertEqual(repo.search(20, "syntheticsearchword")["items"], [])
+        damaged = bytearray(second.read_bytes())
+        damaged[-64] ^= 1
+        second.write_bytes(damaged)
+        with self.assertRaises((ValueError, sql.DatabaseError)), encrypted_connection(second, new) as db:
+            verify(db)
+
+
+class AttachmentTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        super().setUp()
+        self.store = EncryptedBlobs(self.root / "encrypted", 1, secrets.token_bytes(32))
+        self.data = b"A" * BLOCK_BYTES + b"B" * BLOCK_BYTES + b"last"
+        self.ref = BlobRef(10, "a" * 32, len(self.data))
+        self.store.write_stream(self.ref, [self.data[:13], self.data[13:]])
+        self.path = self.store.root / self.ref.relative
+
+    def test_identity_integrity_and_truncation(self):
+        ref, store, path = self.ref, self.store, self.path
+        raw = path.read_bytes()
+        self.assertFalse(self.data[:100] in raw)
+        for other in (replace(store, key=secrets.token_bytes(32)), replace(store, key_version=2)):
+            with self.assertRaises(InvalidTag):
+                next(other.read_range(ref))
+        for other in (
+            replace(ref, owner_id=20),
+            replace(ref, identifier="b" * 32),
+            replace(ref, revision=2),
+            replace(ref, size=ref.size - 1),
+        ):
+            target = store.root / other.relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+            with self.assertRaises((ValueError, InvalidTag)):
+                next(store.read_range(other))
+        stride = BLOCK_BYTES + TAG
+        path.write_bytes(
+            raw[:PREFIX]
+            + raw[PREFIX + stride : PREFIX + 2 * stride]
+            + raw[PREFIX : PREFIX + stride]
+            + raw[PREFIX + 2 * stride :]
+        )
+        with self.assertRaises(InvalidTag):
+            next(store.read_range(ref))
+        self.assertEqual(list(store.read_range(ref, start=2 * BLOCK_BYTES)), [b"last"])
+        for invalid in (raw[:-1], raw + b"x"):
+            path.write_bytes(invalid)
+            with self.assertRaises(ValueError):
+                next(store.read_range(ref, stop=1))
+        empty = replace(ref, identifier="c" * 32, size=0)
+        store.write_stream(empty, [])
+        self.assertEqual(list(store.read_range(empty)), [])
+        with self.assertRaises(InvalidTag):
+            list(store.read_range(replace(empty, revision=2)))
+
+    def test_corrupted_late_block_aborts_rotation_without_publication(self):
+        rotated = EncryptedBlobs(self.root / "next", 2, secrets.token_bytes(32))
+        changed = bytearray(self.path.read_bytes())
+        changed[-1] ^= 1
+        self.path.write_bytes(changed)
+        with self.assertRaises(InvalidTag):
+            copy_verified(self.ref, self.store, rotated)
+        self.assertEqual(list((rotated.root / self.ref.relative).parent.iterdir()), [])
+        self.assertEqual(list(self.store.read_range(self.ref, stop=3)), [b"AAA"])
+
+    async def test_loopback_range(self):
+        ref = self.ref
+
+        async def respond(request):
+            try:
+                start, stop, _ = request.http_range.indices(ref.size)
+                if start >= stop:
+                    raise ValueError
+            except ValueError:
+                raise web.HTTPRequestRangeNotSatisfiable(headers={"Content-Range": f"bytes */{ref.size}"}) from None
+            response = web.StreamResponse(
+                status=206,
+                headers={
+                    "Content-Range": f"bytes {start}-{stop - 1}/{ref.size}",
+                    "Content-Length": str(stop - start),
+                },
+            )
+            await response.prepare(request)
+            for block in self.store.read_range(ref, start=start, stop=stop):
+                await response.write(block)
+            return response
+
+        app = web.Application()
+        app.router.add_get("/", respond)
+        async with TestClient(TestServer(app)) as client:
+            for value, start, stop in (
+                ("65530-65542", 65530, 65543),
+                ("-7", ref.size - 7, ref.size),
+                ("65536-", 65536, ref.size),
+            ):
+                async with client.get("/", headers={"Range": f"bytes={value}"}) as response:
+                    self.assertEqual(response.status, 206)
+                    self.assertEqual(response.headers["Content-Range"], f"bytes {start}-{stop - 1}/{ref.size}")
+                    self.assertEqual(await response.read(), self.data[start:stop])
+            async with client.get("/", headers={"Range": f"bytes={ref.size}-"}) as response:
+                self.assertEqual(response.status, 416)
+
+    async def test_migrate_rotate_preview_and_export(self):
+        video = self.root / "fixture.mp4"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x120:r=10:d=1",
+                "-threads",
+                "1",
+                "-c:v",
+                "libx264",
+                str(video),
+            ],
+            check=True,
+            timeout=15,
+        )
+        data = video.read_bytes()
+        media = self.photo(kind="video", mime_type="video/mp4", filename="fixture.mp4", size=len(data))
+        message = self.ingest(archived=True, body="fixtureone", media=[media])
+        self.ingest(20, archived=True, body="fixturetwo")
+        ref = BlobRef(10, self.repo.message(10, message)["media"][0]["id"], len(data))
+        source = self.service.blob_store
+        source.write_stream(ref, [data])
+        self.service._store_archive_file(self.repo.media(10, ref.identifier), self.service.root / ref.relative)
+        self.database.close()
+        key = secrets.token_bytes(32)
+        database = self.root / "encrypted.db"
+        copy_stopped(self.root / self.database_name, database, key)
+        with encrypted_connection(database, key) as db:
+            repo = ArchiveRepository(SimpleNamespace(connection=db))
+            self.assertIsNone(repo.media(20, ref.identifier))
+            item = repo.media(10, ref.identifier)
+            self.assertEqual(BlobRef(item["owner_id"], item["id"], item["size"]), ref)
+            self.assertEqual(item["local_path"], ref.relative)
+            copy_verified(ref, source, self.store)
+            rotated = EncryptedBlobs(self.root / "rotated", 2, secrets.token_bytes(32))
+            copy_verified(ref, self.store, rotated)
+            self.assertEqual(b"".join(self.store.read_range(ref)), data)
+            with self.assertRaises(InvalidTag):
+                next(replace(rotated, key=self.store.key).read_range(ref))
+            with tempfile.TemporaryDirectory(dir=self.root) as directory:
+                clear = LocalBlobStore(Path(directory))
+                clear.write_stream(ref, rotated.read_range(ref))
+                path = clear.path(10, ref.relative)
+                preview = await VideoPreviews("ffmpeg").get(path, "video/mp4")
+                self.assertTrue(preview and preview[8:12] == b"WEBP")
+                records = await write_export(repo, 10, Path(directory))
+                self.assertIn("fixtureone", records[0].read_text())
+                self.assertNotIn("fixturetwo", records[0].read_text())
+                attachments = [{"path": path, "id": ref.identifier, "filename": "fixture.mp4", "status": "ready"}]
+                parts = bundle_export(records, attachments, 1_000_000, threading.Event())
+                with ZipFile(parts[0]) as archive:
+                    self.assertEqual(archive.read(f"attachments/{ref.identifier}/fixture.mp4"), data)
+            self.assertFalse(path.exists())

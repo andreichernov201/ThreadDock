@@ -1,9 +1,13 @@
 """Owner-bound storage of permanent attachments. Temporary downloads belong to the service."""
 
+import os
 import re
+import uuid
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import BinaryIO, Protocol
 
 from core.paths import local_path
 
@@ -14,7 +18,82 @@ class StoredBlob:
     size: int
 
 
-class ArchiveBlobStore(Protocol):
+BLOCK_BYTES = 64 * 1024
+
+
+@dataclass(frozen=True)
+class BlobRef:
+    """Expected identity and length from an owner-scoped repository lookup."""
+
+    owner_id: int
+    identifier: str
+    size: int
+    revision: int = 1
+
+    def __post_init__(self) -> None:
+        if (
+            not re.fullmatch(r"[0-9a-f]{32}", self.identifier)
+            or not 0 < self.owner_id < 2**63
+            or not 0 < self.revision < 2**63
+            or not 0 <= self.size < 2**63
+        ):
+            raise ValueError("Invalid attachment reference")
+
+    @property
+    def relative(self) -> str:
+        return f"blobs/{self.owner_id}/{self.identifier}"
+
+    def bounds(self, start: int, stop: int | None) -> tuple[int, int]:
+        """Half-open interval. Normalize HTTP suffix ranges before calling."""
+        stop = self.size if stop is None else stop
+        if not 0 <= start <= stop <= self.size:
+            raise ValueError("Invalid attachment range")
+        return start, stop
+
+
+class StreamingBlobStore(Protocol):
+    def read_range(self, ref: BlobRef, *, start: int = 0, stop: int | None = None) -> Iterator[bytes]: ...
+    def write_stream(self, ref: BlobRef, chunks: Iterable[bytes]) -> StoredBlob: ...
+
+
+@contextmanager
+def new_blob(target: Path) -> Iterator[BinaryIO]:
+    """Publish a new immutable stream only after its producer has finished."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f"{target.name}.{uuid.uuid4().hex}.part")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def bounded_chunks(chunks: Iterable[bytes], size: int) -> Iterator[bytes]:
+    """Reblock a finite iterator without buffering an entire attachment."""
+    pending = bytearray()
+    for chunk in chunks:
+        if not isinstance(chunk, bytes) or len(chunk) > size:
+            raise ValueError("Invalid attachment stream")
+        size -= len(chunk)
+        view = memoryview(chunk)
+        while view:
+            count = min(BLOCK_BYTES - len(pending), len(view))
+            pending.extend(view[:count])
+            view = view[count:]
+            if len(pending) == BLOCK_BYTES:
+                yield bytes(pending)
+                pending.clear()
+    if size:
+        raise ValueError("Truncated attachment")
+    if pending:
+        yield bytes(pending)
+
+
+class ArchiveBlobStore(StreamingBlobStore, Protocol):
     def path(self, owner_id: int, relative: str) -> Path: ...
     def publish(self, owner_id: int, identifier: str, source: Path) -> StoredBlob: ...
 
@@ -44,3 +123,27 @@ class LocalBlobStore:
             target.parent.mkdir(parents=True, exist_ok=True)
             source.replace(target)
         return StoredBlob(relative, target.stat().st_size)
+
+    def read_range(self, ref: BlobRef, *, start: int = 0, stop: int | None = None) -> Iterator[bytes]:
+        if ref.revision != 1:
+            raise ValueError("Unknown local revision")
+        start, stop = ref.bounds(start, stop)
+        path = self.path(ref.owner_id, ref.relative)
+        with path.open("rb") as stream:
+            if os.fstat(stream.fileno()).st_size != ref.size:
+                raise ValueError("Unexpected attachment length")
+            stream.seek(start)
+            while start < stop:
+                block = stream.read(min(BLOCK_BYTES, stop - start))
+                if not block:
+                    raise ValueError("Truncated attachment")
+                start += len(block)
+                yield block
+
+    def write_stream(self, ref: BlobRef, chunks: Iterable[bytes]) -> StoredBlob:
+        if ref.revision != 1:
+            raise ValueError("Unknown local revision")
+        with new_blob(self.path(ref.owner_id, ref.relative)) as stream:
+            for block in bounded_chunks(chunks, ref.size):
+                stream.write(block)
+        return StoredBlob(ref.relative, ref.size)
