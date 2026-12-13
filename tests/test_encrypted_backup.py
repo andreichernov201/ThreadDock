@@ -4,6 +4,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -11,7 +12,9 @@ from contextlib import closing
 from pathlib import Path
 
 from scripts.backup import DATABASE, backup
+from scripts.receive_offsite import receive
 from scripts.restore import _unpack, restore
+from scripts.verify_offsite import verify
 from tests.test_archive import ArchiveFixture
 
 
@@ -127,6 +130,30 @@ class EncryptedBackupTests(ArchiveFixture, unittest.TestCase):
     @staticmethod
     def keygen(*args):
         subprocess.run(["age-keygen", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux offsite receiver")
+    def test_full_stream_remote_receipt_and_disposable_rehearsal(self):
+        command = [sys.executable, "-m", "scripts.backup", "--recipients", self.recipients, self.root, "-"]
+        estimate = int(subprocess.check_output([*command, "--check"], timeout=15))
+        stream = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=True,
+        ).stdout
+        self.assertGreater(estimate, len(stream))
+        directory = self.sandbox / "incoming"
+        directory.mkdir()
+        digest = hashlib.sha256(stream).hexdigest()
+        command = f"put {digest} {len(stream)}"
+        self.assertEqual(receive(directory, command, io.BytesIO(stream)), "stored")
+        copy = directory / (digest + ".full.tar.age")
+        self.target.mkdir()
+        with self.assertRaises(ValueError):
+            verify(copy, self.identity, self.target, "0" * 64)
+        self.assertEqual(verify(copy, self.identity, self.target, digest), 2)
+        self.assertEqual(list(self.target.iterdir()), [])
 
     def test_full_copy_restores_two_owners_fts_and_queue_without_overwriting(self):
         backup(self.root, self.copy, recipients=self.recipients)

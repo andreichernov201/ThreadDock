@@ -11,6 +11,7 @@ import re
 import sqlite3
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 from contextlib import closing
@@ -73,6 +74,23 @@ def pinned_media(db: sqlite3.Connection):
         if path is not None or not BLOB.fullmatch(name) or not isinstance(size, int) or size < 0:
             raise ValueError("Invalid pinned attachment")
         yield name, size
+
+
+def estimate_stream_bytes(source: Path) -> int:
+    """Preflight metadata only. Include all prefetch candidates without opening live SQLite."""
+    size = 1024**2
+    for path in _persistent_files(source, False):
+        size += path.stat().st_size + 4096
+    cache = source / "archive" / "cache"
+    if cache.is_symlink() or cache.is_junction():
+        raise ValueError("Invalid prefetch cache")
+    if cache.exists():
+        for owner in cache.iterdir():
+            if owner.is_symlink() or owner.is_junction() or not owner.is_dir():
+                raise ValueError("Invalid prefetch owner")
+            for path in owner.iterdir():
+                size += path.lstat().st_size + 4096
+    return size + size // 100
 
 
 def _pending_files(source: Path):
@@ -166,11 +184,14 @@ def backup(
     check: bool = False,
 ) -> None:
     source = source.resolve(strict=True)
-    if not source.is_dir() or destination.resolve().is_relative_to(source):
+    stream = destination == Path("-")
+    if stream and (recipients is None or keep or database_only):
+        raise ValueError("Streaming requires an encrypted full backup without pruning")
+    if not source.is_dir() or (not stream and destination.resolve().is_relative_to(source)):
         raise ValueError("Backup destination must be outside the data volume")
-    if destination.exists() or destination.is_symlink():
+    if not stream and (destination.exists() or destination.is_symlink()):
         raise FileExistsError("Backup already exists")
-    if keep < 0 or destination.name.lower().endswith(".age") != (recipients is not None):
+    if keep < 0 or (not stream and destination.name.lower().endswith(".age") != (recipients is not None)):
         raise ValueError("Use --recipients with an .age destination and a nonnegative retention count")
     if recipients is not None:
         if recipients.is_symlink():
@@ -192,6 +213,9 @@ def backup(
             )
             if result.returncode:
                 raise ValueError("Invalid age configuration")
+        return
+    if stream:
+        _encrypt(source, sys.stdout.buffer, recipients, False)
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=destination.parent)
@@ -220,9 +244,11 @@ if __name__ == "__main__":
     parser.add_argument("--recipients", type=Path, help="age recipients file outside the data volume")
     parser.add_argument("--keep", type=int, default=0)
     parser.add_argument("source", type=Path)
-    parser.add_argument("destination", type=Path)
+    parser.add_argument("destination", type=Path, help="Output path or - for a full encrypted stream")
     arguments = parser.parse_args()
     try:
         backup(**vars(arguments))
+        if arguments.check and arguments.destination == Path("-"):
+            print(estimate_stream_bytes(arguments.source.resolve(strict=True)))
     except (OSError, ValueError, tarfile.TarError, subprocess.TimeoutExpired, sqlite3.Error):
         parser.exit(1, "Backup failed. Check the stopped volume, output path, free space and age configuration.\n")
