@@ -1,8 +1,12 @@
 import logging
 import sys
 import unittest
+from types import SimpleNamespace
 
 from core.logging import SafeFormatter, log_context
+from core.models import Destination
+from services.application import Application
+from tests.support import DatabaseFixture
 
 
 class LoggingTests(unittest.TestCase):
@@ -40,3 +44,15 @@ class LoggingTests(unittest.TestCase):
             record.stack_info = "fixture-stack"
             with log_context(job=7, chat=12345, message=76543, media="fixture-key", body="fixture-text"):
                 self.assertEqual(formatter.format(record), "transport_diagnostic job=7")
+
+
+class SubmissionLoggingTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_submit_does_not_log_telegram_ids_or_link(self):
+        app = Application(self.settings, self.database, SimpleNamespace(id=123), None)
+        destination = Destination(233445566, 99887766, 233445566)
+        with self.assertLogs("services.application", level="INFO") as output:
+            count, errors = app.submit(destination, "https://youtu.be/synthetic")
+        self.assertEqual((count, errors), (1, []))
+        self.assertIn("queued=1", output.output[0])
+        for marker in ("233445566", "99887766", "synthetic"):
+            self.assertNotIn(marker, " ".join(output.output))
