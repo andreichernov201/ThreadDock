@@ -8,10 +8,12 @@ import argparse
 import hashlib
 import os
 import re
+import sqlite3
 import stat
 import subprocess
 import tarfile
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 BLOB = re.compile(r"archive/blobs/[0-9]+/[0-9a-f]{32}")
@@ -59,10 +61,63 @@ def _persistent_files(source: Path, database_only: bool):
                 yield path
 
 
-def _write_archive(archive: tarfile.TarFile, source: Path, database_only: bool) -> None:
+def pinned_media(db: sqlite3.Connection):
+    """Only retained objects waiting for promotion. Older databases had no prefetch index."""
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive_media_cache'").fetchone():
+        return
+    for owner, identifier, size, path in db.execute(
+        """SELECT a.owner_id, a.id, p.size, a.local_path FROM archive_media_cache p
+           LEFT JOIN archive_media a ON a.id=p.media_id WHERE p.pinned=1"""
+    ):
+        name = f"archive/blobs/{owner}/{identifier}"
+        if path is not None or not BLOB.fullmatch(name) or not isinstance(size, int) or size < 0:
+            raise ValueError("Invalid pinned attachment")
+        yield name, size
+
+
+def _pending_files(source: Path):
+    # The volume is stopped. Without a WAL, immutable prevents SQLite creating
+    # sidecars. With a WAL, use a private in-memory WAL index, never ignore commits.
+    journal = source / (DATABASE + "-journal")
+    if journal.exists() and journal.stat().st_size:
+        raise ValueError("Resolve the rollback journal on an isolated copy before reading the archive index")
+    wal = source / (DATABASE + "-wal")
+    options = "immutable=1"
+    if wal.exists() and wal.stat().st_size:
+        options = "vfs=win32-none" if os.name == "nt" else "vfs=unix-none"
+    uri = (source / DATABASE).as_uri() + "?mode=ro&" + options
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("PRAGMA locking_mode=EXCLUSIVE")
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        for name, size in pinned_media(db):
+            target = source / name
+            cached = source / name.replace("archive/blobs/", "archive/cache/", 1)
+            if any(p.is_symlink() or p.is_junction() for p in (cached.parent.parent, cached.parent, cached)):
+                raise ValueError("Invalid pinned attachment path")
+            if target.exists():
+                # The rename completed before the SQLite transaction. The blob
+                # was already included by _persistent_files above.
+                if cached.exists() or target.stat().st_size != size:
+                    raise ValueError("Inconsistent pinned attachment")
+                continue
+            info = cached.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+                raise ValueError("Invalid pinned attachment")
+            yield cached, name
+
+
+def _members(source: Path, database_only: bool):
     for path in _persistent_files(source, database_only):
+        yield path, path.relative_to(source).as_posix()
+    if not database_only:
+        yield from _pending_files(source)
+
+
+def _write_archive(archive: tarfile.TarFile, source: Path, database_only: bool) -> None:
+    for path, name in _members(source, database_only):
         with path.open("rb") as stream:
-            entry = tarfile.TarInfo(path.relative_to(source).as_posix())
+            entry = tarfile.TarInfo(name)
             entry.size = os.fstat(stream.fileno()).st_size
             entry.mode = 0o600
             entry.pax_headers = {
@@ -169,5 +224,5 @@ if __name__ == "__main__":
     arguments = parser.parse_args()
     try:
         backup(**vars(arguments))
-    except (OSError, ValueError, tarfile.TarError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, tarfile.TarError, subprocess.TimeoutExpired, sqlite3.Error):
         parser.exit(1, "Backup failed. Check the stopped volume, output path, free space and age configuration.\n")

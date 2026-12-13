@@ -172,6 +172,10 @@ class EncryptedBackupTests(ArchiveFixture, unittest.TestCase):
         self.assertFalse(self.target.exists())
         (self.root / DATABASE).write_bytes(b"invalid")
         damaged = self.sandbox / "damaged.tar.age"
+        with self.assertRaises(sqlite3.DatabaseError):
+            backup(self.root, damaged, recipients=self.recipients)
+        self.assertFalse(damaged.exists())
+        (self.root / DATABASE).write_bytes(b"")
         backup(self.root, damaged, recipients=self.recipients)
         with self.assertRaises(sqlite3.DatabaseError):
             restore(damaged, self.target, self.identity)
@@ -224,3 +228,113 @@ class EncryptedBackupTests(ArchiveFixture, unittest.TestCase):
         with self.assertRaises((ValueError, OSError)):
             backup(self.root, self.copy, recipients=self.recipients)
         self.assertEqual(set(self.sandbox.iterdir()), before)
+
+
+class PinnedBackupTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
+    database_name = DATABASE
+
+    async def asyncSetUp(self):
+        self.sandbox = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.target = self.sandbox / "restored"
+        self.copy = self.sandbox / "full.tar.gz"
+        self.bot.download.side_effect = lambda *_, destination, **__: destination.write(b"file")
+        for owner in (10, 20):
+            message = self.ingest(owner=owner, media=[self.photo()])
+            identifier = self.repo.db.execute("SELECT id FROM archive_media WHERE message_id=?", (message,)).fetchone()[
+                0
+            ]
+            await self.service._save_media(
+                {"kind": "prefetch", "payload": {"media_id": identifier}}, self.repo.owner(owner)
+            )
+            if owner == 10:
+                self.identifier = identifier
+                self.cached = self.service.prefetch_cache / "10" / identifier
+                self.name = f"archive/blobs/10/{identifier}"
+        self.repo.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        self.repo.delete_messages(10, "connection-10", 30, [1], "Test chat")
+
+    async def test_committed_pin_in_wal_without_shm_preserves_only_retained_media(self):
+        stopped = self.sandbox / "stopped"
+        shutil.copytree(self.root, stopped, ignore=shutil.ignore_patterns("*-shm"))
+        self.database.close()
+        self.assertGreater((stopped / (DATABASE + "-wal")).stat().st_size, 0)
+
+        def fingerprint():
+            return {path: (path.stat().st_mtime_ns, path.read_bytes()) for path in stopped.rglob("*") if path.is_file()}
+
+        before = fingerprint()
+        try:
+            backup(stopped, self.copy)
+        except sqlite3.OperationalError as error:
+            if "no such vfs" not in str(error):
+                raise
+            self.assertFalse(self.copy.exists())
+            self.assertEqual(fingerprint(), before)
+            return
+        self.assertEqual(fingerprint(), before)
+        with tarfile.open(self.copy) as archive:
+            self.assertEqual([name for name in archive.getnames() if name.startswith("archive/")], [self.name])
+            self.assertEqual(archive.extractfile(self.name).read(), b"file")
+        partial = self.sandbox / "deploy.tar.gz"
+        backup(stopped, partial, database_only=True)
+        with tarfile.open(partial) as archive:
+            self.assertFalse(any(name.startswith("archive/") for name in archive.getnames()))
+
+    async def test_completed_rename_is_included_exactly_once(self):
+        self.database.close()
+        permanent = self.root / self.name
+        permanent.parent.mkdir()
+        self.cached.replace(permanent)
+        backup(self.root, self.copy)
+        with tarfile.open(self.copy) as archive:
+            self.assertEqual(archive.getnames().count(self.name), 1)
+
+    async def test_wrong_size_missing_and_linked_pending_files_prevent_publication(self):
+        self.database.close()
+        self.cached.write_bytes(b"bad")
+        with self.assertRaises(ValueError):
+            backup(self.root, self.copy)
+        self.cached.unlink()
+        with self.assertRaises(FileNotFoundError):
+            backup(self.root, self.copy)
+        other = next((self.service.prefetch_cache / "20").iterdir())
+        self.cached.hardlink_to(other)
+        with self.assertRaises(ValueError):
+            backup(self.root, self.copy)
+        self.assertFalse(self.copy.exists())
+        self.assertEqual(other.read_bytes(), b"file")
+
+    @unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "install age for backup integration")
+    async def test_encrypted_backup_recovers_pending_promotion_and_rejects_legacy_omission(self):
+        import time
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        from archive.service import ArchiveService
+        from storage.database import Database
+
+        self.database.close()
+        recipients, identity = self.sandbox / "recipients", self.sandbox / "identity"
+        EncryptedBackupTests.keygen("-o", identity)
+        EncryptedBackupTests.keygen("-y", "-o", recipients, identity)
+        incomplete = self.sandbox / "legacy.age"
+        with patch("scripts.backup._pending_files", return_value=()):
+            backup(self.root, incomplete, recipients=recipients)
+        with self.assertRaises(FileNotFoundError):
+            restore(incomplete, self.target, identity)
+        self.assertFalse(self.target.exists())
+        encrypted = self.sandbox / "full.age"
+        backup(self.root, encrypted, recipients=recipients)
+        self.assertEqual(restore(encrypted, self.target, identity), 1)
+        self.assertTrue(self.cached.exists())
+        self.assertFalse((self.root / self.name).exists())
+        with closing(Database(self.target / DATABASE, self.target)) as database:
+            service = ArchiveService(
+                replace(self.settings, data_dir=self.target), database, self.bot, self.service.config
+            )
+            service._maintain_prefetch_cache(time.time(), reconcile=True)
+            item = service.repository.media(10, self.identifier)
+            self.assertEqual(item["status"], "ready")
+            self.assertEqual((self.target / self.name).read_bytes(), b"file")
+            self.assertIsNone(database.connection.execute("SELECT 1 FROM archive_media_cache").fetchone())
+            self.assertIsNone(service.repository.media(20, self.identifier))

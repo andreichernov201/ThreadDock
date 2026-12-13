@@ -10,7 +10,7 @@ import tarfile
 from contextlib import closing
 from pathlib import Path
 
-from scripts.backup import BLOB, DATABASE, DATABASE_FILES, age_environment
+from scripts.backup import BLOB, DATABASE, DATABASE_FILES, age_environment, pinned_media
 
 MAX_BYTES = 32 * 1024**3
 
@@ -67,6 +67,10 @@ def _verify(destination: Path) -> int:
                 or (destination / expected).stat().st_size != size
             ):
                 raise ValueError("Invalid archive attachment")
+            blobs += 1
+        for name, size in pinned_media(db):
+            if (destination / name).stat().st_size != size:
+                raise ValueError("Invalid pending attachment")
             blobs += 1
         return blobs
 
