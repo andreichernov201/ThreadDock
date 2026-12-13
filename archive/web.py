@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 import uuid
 from pathlib import Path
@@ -12,7 +13,9 @@ from weakref import WeakValueDictionary
 from aiohttp import web
 
 from archive.analytics import statistics_for
+from archive.attachment_http import stream_attachment
 from archive.auth import AuthenticationError, hash_pin, new_token, token_hash, validate_init_data, verify_pin
+from archive.blobs import BlobRef, LocalBlobStore, StreamingBlobStore
 from archive.dashboard import dashboard_for
 from archive.exports import FORMATS
 from archive.previews import VIDEO_FORMATS
@@ -25,6 +28,7 @@ from services.processes import remove_directory
 
 ASSETS = Path(__file__).parent / "web"
 logger = logging.getLogger(__name__)
+OPERATION = web.RequestKey("operation_id", str)
 
 
 def confirm_deletion(body: dict, action: str) -> None:
@@ -128,7 +132,7 @@ def api_problem(request, status, code, message_key, fallback, *, headers=None, o
     return web.json_response(payload, status=status, headers=headers)
 
 
-def create_web_app(service) -> web.Application:
+def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = None) -> web.Application:
     repository, config = service.repository, service.config
     # Never infer an identity from client-controlled forwarding headers.
     ingress = RequestLimits(capacity=300, per_minute=1800, max_keys=1)
@@ -144,6 +148,7 @@ def create_web_app(service) -> web.Application:
     @web.middleware
     async def boundary(request, handler):
         operation = uuid.uuid4().hex
+        request[OPERATION] = operation
         try:
             if request.path.startswith("/api/"):
                 if request.path not in {"/api/lock", "/api/logout"}:
@@ -234,17 +239,21 @@ def create_web_app(service) -> web.Application:
             response = api_problem(
                 request, 500, "internal", "internal", T.ARCHIVE_WEB_INTERNAL_ERROR, operation_id=operation
             )
+        if not response.prepared:
+            response_headers(request, response)
+        return response
+
+    def response_headers(request, response):
         response.headers.setdefault("Cache-Control", "no-store")
         response.headers.update(
             {
-                "X-Operation-Id": operation,
+                "X-Operation-Id": request[OPERATION],
                 "X-Content-Type-Options": "nosniff",
                 "Referrer-Policy": "no-referrer",
                 "Content-Security-Policy": "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org",
                 "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
             }
         )
-        return response
 
     app = web.Application(middlewares=[boundary], client_max_size=65536, handler_args={"auto_decompress": False})
     routes = web.RouteTableDef()
@@ -621,7 +630,6 @@ def create_web_app(service) -> web.Application:
                 else ("remote_media", T.ARCHIVE_WEB_REMOTE_MEDIA)
             )
             return api_problem(request, 409, key, key, fallback)
-        path = local_media_file(media)
         safe_mime = (
             media["mime_type"]
             if media["mime_type"]
@@ -639,16 +647,35 @@ def create_web_app(service) -> web.Application:
             }
             else "application/octet-stream"
         )
-        # FileResponse may select precompressed siblings automatically.
-        for suffix in (".gz", ".br"):
-            sibling = path.with_name(path.name + suffix)
-            if sibling.is_symlink() or sibling.exists():
-                raise LookupError()
-        response = web.FileResponse(path)
-        response.content_type = safe_mime
+        headers = {"Content-Type": safe_mime}
         if safe_mime == "application/octet-stream":
-            response.headers["Content-Disposition"] = "attachment"
-        return response
+            headers["Content-Disposition"] = "attachment"
+        ref = BlobRef(media["owner_id"], media["id"], media["size"])
+        if media["local_path"] != ref.relative:
+            # Only known local storage may still have pre-port filenames. Never retry a stream as a file.
+            store = service.blob_store
+            if attachment_reader is not None or type(store) is not LocalBlobStore or store.root != service.root:
+                raise LookupError()
+            path = local_media_file(media)
+            if re.fullmatch(r"[a-f0-9]{32}", path.name):
+                raise LookupError()
+            # FileResponse may select precompressed siblings automatically.
+            for suffix in (".gz", ".br"):
+                sibling = path.with_name(path.name + suffix)
+                if sibling.is_symlink() or sibling.exists():
+                    raise LookupError()
+            return web.FileResponse(path, headers=headers)
+
+        def recheck():
+            current_owner(request, repository)
+            current = archive_media(request)
+            if current["local_path"] != ref.relative or current["size"] != ref.size:
+                raise LookupError()
+
+        response = web.StreamResponse(headers=headers)
+        response_headers(request, response)
+        reader = service.blob_store if attachment_reader is None else attachment_reader
+        return await stream_attachment(request, response, reader, ref, int(media["created_at"]), recheck)
 
     @routes.get("/api/media/{id:[a-f0-9]{32}}/preview", allow_head=False)
     async def media_preview(request):

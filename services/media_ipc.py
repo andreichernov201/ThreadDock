@@ -3,7 +3,7 @@
 import asyncio
 import hashlib
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -43,7 +43,7 @@ async def connect(socket: str, attempt: str, profile: str):
 
 
 class RemoteMedia:
-    def __init__(self, settings: Settings, profile: str = ""):
+    def __init__(self, settings: Settings, profile: str = "", *, admission: asyncio.BoundedSemaphore | None = None):
         if profile and (not settings.media_auth_socket or profile != remote_profile(settings.media_auth_profile)):
             raise MediaError(T.text("SERVICES_DELIVERY_PERMISSION_REVOKED"), code="permission_revoked")
         self.socket = settings.media_auth_socket if profile else settings.media_socket
@@ -52,6 +52,7 @@ class RemoteMedia:
         self.profile = profile
         self.limits = {key: getattr(settings, key) for key in wire.LIMITS}
         self.timeout = settings.request_timeout
+        self.admission = admission
 
     async def _connect(self, attempt: str):
         # Only fail over before dispatch. Invalid handshakes fail closed.
@@ -84,7 +85,11 @@ class RemoteMedia:
             deadline = min(deadline, _deadline.get())
         attempt = uuid.uuid4().hex
         try:
-            async with asyncio.timeout_at(deadline):
+            # Charge Core admission to this attempt, before opening any worker socket.
+            # Only the IPC lease is counted; a cancelled process can still be unwinding.
+            async with asyncio.timeout_at(deadline), self.admission or nullcontext():
+                if loop.time() >= deadline:
+                    raise TimeoutError
                 reader, writer = await self._connect(attempt)
                 try:
                     if source:

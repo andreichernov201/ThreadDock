@@ -47,6 +47,17 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(self.settings({}).queue_user_capacity, 20)
         self.assertEqual(self.settings({"QUEUE_USER_CAPACITY": "3"}).queue_user_capacity, 3)
 
+    def test_shared_slots_are_opt_in_and_isolated_only(self):
+        self.assertEqual(self.settings({}).media_shared_slots, 0)
+        with self.assertRaises(ValueError):
+            self.settings({"MEDIA_SHARED_SLOTS": "1"})
+        with self.assertRaises(ValueError):
+            Settings(token="", media_mode="isolated", media_shared_slots=True)
+        for value in ("-1", "17", "bad"):
+            with self.assertRaises(ValueError):
+                self.settings({"MEDIA_MODE": "isolated", "MEDIA_SHARED_SLOTS": value})
+        self.assertEqual(self.settings({"MEDIA_MODE": "isolated", "MEDIA_SHARED_SLOTS": "2"}).media_shared_slots, 2)
+
     def test_process_slots_and_encoder_are_configurable(self):
         settings = self.settings(
             {"DOWNLOAD_NETWORK_PROCESSES": "3", "MEDIA_COMPUTE_PROCESSES": "2", "FFMPEG_VIDEO_ENCODER": "h264_nvenc"}

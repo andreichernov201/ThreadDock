@@ -92,6 +92,21 @@ RUN python -c "import shutil; from importlib.util import find_spec; from core im
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD ["python", "health.py"]
 CMD ["python", "main.py"]
 
+# One-shot backup and offline restore tooling. No bot dependencies or credentials.
+# The separate Compose candidate selects the encrypted stream, never the legacy tar.
+FROM runtime AS backup
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends age \
+    && rm -rf /var/lib/apt/lists/*
+COPY scripts/backup.py scripts/restore.py scripts/
+ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1
+USER 10001:10001
+RUN --network=none age --version \
+    && python -B -m scripts.backup --help >/dev/null \
+    && python -B -m scripts.restore --help >/dev/null \
+    && python -B -c "import shutil; from importlib.util import find_spec; assert not any(map(shutil.which, ('ffmpeg', 'ffprobe', 'yt-dlp', 'gallery-dl', 'deno', 'uv'))); assert not any(map(find_spec, ('aiogram', 'yt_dlp', 'gallery_dl', 'worker', 'storage', 'archive', 'main')))"
+CMD ["python", "-B", "-m", "scripts.backup", "--help"]
+
 FROM media-base AS bot
 ENV DATA_DIR=/app/data
 COPY *.py ./

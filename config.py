@@ -83,10 +83,15 @@ class Settings:
     media_auth_profile: str = ""
     preview_socket: str = "/run/preview/offline.sock"
     extra_media_sockets: tuple[str, ...] = ()
+    media_shared_slots: int = 0
 
     def __post_init__(self) -> None:
         if self.media_mode not in {"local", "isolated"}:
             raise ValueError("Invalid MEDIA_MODE")
+        if type(self.media_shared_slots) is not int or not 0 <= self.media_shared_slots <= 16:
+            raise ValueError("Invalid MEDIA_SHARED_SLOTS")
+        if self.media_shared_slots and self.media_mode != "isolated":
+            raise ValueError("MEDIA_SHARED_SLOTS requires isolated mode")
         if self.media_mode == "local":
             image_policy.require_local_media()
         if self.extra_media_sockets or self.media_mode == "isolated":
@@ -154,6 +159,7 @@ def load_settings(*, require_token: bool = True) -> Settings:
     return Settings(
         token=token,
         media_mode=os.getenv("MEDIA_MODE", "local"),
+        media_shared_slots=_integer("MEDIA_SHARED_SLOTS", 0, minimum=0, maximum=16),
         extra_media_sockets=tuple(filter(None, os.getenv("MEDIA_EXTRA_SOCKETS", "").split(","))),
         media_socket=os.getenv("MEDIA_SOCKET", "/run/media/public.sock"),
         media_auth_socket=os.getenv("MEDIA_AUTH_SOCKET", ""),

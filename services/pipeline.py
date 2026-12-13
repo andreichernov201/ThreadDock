@@ -249,7 +249,10 @@ class MediaPipeline(LocalMedia):
         if settings.media_mode == "isolated":
             if executor is not None:
                 raise ValueError("Isolated mode requires IPC")
-            self.executor = RemoteMedia(settings)
+            self._admission = (
+                asyncio.BoundedSemaphore(settings.media_shared_slots) if settings.media_shared_slots else None
+            )
+            self.executor = RemoteMedia(settings, admission=self._admission)
         else:
             super().__init__(settings, http)
             self.executor = executor
@@ -349,7 +352,9 @@ class MediaPipeline(LocalMedia):
         )
 
     def _remote(self, scope: CacheScope) -> RemoteMedia:
-        return RemoteMedia(self.settings, scope.cookie_profile) if scope.cookie_profile else self.executor
+        if scope.cookie_profile:
+            return RemoteMedia(self.settings, scope.cookie_profile, admission=self._admission)
+        return self.executor
 
     async def _fetch(
         self,

@@ -48,6 +48,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "inputs.production_sha": SHA,
             "github.sha": SHA,
             "vars.DEPLOY_ENABLED": "true",
+            "vars.RELEASE_IMAGES_ENABLED": "true",
+            "inputs.release_profile": "legacy",
         }
         invalid = {
             "github.event_name": ("push", "pull_request"),
@@ -59,7 +61,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "github.run_attempt": ("2",),
             "inputs.production_sha": ("", "b" * 40, SHA[:7]),
             "github.sha": ("b" * 40,),
-            "vars.DEPLOY_ENABLED": ("false", ""),
         }
         for job in ("release", "deploy"):
             guard = condition(workflow, job)
@@ -68,6 +69,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 for wrong in wrong_values:
                     with self.subTest(job=job, key=key, wrong=wrong):
                         self.assertFalse(matches(guard, valid | {key: wrong}))
+        self.assertFalse(matches(condition(workflow, "release"), valid | {"vars.RELEASE_IMAGES_ENABLED": "false"}))
+        self.assertFalse(matches(condition(workflow, "deploy"), valid | {"vars.DEPLOY_ENABLED": "false"}))
+        self.assertTrue(matches(condition(workflow, "release"), valid | {"vars.DEPLOY_ENABLED": "false"}))
+        self.assertFalse(matches(condition(workflow, "deploy"), valid | {"inputs.release_profile": "isolated"}))
 
     def test_deploy_needs_signed_release_and_keeps_protected_environment(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")

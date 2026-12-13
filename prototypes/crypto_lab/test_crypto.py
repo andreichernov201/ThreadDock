@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from zipfile import ZipFile
 
 import sqlcipher3 as sql
-from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from cryptography.exceptions import InvalidTag
 
@@ -20,6 +19,7 @@ from archive.blobs import BLOCK_BYTES, BlobRef, LocalBlobStore
 from archive.exports import bundle_export, write_export
 from archive.previews import VideoPreviews
 from archive.repository import ArchiveRepository
+from archive.web import create_web_app
 from prototypes.crypto_lab.blobs import PREFIX, TAG, EncryptedBlobs, copy_verified
 from prototypes.crypto_lab.database import copy_stopped, encrypted_connection, verify
 from tests.test_archive import ArchiveFixture
@@ -133,40 +133,33 @@ class AttachmentTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(self.store.read_range(self.ref, stop=3)), [b"AAA"])
 
     async def test_loopback_range(self):
-        ref = self.ref
-
-        async def respond(request):
-            try:
-                start, stop, _ = request.http_range.indices(ref.size)
-                if start >= stop:
-                    raise ValueError
-            except ValueError:
-                raise web.HTTPRequestRangeNotSatisfiable(headers={"Content-Range": f"bytes */{ref.size}"}) from None
-            response = web.StreamResponse(
-                status=206,
-                headers={
-                    "Content-Range": f"bytes {start}-{stop - 1}/{ref.size}",
-                    "Content-Length": str(stop - start),
-                },
+        message = self.ingest(archived=True, media=[self.photo(size=len(self.data))])
+        ref = replace(self.ref, identifier=self.repo.message(10, message)["media"][0]["id"])
+        stored = self.store.write_stream(ref, [self.data])
+        with self.repo.db:
+            self.repo.db.execute(
+                "UPDATE archive_media SET local_path=?,size=?,status='ready' WHERE id=? AND owner_id=?",
+                (stored.relative, stored.size, ref.identifier, ref.owner_id),
             )
-            await response.prepare(request)
-            for block in self.store.read_range(ref, start=start, stop=stop):
-                await response.write(block)
-            return response
-
-        app = web.Application()
-        app.router.add_get("/", respond)
+        token, _ = self.repo.create_session(10, 3600)
+        headers = {"Authorization": "Bearer " + token}
+        path = f"/api/media/{ref.identifier}/file"
+        app = create_web_app(self.service, attachment_reader=self.store)
         async with TestClient(TestServer(app)) as client:
+            async with client.get(path, headers=headers) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.content_length, ref.size)
+                self.assertEqual(await response.read(), self.data)
             for value, start, stop in (
                 ("65530-65542", 65530, 65543),
                 ("-7", ref.size - 7, ref.size),
                 ("65536-", 65536, ref.size),
             ):
-                async with client.get("/", headers={"Range": f"bytes={value}"}) as response:
+                async with client.get(path, headers={**headers, "Range": f"bytes={value}"}) as response:
                     self.assertEqual(response.status, 206)
                     self.assertEqual(response.headers["Content-Range"], f"bytes {start}-{stop - 1}/{ref.size}")
                     self.assertEqual(await response.read(), self.data[start:stop])
-            async with client.get("/", headers={"Range": f"bytes={ref.size}-"}) as response:
+            async with client.get(path, headers={**headers, "Range": f"bytes={ref.size}-"}) as response:
                 self.assertEqual(response.status, 416)
 
     async def test_migrate_rotate_preview_and_export(self):
@@ -492,6 +485,54 @@ class SnapshotTests(ArchiveFixture, unittest.TestCase):
 
 class StorageAdapterTests(ArchiveFixture, unittest.TestCase):
     """Use real application database and health readers but only synthetic stopped input."""
+
+    def test_file_backed_health_command_has_no_plaintext_or_version_fallback(self):
+        import shutil
+        import sys
+        import time
+
+        self.database.set_state("heartbeat", str(time.time()))
+        self.database.close()
+        source = self.root / self.database_name
+        data, plain, keys = (self.root / name for name in ("encrypted", "plain", "keys"))
+        for directory in (data, plain, keys):
+            directory.mkdir(mode=0o700)
+        key = secrets.token_bytes(32)
+        for version, value in ((3, key), (4, secrets.token_bytes(32))):
+            path = keys / f"database-v{version}.key"
+            path.write_bytes(value)
+            path.chmod(0o400)
+        target = data / "threaddock.sqlite3"
+        copy_stopped(source, target, key)
+        shutil.copyfile(source, plain / target.name)
+        before = target.read_bytes()
+
+        def probe(root, expected, *args):
+            result = subprocess.run(
+                [sys.executable, "-B", "health.py", "--metrics", *args],
+                cwd=Path(__file__).resolve().parents[2],
+                env={"DATA_DIR": str(root), "PYTHON_DOTENV_DISABLED": "1"},
+                capture_output=True,
+                timeout=20,
+            )
+            self.assertEqual(result.returncode, int(not expected))
+            self.assertEqual(result.stderr, b"")
+            if expected:
+                self.assertIn(b"threaddock_heartbeat_age_seconds", result.stdout)
+                self.assertTrue(result.stdout.endswith(b"threaddock_ready 1\n"))
+            else:
+                self.assertEqual(result.stdout, b"threaddock_ready 0\n")
+
+        mode = ["--storage-mode", "sqlcipher"]
+        pins = ["--key-directory", str(keys), "--key-version"]
+        probe(plain, True)
+        probe(data, True, *mode, *pins, "3")
+        probe(data, False, *mode, *pins, "4")
+        probe(data, False, *mode, *pins, "5")
+        probe(data, False, *mode)
+        probe(plain, False, *pins, "3")
+        probe(plain, False, *mode, *pins, "3")
+        self.assertEqual(target.read_bytes(), before)
 
     def test_migrated_database_health_and_reopen(self):
         import time

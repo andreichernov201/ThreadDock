@@ -10,7 +10,7 @@ import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from archive.previews import VideoPreviews
 from archive.service import ArchiveService
@@ -21,6 +21,7 @@ from services.cookies import private_scope, remote_profile
 from services.links import normalize_url
 from services.media_ipc import RemoteMedia, connect, media_budget
 from services.pipeline import MediaPipeline
+from services.resources import Pressure
 from tests.support import DatabaseFixture
 from worker.server import Server
 from worker.settings import WorkerSettings, load_worker
@@ -45,6 +46,110 @@ async def synthetic(link, directory, render, prefer, scope):
     )
 
 
+class SharedAdmissionTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
+    """Drive real request framing with in-memory streams, without a socket or worker."""
+
+    def clients(self, slots):
+        settings = replace(
+            self.settings,
+            media_mode="isolated",
+            media_socket=str(self.root / "public.sock"),
+            extra_media_sockets=(str(self.root / "second.sock"),),
+            media_auth_socket=str(self.root / "private.sock"),
+            media_auth_profile="generation",
+            cookies_allowed_user_ids=frozenset({20}),
+            media_shared_slots=slots,
+        )
+        self.pipeline = MediaPipeline(settings, self.database, None)
+        self.scope = private_scope(settings, Destination(20, 1, 20))
+        self.link = normalize_url("https://vm.tiktok.com/abc/")
+        self.pending = asyncio.Queue()
+
+    async def open(self, socket, attempt, profile):
+        reader = asyncio.StreamReader()
+        writer = Mock(drain=AsyncMock())
+        self.pending.put_nowait((attempt, reader, writer))
+        return reader, writer
+
+    def request(self, private=False):
+        client = self.pipeline._remote(self.scope if private else CacheScope.user(20))
+        task = asyncio.create_task(client.resolve(self.link))
+        self.addCleanup(task.cancel)
+        return task
+
+    async def reply(self, connection, error=False):
+        attempt, reader, _ = connection
+        response = Mock(drain=AsyncMock())
+        response.write.side_effect = reader.feed_data
+        if error:
+            body = {"code": "source_rate_limited", "retryable": True, "retry_after": 30}
+            await wire.send(response, attempt, "error", body)
+        else:
+            await wire.send(response, attempt, "result", {"url": self.link.url})
+        reader.feed_eof()
+
+    async def test_cancelled_wait_and_active_lease_then_disconnect_without_replay(self):
+        self.clients(1)
+        with patch("services.media_ipc.connect", side_effect=self.open) as opened:
+            async with asyncio.timeout(5):
+                private = self.request(True)
+                _, _, writer = await self.pending.get()
+                waiting = self.request()
+                await asyncio.sleep(0)
+                waiting.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await waiting
+                with self.assertRaises((TimeoutError, MediaError)):
+                    async with media_budget(0.05):
+                        await self.request()
+                self.assertEqual(opened.await_count, 1)
+                private.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await private
+                writer.transport.abort.assert_called_once()
+                public = self.request()
+                _, reader, _ = await self.pending.get()
+                reader.feed_eof()
+                with self.assertRaises(MediaError) as caught:
+                    await public
+                self.assertEqual(caught.exception.code, "worker_unavailable")
+                self.assertEqual(opened.await_count, 2)
+                recovered = self.request(True)
+                await self.reply(await self.pending.get())
+                self.assertEqual(await recovered, self.link)
+
+    async def test_parallel_profiles_block_third_client_until_rate_limit_response(self):
+        self.clients(2)
+        with patch("services.media_ipc.connect", side_effect=self.open) as opened:
+            async with asyncio.timeout(5):
+                public = self.request()
+                first = await self.pending.get()
+                private = self.request(True)
+                second = await self.pending.get()
+                other = self.request(True)
+                await asyncio.sleep(0)
+                self.assertEqual(opened.await_count, 2)
+                await self.reply(second, error=True)
+                with self.assertRaises(MediaError) as caught:
+                    await private
+                self.assertEqual(caught.exception.retry_after, 30)
+                await self.reply(await self.pending.get())
+                self.assertEqual(await other, self.link)
+                await self.reply(first)
+                self.assertEqual(await public, self.link)
+
+    async def test_disabled_limit_keeps_parallel_socket_pool(self):
+        self.clients(0)
+        with patch("services.media_ipc.connect", side_effect=self.open) as opened:
+            async with asyncio.timeout(5):
+                requests = [self.request(), self.request(), self.request(True)]
+                connections = [await self.pending.get() for _ in requests]
+                self.assertEqual(len({call.args[0] for call in opened.await_args_list}), 3)
+                for connection in connections:
+                    await self.reply(connection)
+                self.assertEqual(await asyncio.gather(*requests), [self.link] * 3)
+
+
 @unittest.skipUnless(hasattr(asyncio, "start_unix_server"), "Requires Unix sockets")
 class MediaIpcTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -58,6 +163,53 @@ class MediaIpcTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(server.wait_closed)
         self.addCleanup(server.close)
         return server
+
+    async def test_shared_slot_wait_uses_deadline_and_authorized_cancellation_returns_capacity(self):
+        settings = replace(
+            self.settings,
+            media_auth_socket=str(self.root / "private.sock"),
+            media_auth_profile="generation",
+            cookies_allowed_user_ids=frozenset({20}),
+            media_shared_slots=1,
+        )
+        scope = private_scope(settings, Destination(20, 1, 20))
+        worker = Server(WorkerSettings(profile=scope.cookie_profile))
+        await self.listen(worker.handle, settings.media_auth_socket)
+        self.addAsyncCleanup(worker.shutdown)
+        pipeline = MediaPipeline(settings, self.database, None)
+        entered = asyncio.Event()
+        disconnected = asyncio.Event()
+
+        async def hold_private(settings, op, params, directory):
+            if settings.profile:
+                entered.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    disconnected.set()
+            return wire.encode_bundle(await synthetic(normalize_url(URL), directory, None, False, None), settings)
+
+        with (
+            patch("services.resources.sample", return_value=Pressure(free=128 * 1024**2)),
+            patch("worker.server.execute", side_effect=hold_private),
+            patch("services.media_ipc.connect", wraps=connect) as opened,
+        ):
+            async with asyncio.timeout(5):
+                private = asyncio.create_task(pipeline.fetch(URL, scope=scope))
+                try:
+                    await entered.wait()
+                    with self.assertRaises((TimeoutError, MediaError)):
+                        async with media_budget(0.05):
+                            await pipeline.fetch(URL, scope=CacheScope.user(20))
+                    self.assertEqual(opened.await_count, 1)
+                finally:
+                    private.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await private
+                await disconnected.wait()
+                result = await pipeline.fetch(URL, scope=CacheScope.user(20))
+                self.assertTrue(result.video.path(result.directory).is_file())
+                self.assertEqual(opened.await_count, 2)
 
     async def test_offline_preview_requires_dedicated_socket_and_unique_file(self):
         path = str(self.root / "preview.sock")
