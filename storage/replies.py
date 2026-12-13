@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass
 from typing import Literal
 
-from core.errors import QueueFull
+from core.errors import InvalidInlineTicket, QueueFull
 from core.models import DeliveryMode
 
 REPLY_SCHEMA = """
@@ -173,6 +173,16 @@ class ReplyStore:
                     SELECT rowid FROM inline_tickets ORDER BY expires_at DESC,rowid DESC LIMIT -1 OFFSET ?)""",
                 (MAX_TICKETS,),
             )
+
+    def _redeem_ticket(self, token: str, user_id: int, url: str, mode: str) -> None:
+        """Called inside the job admission transaction. Queue rejection rolls back redemption."""
+        claim = self.connection.execute(
+            """DELETE FROM inline_tickets
+               WHERE digest=? AND requester_id=? AND url=? AND mode=? AND expires_at>?""",
+            (_digest(token), user_id, url, mode, time.time()),
+        )
+        if claim.rowcount != 1:
+            raise InvalidInlineTicket()
 
     def find_ticket(self, user_id: int, token: str, *, consume: bool = False) -> tuple[str, DeliveryMode] | None:
         digest = _digest(token)

@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 from aiogram.types import Message
 
 from core import texts as T
-from core.errors import QueueFull
+from core.errors import InvalidInlineTicket, QueueFull
 from core.models import Destination
 from handlers.callbacks import media_action
 from handlers.inline_video import start_inline
@@ -146,6 +146,42 @@ class ReplyFairnessTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.database.claim().mode, "audio")
             await start_inline(message, command, app)
             answer.assert_awaited_with(T.text("INLINE_EXPIRED"))
+
+    async def test_ticket_redeemed_even_if_process_stops_immediately_after_enqueue(self):
+        app = Application(self.settings, self.database, SimpleNamespace(id=123), None)
+        message = incoming(chat_id=20)
+        command = SimpleNamespace(args=app.inline_videos.ticket(20, "https://youtu.be/abc", "audio"))
+        with patch.object(app.queue, "wake", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            await start_inline(message, command, app)
+        self.database.close()
+        reopened = Database(self.root / self.database_name, self.root)
+        self.addCleanup(reopened.close)
+        restarted = Application(self.settings, reopened, SimpleNamespace(id=123), None)
+        job = reopened.claim()
+        self.assertEqual(job.mode, "audio")
+        reopened.status(job.id, "uncertain")
+        with patch.object(Message, "answer", new_callable=AsyncMock) as answer:
+            await start_inline(message.model_copy(update={"message_id": 2}), command, restarted)
+            answer.assert_awaited_once_with(T.text("INLINE_EXPIRED"))
+        self.assertIsNone(reopened.claim())
+
+    async def test_admission_rechecks_ticket_identity_payload_and_expiration(self):
+        app = Application(self.settings, self.database, SimpleNamespace(id=123), None)
+        url = "https://youtu.be/abc"
+        ticket = app.inline_videos.ticket(20, url, "audio")
+        owner = Destination(20, 1, 20)
+        for destination, link, mode in (
+            (Destination(21, 1, 21), url, "audio"),
+            (Destination(-1, 1, 20), url, "audio"),
+            (owner, "https://youtu.be/other", "audio"),
+            (owner, url, "video"),
+        ):
+            with self.assertRaises(InvalidInlineTicket):
+                app.submit(destination, link, mode=mode, inline_ticket=ticket)
+        self.assertIsNotNone(app.inline_videos.lookup_ticket(20, ticket))
+        with patch("storage.replies.time.time", return_value=time.time() + 601), self.assertRaises(InvalidInlineTicket):
+            app.submit(owner, url, mode="audio", inline_ticket=ticket)
+        self.assertIsNone(self.database.claim())
 
     async def test_group_callback_checks_actor_permission_before_the_source_quota(self):
         app = Application(replace(self.settings, queue_user_capacity=1), self.database, SimpleNamespace(id=123), None)

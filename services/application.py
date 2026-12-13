@@ -106,6 +106,7 @@ class Application:
         *,
         mode: DeliveryMode | None = None,
         direct: bool = False,
+        inline_ticket: str | None = None,
     ) -> tuple[int, list[str]]:
         errors: list[str] = []
         requests = []
@@ -159,6 +160,7 @@ class Application:
                 self.settings.queue_capacity,
                 render,
                 business_event=event,
+                inline_ticket=inline_ticket,
                 user_capacity=self.settings.queue_user_capacity,
             )
             if requests
