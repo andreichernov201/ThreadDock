@@ -36,7 +36,7 @@ def fixture():
             ),
             "bot": {"environment": {}},
             "media": worker,
-            "egress": {"build": {}},
+            "egress": {"build": {}, "volumes": [{"type": "volume", "source": "gateway", "target": "/run/egress"}]},
             "caddy": {"environment": {}},
         }
     }
@@ -93,6 +93,12 @@ class ProfileTests(unittest.TestCase):
             self.skipTest("Compose plugin missing")
         for auth in (True, False):
             model = profiles.configure(profiles.compose_model(auth), profiles.PROFILES["small"], DIGESTS, auth)
+            if auth:
+                swapped = profiles.compose_model(True)
+                a, b = swapped["services"]["egress"]["volumes"]
+                a["target"], b["target"] = b["target"], a["target"]
+                with self.assertRaises(ValueError):
+                    profiles.configure(swapped, profiles.PROFILES["small"], DIGESTS, True)
             self.assertNotIn("tdfixture", json.dumps(model))
             self.assertNotIn("/fixture", json.dumps(model))
             with tempfile.TemporaryDirectory() as temp:

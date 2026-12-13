@@ -23,7 +23,12 @@ assert not any(os.path.exists(p) for p in ("/app/data","/app/archive","/app/stor
 assert os.path.isfile("/run/secrets/cookies.txt") == (sys.argv[1]=="media-auth")
 assert [n for _, n in socket.if_nameindex()] == ["lo"]
 assert os.getuid() == 10002
-socket.socket(socket.AF_UNIX).connect("/run/egress/connect.sock")
+with socket.socket(socket.AF_UNIX) as gateway:
+    gateway.settimeout(3)
+    gateway.connect("/run/egress/connect.sock")
+    if sys.argv[1]=="media-auth":
+        gateway.sendall(b"example.org\n")
+        assert gateway.recv(1)==b""
 ' "$service"
 done
 "${compose[@]}" run --build --rm --no-deps --entrypoint python bot -c '

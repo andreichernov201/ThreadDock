@@ -117,6 +117,17 @@ def configure(model: dict, profile: Profile, digests: dict[str, str], authorized
         "MAX_UPLOAD_MB": profile.output_mb,
         "MAX_DURATION_SECONDS": profile.duration,
     }
+    gateway = services["egress"]
+    expected_mounts = {"/run/egress": "gateway"}
+    if authorized:
+        expected_mounts["/run/egress-auth"] = "auth-gateway"
+    mounts = gateway.get("volumes", [])
+    if (
+        len(mounts) != len(expected_mounts)
+        or any(v.get("type") != "volume" or expected_mounts.get(v["target"]) != v["source"] for v in mounts)
+        or (gateway.get("environment", {}).get("ENABLE_AUTH_GATEWAY") == "1") != authorized
+    ):
+        raise ValueError("Invalid gateway separation")
     for name, service in services.items():
         role = "media" if name in {"preview", "media-auth"} else name
         service.pop("build", None)
@@ -161,6 +172,7 @@ def configure(model: dict, profile: Profile, digests: dict[str, str], authorized
                 raise ValueError("Unsafe worker template")
             expected = {"/run/egress": "gateway"}
             if name == "media-auth":
+                expected["/run/egress"] = "auth-gateway"
                 expected["/run/media-auth"] = "authorized-ipc"
                 expected["/run/secrets/cookies.txt"] = "/fixture"
             else:

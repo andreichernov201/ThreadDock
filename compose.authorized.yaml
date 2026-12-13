@@ -1,4 +1,9 @@
 services:
+  egress:
+    environment: {ENABLE_AUTH_GATEWAY: "1"}
+    volumes: ["auth-gateway:/run/egress-auth"]
+    healthcheck:
+      test: ["CMD", "python", "-B", "-c", "import socket; [socket.socket(socket.AF_UNIX).connect('/run/'+p+'/connect.sock') for p in ('egress','egress-auth')]"]
   bot:
     environment:
       MEDIA_AUTH_SOCKET: /run/media-auth/authorized.sock
@@ -32,7 +37,7 @@ services:
       driver: local
       options: {max-size: 2m, max-file: "2"}
     volumes:
-      - gateway:/run/egress:ro
+      - auth-gateway:/run/egress:ro
       - authorized-ipc:/run/media-auth
       - type: bind
         source: ${WORKER_COOKIE_PATH:?Specify dedicated read-only file}
@@ -47,6 +52,12 @@ services:
       timeout: 8s
       retries: 3
 volumes:
+  auth-gateway:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,nr_inodes=32,uid=10003,gid=10001,mode=0750,nosuid,nodev,noexec"
   authorized-ipc:
     driver: local
     driver_opts:
