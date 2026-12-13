@@ -31,6 +31,7 @@ class CacheScope:
     kind: Literal["user", "group", "business", "local"]
     subject: int = 0
     business_id: str = ""
+    cookie_profile: str = ""
 
     @classmethod
     def user(cls, user_id: int) -> CacheScope:
@@ -44,8 +45,22 @@ class CacheScope:
             return cls("group", chat_id)
         return cls.user(requester_id)
 
+    def media_key(self, base: str) -> str:
+        # Only explicitly authenticated jobs carry a profile. Existing jobs and
+        # callbacks never gain privileges when an operator expands the allowlist.
+        return f"cookies-v1:{self.cookie_profile}:{base}" if self.cookie_profile else base
+
+    def for_job(self, media_key: str) -> CacheScope:
+        if media_key.startswith("cookies-v1:"):
+            return replace(self, cookie_profile=media_key.split(":", 2)[1])
+        return self
+
     def key(self, base: str) -> str:
-        identity = ["cache-v1", self.kind, self.subject, self.business_id, base]
+        return self.stored_key(self.media_key(base))
+
+    def stored_key(self, media_key: str, *, legacy: bool = False) -> str:
+        # v1 could mix public and authenticated responses. Use only for dedup.
+        identity = ["cache-v1" if legacy else "cache-v2", self.kind, self.subject, self.business_id, media_key]
         return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -74,13 +89,13 @@ class Job:
     @property
     def cache_scope(self) -> CacheScope:
         d = self.destination
-        return CacheScope.route(d.chat_id, d.requester_id, d.business_id)
+        return CacheScope.route(d.chat_id, d.requester_id, d.business_id).for_job(self.media_key)
 
     @property
     def cache_key(self) -> str:
         # The persisted media identity predates audience isolation. Also scope
         # jobs restored from old databases, including retries and callbacks.
-        return self.cache_scope.key(self.media_key)
+        return self.cache_scope.stored_key(self.media_key)
 
 
 @dataclass(frozen=True)

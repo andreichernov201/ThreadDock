@@ -31,7 +31,7 @@ async def handle_links(message: Message, app: Application) -> None:
         return
     entities = message.entities if message.text else message.caption_entities
     try:
-        _, errors = app.submit(destination, text, entities or ())
+        _, errors = app.submit(destination, text, entities or (), direct=message.chat.type == "private")
     except MediaError as error:
         await app.delivery.text(destination, str(error))
         return

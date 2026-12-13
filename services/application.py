@@ -10,8 +10,9 @@ from aiogram.types import BusinessConnection, Message
 from archive.service import ArchiveService
 from config import Settings
 from core import texts as T
-from core.models import DeliveryMode, Destination, RenderOptions
+from core.models import CacheScope, DeliveryMode, Destination, RenderOptions
 from services.access import sender_permitted
+from services.cookies import private_scope
 from services.delivery import TelegramDelivery
 from services.http import PublicHttp
 from services.inline_video import InlineVideos
@@ -89,7 +90,13 @@ class Application:
         return destination if await sender_permitted(self.bot, self.database, destination) else None
 
     def submit(
-        self, destination: Destination, text: str, entities=(), *, mode: DeliveryMode | None = None
+        self,
+        destination: Destination,
+        text: str,
+        entities=(),
+        *,
+        mode: DeliveryMode | None = None,
+        direct: bool = False,
     ) -> tuple[int, list[str]]:
         errors: list[str] = []
         requests = []
@@ -102,6 +109,11 @@ class Application:
         )
         prefs = self.database.preferences(scope, subject)
         render = RenderOptions(prefs["photo_seconds"], prefs["live_limit"])
+        cache_scope = (
+            private_scope(self.settings, destination)
+            if direct
+            else CacheScope.route(destination.chat_id, destination.requester_id, destination.business_id)
+        )
         for url in extract_urls(text, entities):
             try:
                 link = normalize_url(url)
@@ -115,7 +127,7 @@ class Application:
                 request_key = (
                     f"message:{destination.business_id}:{destination.chat_id}:{destination.message_id}:{link.cache_key}"
                 )
-                requests.append((request_key, link.url, render.cache_key(link.cache_key)))
+                requests.append((request_key, link.url, cache_scope.media_key(render.cache_key(link.cache_key))))
         if not self.accepting:
             return 0, [T.text("SERVICES_APPLICATION_RESTARTING")]
         mode = mode or ("album" if prefs["mode"] == "photos" else "video")

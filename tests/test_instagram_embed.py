@@ -1,12 +1,14 @@
 import importlib.util
 import json
 import unittest
+import warnings
 from dataclasses import replace
 from http.cookiejar import Cookie, MozillaCookieJar
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from core.errors import MediaError
+from services.cookies import local_scope
 from services.instagram import InstagramEmbed, InstagramGalleryError, parse_embed, video_post_id
 from services.links import normalize_url
 from tests.support import DatabaseFixture
@@ -92,6 +94,32 @@ class EmbedHttpTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         context.__aenter__.return_value = session
         return context, session
 
+    async def test_malformed_jar_does_not_emit_parser_details(self):
+        path = self.root / "synthetic"
+        marker = "SYNTHETIC_INVALID_EXPIRY"
+        row = ["example.invalid", "FALSE", "/", "FALSE", marker, "unused", ""]
+        path.write_text("# Netscape HTTP Cookie File\n" + "\t".join(row) + "\n")
+        settings = replace(self.settings, cookies_file=path)
+        embed = InstagramEmbed(settings, None, scope=local_scope(settings, use_cookies=True))
+        with warnings.catch_warnings(record=True) as captured, self.assertRaises(MediaError) as caught:
+            warnings.simplefilter("always")
+            await embed.entries(normalize_url("https://www.instagram.com/reel/wanted/"))
+        self.assertEqual(caught.exception.code, "authentication")
+        self.assertNotIn(marker, str(caught.exception))
+        self.assertTrue(caught.exception.__suppress_context__)
+        self.assertEqual(len(captured), 0)
+
+    async def test_public_embed_does_not_open_configured_cookie_jar(self):
+        settings = replace(self.settings, cookies_file=self.root / "unused")
+        embed = InstagramEmbed(settings, SimpleNamespace(proxy=SimpleNamespace(url="http://guard")))
+        context, _ = self.context(self.response(page(video()).encode()))
+        with (
+            patch("services.instagram.MozillaCookieJar") as jar,
+            patch("curl_cffi.requests.AsyncSession", return_value=context),
+        ):
+            await embed.entries(normalize_url("https://www.instagram.com/reel/wanted/"))
+        jar.assert_not_called()
+
     async def test_only_instagram_cookies_reach_fixed_origin_and_original_is_unchanged(self):
         path = self.root / "session.txt"
         jar = MozillaCookieJar(str(path))
@@ -107,8 +135,11 @@ class EmbedHttpTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         original = path.read_bytes()
         response = self.response(page(video()).encode())
         context, session = self.context(response)
+        settings = replace(self.settings, cookies_file=path)
         embed = InstagramEmbed(
-            replace(self.settings, cookies_file=path), SimpleNamespace(proxy=SimpleNamespace(url="http://guard"))
+            settings,
+            SimpleNamespace(proxy=SimpleNamespace(url="http://guard")),
+            scope=local_scope(settings, use_cookies=True),
         )
         with patch("curl_cffi.requests.AsyncSession", return_value=context) as factory:
             entries = await embed.entries(normalize_url("https://www.instagram.com/reel/wanted/"))

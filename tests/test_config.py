@@ -20,6 +20,13 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(settings.groups_enabled, frozenset({-1, -2}))
         self.assertFalse(settings.business_enabled)
 
+    def test_cookie_access_requires_explicit_positive_user_ids(self):
+        self.assertFalse(self.settings({}).cookies_allowed_user_ids)
+        self.assertEqual(self.settings({"COOKIES_ALLOWED_USER_IDS": "10, 20"}).cookies_allowed_user_ids, {10, 20})
+        for value in ("0", "-1", "*", "10, bad"):
+            with self.assertRaises(ValueError):
+                self.settings({"COOKIES_ALLOWED_USER_IDS": value})
+
     def test_bad_numbers_boolean_and_ids(self):
         for environment in (
             {"DOWNLOAD_WORKERS": "0"},

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from core.errors import MediaError
+from services.cookies import local_scope
 from services.links import normalize_url
 from services.processes import ProcessResult
 from services.ytdlp import YtDlpAdapter, build_command, source_error
@@ -92,7 +93,7 @@ class SessionPreservationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase
                 work = self.root / name
                 work.mkdir()
                 with self.assertRaises(MediaError):
-                    await YtDlpAdapter(settings).download(
+                    await YtDlpAdapter(settings, scope=local_scope(settings, use_cookies=True)).download(
                         normalize_url("https://www.instagram.com/reel/example/"), work
                     )
         self.assertEqual(copies, [b"fixture-session", b"fixture-session"])

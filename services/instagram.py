@@ -3,11 +3,14 @@
 import asyncio
 import json
 import re
+import warnings
 from http.cookiejar import CookieJar, MozillaCookieJar
 
 from config import Settings
 from core import texts as T
 from core.errors import MediaError
+from core.models import CacheScope
+from services.cookies import cookie_path
 from services.http import PublicHttp, check_https_url, response_error
 from services.links import VideoLink
 
@@ -69,7 +72,8 @@ def parse_embed(page: str, expected_id: str, maximum: int) -> list[tuple[str, di
 
 
 class InstagramEmbed:
-    def __init__(self, settings: Settings, http: PublicHttp):
+    def __init__(self, settings: Settings, http: PublicHttp, *, scope: CacheScope | None = None):
+        self.scope = scope
         self.settings, self.http = settings, http
 
     async def entries(self, link: VideoLink) -> list[tuple[str, dict]]:
@@ -85,12 +89,16 @@ class InstagramEmbed:
         except ImportError as error:
             raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="instagram_embed_missing") from error
         jar = CookieJar()
-        if self.settings.cookies_file:
-            source = MozillaCookieJar(str(self.settings.cookies_file))
+        if original := cookie_path(self.settings, self.scope):
+            source = MozillaCookieJar(str(original))
             try:
-                source.load(ignore_discard=True)
-            except (OSError, ValueError) as error:
-                raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="authentication") from error
+                # A malformed Netscape row can make the standard library emit a
+                # traceback containing the input before it raises LoadError.
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", category=UserWarning, module=r"http\.cookiejar$")
+                    source.load(ignore_discard=True)
+            except (OSError, ValueError):
+                raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="authentication") from None
             for cookie in source:
                 if cookie.domain.lstrip(".").lower() == "instagram.com" or cookie.domain.lower().endswith(
                     ".instagram.com"

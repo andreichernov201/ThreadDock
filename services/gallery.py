@@ -16,7 +16,8 @@ from urllib.parse import urlsplit
 from config import Settings
 from core import texts as T
 from core.errors import MediaError
-from core.models import Asset, MediaBundle
+from core.models import Asset, CacheScope, MediaBundle
+from services.cookies import cookie_path
 from services.http import DownloadBudget, PublicHttp
 from services.links import VideoLink, normalize_url
 from services.media import MediaTools
@@ -69,7 +70,8 @@ def parse_gallery(payload: bytes, maximum: int, story_id: str = "") -> list[tupl
 
 
 class GalleryAdapter:
-    def __init__(self, settings: Settings, http: PublicHttp, tools: MediaTools):
+    def __init__(self, settings: Settings, http: PublicHttp, tools: MediaTools, *, scope: CacheScope | None = None):
+        self.scope = scope
         self.settings, self.http, self.tools = settings, http, tools
 
     async def download(self, link: VideoLink, directory: Path) -> MediaBundle:
@@ -106,9 +108,9 @@ class GalleryAdapter:
                 "-o",
                 "extractor.tiktok.audio=true",
             ]
-            if self.settings.cookies_file:
+            if original := cookie_path(self.settings, self.scope):
                 cookies = directory / "gallery-cookies.txt"
-                shutil.copyfile(self.settings.cookies_file, cookies)
+                shutil.copyfile(original, cookies)
                 command += ["--cookies", str(cookies)]
             result = await run_process(
                 command + ["--", target],
