@@ -1332,6 +1332,20 @@ class ArchiveRepository:
             row["result"] = json.loads(row["result"])
         return row
 
+    def reserve_unlock_attempt(self, owner_id: int) -> bool:
+        """Charge before verification. Cancellation or restart leaves the charge in place."""
+        now = time.time()
+        with self.db:
+            result = self.db.execute(
+                """INSERT INTO archive_unlock_limits(owner_id, failures) VALUES (?, 1)
+                   ON CONFLICT(owner_id) DO UPDATE SET
+                     failures=CASE WHEN failures >= 4 THEN 0 ELSE failures + 1 END,
+                     blocked_until=CASE WHEN failures >= 4 THEN ? ELSE 0 END
+                   WHERE blocked_until <= ?""",
+                (owner_id, now + 300, now),
+            )
+            return result.rowcount == 1
+
     def session(self, raw_token: str) -> dict | None:
         return _dict(
             self.db.execute(
