@@ -744,6 +744,7 @@ small,
 .media-preview {
   width: 100%;
   height: 150px;
+  padding: 0;
   background: var(--soft);
   display: flex;
   align-items: center;
@@ -759,22 +760,28 @@ small,
 .media-preview img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
 }
 .media-info {
   padding: 12px;
 }
-.media-info strong {
+.media-info strong,
+.media-info small span {
   display: block;
-  font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.media-info strong {
+  font-size: 11px;
 }
 .media-info small {
   font-size: 9px;
   display: block;
   margin: 4px 0 9px;
+}
+.media-info .badge {
+  margin-inline-end: 8px;
 }
 .analytics-grid {
   display: grid;

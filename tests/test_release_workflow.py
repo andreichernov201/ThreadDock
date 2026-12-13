@@ -1,0 +1,84 @@
+"""Pin the release/deploy trigger policy without GitHub or production access."""
+
+import re
+import unittest
+from pathlib import Path
+
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "pipeline.yml"
+OWNER = "andreichernov201"
+SHA = "a" * 40
+
+
+def condition(workflow: str, name: str) -> str:
+    job = re.search(rf"(?ms)^  {name}:\n(.*?)(?=^  [\w-]+:\n|\Z)", workflow)[1]
+    return re.search(r"(?m)^    if: >-\n((?:^      .*\n)+)", job)[1].strip()
+
+
+def matches(guard: str, values: dict[str, object]) -> bool:
+    # Deliberately only accept the conjunction of exact equality tests used by
+    # these two guards. A new expression shape requires new compatibility tests.
+    decisions = []
+    for clause in guard.split("&&"):
+        left, right = clause.strip().split(" == ")
+        if right.startswith("'") and right.endswith("'"):
+            expected = right[1:-1]
+        elif right.isdecimal():
+            expected = int(right)
+        else:
+            expected = values[right]
+        actual = values[left]
+        if isinstance(actual, str) and isinstance(expected, str):
+            decisions.append(actual.casefold() == expected.casefold())
+        else:
+            decisions.append(actual == expected)
+    return all(decisions)
+
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    def test_only_exact_owner_dispatch_can_release_or_deploy(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        valid = {
+            "github.event_name": "workflow_dispatch",
+            "github.ref": "refs/heads/main",
+            "github.repository": "andreichernov201/ThreadDock",
+            "github.event.sender.id": 109844848,
+            "github.actor": OWNER,
+            "github.triggering_actor": OWNER,
+            "github.run_attempt": "1",
+            "inputs.production_sha": SHA,
+            "github.sha": SHA,
+            "vars.DEPLOY_ENABLED": "true",
+        }
+        invalid = {
+            "github.event_name": ("push", "pull_request"),
+            "github.ref": ("refs/heads/codex/candidate", "refs/tags/main"),
+            "github.repository": ("other/ThreadDock",),
+            "github.event.sender.id": (12345, None),
+            "github.actor": ("other",),
+            "github.triggering_actor": ("other",),
+            "github.run_attempt": ("2",),
+            "inputs.production_sha": ("", "b" * 40, SHA[:7]),
+            "github.sha": ("b" * 40,),
+            "vars.DEPLOY_ENABLED": ("false", ""),
+        }
+        for job in ("release", "deploy"):
+            guard = condition(workflow, job)
+            self.assertTrue(matches(guard, valid))
+            for key, wrong_values in invalid.items():
+                for wrong in wrong_values:
+                    with self.subTest(job=job, key=key, wrong=wrong):
+                        self.assertFalse(matches(guard, valid | {key: wrong}))
+
+    def test_deploy_needs_signed_release_and_keeps_protected_environment(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        image = workflow.split("\n  image:\n", 1)[1].split("\n  release:\n", 1)[0]
+        release = workflow.split("\n  release:\n", 1)[1].split("\n  development:\n", 1)[0]
+        deploy = workflow.split("\n  deploy:\n", 1)[1]
+        self.assertIn("needs: [security, codeql, compatibility, test, development]", image)
+        self.assertTrue(release.startswith("    needs: image\n"))
+        self.assertRegex(deploy, r"(?m)^    needs: \[[^\n]*\brelease\b[^\n]*\]$")
+        self.assertIn("\n    environment: production\n", deploy)
+        for job in (release, deploy):
+            self.assertIn('test "$GITHUB_REF" = refs/heads/main', job)
+            self.assertIn('test "$ACCEPTED_SHA" = "$GITHUB_SHA"', job)
+            self.assertIn('test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"', job)

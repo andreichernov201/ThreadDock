@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      production_sha:
+        description: 'Full, accepted main SHA to publish and deploy; blank runs CI only'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -181,6 +186,9 @@ jobs:
             echo 'Core unexpectedly accepted local media mode' >&2
             exit 1
           fi
+      - name: Build opt-in media candidate for PR checks only
+        if: github.event_name == 'pull_request'
+        run: docker build --build-arg MEDIA_VARIANT=minimal --target media-worker -t threaddock:media-worker-minimal .
       - name: Trivy scan of the verified runtime image
         shell: bash
         working-directory: ${{ runner.temp }}
@@ -189,7 +197,7 @@ jobs:
           echo 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tgz' | sha256sum -c -
           tar xzf trivy.tgz trivy
           targets=(ci media-worker egress)
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then targets+=(core-isolated); fi
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then targets+=(core-isolated media-worker-minimal); fi
           for target in "${targets[@]}"; do
             image="threaddock:$target"
             ./trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL --no-progress "$image"
@@ -201,6 +209,12 @@ jobs:
           name: image-sbom
           path: ${{ runner.temp }}/*.cdx.json
           if-no-files-found: error
+      - name: Apply the strict release threshold to the opt-in media candidate
+        if: github.event_name == 'pull_request'
+        working-directory: ${{ runner.temp }}
+        run: |
+          ./trivy image --image-src docker --scanners vuln --severity CRITICAL --exit-code 1 --no-progress threaddock:media-worker-minimal
+          ./trivy image --image-src docker --scanners vuln --severity HIGH --ignore-unfixed --exit-code 1 --no-progress threaddock:media-worker-minimal
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
         with:
           cosign-release: v3.1.6
@@ -225,7 +239,11 @@ jobs:
           if-no-files-found: error
   release:
     needs: image
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'andreichernov201/ThreadDock' &&
+      github.event.sender.id == 109844848 && github.actor == 'andreichernov201' && github.triggering_actor == 'andreichernov201' &&
+      github.run_attempt == '1' && inputs.production_sha == github.sha && vars.DEPLOY_ENABLED == 'true'
     permissions:
       contents: read
       packages: write
@@ -255,8 +273,11 @@ jobs:
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
+          ACCEPTED_SHA: ${{ inputs.production_sha }}
         working-directory: ${{ runner.temp }}
         run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$ACCEPTED_SHA" = "$GITHUB_SHA"
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
           alerts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/code-scanning/alerts?state=open&ref=refs/heads/main" --jq '.[] | select(.rule.security_severity_level=="high" or .rule.security_severity_level=="critical") | .number')
           test -z "$alerts"
@@ -326,10 +347,10 @@ jobs:
   deploy:
     needs: [compatibility, test, image, development, security, codeql, release]
     if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
       github.repository == 'andreichernov201/ThreadDock' &&
       github.event.sender.id == 109844848 && github.actor == 'andreichernov201' && github.triggering_actor == 'andreichernov201' &&
-      vars.DEPLOY_ENABLED == 'true'
+      github.run_attempt == '1' && inputs.production_sha == github.sha && vars.DEPLOY_ENABLED == 'true'
     environment: production
     permissions:
       contents: read
@@ -346,7 +367,11 @@ jobs:
       - name: Reject superseded runs
         env:
           GH_TOKEN: ${{ github.token }}
-        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          ACCEPTED_SHA: ${{ inputs.production_sha }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$ACCEPTED_SHA" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
       - name: Deploy the tested commit
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
@@ -393,7 +418,7 @@ jobs:
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "mkdir -p /opt/threaddock/releases/$GITHUB_SHA"
           scp -F "$RUNNER_TEMP/deploy-ssh/config" "$RUNNER_TEMP/source.tar.gz" "deploy:/opt/threaddock/releases/$GITHUB_SHA/source.tar.gz"
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "set -eu; cd /opt/threaddock/releases/$GITHUB_SHA; tar -xzf source.tar.gz"
-          printf '%s' "$REGISTRY_TOKEN" | ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "cd /opt/threaddock/releases/$GITHUB_SHA; bash scripts/deploy.sh $GITHUB_SHA $IMAGE_REFERENCE $REGISTRY_USER $VPS_HOST"
+          printf '%s' "$REGISTRY_TOKEN" | ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "cd /opt/threaddock/releases/$GITHUB_SHA; bash scripts/deploy.sh $GITHUB_SHA $IMAGE_REFERENCE $REGISTRY_USER"
           archive_url=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "cat /opt/threaddock/shared/web-origin")
           [[ "$archive_url" =~ ^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(:443)?$ ]] || fail 'Invalid archive HTTPS origin.'
           curl --fail --silent --show-error --max-time 20 --retry 3 --retry-delay 3 "$archive_url/healthz" -o /dev/null

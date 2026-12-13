@@ -1,9 +1,11 @@
+import io
 import json
 import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -11,6 +13,18 @@ from unittest.mock import patch
 from scripts import deployment_profiles as profiles
 
 DIGESTS = {key: "sha256:" + "a" * 64 for key in profiles.IMAGES}
+
+
+def small_slices(root):
+    for path, settings in (
+        (root, {"memory.low": 256, "memory.high": 1408, "memory.max": 1536}),
+        (root / "threaddock-core.slice", {"memory.low": 256, "memory.max": 384, "cpu.weight": 200}),
+        (root / "threaddock-media.slice", {"memory.high": 728, "memory.max": 832, "cpu.weight": 100}),
+    ):
+        path.mkdir(exist_ok=True)
+        (path / "cgroup.subtree_control").write_text("cpu memory pids\n")
+        for key, value in settings.items():
+            (path / key).write_text(f"{value * 1024**2 if key.startswith('memory.') else value}\n")
 
 
 def fixture():
@@ -87,12 +101,83 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 profiles.check_scratch("media", 2048)
 
+    def test_shared_media_requires_both_flags(self):
+        argv = ["profiles", "small", "--shared-media"]
+        for role, digest in DIGESTS.items():
+            argv.extend(["--" + role, digest])
+        for flag in ("--authorized", "--systemd"):
+            with patch("sys.argv", argv + [flag]), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                profiles.main()
+            self.assertEqual(exc.exception.code, 2)
+
+    def test_shared_media_rejects_bad_slices_before_raising_caps(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(profiles, "CGROUP", Path(temp)):
+            root = Path(temp)
+            core = root / "threaddock-core.slice"
+            media = root / "threaddock-media.slice"
+            for path, bad in (
+                (root / "memory.max", "max"),
+                (root / "memory.high", "0"),
+                (root / "memory.low", "0"),
+                (core / "memory.low", "0"),
+                (core / "cpu.weight", "100"),
+                (media / "memory.max", str(1024 * 1024**2)),
+                (media / "memory.high", "max"),
+                (media / "cgroup.subtree_control", "cpu pids"),
+                (media / "cpu.weight", None),
+            ):
+                small_slices(root)
+                if bad is None:
+                    path.unlink()
+                else:
+                    path.write_text(bad)
+                model = {"services": {"media": {"mem_limit": "416m"}, "media-auth": {"mem_limit": "416m"}}}
+                with self.subTest(path=path), self.assertRaises((OSError, ValueError)):
+                    profiles.configure_shared_media(model, profiles.PROFILES["small"])
+                self.assertEqual(model["services"]["media"], {"mem_limit": "416m"})
+
+    def test_shared_media_cli(self):
+        argv = ["profiles", "small", "--shared-media", "--systemd", "--authorized"]
+        for role, digest in DIGESTS.items():
+            argv.extend(["--" + role, digest])
+        model = fixture()
+        model["services"]["media-auth"] = {}
+        output = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(profiles, "CGROUP", Path(temp)),
+            patch("sys.argv", argv),
+            patch.object(profiles, "compose_model", return_value=model),
+            patch.object(profiles, "configure", return_value=model),
+            patch.object(profiles, "check_scratch") as scratch,
+            redirect_stdout(output),
+        ):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                profiles.main()
+            self.assertEqual(output.getvalue(), "")
+            scratch.reset_mock()
+            small_slices(Path(temp))
+            profiles.main()
+            self.assertEqual(scratch.call_count, 2)
+        services = json.loads(output.getvalue())["services"]
+        for name in ("media", "media-auth"):
+            self.assertEqual(services[name]["mem_limit"], "624m")
+            self.assertEqual(services[name]["memswap_limit"], "624m")
+            self.assertEqual(services[name]["cgroup_parent"], "threaddock-media.slice")
+        self.assertEqual(services["bot"]["cgroup_parent"], "threaddock-core.slice")
+        for name in ("egress", "caddy", "preview"):
+            self.assertEqual(services[name]["cgroup_parent"], "threaddock.slice")
+
     @unittest.skipUnless(shutil.which("docker") and os.name == "posix", "Docker Compose required")
     def test_real_compose_roundtrip(self):
         if subprocess.run(["docker", "compose", "version"], capture_output=True).returncode:
             self.skipTest("Compose plugin missing")
-        for auth in (True, False):
+        for auth, shared in ((False, False), (True, False), (True, True)):
             model = profiles.configure(profiles.compose_model(auth), profiles.PROFILES["small"], DIGESTS, auth)
+            if shared:
+                with tempfile.TemporaryDirectory() as temp, patch.object(profiles, "CGROUP", Path(temp)):
+                    small_slices(Path(temp))
+                    profiles.configure_shared_media(model, profiles.PROFILES["small"])
             if auth:
                 swapped = profiles.compose_model(True)
                 a, b = swapped["services"]["egress"]["volumes"]
@@ -137,3 +222,9 @@ class ProfileTests(unittest.TestCase):
                     self.assertIn("@sha256:", service["image"])
                 if auth:
                     self.assertIn("/example", json.dumps(services["media-auth"]))
+                    for name in ("media", "media-auth"):
+                        self.assertEqual(int(services[name]["mem_limit"]), (624 if shared else 416) * 1024**2)
+                        self.assertEqual(services[name]["mem_limit"], services[name]["memswap_limit"])
+                        if shared:
+                            self.assertEqual(services[name]["cgroup_parent"], "threaddock-media.slice")
+                    self.assertEqual(int(services["preview"]["mem_limit"]), 192 * 1024**2)

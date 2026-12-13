@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.backup import DATABASE, backup
 from scripts.receive_offsite import receive
@@ -19,6 +20,34 @@ from tests.test_archive import ArchiveFixture
 
 
 class BackupSafetyTests(unittest.TestCase):
+    def test_controlled_update_space_preflight_never_creates_a_copy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            volume = root / "volume"
+            volume.mkdir()
+            recipients = root / "recipients"
+            recipients.write_text("synthetic-public-recipient")
+            destination = root / "release.full.tar.age"
+            options = {"recipients": recipients, "check": True, "require_space": True}
+            database = volume / DATABASE
+            with self.assertRaises(FileNotFoundError):
+                backup(volume, destination, **options)
+            database.touch()
+            with self.assertRaisesRegex(ValueError, "nonempty database"):
+                backup(volume, destination, **options)
+            database.write_bytes(b"fixture metadata only")
+            with patch("scripts.backup.shutil.disk_usage") as capacity, patch("scripts.backup.subprocess.run") as age:
+                capacity.return_value.free = 1024**2
+                with self.assertRaisesRegex(ValueError, "Insufficient space"):
+                    backup(volume, destination, **options)
+                age.assert_not_called()
+                capacity.return_value.free = 1024**3
+                age.return_value.returncode = 0
+                backup(volume, destination, **options)
+                age.assert_called_once()
+            self.assertFalse(destination.exists())
+            self.assertEqual(database.read_bytes(), b"fixture metadata only")
+
     def test_invalid_member_type_path_size_or_digest_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

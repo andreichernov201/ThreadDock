@@ -591,7 +591,11 @@ const assert = require("node:assert/strict");
         const layoutRequests = [];
         const webp = Buffer.from("UklGRjYAAABXRUJQVlA4ICoAAACwAQCdASoQABAAAgA0JaACdLoABDAAAP7eEn/wQW1Hphx4f9x2Buu8QAA=", "base64");
         const farVideo = { ...testMedia[1], id: "9".repeat(32), filename: "offscreen.mp4" };
+        const photos = ["portrait", "landscape"].map((shape, i) => ({
+            ...testMedia[0], id: String(6 + i).repeat(32), filename: shape + ".svg", mime_type: "image/svg+xml",
+        }));
         const gallery = [
+            ...photos,
             testMedia[1],
             ...Array.from({ length: 24 }, (_, i) => ({
                 ...testMedia[4], id: (100 + i).toString(16).padStart(32, "0"), filename: `fixture-${i}.pdf`,
@@ -653,6 +657,16 @@ const assert = require("node:assert/strict");
                 return route.fulfill({ contentType: "image/webp", body: webp }).catch(() => {});
             }
             if (endpoint.endsWith("/file")) {
+                const photo = photos.find(({ id }) => endpoint === `/api/media/${id}/file`);
+                if (photo) {
+                    const [width, height] = photo === photos[0] ? [90, 240] : [240, 90];
+                    return route.fulfill({
+                        contentType: photo.mime_type,
+                        body: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">
+                            <rect width="100%" height="100%" fill="#253440" stroke="#87b7df" stroke-width="14"/>
+                            <circle cx="50%" cy="50%" r="23" fill="#8fc7a5"/></svg>`,
+                    });
+                }
                 const file = testMedia.find(({ id }) => endpoint.includes(id));
                 return route.fulfill({ contentType: file?.mime_type || "application/octet-stream", body: "synthetic media" });
             }
@@ -706,8 +720,36 @@ const assert = require("node:assert/strict");
             await layout.locator('dialog button[data-action="close-modal"]').click();
         }
 
+        async function checkGalleryPreviews() {
+            for (const photo of photos) {
+                const image = layout.locator(`#preview-${photo.id} img`);
+                const result = await image.evaluate(async (img) => {
+                    await img.decode();
+                    const preview = img.parentElement;
+                    return {
+                        portrait: img.naturalHeight > img.naturalWidth,
+                        fit: getComputedStyle(img).objectFit,
+                        fullWidth: img.clientWidth === preview.clientWidth && preview.clientWidth === preview.parentElement.clientWidth,
+                        fullHeight: img.clientHeight === preview.clientHeight,
+                    };
+                });
+                assert.deepEqual(result, { portrait: photo === photos[0], fit: "contain", fullWidth: true, fullHeight: true });
+            }
+            const info = layout.locator(".media-info").first();
+            assert((await info.textContent()).includes(longName));
+            assert(await info.evaluate((node) => node.scrollWidth <= node.clientWidth), "Gallery metadata overflows its card");
+            const icon = layout.locator('.media-preview[data-kind="document"] .icon').first();
+            assert(await icon.evaluate((svg) => {
+                const bounds = svg.getBoundingClientRect();
+                const preview = svg.parentElement.getBoundingClientRect();
+                return bounds.width > 0 && bounds.height > 0 &&
+                    Math.abs(bounds.left + bounds.right - preview.left - preview.right) < 1 &&
+                    Math.abs(bounds.top + bounds.bottom - preview.top - preview.bottom) < 1;
+            }), "Gallery fallback icon is not centered");
+        }
         await layout.locator('.bottom-nav [data-view="gallery"]').click();
         await layout.locator(`#preview-${firstVideo.id} img`).waitFor();
+        await checkGalleryPreviews();
         await screenshot("layout-gallery-video-preview-320", layout);
         assert(!layoutRequests.includes(`/api/media/${farVideo.id}/preview`));
         await layout.locator(`#preview-${farVideo.id}`).scrollIntoViewIfNeeded();
@@ -721,6 +763,7 @@ const assert = require("node:assert/strict");
             return box && box.height > 0 && box.top >= 0 && box.bottom < innerHeight && image.complete;
         }, firstVideo.id);
         await layout.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await checkGalleryPreviews();
         await screenshot("layout-gallery-video-preview-1200", layout);
         await layout.locator('.bottom-nav [data-view="feed"]').click();
         await layout.getByText("Synthetic alpha record", { exact: true }).waitFor();

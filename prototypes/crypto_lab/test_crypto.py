@@ -231,6 +231,141 @@ class AttachmentTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
 
 
 class SnapshotTests(ArchiveFixture, unittest.TestCase):
+    def _sealed_rotation_fixture(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        from prototypes.crypto_lab.snapshot import SnapshotKeys, seal_fixture
+
+        data = b"A" * BLOCK_BYTES + b"finish"
+        message = self.ingest(archived=True, body="rotationword", media=[self.photo(size=len(data))])
+        self.ingest(20, body="hiddenrotation")
+        ref = BlobRef(10, self.repo.message(10, message)["media"][0]["id"], len(data))
+        self.service.blob_store.write_stream(ref, [data])
+        self.service._store_archive_file(self.repo.media(10, ref.identifier), self.service.root / ref.relative)
+        job = self.job()
+        self.database.status(job.id, "sending")
+        self.database.close()
+        signer = Ed25519PrivateKey.generate()
+        old = SnapshotKeys(secrets.token_bytes(32), secrets.token_bytes(32))
+        source = self.root / "sealed"
+        receipt = seal_fixture(
+            self.root / self.database_name,
+            self.service.blob_store,
+            source,
+            generation=7,
+            key_version=3,
+            keys=old,
+            signer=signer,
+        )
+        opts = dict(expected_generation=7, keyring={3: old}, trusted=signer.public_key())
+        return source, receipt, signer, opts, ref, message, job
+
+    def test_signed_rotation_opens_both_generations_with_independent_keys(self):
+        import shutil
+        from contextlib import closing
+
+        from prototypes.crypto_lab.snapshot import SnapshotKeys, check_restored, rotate_fixture
+        from storage.cipher import SqlCipher
+        from storage.database import Database
+
+        source, receipt, signer, opts, ref, message, job = self._sealed_rotation_fixture()
+        old = opts["keyring"][3]
+        new = SnapshotKeys(secrets.token_bytes(32), secrets.token_bytes(32))
+        target = self.root / "rotated"
+        before = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+        rotated = rotate_fixture(source, receipt, target, **opts, key_version=4, keys=new, signer=signer)
+        self.assertEqual((rotated.generation, rotated.key_version), (8, 4))
+        self.assertEqual(before, {p: p.read_bytes() for p in source.rglob("*") if p.is_file()})
+        for name in ("archive.db", ref.relative):
+            self.assertNotEqual((source / name).read_bytes(), (target / name).read_bytes())
+        with self.assertRaises(ValueError):
+            check_restored(source, receipt, **(opts | dict(expected_generation=8)))
+        for root, signed, keys, wrong in ((source, receipt, old, new), (target, rotated, new, old)):
+            verify_opts = dict(expected_generation=signed.generation, trusted=signer.public_key())
+            self.assertEqual(check_restored(root, signed, **verify_opts, keyring={signed.key_version: keys}), 1)
+            working = self.root / f"working-{signed.generation}"
+            shutil.copytree(root, working)
+            with self.assertRaises(sql.DatabaseError):
+                SqlCipher(wrong.database).open_existing(working / "archive.db", readonly=True)
+            with self.assertRaises(InvalidTag):
+                next(EncryptedBlobs(working, signed.key_version, wrong.attachments).read_range(ref))
+            with closing(Database(working / "archive.db", working, cipher=SqlCipher(keys.database))) as db:
+                repo = ArchiveRepository(db)
+                self.assertEqual([x["id"] for x in repo.search(10, "rotationword")["items"]], [message])
+                self.assertEqual(repo.search(20, "rotationword")["items"], [])
+                self.assertIsNone(repo.media(20, ref.identifier))
+                self.assertEqual(repo.events(20)["items"], [])
+                self.assertEqual(
+                    db.connection.execute(
+                        "SELECT count(*) FROM archive_versions WHERE payload LIKE '%hiddenrotation%'"
+                    ).fetchone()[0],
+                    1,
+                )
+                store = EncryptedBlobs(working, signed.key_version, keys.attachments)
+                self.assertEqual(b"".join(store.read_range(ref, start=BLOCK_BYTES - 1, stop=BLOCK_BYTES + 1)), b"Af")
+                db.recover()
+                self.assertEqual(
+                    db.connection.execute("SELECT status FROM jobs WHERE id=?", (job.id,)).fetchone()[0], "uncertain"
+                )
+            self.assertEqual(check_restored(root, signed, **verify_opts, keyring={signed.key_version: keys}), 1)
+
+    def test_rotation_rejects_bad_inputs_without_signing(self):
+        from unittest.mock import Mock, patch
+
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        from prototypes.crypto_lab.snapshot import SnapshotKeys, check_restored, rotate_fixture
+
+        source, receipt, signer, opts, *_ = self._sealed_rotation_fixture()
+        old = opts["keyring"][3]
+        new = SnapshotKeys(secrets.token_bytes(32), secrets.token_bytes(32))
+        target = self.root / "incomplete"
+        signing = Mock(wraps=signer)
+        rotation = opts | dict(key_version=4, keys=new, signer=signing)
+        with patch("prototypes.crypto_lab.snapshot.copy_stopped") as copy:
+            for changes in (
+                dict(keyring={}),
+                dict(expected_generation=8),
+                dict(key_version=3),
+                dict(keys=replace(new, database=old.attachments)),
+                dict(keys=replace(new, attachments=old.database)),
+                dict(signer=Ed25519PrivateKey.generate()),
+            ):
+                with self.assertRaises(ValueError):
+                    rotate_fixture(source, receipt, target, **(rotation | changes))
+            with self.assertRaises(InvalidSignature):
+                rotate_fixture(source, replace(receipt, signature=bytes(64)), target, **rotation)
+            with self.assertRaises(ValueError):
+                rotate_fixture(source, receipt, source / "inside", **rotation)
+            copy.assert_not_called()
+        self.assertFalse(target.exists())
+        with self.assertRaises(InvalidTag):
+            wrong = replace(old, attachments=secrets.token_bytes(32))
+            rotate_fixture(source, receipt, target, **(rotation | dict(keyring={3: wrong})))
+        with self.assertRaises(FileExistsError):
+            rotate_fixture(source, receipt, target, **rotation)
+        signing.sign.assert_not_called()
+        self.assertEqual(check_restored(source, receipt, **opts), 1)
+
+    def test_signed_but_unbound_file_blocks_restore_and_rotation(self):
+        from unittest.mock import Mock
+
+        from prototypes.crypto_lab.snapshot import SnapshotKeys, _digest, check_restored, rotate_fixture
+
+        source, receipt, signer, opts, *_ = self._sealed_rotation_fixture()
+        store = EncryptedBlobs(source, receipt.key_version, opts["keyring"][3].attachments)
+        store.write_stream(BlobRef(10, "f" * 32, 3), [b"new"])
+        digest, _ = _digest(source, receipt.generation, receipt.key_version)
+        signed = replace(receipt, signature=signer.sign(digest))
+        with self.assertRaisesRegex(ValueError, "Unbound attachment"):
+            check_restored(source, signed, **opts)
+        mock = Mock(wraps=signer)
+        new = SnapshotKeys(secrets.token_bytes(32), secrets.token_bytes(32))
+        with self.assertRaisesRegex(ValueError, "Unbound attachment"):
+            rotate_fixture(source, signed, self.root / "incomplete", **opts, key_version=4, keys=new, signer=mock)
+        mock.sign.assert_not_called()
+
     def test_promotion_rejects_mismatched_plaintext_before_signing(self):
         from unittest.mock import Mock, patch
 

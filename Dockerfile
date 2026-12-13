@@ -1,3 +1,5 @@
+# Optional local verification only: --build-arg MEDIA_VARIANT=minimal
+ARG MEDIA_VARIANT=debian
 FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
 FROM denoland/deno:bin-2.9.8@sha256:b507583d3c68ba69f3ed2ce5969ae5b8b70f43421c781279c7aea06435263543 AS deno
 FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS runtime
@@ -8,14 +10,38 @@ RUN python -m pip --disable-pip-version-check uninstall -y pip \
     && rm -rf /usr/local/lib/python3.15/ensurepip \
     && python -c "from importlib.util import find_spec; assert not any(map(find_spec, ('pip', 'ensurepip', 'setuptools')))"
 
-FROM runtime AS media-base
+# Rebuild the current Debian security source with explicit local-only codecs.
+# No compiler, build headers or unrestricted distro FFmpeg in the candidate.
+FROM runtime AS ffmpeg-builder
+WORKDIR /build
+COPY packaging/ffmpeg/ /recipe/
+RUN test "$(dpkg --print-architecture)" = amd64 \
+    && sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends build-essential nasm pkg-config \
+        libdav1d-dev libffmpeg-nvenc-dev libopus-dev libvpx-dev libwebp-dev libx264-dev libzimg-dev zlib1g-dev \
+    && test "$(LC_ALL=C apt-cache policy ffmpeg | awk '/Candidate:/ {print $2}')" = '7:7.1.6-0+deb13u1' \
+    && apt-get source --download-only ffmpeg=7:7.1.6-0+deb13u1 \
+    && sha256sum --check /recipe/SHA256SUMS
+RUN --network=none dpkg-source -x ffmpeg_7.1.6-0+deb13u1.dsc source \
+    && cd source && sh /recipe/configure.sh && make -j4 ffmpeg ffprobe && sh /recipe/package.sh
+
+FROM runtime AS media-minimal
+RUN --mount=from=ffmpeg-builder,source=/build/threaddock-ffmpeg.deb,target=/tmp/threaddock-ffmpeg.deb \
+    apt-get update && apt-get install -y --no-install-recommends /tmp/threaddock-ffmpeg.deb ca-certificates age \
+    && rm -rf /var/lib/apt/lists/*
+RUN --network=none python /usr/share/doc/threaddock-ffmpeg/source/check.py
+
+FROM runtime AS media-debian
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates age \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM media-${MEDIA_VARIANT} AS media-base
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     UV_PROJECT_ENVIRONMENT=/opt/venv PATH="/opt/venv/bin:$PATH" \
     DENO_DIR=/tmp/deno-cache DENO_NO_UPDATE_CHECK=1 DENO_NO_PROMPT=1
 
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates age \
-    && rm -rf /var/lib/apt/lists/*
 COPY --from=deno /deno /usr/local/bin/deno
 WORKDIR /app
 LABEL org.opencontainers.image.source="https://github.com/andreichernov201/ThreadDock" \

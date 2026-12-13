@@ -20,6 +20,8 @@ IMAGES = {
     "caddy": "docker.io/library/caddy",
 }
 SCRATCH = Path("/srv/threaddock-scratch")
+CGROUP = Path("/sys/fs/cgroup/threaddock.slice")
+MIB = 1024**2
 
 
 @dataclass(frozen=True)
@@ -223,17 +225,60 @@ def check_scratch(name: str, capacity_mib: int) -> None:
         raise ValueError("Require a bounded private worker filesystem")
 
 
+def check_shared_slices(profile: Profile) -> None:
+    """Check prepared cgroup v2 limits before allowing overlapping worker caps."""
+    limits = profile.limits(True)
+    total = profile.ram_mib * 3 // 4
+    pool = limits["media"] + limits["media-auth"]
+    low = limits["bot"] * 2 // 3
+    expected = {
+        CGROUP: {"memory.low": low * MIB, "memory.high": (total * 11 // 12) * MIB, "memory.max": total * MIB},
+        CGROUP / "threaddock-core.slice": {
+            "memory.low": low * MIB,
+            "memory.max": limits["bot"] * MIB,
+            "cpu.weight": 200,
+        },
+        CGROUP / "threaddock-media.slice": {
+            "memory.high": (pool * 7 // 8) * MIB,
+            "memory.max": pool * MIB,
+            "cpu.weight": 100,
+        },
+    }
+    for directory, settings in expected.items():
+        controllers = (directory / "cgroup.subtree_control").read_text(encoding="ascii").split()
+        if not {"cpu", "memory", "pids"}.issubset(controllers):
+            raise ValueError(f"{directory}: require cpu, memory and pids child controllers")
+        for key, value in settings.items():
+            path = directory / key
+            if path.read_text(encoding="ascii").strip() != str(value):
+                raise ValueError(f"{path}: expected {value}")
+
+
+def configure_shared_media(model: dict, profile: Profile) -> None:
+    check_shared_slices(profile)
+    share = profile.limits(True)["media"]
+    cap = f"{share + share // 2}m"
+    for name, service in model["services"].items():
+        if name in {"media", "media-auth"}:
+            service.update(cgroup_parent="threaddock-media.slice", mem_limit=cap, memswap_limit=cap)
+        else:
+            service["cgroup_parent"] = "threaddock-core.slice" if name == "bot" else "threaddock.slice"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", choices=[*PROFILES, "custom"])
     parser.add_argument("--custom", type=json.loads)
     parser.add_argument("--authorized", action="store_true")
     parser.add_argument("--systemd", action="store_true", help="Use prepared systemd slices")
+    parser.add_argument("--shared-media", action="store_true", help="Rehearse borrowing under a verified media slice")
     for role in IMAGES:
         parser.add_argument("--" + role, required=True)
     args = parser.parse_args()
     if (args.profile == "custom") != (args.custom is not None):
         parser.error("Provide --custom only with the custom profile")
+    if args.shared_media and not (args.authorized and args.systemd):
+        parser.error("--shared-media requires --authorized and --systemd")
     profile = Profile(**args.custom) if args.custom is not None else PROFILES[args.profile]
     model = configure(
         compose_model(args.authorized), profile, {role: getattr(args, role) for role in IMAGES}, args.authorized
@@ -241,7 +286,12 @@ def main():
     for name in ("media", "media-auth"):
         if name in model["services"]:
             check_scratch(name, profile.scratch_mib)
-    if args.systemd:
+    if args.shared_media:
+        try:
+            configure_shared_media(model, profile)
+        except (OSError, ValueError) as error:
+            parser.error(f"Shared media budget unavailable: {error}")
+    elif args.systemd:
         for name, service in model["services"].items():
             service["cgroup_parent"] = "threaddock-core.slice" if name == "bot" else "threaddock-media.slice"
     print(json.dumps(model, indent=2))

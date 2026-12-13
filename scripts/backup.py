@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -182,6 +183,7 @@ def backup(
     keep: int = 0,
     recipients: Path | None = None,
     check: bool = False,
+    require_space: bool = False,
 ) -> None:
     source = source.resolve(strict=True)
     stream = destination == Path("-")
@@ -193,6 +195,8 @@ def backup(
         raise FileExistsError("Backup already exists")
     if keep < 0 or (not stream and destination.name.lower().endswith(".age") != (recipients is not None)):
         raise ValueError("Use --recipients with an .age destination and a nonnegative retention count")
+    if require_space and (not check or database_only or recipients is None or stream):
+        raise ValueError("Space preflight requires checking a full encrypted backup to a file")
     if recipients is not None:
         if recipients.is_symlink():
             raise ValueError("Invalid recipients path")
@@ -200,6 +204,13 @@ def backup(
         if not recipients.is_file() or recipients.is_relative_to(source):
             raise ValueError("Keep the age recipients file outside the data volume")
     if check:
+        if require_space:
+            estimate = estimate_stream_bytes(source)
+            if not (source / DATABASE).stat().st_size:
+                raise ValueError("An existing nonempty database is required for a controlled update")
+            reserve = max(64 * 1024**2, estimate // 10)
+            if shutil.disk_usage(destination.parent).free < estimate + reserve:
+                raise ValueError("Insufficient space for full backup and safety reserve")
         # Probe the exact age executable and public recipients, never the live database.
         if recipients is not None:
             result = subprocess.run(
@@ -241,6 +252,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database-only", action="store_true")
     parser.add_argument("--check", action="store_true", help="Check options and age recipients without copying data")
+    parser.add_argument("--require-space", action="store_true", help="Require a metadata-only full backup space check")
     parser.add_argument("--recipients", type=Path, help="age recipients file outside the data volume")
     parser.add_argument("--keep", type=int, default=0)
     parser.add_argument("source", type=Path)
