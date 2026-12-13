@@ -9,19 +9,22 @@ from tests.test_archive import ArchiveFixture
 class BlobStoreTests(ArchiveFixture, unittest.TestCase):
     def test_publication_and_recovery_require_same_owner_and_attachment(self):
         store = LocalBlobStore(self.service.root)
-        source = self.service.prefetch_cache / "10" / "fixture"
+        identifier = "a" * 32
+        source = self.service.prefetch_cache / "10" / identifier
         source.parent.mkdir()
         source.write_bytes(b"test")
         with self.assertRaises(ValueError):
-            store.publish(20, "fixture", source)
+            store.publish(20, identifier, source)
         with self.assertRaises(ValueError):
-            store.publish(10, "other", source)
-        stored = store.publish(10, "fixture", source)
-        self.assertEqual(stored, StoredBlob("blobs/10/fixture", 4))
+            store.publish(10, "b" * 32, source)
+        with self.assertRaises(ValueError):
+            store.publish(10, "fixture", source)
+        stored = store.publish(10, identifier, source)
+        self.assertEqual(stored, StoredBlob(f"blobs/10/{identifier}", 4))
         with self.assertRaises(ValueError):
             store.path(20, stored.relative)
         target = store.path(10, stored.relative)
-        self.assertEqual(store.publish(10, "fixture", target), stored)
+        self.assertEqual(store.publish(10, identifier, target), stored)
         self.assertFalse(source.exists())
 
     def test_service_writes_receipt_only_after_storage_success(self):
