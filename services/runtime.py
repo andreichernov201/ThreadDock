@@ -5,6 +5,7 @@ import subprocess
 
 from config import Settings
 from core import texts as T
+from services.processes import worker_environment
 
 
 def validate_runtime(settings: Settings, *, require_token: bool = True) -> None:
@@ -33,7 +34,15 @@ def validate_runtime(settings: Settings, *, require_token: bool = True) -> None:
         if not resolved:
             raise ValueError(T.SERVICES_RUNTIME_EXECUTABLE_MISSING.format(name=name))
         try:
-            result = subprocess.run([resolved, flag], capture_output=True, timeout=15, check=False)
+            result = subprocess.run(
+                [resolved, flag],
+                env=worker_environment(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise ValueError(T.SERVICES_RUNTIME_EXECUTABLE_START_FAILED.format(name=name)) from error
         if result.returncode:

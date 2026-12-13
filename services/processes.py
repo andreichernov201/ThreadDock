@@ -87,6 +87,8 @@ async def stop_process(process: asyncio.subprocess.Process) -> None:
             str(process.pid),
             "/T",
             "/F",
+            env=worker_environment(),
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW,

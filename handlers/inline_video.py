@@ -66,11 +66,11 @@ async def handle_inline(query: InlineQuery, app: Application) -> None:
         )
         return
     videos = app.inline_videos
-    render = videos.render(query.from_user.id)
+    context = videos.context(query.from_user.id)
     can_upload = bool(app.settings.inline_cache_chat_id)
     options = []
-    for mode in videos.modes(link, render):
-        if result := videos.result(link, render, mode):
+    for mode in videos.modes(link, context):
+        if result := videos.result(link, context, mode):
             options.append((mode, result))
         elif can_upload:
             options.append((mode, pending_result(link, mode, app.archive.config.public_url)))

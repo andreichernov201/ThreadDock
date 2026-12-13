@@ -26,6 +26,7 @@ from archive.service import ArchiveService, LimitedWriter, quiet_delay
 from archive.web import create_web_app
 from core.errors import MediaError
 from handlers.archive import archive_edit, archive_message
+from storage.database import Database
 from tests.support import DatabaseFixture
 
 
@@ -590,7 +591,7 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
     async def request(self, method, path, body=None, *, token=None, csrf=True, origin=None):
         headers = {"Authorization": "Bearer " + (token or self.token)}
         if csrf:
-            headers["X-CSRF-Token"] = self.csrf
+            headers["X-CSRF-Token"] = self.csrf if csrf is True else csrf
         if body is not None:
             headers["Content-Type"] = "application/json"
         if origin:
@@ -669,6 +670,81 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         self.token, self.csrf = self.repo.create_session(10, 3600)
         response = await self.request("POST", "/api/unlock", {"pin": "123456"})
         self.assertEqual(response.status, 429)
+
+    async def test_concurrent_pin_checks_charge_once_across_sessions_and_routes(self):
+        other, csrf = self.repo.create_session(10, 3600)
+        with self.repo.db:
+            self.repo.db.execute("UPDATE archive_owners SET pin_hash='test' WHERE owner_id=10")
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_check(*args):
+            self.assertFalse(self.repo.db.in_transaction)
+            entered.set()
+            await release.wait()
+            return False
+
+        with patch("archive.web.asyncio.to_thread", side_effect=slow_check) as verify:
+            first = asyncio.create_task(self.request("POST", "/api/unlock", {}))
+            await asyncio.wait_for(entered.wait(), 2)
+            foreign, foreign_csrf = self.repo.create_session(20, 3600)
+            independent = await asyncio.wait_for(
+                self.request("POST", "/api/unlock", {}, token=foreign, csrf=foreign_csrf), 2
+            )
+            self.assertEqual(independent.status, 200)
+            pending = [
+                asyncio.create_task(self.request("POST", "/api/pin", {}, token=other, csrf=csrf)) for _ in range(9)
+            ]
+            await asyncio.sleep(0)
+            release.set()
+            results = await asyncio.gather(first, *pending)
+            self.assertCountEqual([result.status for result in results], [403] * 5 + [429] * 5)
+            self.assertEqual(verify.await_count, 5)
+            self.assertEqual((await self.request("POST", "/api/unlock-biometric", {})).status, 429)
+            self.assertEqual(json.loads(results[1].body)["message_key"], "pin_incorrect")
+
+    async def test_cancelled_check_survives_restart_and_success_clears_limit(self):
+        with self.repo.db:
+            self.repo.db.execute("UPDATE archive_owners SET pin_hash='test' WHERE owner_id=10")
+        for _ in range(4):
+            response = await self.request("POST", "/api/unlock-biometric", {})
+            self.assertEqual(json.loads(response.body)["message_key"], "biometric_invalid")
+        entered = asyncio.Event()
+
+        async def suspended(*args):
+            entered.set()
+            await asyncio.Event().wait()
+
+        with patch("archive.web.asyncio.to_thread", side_effect=suspended):
+            attempt = asyncio.create_task(self.request("POST", "/api/unlock", {}))
+            await asyncio.wait_for(entered.wait(), 2)
+            attempt.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await attempt
+        self.database.close()
+        self.database = Database(self.root / "test.sqlite3", self.root)
+        self.addCleanup(self.database.close)
+        self.service = ArchiveService(self.settings, self.database, self.bot, ArchiveSettings())
+        self.repo = self.service.repository
+        self.app = create_web_app(self.service)
+        self.app.freeze()
+        self.assertEqual((await self.request("POST", "/api/unlock", {})).status, 429)
+        with self.repo.db:
+            self.repo.db.execute("UPDATE archive_unlock_limits SET blocked_until=0 WHERE owner_id=10")
+        for _ in range(4):
+            self.assertEqual((await self.request("POST", "/api/unlock-biometric", {})).status, 403)
+        with patch("archive.web.verify_pin", return_value=True):
+            self.assertEqual((await self.request("POST", "/api/unlock", {})).status, 200)
+        self.assertIsNone(self.repo.db.execute("SELECT 1 FROM archive_unlock_limits WHERE owner_id=10").fetchone())
+
+    async def test_logout_during_pin_hash_rejects_stale_update(self):
+        async def revoke(*args):
+            self.assertEqual((await self.request("POST", "/api/logout")).status, 200)
+            return "test", "salt"
+
+        with patch("archive.web.asyncio.to_thread", side_effect=revoke):
+            response = await self.request("POST", "/api/pin", {"new_pin": "123456"})
+        self.assertEqual(response.status, 401)
+        self.assertIsNone(self.repo.owner(10)["pin_hash"])
 
     async def test_unlock_lock_and_biometric_credential(self):
         hashed, salt = hash_pin("123456")

@@ -6,6 +6,7 @@ import logging
 import time
 import uuid
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from aiohttp import web
 
@@ -96,6 +97,28 @@ def create_web_app(service) -> web.Application:
     repository, config = service.repository, service.config
     auth_attempts: dict[str, tuple[float, int]] = {}
 
+    class ArchiveLocked(Exception):
+        pass
+
+    def current_owner(request):
+        authorization = request.headers.get("Authorization", "")
+        if not authorization.startswith("Bearer ") or len(authorization) > 200:
+            raise web.HTTPUnauthorized()
+        session = repository.session(authorization[7:])
+        if session is None:
+            raise web.HTTPUnauthorized()
+        owner = repository.owner(session["owner_id"])
+        if owner is None:
+            raise web.HTTPUnauthorized()
+        request["session"], request["owner"] = session, owner
+        if request.method not in {"GET", "HEAD"}:
+            csrf = request.headers.get("X-CSRF-Token", "")
+            if not csrf or not hmac.compare_digest(token_hash(csrf), session["csrf_hash"]):
+                raise web.HTTPForbidden(reason="Invalid CSRF token")
+        if owner["pin_hash"] and session["unlocked_until"] <= time.time() and request.path not in OPEN_WHEN_LOCKED:
+            raise ArchiveLocked
+        return owner
+
     @web.middleware
     async def boundary(request, handler):
         operation = uuid.uuid4().hex
@@ -110,30 +133,10 @@ def create_web_app(service) -> web.Application:
                 if origin not in allowed:
                     raise web.HTTPForbidden(reason="Unexpected origin")
             if request.path.startswith("/api/") and request.path != "/api/auth":
-                authorization = request.headers.get("Authorization", "")
-                if not authorization.startswith("Bearer ") or len(authorization) > 200:
-                    raise web.HTTPUnauthorized()
-                session = repository.session(authorization[7:])
-                if session is None:
-                    raise web.HTTPUnauthorized()
-                owner = repository.owner(session["owner_id"])
-                if owner is None:
-                    raise web.HTTPUnauthorized()
-                request["session"], request["owner"] = session, owner
-                if request.method not in {"GET", "HEAD"}:
-                    csrf = request.headers.get("X-CSRF-Token", "")
-                    if not csrf or not hmac.compare_digest(token_hash(csrf), session["csrf_hash"]):
-                        raise web.HTTPForbidden(reason="Invalid CSRF token")
-                if (
-                    owner["pin_hash"]
-                    and session["unlocked_until"] <= time.time()
-                    and request.path not in OPEN_WHEN_LOCKED
-                ):
-                    response = api_problem(request, 423, "locked", "locked", T.ARCHIVE_WEB_ARCHIVE_LOCKED)
-                else:
-                    response = await handler(request)
-            else:
-                response = await handler(request)
+                current_owner(request)
+            response = await handler(request)
+        except ArchiveLocked:
+            response = api_problem(request, 423, "locked", "locked", T.ARCHIVE_WEB_ARCHIVE_LOCKED)
         except AuthenticationError as error:
             fallback = (
                 T.ARCHIVE_AUTH_OPEN_FROM_TELEGRAM
@@ -283,69 +286,67 @@ def create_web_app(service) -> web.Application:
         locked = bool(owner["pin_hash"] and session["unlocked_until"] <= time.time())
         return web.json_response(session_payload(owner, locked))
 
-    def check_unlock_limit(owner_id):
-        row = repository.db.execute(
-            "SELECT blocked_until FROM archive_unlock_limits WHERE owner_id=?", (owner_id,)
-        ).fetchone()
-        if row and row[0] > time.time():
+    # One API process. Serialize verification and resets per owner, never across body reads.
+    credential_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+
+    def credential_lock(request) -> asyncio.Lock:
+        return credential_locks.setdefault(request["owner"]["owner_id"], asyncio.Lock())
+
+    def reserve_attempt(owner_id):
+        if not repository.reserve_unlock_attempt(owner_id):
             raise web.HTTPTooManyRequests()
 
-    def unlock_result(owner_id, session_hash, valid, *, biometric=False):
-        if not valid:
-            with repository.db:
-                repository.db.execute(
-                    "INSERT INTO archive_unlock_limits(owner_id,failures) VALUES (?,1) ON CONFLICT(owner_id) DO UPDATE SET failures=failures+1",
-                    (owner_id,),
-                )
-                row = repository.db.execute(
-                    "SELECT failures FROM archive_unlock_limits WHERE owner_id=?", (owner_id,)
-                ).fetchone()
-                if row[0] >= 5:
-                    repository.db.execute(
-                        "UPDATE archive_unlock_limits SET failures=0,blocked_until=? WHERE owner_id=?",
-                        (time.time() + 300, owner_id),
-                    )
-            raise web.HTTPForbidden(reason="Invalid biometric credential" if biometric else "Invalid archive PIN")
+    def finish_unlock(request, owner):
         with repository.db:
-            repository.db.execute("DELETE FROM archive_unlock_limits WHERE owner_id=?", (owner_id,))
-            owner = repository.owner(owner_id)
+            repository.db.execute("DELETE FROM archive_unlock_limits WHERE owner_id=?", (owner["owner_id"],))
             repository.db.execute(
                 "UPDATE archive_sessions SET unlocked_until=? WHERE token_hash=? AND owner_id=?",
-                (time.time() + owner["auto_lock"], session_hash, owner_id),
+                (time.time() + owner["auto_lock"], request["session"]["token_hash"], owner["owner_id"]),
             )
+
+    async def check_pin(request, pin):
+        owner = current_owner(request)
+        reserve_attempt(owner["owner_id"])
+        if owner["pin_hash"]:
+            valid = await asyncio.to_thread(verify_pin, pin, owner["pin_hash"], owner["pin_salt"])
+            owner = current_owner(request)
+            if not valid:
+                raise web.HTTPForbidden(reason="Invalid archive PIN")
+        finish_unlock(request, owner)
 
     @routes.post("/api/unlock")
     async def unlock(request):
-        owner, session = request["owner"], request["session"]
-        check_unlock_limit(owner["owner_id"])
         body = await body_json(request)
-        valid = not owner["pin_hash"] or await asyncio.to_thread(
-            verify_pin, body.get("pin", ""), owner["pin_hash"], owner["pin_salt"]
-        )
-        unlock_result(owner["owner_id"], session["token_hash"], valid)
+        async with credential_lock(request):
+            await check_pin(request, body.get("pin", ""))
         return web.json_response({"ok": True})
 
     @routes.post("/api/unlock-biometric")
     async def unlock_biometric(request):
-        owner, session = request["owner"], request["session"]
-        check_unlock_limit(owner["owner_id"])
         body = await body_json(request)
         credential = body.get("token", "")
         if not isinstance(credential, str) or len(credential) > 200:
             raise ValueError(T.ARCHIVE_WEB_INVALID_DEVICE_KEY)
-        valid = repository.db.execute(
-            "SELECT 1 FROM archive_biometrics WHERE owner_id=? AND device_id=? AND token_hash=?",
-            (owner["owner_id"], str(body.get("device_id", ""))[:128], token_hash(credential)),
-        ).fetchone()
-        unlock_result(owner["owner_id"], session["token_hash"], bool(valid))
+        async with credential_lock(request):
+            owner = current_owner(request)
+            reserve_attempt(owner["owner_id"])
+            valid = repository.db.execute(
+                "SELECT 1 FROM archive_biometrics WHERE owner_id=? AND device_id=? AND token_hash=?",
+                (owner["owner_id"], str(body.get("device_id", ""))[:128], token_hash(credential)),
+            ).fetchone()
+            if not valid:
+                raise web.HTTPForbidden(reason="Invalid biometric credential")
+            finish_unlock(request, owner)
         return web.json_response({"ok": True})
 
     @routes.post("/api/lock")
     async def lock(request):
-        with repository.db:
-            repository.db.execute(
-                "UPDATE archive_sessions SET unlocked_until=0 WHERE token_hash=?", (request["session"]["token_hash"],)
-            )
+        async with credential_lock(request):
+            with repository.db:
+                repository.db.execute(
+                    "UPDATE archive_sessions SET unlocked_until=0 WHERE token_hash=?",
+                    (request["session"]["token_hash"],),
+                )
         return web.json_response({"ok": True})
 
     @routes.post("/api/activity")
@@ -367,46 +368,44 @@ def create_web_app(service) -> web.Application:
 
     @routes.post("/api/pin")
     async def pin(request):
-        owner, session = request["owner"], request["session"]
         body = await body_json(request)
-        check_unlock_limit(owner["owner_id"])
-        if owner["pin_hash"]:
-            valid = await asyncio.to_thread(
-                verify_pin, body.get("current_pin", ""), owner["pin_hash"], owner["pin_salt"]
-            )
-            unlock_result(owner["owner_id"], session["token_hash"], valid, biometric=True)
-        new_pin = body.get("new_pin", "")
-        encoded, salt = await asyncio.to_thread(hash_pin, new_pin) if new_pin else (None, None)
-        with repository.db:
-            repository.db.execute(
-                "UPDATE archive_owners SET pin_hash=?,pin_salt=? WHERE owner_id=?", (encoded, salt, owner["owner_id"])
-            )
-            repository.db.execute(
-                "DELETE FROM archive_sessions WHERE owner_id=? AND token_hash<>?",
-                (owner["owner_id"], session["token_hash"]),
-            )
-            repository.db.execute("DELETE FROM archive_biometrics WHERE owner_id=?", (owner["owner_id"],))
-            repository.db.execute(
-                "UPDATE archive_sessions SET unlocked_until=? WHERE token_hash=?",
-                (time.time() + owner["auto_lock"], session["token_hash"]),
-            )
+        async with credential_lock(request):
+            await check_pin(request, body.get("current_pin", ""))
+            new_pin = body.get("new_pin", "")
+            encoded, salt = await asyncio.to_thread(hash_pin, new_pin) if new_pin else (None, None)
+            owner, session = current_owner(request), request["session"]
+            with repository.db:
+                repository.db.execute(
+                    "UPDATE archive_owners SET pin_hash=?,pin_salt=? WHERE owner_id=?",
+                    (encoded, salt, owner["owner_id"]),
+                )
+                repository.db.execute(
+                    "DELETE FROM archive_sessions WHERE owner_id=? AND token_hash<>?",
+                    (owner["owner_id"], session["token_hash"]),
+                )
+                repository.db.execute("DELETE FROM archive_biometrics WHERE owner_id=?", (owner["owner_id"],))
+                repository.db.execute(
+                    "UPDATE archive_sessions SET unlocked_until=? WHERE token_hash=?",
+                    (time.time() + owner["auto_lock"], session["token_hash"]),
+                )
         return web.json_response({"ok": True})
 
     @routes.post("/api/biometric")
     async def biometric(request):
-        owner = request["owner"]
-        if not owner["pin_hash"]:
-            raise ValueError(T.ARCHIVE_WEB_PIN_REQUIRED)
         body = await body_json(request)
-        device = body.get("device_id", "")
-        if not isinstance(device, str) or not 1 <= len(device) <= 128:
-            raise ValueError(T.ARCHIVE_WEB_INVALID_DEVICE_ID)
-        token = new_token()
-        with repository.db:
-            repository.db.execute(
-                "INSERT OR REPLACE INTO archive_biometrics VALUES (?,?,?)",
-                (owner["owner_id"], device, token_hash(token)),
-            )
+        async with credential_lock(request):
+            owner = current_owner(request)
+            if not owner["pin_hash"]:
+                raise ValueError(T.ARCHIVE_WEB_PIN_REQUIRED)
+            device = body.get("device_id", "")
+            if not isinstance(device, str) or not 1 <= len(device) <= 128:
+                raise ValueError(T.ARCHIVE_WEB_INVALID_DEVICE_ID)
+            token = new_token()
+            with repository.db:
+                repository.db.execute(
+                    "INSERT OR REPLACE INTO archive_biometrics VALUES (?,?,?)",
+                    (owner["owner_id"], device, token_hash(token)),
+                )
         return web.json_response({"token": token})
 
     @routes.get("/api/chats")

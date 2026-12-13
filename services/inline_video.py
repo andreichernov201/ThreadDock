@@ -5,6 +5,7 @@ import logging
 import secrets
 import time
 from contextlib import suppress
+from dataclasses import dataclass
 
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import (
@@ -18,7 +19,7 @@ from aiogram.types import (
 )
 
 from core import texts as T
-from core.models import Asset, DeliveryMode, RenderOptions
+from core.models import Asset, CacheScope, DeliveryMode, RenderOptions
 from services.delivery import send_group, send_single, sent_file_id
 from services.inline_media import InlineResult, edit_media, inline_result
 from services.links import LinkError, VideoLink, extract_urls, normalize_url
@@ -49,6 +50,15 @@ def pending_result_id(link: VideoLink, mode: DeliveryMode = "video") -> str:
     return prefix + link.cache_key[: 64 - len(prefix)]
 
 
+@dataclass(frozen=True)
+class InlineContext:
+    scope: CacheScope
+    render: RenderOptions
+
+    def cache_key(self, base: str) -> str:
+        return self.scope.key(self.render.cache_key(base))
+
+
 class InlineVideos:
     def __init__(self, settings, database, bot, pipeline):
         self.settings, self.database, self.bot, self.pipeline = settings, database, bot, pipeline
@@ -59,12 +69,12 @@ class InlineVideos:
         self.inline_tasks: dict[str, asyncio.Task] = {}
         self.reply_lock = asyncio.Lock()
 
-    def render(self, user_id: int) -> RenderOptions:
+    def context(self, user_id: int) -> InlineContext:
         prefs = self.database.preferences("user", user_id)
-        return RenderOptions(prefs["photo_seconds"], prefs["live_limit"])
+        return InlineContext(CacheScope.user(user_id), RenderOptions(prefs["photo_seconds"], prefs["live_limit"]))
 
-    def modes(self, link: VideoLink, render: RenderOptions) -> list[DeliveryMode]:
-        bundle = self.database.get_cache(render.cache_key(link.cache_key))
+    def modes(self, link: VideoLink, context: InlineContext) -> list[DeliveryMode]:
+        bundle = self.database.get_cache(context.cache_key(link.cache_key))
         if bundle is None:
             return list(INLINE_MODES)
         modes: list[DeliveryMode] = ["video"]
@@ -83,9 +93,9 @@ class InlineVideos:
         return bool(assets) and (not video_only or (len(assets) == 1 and assets[0].kind == "video"))
 
     def result(
-        self, link: VideoLink, render: RenderOptions, mode: DeliveryMode = "video", *, video_only: bool = False
+        self, link: VideoLink, context: InlineContext, mode: DeliveryMode = "video", *, video_only: bool = False
     ) -> InlineResult | None:
-        key = render.cache_key(link.cache_key)
+        key = context.cache_key(link.cache_key)
         bundle = self.database.get_delivery_cache(self.bot.id, key, mode)
         if not bundle:
             return None
@@ -222,7 +232,7 @@ class InlineVideos:
         try:
             async with asyncio.timeout_at(deadline):
                 result = await self._prepared_result(
-                    link, self.render(user_id), mode, video_only=video_only, deadline=deadline
+                    link, self.context(user_id), mode, video_only=video_only, deadline=deadline
                 )
         except TimeoutError:
             return self._timeout_message()
@@ -231,23 +241,23 @@ class InlineVideos:
     async def _prepared_result(
         self,
         link: VideoLink,
-        render: RenderOptions,
+        context: InlineContext,
         mode: DeliveryMode = "video",
         *,
         video_only: bool = False,
         deadline: float | None = None,
     ) -> InlineResult | None:
-        key = (render.cache_key(link.cache_key), mode, video_only)
-        result = self.result(link, render, mode, video_only=video_only)
+        key = (context.cache_key(link.cache_key), mode, video_only)
+        result = self.result(link, context, mode, video_only=video_only)
         while result is None and self.task is not None and not self.task.done():
             active_key = self.last_attempt[0]
             prepared = await asyncio.shield(self.task)
-            result = self.result(link, render, mode, video_only=video_only)
+            result = self.result(link, context, mode, video_only=video_only)
             if active_key == key:
                 return prepared or result
-        if result is None and self.prepare(link, render, mode, video_only=video_only, deadline=deadline):
+        if result is None and self.prepare(link, context, mode, video_only=video_only, deadline=deadline):
             prepared = await asyncio.shield(self.task)
-            return prepared or self.result(link, render, mode, video_only=video_only)
+            return prepared or self.result(link, context, mode, video_only=video_only)
         return result
 
     async def _answer_guest(
@@ -294,7 +304,7 @@ class InlineVideos:
     def prepare(
         self,
         link: VideoLink,
-        render: RenderOptions,
+        context: InlineContext,
         mode: DeliveryMode = "video",
         *,
         video_only: bool = False,
@@ -302,7 +312,7 @@ class InlineVideos:
     ) -> bool:
         if not self.settings.inline_cache_chat_id:
             return False
-        key = render.cache_key(link.cache_key)
+        key = context.cache_key(link.cache_key)
         identity = (key, mode, video_only)
         if self.task and not self.task.done():
             return self.last_attempt[0] == identity
@@ -316,14 +326,14 @@ class InlineVideos:
             return False
         self.last_attempt = (identity, time.monotonic())
         self.task = asyncio.create_task(
-            self._prepare(link, render, key, mode, video_only=video_only, deadline=deadline), name="inline-media"
+            self._prepare(link, context, key, mode, video_only=video_only, deadline=deadline), name="inline-media"
         )
         return True
 
     async def _prepare(
         self,
         link: VideoLink,
-        render: RenderOptions,
+        context: InlineContext,
         key: str,
         mode: DeliveryMode,
         *,
@@ -336,15 +346,19 @@ class InlineVideos:
             if asyncio.get_running_loop().time() >= deadline:
                 return None
             async with asyncio.timeout_at(deadline):
-                if cached := self.result(link, render, mode, video_only=video_only):
+                if cached := self.result(link, context, mode, video_only=video_only):
                     return cached
-                bundle = await self.pipeline.fetch(link.url, render=render, audio=mode == "audio")
+                bundle = await self.pipeline.fetch(
+                    link.url, scope=context.scope, render=context.render, audio=mode == "audio"
+                )
                 assets = bundle.items(mode)
                 if not self._supported(assets, video_only):
                     return None
                 files = self._file_ids(key, bundle, assets)
                 if any(not file_id and not asset.path(bundle.directory).is_file() for asset, file_id in files):
-                    bundle = await self.pipeline.fetch(link.url, render=render, audio=mode == "audio", force=True)
+                    bundle = await self.pipeline.fetch(
+                        link.url, scope=context.scope, render=context.render, audio=mode == "audio", force=True
+                    )
                     assets = bundle.items(mode)
                     if not self._supported(assets, video_only):
                         return None

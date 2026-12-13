@@ -5,7 +5,7 @@ from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
 from core.errors import MediaError
-from core.models import Asset, RenderOptions
+from core.models import Asset, CacheScope, RenderOptions
 from services.links import normalize_url
 from services.pipeline import KeyedLocks, MediaPipeline
 from tests.support import DatabaseFixture
@@ -86,7 +86,7 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.pipeline.comments.resolve.side_effect = None
         self.pipeline.comments.text = AsyncMock(return_value="Selected")
         job = self.job(url=short)
-        bundle = await self.pipeline.fetch(short)
+        bundle = await self.pipeline.fetch(short, scope=job.cache_scope)
         self.assertEqual(self.database.get_cache(job.cache_key).comment, "Selected")
         self.pipeline.photos.download.assert_awaited_once()
         self.database.connection.execute("UPDATE cache SET expires_at=0")
@@ -105,8 +105,8 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.pipeline.video.download.assert_awaited_once()
         self.pipeline.comments.resolve.assert_awaited_once()
 
-        short_key = normalize_url(short).cache_key
-        canonical_key = normalize_url(canonical).cache_key
+        short_key = CacheScope("local").key(normalize_url(short).cache_key)
+        canonical_key = CacheScope("local").key(normalize_url(canonical).cache_key)
         self.database.save_file_id(8, short_key, first.video.filename, "video", "fixture-file-id")
         self.database.remember_delivery(canonical_key, first)
         reopened = Database(self.root / "test.sqlite3", self.root)
@@ -115,7 +115,37 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reopened.get_delivery_cache(8, canonical_key, "video"), first)
         self.assertEqual(reopened.get_delivery_cache(8, short_key, "video"), first)
         self.assertIsNone(reopened.get_delivery_cache(9, short_key, "video"))
-        self.assertIsNone(reopened.get_cache(RenderOptions(5, 0).cache_key(short_key)))
+        self.assertIsNone(
+            reopened.get_cache(CacheScope("local").key(RenderOptions(5, 0).cache_key(normalize_url(short).cache_key)))
+        )
+
+    async def test_short_link_cache_and_retention_follow_the_requesting_user(self):
+        short = "https://vt.tiktok.com/abc/"
+        canonical = normalize_url("https://www.tiktok.com/@one/video/123")
+        self.pipeline.comments.resolve = AsyncMock(return_value=canonical)
+        job = self.job(url=short)
+        other = CacheScope.user(42)
+        first = await self.pipeline.fetch(short, scope=job.cache_scope)
+        self.database.save_file_id(8, job.cache_key, first.video.filename, "video", "fixture-file-id")
+        self.database.remember_delivery(job.cache_key, first)
+        self.assertIsNone(self.database.get_cache_alias(other.key(job.media_key)))
+        self.assertIsNone(self.database.get_delivery_cache(8, other.key(canonical.cache_key), "video"))
+        second = await self.pipeline.fetch(short, scope=other)
+        self.assertNotEqual(first.directory, second.directory)
+        self.assertEqual(self.pipeline.comments.resolve.await_count, 2)
+        self.assertEqual(self.pipeline.video.download.await_count, 2)
+        self.assertIsNone(self.database.file_id(8, other.key(job.media_key), first.video.filename, "video"))
+
+        with self.database.connection as db:
+            db.execute("UPDATE cache SET expires_at=0")
+            db.execute("UPDATE telegram_cache SET accessed_at=0")
+            db.execute("UPDATE cache_aliases SET resolved_at=0")
+        self.pipeline.maintain()
+        self.database.prune_jobs(7)
+        self.assertTrue(first.directory.is_dir())
+        self.assertFalse(second.directory.exists())
+        self.assertIsNone(self.database.get_cache_alias(other.key(job.media_key)))
+        self.assertEqual(self.database.get_delivery_cache(8, job.cache_key, "video"), first)
 
     async def test_a_source_cooldown_stops_fallback(self):
         self.pipeline.instagram.entries.side_effect = MediaError(
@@ -176,7 +206,7 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.pipeline.tools.compatible_video.assert_awaited_once()
         after = dict(self.database.connection.execute("SELECT saved_at,expires_at FROM cache").fetchone())
         self.assertEqual(before, after)
-        self.assertEqual(self.database.get_cache(normalize_url(url).cache_key), audio)
+        self.assertEqual(self.database.get_cache(CacheScope("local").key(normalize_url(url).cache_key)), audio)
         self.assertEqual(await self.pipeline.fetch(url), audio)
 
     async def test_concurrent_audio_clicks_extract_once(self):
@@ -203,7 +233,7 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         row = self.database.connection.execute("SELECT saved_at,expires_at FROM cache").fetchone()
         self.assertEqual(row["saved_at"], before)
         self.assertEqual(row["expires_at"], 0)
-        self.assertIsNone(self.database.get_cache(normalize_url(url).cache_key))
+        self.assertIsNone(self.database.get_cache(CacheScope("local").key(normalize_url(url).cache_key)))
 
     async def test_audio_click_refetches_missing_local_video(self):
         url = "https://youtu.be/abc"
@@ -465,13 +495,13 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(constructor.call_args.args[0].live_photo_limit, 10)
         default = await self.pipeline.fetch(url)
         self.assertNotEqual(default.directory, custom.directory)
-        self.assertEqual(self.database.get_cache(base), default)
-        self.assertEqual(self.database.get_cache(render.cache_key(base)), custom)
+        self.assertEqual(self.database.get_cache(CacheScope("local").key(base)), default)
+        self.assertEqual(self.database.get_cache(CacheScope("local").key(render.cache_key(base))), custom)
         self.assertEqual(self.pipeline.settings.slideshow_seconds, 3)
 
     async def test_missing_motion_is_refetched_instead_of_freezing_a_partial_result(self):
         first = await self.pipeline.fetch("https://youtu.be/abc")
-        key = normalize_url(first.source_url).cache_key
+        key = CacheScope("local").key(normalize_url(first.source_url).cache_key)
         self.database.put_cache(key, replace(first, motion_pending=True), 60)
         second = await self.pipeline.fetch("https://youtu.be/abc")
         self.assertEqual(self.pipeline.video.download.await_count, 2)
@@ -516,8 +546,8 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bundle.directory.exists())
 
     async def test_active_job_pins_cache_during_maintenance(self):
-        bundle = await self.pipeline.fetch("https://youtu.be/abc")
-        self.job()
+        job = self.job()
+        bundle = await self.pipeline.fetch(job.url, scope=job.cache_scope)
         self.database.connection.execute("UPDATE cache SET expires_at=0")
         self.database.connection.commit()
         self.pipeline.maintain()
