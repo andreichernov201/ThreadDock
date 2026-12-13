@@ -1,7 +1,6 @@
 """Same-origin Mini App API. Owner identity is derived only from signed Telegram data."""
 
 import asyncio
-import hmac
 import logging
 import time
 import uuid
@@ -16,13 +15,13 @@ from archive.dashboard import dashboard_for
 from archive.exports import FORMATS
 from archive.previews import VIDEO_FORMATS
 from archive.request_limits import RequestLimits
+from archive.sessions import ArchiveLocked, current_owner
 from archive.timezones import date_bounds
 from core import texts as T
 from core.errors import MediaError
 from services.processes import remove_directory
 
 ASSETS = Path(__file__).parent / "web"
-OPEN_WHEN_LOCKED = {"/api/session", "/api/unlock", "/api/unlock-biometric", "/api/lock", "/api/logout"}
 logger = logging.getLogger(__name__)
 
 
@@ -110,28 +109,6 @@ def create_web_app(service) -> web.Application:
         if delay := limits.retry_after(key):
             raise web.HTTPTooManyRequests(headers={"Retry-After": str(delay)})
 
-    class ArchiveLocked(Exception):
-        pass
-
-    def current_owner(request):
-        authorization = request.headers.get("Authorization", "")
-        if not authorization.startswith("Bearer ") or len(authorization) > 200:
-            raise web.HTTPUnauthorized()
-        session = repository.session(authorization[7:])
-        if session is None:
-            raise web.HTTPUnauthorized()
-        owner = repository.owner(session["owner_id"])
-        if owner is None:
-            raise web.HTTPUnauthorized()
-        request["session"], request["owner"] = session, owner
-        if request.method not in {"GET", "HEAD"}:
-            csrf = request.headers.get("X-CSRF-Token", "")
-            if not csrf or not hmac.compare_digest(token_hash(csrf), session["csrf_hash"]):
-                raise web.HTTPForbidden(reason="Invalid CSRF token")
-        if owner["pin_hash"] and session["unlocked_until"] <= time.time() and request.path not in OPEN_WHEN_LOCKED:
-            raise ArchiveLocked
-        return owner
-
     @web.middleware
     async def boundary(request, handler):
         operation = uuid.uuid4().hex
@@ -153,7 +130,7 @@ def create_web_app(service) -> web.Application:
                 if origin not in allowed:
                     raise web.HTTPForbidden(reason="Unexpected origin")
             if request.path.startswith("/api/") and request.path != "/api/auth":
-                owner = current_owner(request)
+                owner = current_owner(request, repository)
                 if request.path not in {"/api/lock", "/api/logout"}:
                     admit(reads if request.method in {"GET", "HEAD"} else writes, owner["owner_id"])
             response = await handler(request)
@@ -329,11 +306,11 @@ def create_web_app(service) -> web.Application:
             )
 
     async def check_pin(request, pin):
-        owner = current_owner(request)
+        owner = current_owner(request, repository)
         reserve_attempt(owner["owner_id"])
         if owner["pin_hash"]:
             valid = await asyncio.to_thread(verify_pin, pin, owner["pin_hash"], owner["pin_salt"])
-            owner = current_owner(request)
+            owner = current_owner(request, repository)
             if not valid:
                 raise web.HTTPForbidden(reason="Invalid archive PIN")
         finish_unlock(request, owner)
@@ -352,7 +329,7 @@ def create_web_app(service) -> web.Application:
         if not isinstance(credential, str) or len(credential) > 200:
             raise ValueError(T.ARCHIVE_WEB_INVALID_DEVICE_KEY)
         async with credential_lock(request):
-            owner = current_owner(request)
+            owner = current_owner(request, repository)
             reserve_attempt(owner["owner_id"])
             valid = repository.db.execute(
                 "SELECT 1 FROM archive_biometrics WHERE owner_id=? AND device_id=? AND token_hash=?",
@@ -397,7 +374,7 @@ def create_web_app(service) -> web.Application:
             await check_pin(request, body.get("current_pin", ""))
             new_pin = body.get("new_pin", "")
             encoded, salt = await asyncio.to_thread(hash_pin, new_pin) if new_pin else (None, None)
-            owner, session = current_owner(request), request["session"]
+            owner, session = current_owner(request, repository), request["session"]
             with repository.db:
                 repository.db.execute(
                     "UPDATE archive_owners SET pin_hash=?,pin_salt=? WHERE owner_id=?",
@@ -418,7 +395,7 @@ def create_web_app(service) -> web.Application:
     async def biometric(request):
         body = await body_json(request)
         async with credential_lock(request):
-            owner = current_owner(request)
+            owner = current_owner(request, repository)
             if not owner["pin_hash"]:
                 raise ValueError(T.ARCHIVE_WEB_PIN_REQUIRED)
             device = body.get("device_id", "")
