@@ -19,15 +19,24 @@ from services.inline_video import InlineVideos
 from services.jobs import JobQueue
 from services.links import LinkError, extract_urls, normalize_url
 from services.pipeline import MediaPipeline
+from services.ports import MediaExecutor
 from storage.database import Database
 
 logger = logging.getLogger(__name__)
 
 
 class Application:
-    def __init__(self, settings: Settings, database: Database, bot: Bot, http: PublicHttp):
+    def __init__(
+        self,
+        settings: Settings,
+        database: Database,
+        bot: Bot,
+        http: PublicHttp,
+        *,
+        executor: MediaExecutor | None = None,
+    ):
         self.settings, self.database, self.bot = settings, database, bot
-        self.pipeline = MediaPipeline(settings, database, http)
+        self.pipeline = MediaPipeline(settings, database, http, executor=executor)
         self.delivery = TelegramDelivery(bot, database, settings)
         self.inline_videos = InlineVideos(settings, database, bot, self.pipeline)
         self.queue = JobQueue(settings, database, self.pipeline, self.delivery)

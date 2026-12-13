@@ -24,11 +24,11 @@ from services.http import PublicHttp
 from services.instagram import InstagramEmbed, InstagramGalleryError, video_post_id
 from services.links import LinkError, VideoLink, normalize_url
 from services.media import MediaTools
+from services.ports import MediaCache, MediaExecutor
 from services.processes import directory_size, remove_directory
 from services.tiktok import PhotoModeError, TikTokPhotos
 from services.youtube_posts import YouTubePosts
 from services.ytdlp import YtDlpAdapter
-from storage.database import Database
 
 logger = logging.getLogger(__name__)
 
@@ -92,8 +92,11 @@ class KeyedLocks:
 
 
 class MediaPipeline:
-    def __init__(self, settings: Settings, database: Database, http: PublicHttp):
+    def __init__(
+        self, settings: Settings, database: MediaCache, http: PublicHttp, *, executor: MediaExecutor | None = None
+    ):
         self.settings, self.database, self.http = settings, database, http
+        self.executor = executor
         self.tools = MediaTools(settings)
         self.video = YtDlpAdapter(settings)
         self.photos = TikTokPhotos(settings, http, self.tools)
@@ -209,22 +212,15 @@ class MediaPipeline:
         render: RenderOptions,
         audio: bool,
     ) -> MediaBundle:
-        settings = self.settings
-        tools, photos, gallery = self.tools, self.photos, self.gallery
-        if render != RenderOptions():
-            settings = replace(
-                self.settings, slideshow_seconds=render.photo_seconds, live_photo_limit=render.live_limit
-            )
-            tools = MediaTools(settings)
-            photos = TikTokPhotos(settings, self.photos.http, tools)
-        if render != RenderOptions() or scope.cookie_profile:
-            gallery = GalleryAdapter(settings, self.http, tools, scope=scope)
+        # Authenticated downloads and their derived audio stay on the local route.
+        # Select before cache lookup so even an existing source stays private.
+        executor = None if scope.cookie_profile else self.executor
         if not force:
             with media_stage("cache_lookup", link.platform):
                 cached = self.database.get_cache(cache_key)
             if self._usable_cache(cached, audio):
                 logger.info("media_cache hit=disk platform=%s", link.platform)
-                return await self._audio(cached, cache_key) if audio else cached
+                return await self._audio(cached, cache_key, executor) if audio else cached
         comment_link = link if link.comment_id else None
         if comment_link:
             link = link.without_comment
@@ -243,7 +239,12 @@ class MediaPipeline:
         comment_task = asyncio.create_task(self.comments.text(comment_link)) if comment_link else None
         try:
             async with asyncio.timeout(self.settings.download_timeout + self.settings.process_timeout * 2):
-                bundle = await self._extract(link, directory, tools, photos, gallery, prefer_tiktok_page, scope)
+                if executor is None:
+                    bundle = await self._prepare_local(link, directory, render, prefer_tiktok_page, scope)
+                else:
+                    bundle = await executor.prepare(
+                        link, directory, render=render, prefer_tiktok_page=prefer_tiktok_page
+                    )
                 if comment_task:
                     bundle = replace(bundle, source_url=comment_link.url, comment=await comment_task)
                 cookie_path(self.settings, scope)
@@ -264,7 +265,7 @@ class MediaPipeline:
                 except Exception:
                     remove_directory(target, self.cache)
                     raise
-                return await self._audio(bundle, cache_key) if audio else bundle
+                return await self._audio(bundle, cache_key, executor) if audio else bundle
         except TimeoutError as error:
             raise MediaError(T.SERVICES_PIPELINE_TIMEOUT, code="timeout", retryable=True) from error
         finally:
@@ -275,16 +276,19 @@ class MediaPipeline:
             if directory.exists():
                 remove_directory(directory, self.work)
 
-    async def _extract(
-        self,
-        link: VideoLink,
-        directory: Path,
-        tools: MediaTools,
-        photos: TikTokPhotos,
-        gallery: GalleryAdapter,
-        prefer_tiktok_page: bool,
-        scope: CacheScope,
+    async def _prepare_local(
+        self, link: VideoLink, directory: Path, render: RenderOptions, prefer_tiktok_page: bool, scope: CacheScope
     ) -> MediaBundle:
+        settings = self.settings
+        tools, photos, gallery = self.tools, self.photos, self.gallery
+        if render != RenderOptions():
+            settings = replace(
+                self.settings, slideshow_seconds=render.photo_seconds, live_photo_limit=render.live_limit
+            )
+            tools = MediaTools(settings)
+            photos = TikTokPhotos(settings, self.photos.http, tools)
+        if render != RenderOptions() or scope.cookie_profile:
+            gallery = GalleryAdapter(settings, self.http, tools, scope=scope)
         # Never mutate shared adapters. Concurrent public jobs keep a public context.
         video_adapter, instagram = self.video, self.instagram
         if scope.cookie_profile:
@@ -389,7 +393,7 @@ class MediaPipeline:
                 bundle = MediaBundle(directory, link.url, link.platform, title, video, has_audio=has_audio)
         return bundle
 
-    async def _audio(self, bundle: MediaBundle, cache_key: str) -> MediaBundle:
+    async def _audio(self, bundle: MediaBundle, cache_key: str, executor: MediaExecutor | None) -> MediaBundle:
         if bundle.audio and bundle.audio.path(bundle.directory).is_file():
             return bundle
         source = bundle.audio_source
@@ -401,7 +405,8 @@ class MediaPipeline:
             # cancellation cannot leave a partial file in the shared manifest.
             with self.using(bundle), media_stage("audio_extract", bundle.platform):
                 async with asyncio.timeout(self.settings.process_timeout):
-                    audio = await self.tools.extract_audio(source.path(bundle.directory), directory)
+                    adapter = self.tools if executor is None else executor
+                    audio = await adapter.extract_audio(source.path(bundle.directory), directory)
                 if audio is None:
                     raise MediaError(T.DOWNLOAD_NO_AUDIO, code="no_audio")
                 audio.path(directory).replace(audio.path(bundle.directory))
