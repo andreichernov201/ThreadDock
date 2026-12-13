@@ -103,6 +103,14 @@ class InlineHelpTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(other.results, [])
         self.assertIsNotNone(other.button)
 
+    def test_ticket_is_user_bound_and_single_use(self):
+        raw = "https://youtu.be/abcdefghijk"
+        ticket = self.app.inline_videos.ticket(1, raw)
+        self.assertEqual(self.app.inline_videos.ticket(1, raw), ticket)
+        self.assertIsNone(self.app.inline_videos.consume(2, ticket))
+        self.assertEqual(self.app.inline_videos.consume(1, ticket), (raw, "video"))
+        self.assertIsNone(self.app.inline_videos.consume(1, ticket))
+
     async def test_when_stopping_inline_query_returns_an_empty_answer(self):
         self.app.accepting = False
         user = {"id": 456, "first_name": "Test", "is_bot": False}
@@ -111,7 +119,7 @@ class InlineHelpTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(answer.button)
 
 
-class InlineSelectionTests(unittest.IsolatedAsyncioTestCase):
+class InlineSelectionTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_preparation_does_not_share_another_users_result(self):
         link = inline_link("https://youtu.be/abcdefghijk")
         database = Mock()
@@ -239,7 +247,7 @@ class InlineSelectionTests(unittest.IsolatedAsyncioTestCase):
             edit_message_text=AsyncMock(),
             me=AsyncMock(return_value=SimpleNamespace(username="ExampleBot")),
         )
-        videos = InlineVideos(SimpleNamespace(), Mock(), bot, Mock())
+        videos = InlineVideos(SimpleNamespace(), self.database, bot, Mock())
         await videos._edit_inline("photo", result, regular=(456, link.url, "photos"))
         payload = bot.edit_message_text.await_args.kwargs
         self.assertEqual(payload["text"], T.INLINE_REGULAR_REQUIRED)
@@ -306,7 +314,7 @@ class InlineSelectionTests(unittest.IsolatedAsyncioTestCase):
         settings = SimpleNamespace(
             inline_cache_chat_id=-100123, queue_capacity=4, queue_user_capacity=2, request_timeout=5
         )
-        database = Mock()
+        database = Mock(wraps=self.database)
         database.preferences.return_value = {"photo_seconds": 3, "live_limit": 0}
         database.get_delivery_cache.return_value = None
         database.get_cache.return_value = None
@@ -396,14 +404,6 @@ class InlineVideosTests(unittest.TestCase):
         for raw in ("", "hello", "https://example.com/video", "https://www.tiktok.com/@test/live"):
             self.assertIsNone(inline_link(raw))
         self.assertIsNone(inline_link("https://youtu.be/abcdefghijk https://youtu.be/12345678901"))
-
-    def test_ticket_is_user_bound_and_single_use(self):
-        raw = "https://youtu.be/abcdefghijk"
-        ticket = self.inline.ticket(1, raw)
-        self.assertEqual(self.inline.ticket(1, raw), ticket)
-        self.assertIsNone(self.inline.consume(2, ticket))
-        self.assertEqual(self.inline.consume(1, ticket), (raw, "video"))
-        self.assertIsNone(self.inline.consume(1, ticket))
 
     def test_cached_single_video(self):
         link = inline_link("https://youtu.be/abcdefghijk")

@@ -89,6 +89,7 @@ async def main() -> None:
                 await configure_telegram(bot, app.archive.config)
                 web_runner = await start_web_server(app.archive)
                 app.queue.start()
+                app.inline_videos.start()
                 app.archive.start()
                 polling = asyncio.create_task(
                     dispatcher.start_polling(

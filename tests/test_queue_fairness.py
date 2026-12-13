@@ -1,4 +1,5 @@
 import asyncio
+import time
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from services.application import Application
 from services.inline_video import InlineVideos
 from services.links import normalize_url
 from storage.database import Database
+from storage.replies import ReplyRequest
 from tests.support import DatabaseFixture
 from tests.test_handlers import incoming
 
@@ -100,13 +102,14 @@ class QueueFairnessTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(app.submit(first, urls)[0], 2)
         failed = self.database.claim()
         self.database.status(failed.id, "failed")
-        self.database.reserve_reply(20, 2, 2)
+        guest = ReplyRequest("guest", "held", 20, None, "video", "ru", time.time() + 60)
+        slot = self.database.enqueue_reply(guest, 2, 2)
         with self.assertRaises(QueueFull):
             app.submit(mirror, urls)
         self.assertEqual(
             self.database.connection.execute("SELECT count(*) FROM business_event_routes").fetchone()[0], 1
         )
-        self.database.release_reply(20)
+        self.database.finish_reply(slot, "done")
         self.assertEqual(app.submit(mirror, urls)[0], 1)
         self.assertEqual(self.database.claim(parallel=True).url, normalize_url("https://youtu.be/two").url)
         self.assertEqual(self.database.claim(parallel=True).url, failed.url)
@@ -189,8 +192,8 @@ class ReplyFairnessTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         settings = replace(self.settings, queue_capacity=4, queue_user_capacity=2)
         videos = InlineVideos(settings, self.database, None, None)
         videos._reply_result = AsyncMock(return_value="fixture")
-        videos._answer_guest = AsyncMock()
-        videos._edit_inline = AsyncMock()
+        videos._answer_guest = AsyncMock(return_value="done")
+        videos._edit_inline = AsyncMock(return_value="done")
         videos._remove_inline_keyboard = AsyncMock()
         link = normalize_url("https://youtu.be/abc")
         try:
@@ -218,7 +221,7 @@ class ReplyFairnessTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         finally:
             await videos.close()
 
-    async def test_cancellation_before_start_releases_both_slots(self):
+    async def test_shutdown_before_start_keeps_slots_until_recovered(self):
         videos = InlineVideos(
             replace(self.settings, queue_capacity=2, queue_user_capacity=2), self.database, None, None
         )
@@ -226,6 +229,14 @@ class ReplyFairnessTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         await videos.submit_guest("second", 10, None)
         await videos.close()
         self.assertFalse(videos.guest_tasks)
+        with self.assertRaises(QueueFull):
+            self.database.enqueue([("a", "a", "a")], Destination(10, 1, 10), "video", 2, user_capacity=2)
+        restarted = InlineVideos(videos.settings, self.database, None, None)
+        restarted._answer_guest = AsyncMock(return_value="done")
+        restarted.start()
+        await asyncio.gather(*restarted.guest_tasks.values())
+        await restarted.close()
+        self.assertEqual(restarted._answer_guest.await_count, 2)
         self.assertEqual(
             self.database.enqueue(
                 [("a", "a", "a"), ("b", "b", "b")], Destination(10, 1, 10), "video", 2, user_capacity=2

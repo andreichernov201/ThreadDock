@@ -77,7 +77,7 @@ class GuestVideoTests(unittest.IsolatedAsyncioTestCase):
                     try:
                         send.reset_mock()
                         await dispatcher.feed_update(bot, guest_update("uncertain", f"@bot {VIDEO_URL}"))
-                        await app.inline_videos.guest_tasks["uncertain"]
+                        self.assertNotIn("uncertain", app.inline_videos.guest_tasks)
                         send.assert_not_awaited()
 
                         await dispatcher.feed_update(bot, guest_update("invalid", "@bot https://example.com/video"))
