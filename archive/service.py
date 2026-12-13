@@ -80,7 +80,7 @@ class ArchiveService:
         self.config = config or ArchiveSettings.from_environment()
         self.repository = ArchiveRepository(database)
         self.previews = VideoPreviews(
-            settings.ffmpeg, RemoteMedia(settings) if settings.media_mode == "isolated" else None
+            settings.ffmpeg, RemoteMedia.offline_preview(settings) if settings.media_mode == "isolated" else None
         )
         self.root = local_path(settings.data_dir, "archive")
         self.blob_store = blob_store if blob_store is not None else LocalBlobStore(self.root)

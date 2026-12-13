@@ -29,7 +29,7 @@ COPY core/ core/
 COPY services/ services/
 COPY worker/ worker/
 COPY config.py .
-RUN install -d -o 10002 -g 10001 -m 0750 /run/media /run/media-auth
+RUN install -d -o 10002 -g 10001 -m 0750 /run/media /run/media-auth /run/preview
 ENV HOME=/tmp
 USER 10002:10001
 ENTRYPOINT ["python", "-m", "worker"]

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import re
 import stat
 import struct
@@ -14,6 +15,7 @@ from pathlib import Path
 from core.models import Asset, MediaBundle
 from services.links import VideoLink
 
+OFFLINE = "offline-preview-v1"
 HEADER_LIMIT = 1024 * 1024
 CHUNK = 64 * 1024
 IDLE = 6
@@ -108,9 +110,14 @@ def file_size(path: Path, limit: int) -> int:
     return integer(info.st_size, limit, 1)
 
 
-async def send_file(writer, path: Path, size: int):
+async def send_file(writer, path: Path, size: int, *, private: bool = False):
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
+    before = path.lstat()
+    check(stat.S_ISREG(before.st_mode) and (not private or before.st_nlink == 1))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        current = os.fstat(stream.fileno())
+        check(os.path.samestat(before, current) and current.st_size == size and (not private or current.st_nlink == 1))
         while size:
             part = stream.read(min(size, CHUNK))
             check(part)

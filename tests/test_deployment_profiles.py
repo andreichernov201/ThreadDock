@@ -27,7 +27,18 @@ def fixture():
         "cpus": 0.65,
     }
     return {
-        "services": {"bot": {"environment": {}}, "media": worker, "egress": {"build": {}}, "caddy": {"environment": {}}}
+        "services": {
+            "preview": dict(
+                worker,
+                environment={"MAX_DOWNLOAD_MB": "64"},
+                cap_drop=["ALL"],
+                volumes=[{"type": "volume", "target": "/run/preview", "source": "offline-ipc"}],
+            ),
+            "bot": {"environment": {}},
+            "media": worker,
+            "egress": {"build": {}},
+            "caddy": {"environment": {}},
+        }
     }
 
 

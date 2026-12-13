@@ -46,10 +46,11 @@ class Profile:
         budget = self.ram_mib * 3 // 4
         core = min(1536, self.ram_mib * 3 // 16)
         gateway = min(256, self.ram_mib // 32)
-        worker = (budget - core - 2 * gateway) // (2 if authorized else 1)
-        if worker < 256 + 256 * self.slots:
+        worker = (budget - core - 2 * gateway - 192) // (2 if authorized else 1)
+        if worker < 160 + 256 * self.slots:
             raise ValueError("Insufficient worker memory")
         return {
+            "preview": 192,
             "bot": core,
             "egress": gateway,
             "caddy": gateway,
@@ -117,7 +118,7 @@ def configure(model: dict, profile: Profile, digests: dict[str, str], authorized
         "MAX_DURATION_SECONDS": profile.duration,
     }
     for name, service in services.items():
-        role = "media" if name == "media-auth" else name
+        role = "media" if name in {"preview", "media-auth"} else name
         service.pop("build", None)
         service.pop("cpus", None)
         service.update(
@@ -127,6 +128,21 @@ def configure(model: dict, profile: Profile, digests: dict[str, str], authorized
             memswap_limit=f"{limits[name]}m",
             pids_limit=96 + 32 * profile.slots if role == "media" else 128,
         )
+        if name == "preview":
+            if (
+                service.get("network_mode") != "none"
+                or not service.get("read_only")
+                or service.get("cap_drop") != ["ALL"]
+                or not service.get("tmpfs")
+                or service.get("privileged")
+                or any(v.get("type") != "volume" for v in service["volumes"])
+                or "env_file" in service
+                or service.get("environment") != {"MAX_DOWNLOAD_MB": "64"}
+                or [(v["source"], v["target"]) for v in service["volumes"]] != [("offline-ipc", "/run/preview")]
+            ):
+                raise ValueError("Unsafe preview template")
+            service.update(cpu_shares=256, pids_limit=48)
+            continue
         if name == "bot":
             service.update(mem_reservation=f"{limits[name] * 2 // 3}m", env_file=[".env"])
             service["environment"]["DOWNLOAD_WORKERS"] = str(max(2, profile.slots))

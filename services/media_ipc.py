@@ -66,8 +66,18 @@ class RemoteMedia:
                     raise
         raise ConnectionError
 
+    @classmethod
+    def offline_preview(cls, settings: Settings):
+        client = cls(settings)
+        client.profile = wire.OFFLINE
+        client.socket = settings.preview_socket
+        client.sockets = (client.socket,)
+        return client
+
     @asynccontextmanager
     async def _request(self, op: str, request: dict, source: Path | None = None):
+        if self.profile == wire.OFFLINE and op != "preview":
+            raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="permission_revoked")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + (min(5, self.timeout) if op == "preview" else self.timeout)
         if _deadline.get() is not None:
@@ -94,7 +104,7 @@ class RemoteMedia:
                         if kind == "upload":
                             wire.fields(body)
                             wire.check(pending is not None)
-                            await wire.send_file(writer, pending, request["size"])
+                            await wire.send_file(writer, pending, request["size"], private=op == "preview")
                             pending = None
                             continue
                         if kind == "error":
@@ -156,7 +166,7 @@ class RemoteMedia:
             return audio
 
     async def preview(self, source: Path, mime_type: str) -> bytes:
-        wire.check(not self.profile and mime_type in VIDEO_FORMATS)
+        wire.check(self.profile in {"", wire.OFFLINE} and mime_type in VIDEO_FORMATS)
         async with self._request("preview", {"mime": mime_type}, source) as (reader, body):
             wire.fields(body, "size")
             size = wire.integer(body["size"], PREVIEW_BYTES)

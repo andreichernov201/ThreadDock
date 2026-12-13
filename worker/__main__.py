@@ -6,12 +6,13 @@ import os
 import signal
 import socket
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 from services.media_ipc import connect
+from services.media_wire import OFFLINE
 from services.processes import process_limits
 from services.runtime import validate_tools
-from worker.server import Server
 from worker.settings import load_worker
 
 
@@ -41,12 +42,24 @@ def bind(path: Path):
 
 async def main(args):
     settings = load_worker(args.authorized)
+    if args.offline:
+        if args.authorized or os.getenv("MEDIA_EGRESS_SOCKET"):
+            raise ValueError("Invalid offline profile")
+        settings = replace(settings, profile=OFFLINE)
     if args.check:
         _, writer = await connect(str(args.socket), uuid.uuid4().hex, settings.profile)
         writer.close()
         await writer.wait_closed()
         return
-    validate_tools(settings)
+    from worker.server import Server
+
+    if not args.offline:
+        validate_tools(settings)
+    else:
+        import shutil
+
+        if not shutil.which(settings.ffmpeg):
+            raise ValueError("Missing FFmpeg")
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -69,6 +82,7 @@ async def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--socket", type=Path, required=True)
+    parser.add_argument("--offline", action="store_true")
     parser.add_argument("--authorized", action="store_true")
     parser.add_argument("--check", action="store_true")
     try:

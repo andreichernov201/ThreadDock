@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import os
+import random
 import shutil
 import struct
 import sys
@@ -12,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from archive.previews import VideoPreviews
+from archive.service import ArchiveService
 from core.errors import MediaError
 from core.models import Asset, CacheScope, Destination, MediaBundle, RenderOptions
 from services import media_wire as wire
@@ -56,6 +58,48 @@ class MediaIpcTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(server.wait_closed)
         self.addCleanup(server.close)
         return server
+
+    async def test_offline_preview_requires_dedicated_socket_and_unique_file(self):
+        path = str(self.root / "preview.sock")
+        archive = ArchiveService(
+            replace(self.settings, preview_socket=path, extra_media_sockets=(str(self.root / "another.sock"),)),
+            self.database,
+            None,
+        )
+        self.assertEqual(archive.previews.remote.sockets, (path,))
+        self.assertEqual(archive.previews.remote.profile, wire.OFFLINE)
+        offline = Server(WorkerSettings(profile=wire.OFFLINE))
+        await self.listen(offline.handle, path)
+        client = RemoteMedia.offline_preview(replace(self.settings, preview_socket=path))
+        video = self.root / "file.mp4"
+        video.write_bytes(MP4)
+        image = b"RIFF1234WEBP"
+        with patch("worker.server.execute", return_value=({"size": len(image)}, image)) as process:
+            self.assertEqual(await client.preview(video, "video/mp4"), image)
+            with self.assertRaises(MediaError):
+                await client.extract_audio(video, self.root)
+            link = self.root / "link.mp4"
+            link.hardlink_to(video)
+            with self.assertRaises(MediaError):
+                await client.preview(video, "video/mp4")
+            link.unlink()
+            link.symlink_to(video)
+            with self.assertRaises(MediaError):
+                await client.preview(link, "video/mp4")
+            with self.assertRaises(MediaError):
+                await RemoteMedia.offline_preview(
+                    replace(self.settings, preview_socket=str(self.root / "missing"))
+                ).preview(video, "video/mp4")
+            process.assert_awaited_once()
+
+    async def test_control_frame_mutations(self):
+        rng = random.Random(437)
+        for size in range(1, 257):
+            reader = asyncio.StreamReader()
+            reader.feed_data(struct.pack("!I", size) + rng.randbytes(size))
+            reader.feed_eof()
+            with self.assertRaises(ValueError):
+                await wire.receive(reader)
 
     async def test_pool_only_retries_absent_public_socket_before_dispatch(self):
         missing = str(self.root / "missing.sock")

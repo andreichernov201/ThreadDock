@@ -80,13 +80,14 @@ class Settings:
     media_socket: str = "/run/media/public.sock"
     media_auth_socket: str = ""
     media_auth_profile: str = ""
+    preview_socket: str = "/run/preview/offline.sock"
     extra_media_sockets: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.media_mode not in {"local", "isolated"}:
             raise ValueError("Invalid MEDIA_MODE")
-        if self.extra_media_sockets:
-            paths = [self.media_socket, *self.extra_media_sockets]
+        if self.extra_media_sockets or self.media_mode == "isolated":
+            paths = [self.preview_socket, self.media_socket, *self.extra_media_sockets]
             if self.media_auth_socket:
                 paths.append(self.media_auth_socket)
             if (

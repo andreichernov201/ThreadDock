@@ -114,6 +114,7 @@ class Server:
             wire.check(kind == "hello" and hello == {"profile": self.settings.profile})
             await wire.send(writer, attempt, "ready", hello)
             _, op, request = await wire.receive(reader, attempt)
+            wire.check(self.settings.profile != wire.OFFLINE or op == "preview")
             wire.check(attempt not in self.active)
             self.active.add(attempt)
             try:
@@ -174,7 +175,7 @@ class Server:
                 if op in {"audio", "preview"}:
                     if op == "preview":
                         wire.fields(params, "size", "mime")
-                        wire.check(not settings.profile and params["mime"] in VIDEO_FORMATS)
+                        wire.check(settings.profile in {"", wire.OFFLINE} and params["mime"] in VIDEO_FORMATS)
                     else:
                         wire.fields(params, "size")
                     size = wire.integer(params["size"], settings.max_download_bytes, 1)
