@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 from archive.blobs import BLOCK_BYTES, BlobRef, LocalBlobStore
 from core.paths import local_path
-from prototypes.crypto_lab.blobs import EncryptedBlobs, copy_verified
+from prototypes.crypto_lab.blobs import EncryptedBlobs, copy_verified, write_verified
 from prototypes.crypto_lab.database import copy_stopped, encrypted_connection, verify
 
 
@@ -81,7 +81,7 @@ def _promote(db: sql.Connection, source: LocalBlobStore, target: EncryptedBlobs)
         if path is not None or stored.exists() == cached.exists():
             raise ValueError("Ambiguous pending attachment")
         with (cached if cached.exists() else stored).open("rb") as stream:
-            target.write_stream(ref, iter(lambda: stream.read(BLOCK_BYTES), b""))
+            write_verified(ref, iter(lambda: stream.read(BLOCK_BYTES), b""), target)
         with db:
             db.execute(
                 "UPDATE archive_media SET local_path=?,size=?,status='ready' WHERE id=?",
@@ -89,6 +89,10 @@ def _promote(db: sql.Connection, source: LocalBlobStore, target: EncryptedBlobs)
             )
             db.execute("DELETE FROM archive_media_cache WHERE media_id=?", (identifier,))
         promoted.add(identifier)
+    with db:
+        db.execute("DELETE FROM archive_media_cache WHERE pinned=0")
+        if db.execute("SELECT 1 FROM archive_media_cache").fetchone():
+            raise ValueError("Invalid archive cache state")
     return promoted
 
 
@@ -135,7 +139,7 @@ def check_restored(
     count = 0
     with encrypted_connection(root / "archive.db", keys.database) as db:
         verify(db)
-        if db.execute("SELECT 1 FROM archive_media_cache WHERE pinned=1").fetchone():
+        if db.execute("SELECT 1 FROM archive_media_cache").fetchone():
             raise ValueError("Incomplete promotion")
         for ref in _refs(db):
             if sum(map(len, store.read_range(ref))) != ref.size:

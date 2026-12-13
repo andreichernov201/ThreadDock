@@ -76,11 +76,15 @@ class EncryptedBlobs:
 
 
 def copy_verified(ref: BlobRef, source: StreamingBlobStore, target: EncryptedBlobs) -> None:
+    write_verified(ref, source.read_range(ref), target)
+
+
+def write_verified(ref: BlobRef, source: Iterable[bytes], target: EncryptedBlobs) -> None:
     """Compare plaintext hashes across migration/rotation, keeping originals untouched."""
     original = hashlib.sha256()
 
     def chunks() -> Iterator[bytes]:
-        for block in source.read_range(ref):
+        for block in source:
             original.update(block)
             yield block
 
