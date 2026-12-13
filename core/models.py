@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
 
+from core.paths import local_path
+
 DeliveryMode = Literal["video", "album", "photos", "audio"]
 
 
@@ -114,7 +116,12 @@ class Asset:
     def path(self, directory: Path) -> Path:
         if Path(self.filename).name != self.filename or self.filename in {"", ".", ".."}:
             raise ValueError("Invalid asset filename")
-        result = directory / self.filename
+        local_path(directory.parent, directory.name)
+        # Before publication FFmpeg may keep a source and output linked.
+        cached = directory.parent.name == "cache"
+        if cached:
+            local_path(directory.parent.parent, directory.parent.name)
+        result = local_path(directory, self.filename, allow_hardlink=not cached)
         if result.is_symlink() or result.resolve().parent != directory.resolve():
             raise ValueError("Asset escapes its directory")
         return result
@@ -169,17 +176,33 @@ class MediaBundle:
 
     def serialize(self, data_root: Path) -> str:
         data = asdict(self)
-        data["directory"] = self.directory.resolve().relative_to(data_root.resolve()).as_posix()
+        if self.directory.parent.parent.resolve() != data_root.resolve():
+            raise ValueError("Invalid data root")
+        relative = (Path(self.directory.parent.name) / self.directory.name).as_posix()
+        self._cache_directory(data_root, relative)
+        for asset in self.assets:
+            asset.path(self.directory)
+        data["directory"] = relative
         return json.dumps(data, ensure_ascii=False)
+
+    @staticmethod
+    def _cache_directory(data_root: Path, relative: str) -> Path:
+        directory = local_path(data_root, relative)
+        if directory.parent != data_root / "cache":
+            raise ValueError("Invalid cache directory")
+        return directory
 
     @classmethod
     def deserialize(cls, payload: str, data_root: Path) -> MediaBundle:
         data = json.loads(payload)
-        directory = (data_root / data.pop("directory")).resolve()
-        if not directory.is_relative_to(data_root.resolve()) or directory == data_root.resolve():
-            raise ValueError("Invalid cache directory")
+        if not isinstance(data, dict):
+            raise ValueError("Invalid cache manifest")
+        directory = cls._cache_directory(data_root, data.pop("directory"))
         data["video"] = Asset(**data["video"]) if data["video"] else None
         data["originals"] = tuple(Asset(**item) for item in data["originals"])
         data["audio"] = Asset(**data["audio"]) if data["audio"] else None
         data["media"] = tuple(Asset(**item) for item in data.get("media", ()))
-        return cls(directory=directory, **data)
+        bundle = cls(directory=directory, **data)
+        for asset in bundle.assets:
+            asset.path(directory)
+        return bundle

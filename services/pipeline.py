@@ -17,6 +17,7 @@ from config import Settings
 from core import texts as T
 from core.errors import MediaError
 from core.models import Asset, CacheScope, MediaBundle, RenderOptions
+from core.paths import local_path
 from services.comments import TikTokComments
 from services.cookies import cookie_path
 from services.gallery import GalleryAdapter
@@ -103,19 +104,26 @@ class MediaPipeline:
         self.youtube_posts = YouTubePosts(http, settings.max_photos)
         self.locks = KeyedLocks()
         self.leases: dict[Path, int] = {}
-        self.work = settings.data_dir / "work"
-        self.cache = settings.data_dir / "cache"
+        self.work = local_path(settings.data_dir, "work")
+        self.cache = local_path(settings.data_dir, "cache")
         self.work.mkdir(parents=True, exist_ok=True)
         self.cache.mkdir(parents=True, exist_ok=True)
 
+    def _check_roots(self) -> None:
+        local_path(self.settings.data_dir, "work")
+        local_path(self.settings.data_dir, "cache")
+
     def clean_work(self) -> None:
         # Called once before workers start; no active jobs can own these directories.
+        local_path(self.settings.data_dir, "work")
         for directory in self.work.iterdir():
             if directory.is_dir() and not directory.is_symlink():
-                remove_directory(directory, self.work)
+                remove_directory(directory, local_path(self.settings.data_dir, "work"))
 
     @contextmanager
     def using(self, bundle: MediaBundle):
+        self._check_roots()
+        local_path(self.cache, bundle.directory.relative_to(self.cache))
         path = bundle.directory.resolve()
         self.leases[path] = self.leases.get(path, 0) + 1
         try:
@@ -239,6 +247,7 @@ class MediaPipeline:
                 < self.settings.min_free_bytes + self.settings.max_download_bytes * 2
             ):
                 raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True)
+        self._check_roots()
         directory = Path(tempfile.mkdtemp(prefix="job-", dir=self.work))
         comment_task = asyncio.create_task(self.comments.text(comment_link)) if comment_link else None
         try:
@@ -247,6 +256,8 @@ class MediaPipeline:
                 if comment_task:
                     bundle = replace(bundle, source_url=comment_link.url, comment=await comment_task)
                 cookie_path(self.settings, scope)
+                self._check_roots()
+                local_path(self.work, directory.name)
                 keep = {asset.filename for asset in bundle.assets}
                 for path in directory.iterdir():
                     if path.is_file() and path.name not in keep:
@@ -273,7 +284,7 @@ class MediaPipeline:
                     comment_task.cancel()
                 await asyncio.gather(comment_task, return_exceptions=True)
             if directory.exists():
-                remove_directory(directory, self.work)
+                remove_directory(directory, local_path(self.settings.data_dir, "work"))
 
     async def _extract(
         self,
@@ -395,6 +406,7 @@ class MediaPipeline:
         source = bundle.audio_source
         if source is None:
             raise MediaError(T.DOWNLOAD_NO_AUDIO, code="no_audio")
+        self._check_roots()
         directory = Path(tempfile.mkdtemp(prefix="audio-", dir=self.work))
         try:
             # The caller holds the cache-key lock. Publish only a completed track;
@@ -404,14 +416,17 @@ class MediaPipeline:
                     audio = await self.tools.extract_audio(source.path(bundle.directory), directory)
                 if audio is None:
                     raise MediaError(T.DOWNLOAD_NO_AUDIO, code="no_audio")
+                self._check_roots()
+                local_path(self.work, directory.name)
                 audio.path(directory).replace(audio.path(bundle.directory))
                 bundle = replace(bundle, audio=audio)
                 self.database.update_cache_bundle(cache_key, bundle)
                 return bundle
         finally:
-            remove_directory(directory, self.work)
+            remove_directory(directory, local_path(self.settings.data_dir, "work"))
 
     def maintain(self, *, needed_free: int = 0) -> None:
+        local_path(self.settings.data_dir, "cache")
         total = directory_size(self.cache)
         free = shutil.disk_usage(self.settings.data_dir).free
         for row in self.database.cache_candidates():
@@ -431,7 +446,7 @@ class MediaPipeline:
                 remove_directory(bundle.directory, self.cache)
                 total -= size
                 free += size
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError, KeyError):
                 pass
             self.database.delete_cache(row["key"])
         # A crash between an atomic directory rename and SQLite commit can leave an orphan.

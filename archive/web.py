@@ -584,6 +584,11 @@ def create_web_app(service) -> web.Application:
             }
             else "application/octet-stream"
         )
+        # FileResponse may select precompressed siblings automatically.
+        for suffix in (".gz", ".br"):
+            sibling = path.with_name(path.name + suffix)
+            if sibling.is_symlink() or sibling.exists():
+                raise LookupError()
         response = web.FileResponse(path)
         response.content_type = safe_mime
         if safe_mime == "application/octet-stream":
