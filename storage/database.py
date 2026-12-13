@@ -361,23 +361,35 @@ class Database(BusinessDedup, ReplyStore):
         # Keep the rotation across requesters. Within a turn only inspect the
         # first four eligible rows. Never read unscoped cache aliases.
         rows = self.connection.execute(
-            """SELECT * FROM jobs WHERE requester_id=? AND status='queued'
+            """SELECT id,chat_id,business_id,cache_key,mode,requested_at,active_elapsed
+            FROM jobs WHERE requester_id=? AND status='queued'
             AND available_at<=? ORDER BY id LIMIT 4""",
             (requester, now),
-        )
+        ).fetchall()
+        if len(rows) == 1:
+            return rows[0]["id"]
+        has_cache = self.connection.execute(
+            "SELECT EXISTS(SELECT 1 FROM cache) OR EXISTS(SELECT 1 FROM telegram_cache)"
+        ).fetchone()[0]
         choices = []
         for row in rows:
-            job = self._job(row)
-            cached = self.connection.execute(
-                """SELECT 1 FROM cache WHERE key=? AND expires_at>?
-                UNION ALL SELECT 1 FROM telegram_cache WHERE key=? LIMIT 1""",
-                (job.cache_key, now, job.cache_key),
-            ).fetchone()
+            cached = False
+            if has_cache:
+                scope = CacheScope.route(row["chat_id"], requester, row["business_id"])
+                key = scope.stored_key(row["cache_key"])
+                cached = (
+                    self.connection.execute(
+                        """SELECT 1 FROM cache WHERE key=? AND expires_at>?
+                    UNION ALL SELECT 1 FROM telegram_cache WHERE key=? LIMIT 1""",
+                        (key, now, key),
+                    ).fetchone()
+                    is not None
+                )
             estimate = Estimate(
-                cached=bool(cached), interactive=job.mode == "photos", items=2 if job.mode == "album" else 1
+                cached=cached, interactive=row["mode"] == "photos", items=2 if row["mode"] == "album" else 1
             )
             choices.append(
-                Candidate(job.id, now - row["requested_at"], estimate, self.request_timeout - row["active_elapsed"])
+                Candidate(row["id"], now - row["requested_at"], estimate, self.request_timeout - row["active_elapsed"])
             )
         return min(choices, key=Candidate.rank).identifier
 
