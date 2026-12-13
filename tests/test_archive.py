@@ -1229,7 +1229,7 @@ class ServiceTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
                     exports.append(item)
 
         self.bot.send_document = AsyncMock(side_effect=send_document)
-        task = self.repo.enqueue(10, "export", {})
+        task = self.repo.request_export(10, {}, session_hash=None)
         await self.service._export({"id": task, "payload": {}}, self.repo.owner(10))
         self.assertEqual({(item["message_id"], item["status"]) for item in exports}, {(1, "included"), (2, "pending")})
         self.assertEqual(self.repo.message(10, identifier)["media"][0]["status"], "ready")

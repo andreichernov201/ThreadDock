@@ -1225,6 +1225,32 @@ class ArchiveRepository(ArchiveOutbox):
         with self.db:
             return self._enqueue(owner_id, kind, payload, dedupe)
 
+    def request_export(self, owner_id: int, payload: dict, *, session_hash: str | None) -> int:
+        """Only the trusted private-chat command uses the non-web channel."""
+        with self.db:
+            job = self._enqueue(owner_id, "export", payload)
+            self.db.execute(
+                "INSERT INTO archive_export_grants(task_id,owner_id,channel,session_hash) VALUES (?,?,?,?)",
+                (job, owner_id, "telegram" if session_hash is None else "web", session_hash),
+            )
+            if not self.export_authorized(owner_id, job):
+                raise LookupError("Export authorization unavailable")
+            return job
+
+    def export_authorized(self, owner_id: int, task_id: int) -> bool:
+        now = time.time()
+        row = self.db.execute(
+            """SELECT 1 FROM archive_export_grants g
+            JOIN archive_tasks t ON t.id=g.task_id AND t.owner_id=g.owner_id
+            JOIN archive_owners o ON o.owner_id=g.owner_id
+            LEFT JOIN archive_sessions s ON s.token_hash=g.session_hash AND s.owner_id=g.owner_id
+            WHERE g.owner_id=? AND g.task_id=? AND t.kind='export' AND t.status IN ('pending','running','sending')
+            AND ((g.channel='telegram' AND o.pin_hash IS NULL)
+              OR (g.channel='web' AND s.expires_at>? AND (o.pin_hash IS NULL OR s.unlocked_until>?)))""",
+            (owner_id, task_id, now, now),
+        ).fetchone()
+        return row is not None
+
     def request_media(
         self, owner_id: int, media_id: str, *, retry: bool, confirmed_retry: tuple[int, float] | None = None
     ) -> int:

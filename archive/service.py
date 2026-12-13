@@ -894,6 +894,8 @@ class ArchiveService:
 
     async def _export(self, task: dict, owner: dict) -> dict:
         owner_id = owner["owner_id"]
+        if not self.repository.export_authorized(owner_id, task["id"]):
+            raise MediaError(T.text("ARCHIVE_SERVICE_EXPORT_INVALIDATED"), code="export_invalidated")
         folder = self.safe_path(Path("exports") / str(owner_id) / uuid.uuid4().hex, self.exports)
         format_name = task["payload"].get("format", "json")
         chat_id = self.repository.chat_id_for(owner_id, task["payload"].get("chat_id", 0))
@@ -910,8 +912,8 @@ class ArchiveService:
             )
             rows = self.repository.db.execute(
                 f"""SELECT a.id,a.filename,a.kind,a.status,a.local_path,c.telegram_id AS chat_id,
-                m.telegram_id AS message_id FROM archive_media a JOIN archive_messages m ON m.id=a.message_id
-                JOIN archive_chats c ON m.chat_id=c.id
+                m.telegram_id AS message_id FROM archive_media a JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id
+                JOIN archive_chats c ON m.chat_id=c.id AND c.owner_id=m.owner_id
                 WHERE a.owner_id=? AND {RETAINED_MESSAGE} AND (?=0 OR m.chat_id=?) ORDER BY m.id,a.rowid""",
                 (owner_id, chat_id, chat_id),
             ).fetchall()
@@ -931,7 +933,7 @@ class ArchiveService:
                 await asyncio.gather(packing, return_exceptions=True)
                 raise
             for index, path in enumerate(files):
-                if stopped.is_set():
+                if stopped.is_set() or not self.repository.export_authorized(owner_id, task["id"]):
                     raise MediaError(T.text("ARCHIVE_SERVICE_EXPORT_INVALIDATED"), code="export_invalidated")
                 self.repository.task_status(task["id"], "sending")
                 try:

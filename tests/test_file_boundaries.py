@@ -106,6 +106,7 @@ class FileBoundaryTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.service._send_file(10, media)
         self.bot.send_photo.assert_not_awaited()
+        task_id = self.repo.request_export(10, {}, session_hash=None)
         with self.assertRaises(ValueError):
-            await self.service._export({"payload": {}}, self.repo.owner(10))
+            await self.service._export({"id": task_id, "payload": {}}, self.repo.owner(10))
         self.assertTrue(marker.exists())

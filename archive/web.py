@@ -338,7 +338,14 @@ def create_web_app(service) -> web.Application:
             raise web.HTTPTooManyRequests()
 
     def finish_unlock(request, owner):
+        now = time.time()
         with repository.db:
+            # Reopening a previously auto-locked session must not revive an old export.
+            if owner["pin_hash"] and request["session"]["unlocked_until"] <= now:
+                repository.db.execute(
+                    "DELETE FROM archive_export_grants WHERE owner_id=? AND session_hash=?",
+                    (owner["owner_id"], request["session"]["token_hash"]),
+                )
             repository.db.execute("DELETE FROM archive_unlock_limits WHERE owner_id=?", (owner["owner_id"],))
             repository.db.execute(
                 "UPDATE archive_sessions SET unlocked_until=? WHERE token_hash=? AND owner_id=?",
@@ -766,9 +773,10 @@ def create_web_app(service) -> web.Application:
         owner = request["owner"]["owner_id"]
         if chat_id and not repository.chat(owner, chat_id):
             raise LookupError()
-        return web.json_response(
-            {"task_id": repository.enqueue(owner, "export", {"format": format_name, "chat_id": chat_id})}, status=202
+        task_id = repository.request_export(
+            owner, {"format": format_name, "chat_id": chat_id}, session_hash=request["session"]["token_hash"]
         )
+        return web.json_response({"task_id": task_id}, status=202)
 
     @routes.get("/api/tasks/{id:[0-9]+}")
     async def task(request):

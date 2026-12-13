@@ -256,6 +256,87 @@ class ArchiveIsolationTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(auth["user"]["id"], owner)
             self.sessions[owner] = {"Authorization": "Bearer " + auth["token"], "X-CSRF-Token": auth["csrf"]}
 
+    async def _queue_web_export(self, owner=10):
+        response = await self.client.post("/api/export", headers=self.sessions[owner], json={"format": "json"})
+        self.assertEqual(response.status, 202)
+        identifier = (await response.json())["task_id"]
+        self.assertTrue(self.repo.export_authorized(owner, identifier))
+        return identifier
+
+    async def test_export_log_out_revokes_only_initiating_session(self):
+        first = await self._queue_web_export()
+        response = await self.client.post(
+            "/api/auth", json={"init_data": signed_data(self.settings.token, user_id=10, query_id="second")}
+        )
+        auth = await response.json()
+        original_headers = self.sessions[10]
+        self.sessions[10] = {"Authorization": "Bearer " + auth["token"], "X-CSRF-Token": auth["csrf"]}
+        second = await self._queue_web_export()
+        other_owner = await self._queue_web_export(20)
+        self.assertEqual((await self.client.post("/api/logout", headers=original_headers)).status, 200)
+        self.assertFalse(self.repo.export_authorized(10, first))
+        self.assertTrue(self.repo.export_authorized(10, second))
+        self.assertTrue(self.repo.export_authorized(20, other_owner))
+        self.bot.send_document = AsyncMock()
+        job = self.repo.claim()
+        self.assertEqual(job["id"], first)
+        await self.service._process(job)
+        self.bot.send_document.assert_not_awaited()
+        self.assertEqual(self.repo.task(10, first)["error_code"], "export_invalidated")
+
+    async def test_export_session_end_and_optional_pin_change(self):
+        first = await self._queue_web_export()
+        with self.repo.db:
+            self.repo.db.execute("UPDATE archive_sessions SET expires_at=0 WHERE owner_id=10")
+        self.assertFalse(self.repo.export_authorized(10, first))
+        other = await self._queue_web_export(20)
+        command = self.repo.request_export(20, {"format": "json"}, session_hash=None)
+        self.assertTrue(self.repo.export_authorized(20, command))
+        response = await self.client.post("/api/pin", headers=self.sessions[20], json={"new_pin": "123456"})
+        self.assertEqual(response.status, 200)
+        self.assertFalse(self.repo.export_authorized(20, other))
+        self.assertFalse(self.repo.export_authorized(20, command))
+        current = await self._queue_web_export(20)
+        self.assertEqual((await self.client.post("/api/lock", headers=self.sessions[20])).status, 200)
+        response = await self.client.post("/api/unlock", headers=self.sessions[20], json={"pin": "123456"})
+        self.assertEqual(response.status, 200)
+        self.assertFalse(self.repo.export_authorized(20, current))
+        auto_lock = await self._queue_web_export(20)
+        with self.repo.db:
+            self.repo.db.execute("UPDATE archive_sessions SET unlocked_until=? WHERE owner_id=20", (time.time() - 1,))
+        self.assertFalse(self.repo.export_authorized(20, auto_lock))
+        response = await self.client.post("/api/unlock", headers=self.sessions[20], json={"pin": "123456"})
+        self.assertEqual(response.status, 200)
+        self.assertFalse(self.repo.export_authorized(20, auto_lock))
+        await self._queue_web_export(20)
+
+    async def test_export_reauthorizes_before_each_part_and_cleans_up(self):
+        job_id = await self._queue_web_export()
+
+        async def complete_first_part(owner, document, **_):
+            self.assertEqual(owner, 10)
+            self.assertTrue(Path(document.path).is_file())
+            self.assertEqual((await self.client.post("/api/logout", headers=self.sessions[10])).status, 200)
+
+        self.bot.send_document = AsyncMock(side_effect=complete_first_part)
+        with patch("archive.service.bundle_export", side_effect=lambda files, *_: [files[0], files[0]]):
+            await self.service._process(self.repo.claim())
+        self.bot.send_document.assert_awaited_once()
+        self.assertEqual(self.repo.task(10, job_id)["error_code"], "export_invalidated")
+        self.assertFalse(list((self.service.exports / "10").iterdir()))
+
+    async def test_export_requires_new_grant_after_upgrade(self):
+        legacy = self.repo.enqueue(10, "export", {"format": "json"})
+        self.bot.send_document = AsyncMock()
+        await self.service._process(self.repo.claim())
+        self.bot.send_document.assert_not_awaited()
+        self.assertEqual(self.repo.task(10, legacy)["error_code"], "export_invalidated")
+        current = await self._queue_web_export()
+        await self.service._process(self.repo.claim())
+        self.bot.send_document.assert_awaited_once()
+        self.assertEqual(self.repo.task(10, current)["status"], "done")
+        self.assertFalse(self.repo.db.execute("SELECT 1 FROM archive_export_grants").fetchone())
+
     async def test_logout_while_deletion_waits_for_owner_lock(self):
         message = self.ingest(archived=True)
         headers = self.sessions[10]
