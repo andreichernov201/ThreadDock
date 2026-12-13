@@ -146,9 +146,7 @@ class Application:
             self.queue.wake()
         if requests:
             logger.info(
-                "download_submit chat=%s message=%s business=%s links=%s queued=%s suppressed=%s",
-                destination.chat_id,
-                destination.message_id,
+                "download_submit business=%s links=%s queued=%s suppressed=%s",
                 bool(destination.business_id),
                 len(requests),
                 count,
