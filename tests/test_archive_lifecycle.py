@@ -380,7 +380,8 @@ class ArchiveIsolationTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         item = self.photo("stored-video", filename="clip.mp4", kind="video", mime_type="video/mp4")
         message = self.ingest(media=[item], archived=True)
         media = self.repo.message(10, message)["media"][0]
-        source = self.service.root / "source"
+        source = self.service.prefetch_cache / "10" / media["id"]
+        source.parent.mkdir(exist_ok=True)
         source.write_bytes(b"synthetic video")
         self.service._store_archive_file(self.repo.media(10, media["id"]), source)
         route = f"/api/media/{media['id']}/preview"

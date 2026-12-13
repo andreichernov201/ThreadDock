@@ -23,6 +23,7 @@ from aiogram.exceptions import (
 )
 from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
 
+from archive.blobs import ArchiveBlobStore, LocalBlobStore
 from archive.config import PREFETCH_TTL, ArchiveSettings
 from archive.content import message_payload
 from archive.exports import bundle_export, write_export
@@ -64,12 +65,21 @@ def quiet_delay(owner: dict, now: float | None = None) -> float:
 
 
 class ArchiveService:
-    def __init__(self, settings, database, bot, config: ArchiveSettings | None = None):
+    def __init__(
+        self,
+        settings,
+        database,
+        bot,
+        config: ArchiveSettings | None = None,
+        *,
+        blob_store: ArchiveBlobStore | None = None,
+    ):
         self.settings, self.database, self.bot = settings, database, bot
         self.config = config or ArchiveSettings.from_environment()
         self.repository = ArchiveRepository(database)
         self.previews = VideoPreviews(settings.ffmpeg)
         self.root = local_path(settings.data_dir, "archive")
+        self.blob_store = blob_store if blob_store is not None else LocalBlobStore(self.root)
         self.blobs, self.exports, self.uploads = (self.root / name for name in ("blobs", "exports", "uploads"))
         self.prefetch_cache = self.root / "cache"
         for path in (self.blobs, self.exports, self.uploads, self.prefetch_cache):
@@ -678,18 +688,16 @@ class ArchiveService:
 
     def _media_path(self, media: dict, parent: Path) -> Path:
         relative = parent.relative_to(self.root) / str(media["owner_id"]) / media["id"]
-        return self.safe_path(relative, parent)
+        if parent == self.blobs:
+            return self.blob_store.path(media["owner_id"], relative.as_posix())
+        return self.safe_path(relative, parent / str(media["owner_id"]))
 
     def _store_archive_file(self, media: dict, source: Path) -> None:
-        target = self._media_path(media, self.blobs)
-        size = source.stat().st_size
-        if source != target:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            source.replace(target)
+        stored = self.blob_store.publish(media["owner_id"], media["id"], source)
         with self.repository.db:
             self.repository.db.execute(
                 "UPDATE archive_media SET local_path=?,size=?,status='ready' WHERE owner_id=? AND id=?",
-                (target.relative_to(self.root).as_posix(), size, media["owner_id"], media["id"]),
+                (stored.relative, stored.size, media["owner_id"], media["id"]),
             )
             self.repository.db.execute("DELETE FROM archive_media_cache WHERE media_id=?", (media["id"],))
 
@@ -714,7 +722,7 @@ class ArchiveService:
         ).fetchall()
         now = time.time()
         for media in rows:
-            legacy = self.safe_path(media["local_path"], self.blobs / str(media["owner_id"]))
+            legacy = self.blob_store.path(media["owner_id"], media["local_path"])
             cached = self._media_path(media, self.prefetch_cache)
             source = legacy if legacy.is_file() else cached
             with self.repository.db:
@@ -805,9 +813,7 @@ class ArchiveService:
 
             options["reply_parameters"] = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
         kind, value = media["kind"], media["file_id"]
-        local = (
-            self.safe_path(media["local_path"], self.blobs / str(media["owner_id"])) if media["local_path"] else None
-        )
+        local = self.blob_store.path(media["owner_id"], media["local_path"]) if media["local_path"] else None
         if kind == "live_photo":
             if not local or not local.is_file():
                 raise MediaError(T.text("ARCHIVE_WEB_REMOTE_MEDIA"), code="live_photo_unavailable")
@@ -878,8 +884,7 @@ class ArchiveService:
         if media["protected"]:
             raise MediaError(T.text("ARCHIVE_WEB_PROTECTED_MEDIA"), code="protected_media")
         if media["ephemeral"] and (
-            not media["local_path"]
-            or not self.safe_path(media["local_path"], self.blobs / str(media["owner_id"])).is_file()
+            not media["local_path"] or not self.blob_store.path(media["owner_id"], media["local_path"]).is_file()
         ):
             raise MediaError(T.text("ARCHIVE_WEB_EPHEMERAL_COPY_MISSING"), code="ephemeral_copy_missing")
 
@@ -910,7 +915,7 @@ class ArchiveService:
             for row in rows:
                 item = dict(row)
                 relative = item.pop("local_path")
-                path = self.safe_path(relative, self.blobs / str(owner_id)) if relative else None
+                path = self.blob_store.path(owner_id, relative) if relative else None
                 item["path"] = path if path and path.is_file() else None
                 item["status"] = "included" if item["path"] else "missing_local_file" if path else row["status"]
                 attachments.append(item)

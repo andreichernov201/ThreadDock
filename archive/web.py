@@ -574,7 +574,7 @@ def create_web_app(service) -> web.Application:
         return media
 
     def local_media_file(media):
-        path = service.safe_path(media["local_path"], service.blobs / str(media["owner_id"]))
+        path = service.blob_store.path(media["owner_id"], media["local_path"])
         if not path.is_file():
             raise LookupError()
         return path
