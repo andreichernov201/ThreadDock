@@ -11,7 +11,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-from core.errors import QueueFull
+from core.errors import InvalidInlineTicket, QueueFull
 from core.fairness import RequesterRotation
 from core.models import CacheScope, Destination, Job, MediaBundle, RenderOptions
 from storage.business import BUSINESS_READY, BUSINESS_SCHEMA, BusinessDedup
@@ -209,11 +209,16 @@ class Database(BusinessDedup, ReplyStore):
         *,
         business_event: str = "",
         user_capacity: int | None = None,
+        inline_ticket: str | None = None,
     ) -> int:
         """Admit the entire message atomically, preserving URL order."""
         now = time.time()
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
+            if inline_ticket is not None:
+                if len(requests) != 1 or destination.business_id or destination.chat_id != destination.requester_id:
+                    raise InvalidInlineTicket()
+                self._redeem_ticket(inline_ticket, destination.requester_id, requests[0][1], mode)
             event_id = self._business_event(destination, business_event)
             if event_id is None:
                 return 0

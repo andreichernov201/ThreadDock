@@ -15,7 +15,7 @@ from aiogram.types import (
 )
 
 from core import texts as T
-from core.errors import QueueFull
+from core.errors import InvalidInlineTicket, QueueFull
 from core.models import DeliveryMode
 from services.application import Application
 from services.inline_media import MODE_TITLE
@@ -141,8 +141,8 @@ async def start_inline(message: Message, command: CommandObject, app: Applicatio
     destination = await app.destination(message)
     if destination is None:
         return
-    # Look up, admit and consume without yielding. A rejected admission must
-    # leave this user's ticket valid until its original expiry.
+    # Resolve the URL for parsing. SQLite revalidates and redeems the ticket
+    # in the same transaction as admission, including after a restart.
     ticket = app.inline_videos.lookup_ticket(message.from_user.id, command.args)
     if ticket is None:
         await message.answer(T.text("INLINE_EXPIRED"))
@@ -153,14 +153,14 @@ async def start_inline(message: Message, command: CommandObject, app: Applicatio
         await message.answer(T.text("INLINE_EXPIRED"))
         return
     try:
-        _, errors = app.submit(destination, link.url, mode=mode)
-    except QueueFull as error:
+        _, errors = app.submit(destination, link.url, mode=mode, inline_ticket=command.args)
+    except (QueueFull, InvalidInlineTicket) as error:
         await message.answer(str(error))
         return
     if errors:
         await message.answer("\n".join(errors))
         return
-    app.inline_videos.consume(message.from_user.id, command.args)
+    app.inline_videos.forget_ticket(command.args)
     await message.answer(
         T.text("INLINE_QUEUED"),
         reply_markup=InlineKeyboardMarkup(

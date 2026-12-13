@@ -19,6 +19,11 @@ class MissingAsset(MediaError):
         super().__init__(T.text("CORE_ERRORS_CACHE_MISSING"), code="cache_miss")
 
 
+class InvalidInlineTicket(MediaError):
+    def __init__(self):
+        super().__init__(T.text("INLINE_EXPIRED"), code="invalid_inline_ticket")
+
+
 class QueueFull(MediaError):
     def __init__(self):
         super().__init__(T.text("CORE_ERRORS_QUEUE_FULL"), code="queue_full")

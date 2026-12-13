@@ -383,6 +383,10 @@ class InlineVideos:
             return self.pending[token][1], ticket[1]
         return ticket
 
+    def forget_ticket(self, token: str) -> None:
+        """Discard the original query once SQLite has committed admission."""
+        self.pending.pop(token, None)
+
     def consume(self, user_id: int, token: str) -> tuple[str, DeliveryMode] | None:
         ticket = self.database.find_ticket(user_id, token, consume=True)
         if ticket and (cached := self.pending.pop(token, None)):
