@@ -25,13 +25,15 @@ from services.cookies import job_permitted
 from services.delivery import TelegramDelivery
 from services.links import LinkError, normalize_url
 from services.pipeline import KeyedLocks, MediaPipeline
-from storage.database import Database
+from services.ports import JobQueueStore, JobState
 
 logger = logging.getLogger(__name__)
 
 
 class JobQueue:
-    def __init__(self, settings: Settings, database: Database, pipeline: MediaPipeline, delivery: TelegramDelivery):
+    def __init__(
+        self, settings: Settings, database: JobQueueStore, pipeline: MediaPipeline, delivery: TelegramDelivery
+    ):
         self.settings, self.database, self.pipeline, self.delivery = settings, database, pipeline, delivery
         self.stopping = asyncio.Event()
         self.changed = asyncio.Event()
@@ -39,6 +41,12 @@ class JobQueue:
         self.prepared = {}
         self.processing: dict[int, asyncio.Task] = {}
         self.delivery_locks = KeyedLocks()
+
+    def _active_job(self, job_id: int) -> JobState:
+        row = self.database.get_job(job_id)
+        if row is None:
+            raise RuntimeError("Claimed job disappeared")
+        return row
 
     def start(self) -> None:
         self.database.recover()
@@ -134,7 +142,7 @@ class JobQueue:
             self.database.pause_request(job.id)
             key = self.database.business_lock(job.id, f"{job.destination.business_id}:{job.destination.chat_id}")
             async with self.delivery_locks.hold(key):
-                row = self.database.get_job(job.id)
+                row = self._active_job(job.id)
                 if row["status"] == "cancelled":
                     self.prepared.pop(job.id, None)
                     return
@@ -205,7 +213,7 @@ class JobQueue:
         started = time.monotonic()
         stage = "permission"
         try:
-            if self.database.get_job(job.id)["status"] == "cancelled":
+            if self._active_job(job.id)["status"] == "cancelled":
                 return
             remaining = self.database.request_remaining(job.id, self.settings.request_timeout)
             if remaining <= 0:
@@ -219,7 +227,7 @@ class JobQueue:
                 if bundle is None:
                     stage = "download"
                     bundle = await self._fetch(job)
-                if self.database.get_job(job.id)["status"] == "cancelled":
+                if self._active_job(job.id)["status"] == "cancelled":
                     return
                 if prepare_only:
                     self.prepared[job.id] = bundle
@@ -230,7 +238,7 @@ class JobQueue:
                     with self.pipeline.using(bundle):
                         await self.delivery.deliver(job, bundle)
                 except MissingAsset:
-                    row = self.database.get_job(job.id)
+                    row = self._active_job(job.id)
                     if row["business_request_id"] and not row["progress"]:
                         # Rebuild through a preparation worker. Holding the
                         # conversation lock during a refetch would prevent an
@@ -239,7 +247,7 @@ class JobQueue:
                         self.database.status(job.id, "queued", "cache_miss")
                         return
                     bundle = await self._fetch(job, force=True)
-                    row = self.database.get_job(job.id)
+                    row = self._active_job(job.id)
                     with self.pipeline.using(bundle):
                         await self.delivery.deliver(replace(job, progress=row["progress"]), bundle)
                 self.database.complete_job(job.id)
@@ -251,7 +259,7 @@ class JobQueue:
         except TimeoutError:
             await self._expire(job, bundle, defer=prepare_only)
         except asyncio.CancelledError:
-            row = self.database.get_job(job.id)
+            row = self._active_job(job.id)
             if row["status"] != "sending":
                 self.database.pause_request(job.id)
             status = "uncertain" if row["status"] == "sending" else "ready" if not prepare_only and bundle else "queued"
@@ -326,7 +334,7 @@ class JobQueue:
             )
         except Exception:
             # SafeFormatter drops exception text and preserves code locations.
-            row = self.database.get_job(job.id)
+            row = self._active_job(job.id)
             self.database.status(job.id, "uncertain" if row["status"] == "sending" else "failed", "internal_error")
             logger.exception("download_failed stage=%s code=internal_error", stage)
             if prepare_only:
@@ -367,7 +375,7 @@ class JobQueue:
             )
 
     async def _expire(self, job: Job, bundle=None, *, defer: bool = False) -> None:
-        row = self.database.get_job(job.id)
+        row = self._active_job(job.id)
         pieces = (len(bundle.items(job.mode)) + 9) // 10 if bundle else 0
         if pieces and row["progress"] >= pieces:
             # All media has accepted receipts; an optional keyboard edit timed out.
