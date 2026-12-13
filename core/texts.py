@@ -330,9 +330,9 @@ PREF_DENIED = "Участник убран из списка."
 PREF_SAVED = "Настройки сохранены для новых загрузок."
 
 INLINE_HELP_BUTTON = "Справка"
-INLINE_HELP = "Вставь одну ссылку после имени бота и выбери формат отправки."
+INLINE_HELP = "Вставь ссылку после имени бота и нажми «Отправить». Бот сам выберет формат."
 INLINE_SEND_VIDEO = "Отправить видео"
-INLINE_SEND_MEDIA = "Отправить медиа"
+INLINE_SEND_MEDIA = "Отправить"
 INLINE_SEND_PHOTO = "Отправить фото"
 INLINE_SEND_ALBUM = "Отправить альбом"
 INLINE_SEND_PHOTOS = "Отправить оригинальные фото"
@@ -494,14 +494,14 @@ TELEGRAM_EN = {
     "HANDLERS_START_WELCOME": "ThreadDock\n\nDownload videos and photo posts from links.\n\n/settings — settings · /archive — archive\n/status — downloads · /help — help",
     "INLINE_EXPIRED": "The request expired.",
     "INLINE_HELP_BUTTON": "Help",
-    "INLINE_HELP": "Paste one link after the bot’s username and choose an output format.",
+    "INLINE_HELP": "Paste a link after the bot’s username and tap Send. The bot picks the format.",
     "INLINE_LOADING": "Preparing media…",
     "INLINE_OPEN_BOT": "Download in the bot",
     "INLINE_QUEUED": "Preparing media…",
     "INLINE_REGULAR_REQUIRED": "This format could not be sent inline. Open the bot or post the link as a regular chat message.",
     "INLINE_RETURN": "Send to another chat",
     "INLINE_SEND_VIDEO": "Send video",
-    "INLINE_SEND_MEDIA": "Send media",
+    "INLINE_SEND_MEDIA": "Send",
     "INLINE_SEND_PHOTO": "Send photo",
     "INLINE_SEND_ALBUM": "Send album",
     "INLINE_SEND_PHOTOS": "Send original photos",

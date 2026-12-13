@@ -46,6 +46,7 @@ def video_link(url: str) -> VideoLink | None:
     return None if link.is_live else link
 
 
+# Continue to accept choices already issued by previous bot versions.
 INLINE_MODES: tuple[DeliveryMode, ...] = ("video", "album", "photos", "audio")
 
 
@@ -58,6 +59,7 @@ def pending_result_id(link: VideoLink, mode: DeliveryMode = "video") -> str:
 class InlineContext:
     scope: CacheScope
     render: RenderOptions
+    preferred: DeliveryMode = "video"
 
     def cache_key(self, base: str) -> str:
         return self.scope.key(self.render.cache_key(base))
@@ -83,22 +85,11 @@ class InlineVideos:
 
     def context(self, user_id: int) -> InlineContext:
         prefs = self.database.preferences("user", user_id)
-        return InlineContext(CacheScope.user(user_id), RenderOptions(prefs["photo_seconds"], prefs["live_limit"]))
-
-    def modes(self, link: VideoLink, context: InlineContext) -> list[DeliveryMode]:
-        bundle = self.database.get_cache(context.cache_key(link.cache_key))
-        if bundle is None:
-            return list(INLINE_MODES)
-        modes: list[DeliveryMode] = ["video"]
-        seen = {bundle.items("video")}
-        for mode in ("album", "photos"):
-            items = bundle.items(mode)
-            if items and items not in seen:
-                modes.append(mode)
-                seen.add(items)
-        if bundle.audio or bundle.audio_source:
-            modes.append("audio")
-        return modes
+        return InlineContext(
+            CacheScope.user(user_id),
+            RenderOptions(prefs["photo_seconds"], prefs["live_limit"]),
+            "album" if prefs.get("mode") == "photos" else "video",
+        )
 
     @staticmethod
     def _supported(assets: tuple[Asset, ...], video_only: bool) -> bool:
