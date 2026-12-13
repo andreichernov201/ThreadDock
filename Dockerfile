@@ -1,6 +1,14 @@
-FROM ghcr.io/astral-sh/uv:0.13.13 AS uv
-FROM denoland/deno:bin-2.9.8 AS deno
-FROM python:3.15-slim AS media-base
+FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
+FROM denoland/deno:bin-2.9.8@sha256:b507583d3c68ba69f3ed2ce5969ae5b8b70f43421c781279c7aea06435263543 AS deno
+FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS runtime
+
+# Runtime targets use only the interpreter and locked dependencies.
+# Strip the bundled installer too, including its vendored package metadata.
+RUN python -m pip --disable-pip-version-check uninstall -y pip \
+    && rm -rf /usr/local/lib/python3.15/ensurepip \
+    && python -c "from importlib.util import find_spec; assert not any(map(find_spec, ('pip', 'ensurepip', 'setuptools')))"
+
+FROM runtime AS media-base
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     UV_PROJECT_ENVIRONMENT=/opt/venv PATH="/opt/venv/bin:$PATH" \
@@ -8,15 +16,14 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
 
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates age \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=uv /uv /usr/local/bin/uv
 COPY --from=deno /deno /usr/local/bin/deno
 WORKDIR /app
 LABEL org.opencontainers.image.source="https://github.com/andreichernov201/ThreadDock" \
       org.opencontainers.image.title="ThreadDock" \
       org.opencontainers.image.licenses="MIT"
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-dev --extra media
-FROM python:3.15-slim AS egress
+RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv uv sync --locked --no-dev --extra media
+FROM runtime AS egress
 WORKDIR /app
 COPY core/ core/
 COPY services/__init__.py services/network.py services/egress.py services/

@@ -189,12 +189,13 @@ jobs:
         with:
           cosign-release: v3.1.6
       - run: cosign version
-      - name: Gate main on fixable high and critical findings
+      - name: Block publication on any critical or fixable high finding
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         working-directory: ${{ runner.temp }}
         run: |
           for target in ci media-worker egress; do
-            ./trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress "threaddock:$target"
+            ./trivy image --image-src docker --scanners vuln --severity CRITICAL --exit-code 1 --no-progress "threaddock:$target"
+            ./trivy image --image-src docker --scanners vuln --severity HIGH --ignore-unfixed --exit-code 1 --no-progress "threaddock:$target"
           done
       - name: Export scanned image for publication
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
