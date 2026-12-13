@@ -21,6 +21,7 @@ from core import texts as T
 from core.errors import MediaError, MissingAsset
 from core.logging import log_context
 from core.models import Job, RenderOptions
+from services.cookies import job_permitted
 from services.delivery import TelegramDelivery
 from services.links import LinkError, normalize_url
 from services.pipeline import KeyedLocks, MediaPipeline
@@ -112,7 +113,11 @@ class JobQueue:
         # identities only, never use the other side's files or Telegram IDs.
         # Older unscoped aliases are evidence only. A mirror may have different
         # render preferences, so compare the publication before rendering.
-        alias = self.database.get_cache_alias(job.cache_key) or self.database.get_cache_alias(job.media_key)
+        alias = (
+            self.database.get_cache_alias(job.cache_key)
+            or self.database.get_cache_alias(job.cache_scope.stored_key(job.media_key, legacy=True))
+            or self.database.get_cache_alias(job.media_key)
+        )
         return normalize_url(alias[1] if alias else job.url).cache_key
 
     def _has_matching_delivery(self, job: Job) -> bool:
@@ -132,6 +137,10 @@ class JobQueue:
                 row = self.database.get_job(job.id)
                 if row["status"] == "cancelled":
                     self.prepared.pop(job.id, None)
+                    return
+                if not job_permitted(self.settings, job):
+                    self.prepared.pop(job.id, None)
+                    self.database.status(job.id, "cancelled", "permission_revoked")
                     return
                 try:
                     duplicate = self._has_matching_delivery(job)
@@ -185,12 +194,9 @@ class JobQueue:
             T.use_language(job.destination.language),
             log_context(
                 job=job.id,
-                chat=job.destination.chat_id,
-                message=job.destination.message_id,
                 business=bool(job.destination.business_id),
                 mode=job.mode,
                 attempt=job.attempts,
-                media=job.cache_key[:12],
             ),
         ):
             await self._run_job(job, prepare_only=prepare_only, bundle=bundle)
@@ -206,7 +212,7 @@ class JobQueue:
                 await self._expire(job, defer=prepare_only)
                 return
             async with asyncio.timeout(remaining):
-                if not self.delivery.permitted(job.destination):
+                if not job_permitted(self.settings, job) or not self.delivery.permitted(job.destination):
                     raise MediaError(T.text("SERVICES_JOBS_CHAT_DISABLED"), code="permission_revoked")
                 bundle = bundle or self.delivery.cached(job)
                 logger.info("download_start cache=%s progress=%s", "telegram" if bundle else "miss", job.progress)

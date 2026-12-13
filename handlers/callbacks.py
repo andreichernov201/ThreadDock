@@ -6,6 +6,7 @@ from core.errors import MediaError
 from core.models import Destination
 from services.access import sender_permitted
 from services.application import Application
+from services.cookies import media_permitted
 
 router = Router()
 
@@ -44,6 +45,7 @@ async def media_action(query: CallbackQuery, app: Application) -> None:
     )
     if (
         not app.accepting
+        or not media_permitted(app.settings, destination, row["cache_key"])
         or not app.delivery.permitted(destination)
         or not await sender_permitted(app.bot, app.database, destination)
     ):

@@ -67,8 +67,7 @@ async def main() -> None:
                 @dispatcher.errors()
                 async def safe_error(event: ErrorEvent) -> bool:
                     logger.error(
-                        "update_failed update=%s type=%s",
-                        event.update.update_id,
+                        "update_failed type=%s",
                         type(event.exception).__name__,
                         exc_info=(type(event.exception), event.exception, event.exception.__traceback__),
                     )
@@ -139,7 +138,7 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         logger.info("ThreadDock stopped")
     except (ValueError, RuntimeError) as error:
-        logger.error("Startup stopped: %s", error)
+        logger.error("Startup stopped type=%s", type(error).__name__)
         raise SystemExit(1)
     except Exception as error:
         logger.error("Startup failed type=%s", type(error).__name__)

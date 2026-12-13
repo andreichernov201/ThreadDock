@@ -22,7 +22,17 @@ def log_context(**values):
 class SafeFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         record = copy(record)
-        record.context = " ".join(f"{key}={value}" for key, value in _context.get().items())
+        record.context = " ".join(
+            f"{key}={value}"
+            for key, value in _context.get().items()
+            if key in {"job", "stage", "business", "mode", "attempt"}
+        )
+        # Library diagnostics may include serialized updates or request bodies.
+        if record.name.split(".", 1)[0] in {"aiogram", "aiohttp", "asyncio", "curl_cffi"}:
+            record.msg = "transport_diagnostic"
+            record.args = ()
+        record.exc_text = None
+        record.stack_info = None
         # Keep code locations; exception text, source lines and locals can contain secrets.
         if record.exc_info:
             frames = traceback.extract_tb(record.exc_info[2])

@@ -18,6 +18,7 @@ from core import texts as T
 from core.errors import MediaError
 from core.models import Asset, CacheScope, MediaBundle, RenderOptions
 from services.comments import TikTokComments
+from services.cookies import cookie_path
 from services.gallery import GalleryAdapter
 from services.http import PublicHttp
 from services.instagram import InstagramEmbed, InstagramGalleryError, video_post_id
@@ -44,6 +45,7 @@ def preserve_limits(error: MediaError) -> None:
         "conversion_failed",
         "invalid_output",
         "live_unsupported",
+        "permission_revoked",
         "source_rate_limited",
     }:
         raise error
@@ -132,6 +134,7 @@ class MediaPipeline:
         render: RenderOptions = RenderOptions(),
         audio: bool = False,
     ) -> MediaBundle:
+        cookie_path(self.settings, scope)
         link = normalize_url(url)
         if link.is_live:
             raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
@@ -155,7 +158,12 @@ class MediaPipeline:
                         if alias := self.database.get_cache_alias(cache_key):
                             cache_key = alias[0]
                 await locks.enter_async_context(self.locks.hold(cache_key))
-                return await self._fetch(link, cache_key, prefer_tiktok_page, force=force, render=render, audio=audio)
+                cookie_path(self.settings, scope)
+                result = await self._fetch(
+                    link, cache_key, prefer_tiktok_page, scope=scope, force=force, render=render, audio=audio
+                )
+                cookie_path(self.settings, scope)
+                return result
         except OSError as error:
             if error.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}:
                 raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True) from error
@@ -196,10 +204,12 @@ class MediaPipeline:
         cache_key: str,
         prefer_tiktok_page: bool,
         *,
+        scope: CacheScope,
         force: bool,
         render: RenderOptions,
         audio: bool,
     ) -> MediaBundle:
+        settings = self.settings
         tools, photos, gallery = self.tools, self.photos, self.gallery
         if render != RenderOptions():
             settings = replace(
@@ -207,7 +217,8 @@ class MediaPipeline:
             )
             tools = MediaTools(settings)
             photos = TikTokPhotos(settings, self.photos.http, tools)
-            gallery = GalleryAdapter(settings, self.gallery.http, tools)
+        if render != RenderOptions() or scope.cookie_profile:
+            gallery = GalleryAdapter(settings, self.http, tools, scope=scope)
         if not force:
             with media_stage("cache_lookup", link.platform):
                 cached = self.database.get_cache(cache_key)
@@ -232,9 +243,10 @@ class MediaPipeline:
         comment_task = asyncio.create_task(self.comments.text(comment_link)) if comment_link else None
         try:
             async with asyncio.timeout(self.settings.download_timeout + self.settings.process_timeout * 2):
-                bundle = await self._extract(link, directory, tools, photos, gallery, prefer_tiktok_page)
+                bundle = await self._extract(link, directory, tools, photos, gallery, prefer_tiktok_page, scope)
                 if comment_task:
                     bundle = replace(bundle, source_url=comment_link.url, comment=await comment_task)
+                cookie_path(self.settings, scope)
                 keep = {asset.filename for asset in bundle.assets}
                 for path in directory.iterdir():
                     if path.is_file() and path.name not in keep:
@@ -271,7 +283,13 @@ class MediaPipeline:
         photos: TikTokPhotos,
         gallery: GalleryAdapter,
         prefer_tiktok_page: bool,
+        scope: CacheScope,
     ) -> MediaBundle:
+        # Never mutate shared adapters. Concurrent public jobs keep a public context.
+        video_adapter, instagram = self.video, self.instagram
+        if scope.cookie_profile:
+            video_adapter = YtDlpAdapter(self.settings, scope=scope)
+            instagram = InstagramEmbed(self.settings, self.http, scope=scope)
         instagram_video = link.platform == "Instagram" and video_post_id(link.url) is not None
         gallery_attempted = False
         photo_attempted = False
@@ -286,7 +304,7 @@ class MediaPipeline:
         if instagram_video:
             try:
                 with media_stage("instagram_metadata", link.platform):
-                    entries = await self.instagram.entries(link)
+                    entries = await instagram.entries(link)
                 instagram_gallery = len(entries) > 1 or any(info.get("type") == "image" for _, info in entries)
                 bundle = await gallery.render_entries(link, directory, entries)
             except MediaError as error:
@@ -332,7 +350,7 @@ class MediaPipeline:
         if bundle is None:
             try:
                 with media_stage("video_extractor", link.platform):
-                    source, title = await self.video.download(link, directory)
+                    source, title = await video_adapter.download(link, directory)
             except MediaError as video_error:
                 preserve_limits(video_error)
                 if not photo_attempted and link.platform == "TikTok" and "/video/" in link.url:

@@ -31,3 +31,12 @@ class LoggingTests(unittest.TestCase):
             self.assertIn("\\n", first)
             self.assertNotIn("example.org", first)
         self.assertNotIn("job=42", formatter.format(record))
+
+    def test_transport_and_context_do_not_include_personal_payloads(self):
+        formatter = SafeFormatter("%(message)s %(context)s")
+        for name in ("aiogram.event", "aiohttp.server", "asyncio", "curl_cffi"):
+            record = logging.LogRecord(name, logging.ERROR, __file__, 1, "%s", ("fixture-body",), None)
+            record.exc_text = "fixture-exception"
+            record.stack_info = "fixture-stack"
+            with log_context(job=7, chat=12345, message=76543, media="fixture-key", body="fixture-text"):
+                self.assertEqual(formatter.format(record), "transport_diagnostic job=7")

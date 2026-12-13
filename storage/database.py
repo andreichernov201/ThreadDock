@@ -77,7 +77,15 @@ class Database(BusinessDedup):
         self.connection.create_function(
             "scoped_key",
             4,
-            lambda chat, requester, business, base: CacheScope.route(chat, requester, business).key(base),
+            lambda chat, requester, business, base: CacheScope.route(chat, requester, business).stored_key(base),
+            deterministic=True,
+        )
+        self.connection.create_function(
+            "previous_scoped_key",
+            4,
+            lambda chat, requester, business, base: CacheScope.route(chat, requester, business).stored_key(
+                base, legacy=True
+            ),
             deterministic=True,
         )
         self.connection.execute("PRAGMA journal_mode=WAL")
@@ -785,6 +793,7 @@ class Database(BusinessDedup):
                     WHERE status IN ('queued','running','ready','sending','done','uncertain') OR progress>0
                 ) DELETE FROM cache_aliases WHERE resolved_at<? AND alias_key NOT IN (
                     SELECT scoped_key(chat_id,requester_id,business_id,cache_key) FROM evidence
+                    UNION ALL SELECT previous_scoped_key(chat_id,requester_id,business_id,cache_key) FROM evidence
                     UNION ALL SELECT cache_key FROM evidence
                 )""",
                 (time.time() - 30 * 86400,),

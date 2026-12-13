@@ -62,6 +62,7 @@ class Settings:
     ffprobe: str = "ffprobe"
     deno: str = "deno"
     cookies_file: Path | None = None
+    cookies_allowed_user_ids: frozenset[int] = frozenset()
     tiktok_live_photos: bool = True
     slideshow_seconds: int = 3
     live_photo_limit: int = 0
@@ -75,6 +76,8 @@ class Settings:
     video_encoder: str = "libx264"
 
     def __post_init__(self) -> None:
+        if any(user_id <= 0 for user_id in self.cookies_allowed_user_ids):
+            raise ValueError(T.CONFIG_ID_LIST_REQUIRED.format(name="COOKIES_ALLOWED_USER_IDS"))
         positive = (
             self.workers,
             self.queue_capacity,
@@ -136,6 +139,7 @@ def load_settings(*, require_token: bool = True) -> Settings:
         ffprobe=os.getenv("FFPROBE_EXECUTABLE", "ffprobe"),
         deno=os.getenv("DENO_EXECUTABLE", "deno"),
         cookies_file=(PROJECT_ROOT / cookies).resolve() if cookies else None,
+        cookies_allowed_user_ids=_ids("COOKIES_ALLOWED_USER_IDS"),
         tiktok_live_photos=_boolean("TIKTOK_LIVE_PHOTOS", True),
         groups_enabled=_ids("ALLOWED_GROUP_IDS"),
         business_enabled=_boolean("ENABLE_BUSINESS", True),

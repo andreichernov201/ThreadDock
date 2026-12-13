@@ -19,9 +19,7 @@ async def handle_links(message: Message, app: Application) -> None:
         return
     if has_media(message):
         logger.info(
-            "download_skip reason=existing_media chat=%s message=%s business=%s forwarded=%s",
-            message.chat.id,
-            message.message_id,
+            "download_skip reason=existing_media business=%s forwarded=%s",
             bool(destination.business_id),
             bool(message.forward_origin),
         )
@@ -31,7 +29,7 @@ async def handle_links(message: Message, app: Application) -> None:
         return
     entities = message.entities if message.text else message.caption_entities
     try:
-        _, errors = app.submit(destination, text, entities or ())
+        _, errors = app.submit(destination, text, entities or (), direct=message.chat.type == "private")
     except MediaError as error:
         await app.delivery.text(destination, str(error))
         return

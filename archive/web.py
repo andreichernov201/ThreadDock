@@ -15,6 +15,7 @@ from archive.auth import AuthenticationError, hash_pin, new_token, token_hash, v
 from archive.dashboard import dashboard_for
 from archive.exports import FORMATS
 from archive.previews import VIDEO_FORMATS
+from archive.request_limits import RequestLimits
 from archive.timezones import date_bounds
 from core import texts as T
 from core.errors import MediaError
@@ -42,10 +43,13 @@ def number(request, key, default=0, maximum=10**16):
 
 async def body_json(request) -> dict:
     try:
-        body = await request.json()
+        async with asyncio.timeout(10):
+            body = await request.json()
         if not isinstance(body, dict):
             raise ValueError
         return body
+    except TimeoutError as error:
+        raise web.HTTPRequestTimeout() from error
     except (ValueError, TypeError) as error:
         raise ValueError(T.ARCHIVE_WEB_JSON_OBJECT_REQUIRED) from error
 
@@ -95,7 +99,16 @@ def api_problem(request, status, code, message_key, fallback, *, headers=None, o
 
 def create_web_app(service) -> web.Application:
     repository, config = service.repository, service.config
-    auth_attempts: dict[str, tuple[float, int]] = {}
+    # Never infer an identity from client-controlled forwarding headers.
+    ingress = RequestLimits(capacity=300, per_minute=1800, max_keys=1)
+    authentication = RequestLimits(capacity=60, per_minute=120, max_keys=1)
+    reads = RequestLimits(capacity=120, per_minute=600)
+    writes = RequestLimits(capacity=40, per_minute=120)
+    auth_attempts: dict[int, tuple[float, int]] = {}
+
+    def admit(limits, key=0):
+        if delay := limits.retry_after(key):
+            raise web.HTTPTooManyRequests(headers={"Retry-After": str(delay)})
 
     class ArchiveLocked(Exception):
         pass
@@ -123,6 +136,13 @@ def create_web_app(service) -> web.Application:
     async def boundary(request, handler):
         operation = uuid.uuid4().hex
         try:
+            if request.path.startswith("/api/"):
+                if request.path not in {"/api/lock", "/api/logout"}:
+                    admit(ingress)
+                if request.path == "/api/auth":
+                    admit(authentication)
+                if request.content_length and request.content_length > 65536:
+                    raise web.HTTPRequestEntityTooLarge(max_size=65536, actual_size=request.content_length)
             origin = request.headers.get("Origin")
             if request.path.startswith("/api/") and origin:
                 allowed = (
@@ -133,7 +153,9 @@ def create_web_app(service) -> web.Application:
                 if origin not in allowed:
                     raise web.HTTPForbidden(reason="Unexpected origin")
             if request.path.startswith("/api/") and request.path != "/api/auth":
-                current_owner(request)
+                owner = current_owner(request)
+                if request.path not in {"/api/lock", "/api/logout"}:
+                    admit(reads if request.method in {"GET", "HEAD"} else writes, owner["owner_id"])
             response = await handler(request)
         except ArchiveLocked:
             response = api_problem(request, 423, "locked", "locked", T.ARCHIVE_WEB_ARCHIVE_LOCKED)
@@ -207,7 +229,7 @@ def create_web_app(service) -> web.Application:
         )
         return response
 
-    app = web.Application(middlewares=[boundary], client_max_size=service.settings.max_upload_bytes + 100_000)
+    app = web.Application(middlewares=[boundary], client_max_size=65536)
     routes = web.RouteTableDef()
 
     @routes.get("/")
@@ -238,17 +260,19 @@ def create_web_app(service) -> web.Application:
     async def authenticate(request):
         body = await body_json(request)
         user = validate_init_data(body.get("init_data", ""), service.settings.token, max_age=config.init_data_ttl)
-        key, now = str(user["id"]), time.time()
+        key, now = user["id"], time.monotonic()
         since, count = auth_attempts.get(key, (now, 0))
         if now - since >= 60:
             since, count = now, 0
         if count >= 30:
-            raise web.HTTPTooManyRequests()
-        auth_attempts[key] = (since, count + 1)
-        if len(auth_attempts) > 10000:
+            raise web.HTTPTooManyRequests(headers={"Retry-After": str(max(1, 60 - int(now - since)))})
+        if key not in auth_attempts and len(auth_attempts) >= 4096:
             for old_key, (at, _) in list(auth_attempts.items()):
-                if now - at > 60:
+                if now - at >= 60:
                     del auth_attempts[old_key]
+            if len(auth_attempts) >= 4096:
+                raise web.HTTPTooManyRequests(headers={"Retry-After": "1"})
+        auth_attempts[key] = (since, count + 1)
         owner = repository.ensure_owner(user["id"], user.get("language_code", "ru"))
         token, csrf = repository.create_session(user["id"], config.session_ttl)
         result = {

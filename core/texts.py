@@ -17,6 +17,7 @@ CONFIG_TOKEN_REQUIRED = "Укажите BOT_TOKEN в .env или перемен�
 DOWNLOAD_VIDEO_PATH = "Видео: {value1}"
 DOWNLOAD_PHOTO_SUMMARY = "Фото: {value1}; аудио: {value2}"
 DOWNLOAD_DOWNLOAD_DESCRIPTION = "Проверить загрузку без Telegram"
+DOWNLOAD_USE_COOKIES = "Использовать сеанс оператора из COOKIES_FILE для этой локальной загрузки"
 DOWNLOAD_DOWNLOAD_STOPPED = "Загрузка остановлена."
 MAIN_WEBHOOK_CONFLICT = "У бота настроен webhook. Отключи его перед запуском polling."
 MAIN_CHECK_DESCRIPTION = "Проверить настройки без подключения к Telegram"
