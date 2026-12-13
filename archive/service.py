@@ -9,6 +9,7 @@ import secrets
 import shutil
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from threading import Event
@@ -435,7 +436,7 @@ class ArchiveService:
             code = error.code if isinstance(error, MediaError) else type(error).__name__
             self.repository.task_status(identifier, "failed", code=code)
             self.repository.record_error(code)
-            logger.exception("archive_task=%s kind=%s code=%s", identifier, task["kind"], code)
+            logger.error("archive_task=%s kind=%s code=%s", identifier, task["kind"], code)
 
     async def _notify(self, task: dict, owner: dict):
         if not owner["notify_enabled"] or owner["paused"]:
@@ -678,7 +679,7 @@ class ArchiveService:
             try:
                 self._discard_prefetch(row)
             except OSError:
-                logger.warning("archive_cache eviction_failed media=%s", row["id"], exc_info=True)
+                logger.warning("archive_cache eviction_failed media=%s", row["id"])
                 continue
             stored -= row["size"]
             free = shutil.disk_usage(self.root).free
@@ -1017,10 +1018,10 @@ class ArchiveService:
                 ):
                     self._discard_prefetch(row)
             except OSError:
-                logger.warning("archive_cache maintenance_failed media=%s", row["id"], exc_info=True)
+                logger.warning("archive_cache maintenance_failed media=%s", row["id"])
         self._clean_prefetch_orphans()
 
-    async def bind_vault(self, owner_id: int, chat_id: int):
+    async def bind_vault(self, owner_id: int, chat_id: int, *, reauthorize: Callable[[], object] | None = None):
         chat = await self.bot.get_chat(chat_id)
         owner_member = await self.bot.get_chat_member(chat_id, owner_id)
         bot_member = await self.bot.get_chat_member(chat_id, self.bot.id)
@@ -1034,6 +1035,8 @@ class ArchiveService:
             or await self.bot.get_chat_member_count(chat_id) > 2
         ):
             raise ValueError(T.text("ARCHIVE_SERVICE_VAULT_REQUIREMENTS"))
+        if reauthorize is not None:
+            reauthorize()
         if self.repository.owner(owner_id)["vault_chat_id"] == chat_id:
             return
         with self.repository.db:
