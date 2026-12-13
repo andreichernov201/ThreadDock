@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import create_autospec
 
-from archive.blobs import ArchiveBlobStore, LocalBlobStore, StoredBlob
+from archive.blobs import BLOCK_BYTES, ArchiveBlobStore, BlobRef, LocalBlobStore, StoredBlob
 from archive.service import ArchiveService
 from tests.test_archive import ArchiveFixture
 
@@ -43,3 +43,35 @@ class BlobStoreTests(ArchiveFixture, unittest.TestCase):
         service._store_archive_file(item, source)
         store.publish.assert_called_with(10, item["id"], source)
         self.assertEqual(self.repo.media(10, item["id"])["local_path"], "blobs/10/fixture")
+
+    def test_stream_ranges_and_immutable_publication(self):
+        store = LocalBlobStore(self.service.root)
+        data = b"A" * BLOCK_BYTES + b"end"
+        ref = BlobRef(10, "a" * 32, len(data))
+        self.assertEqual(store.write_stream(ref, (data[:12], b"", data[12:])), StoredBlob(ref.relative, ref.size))
+        self.assertEqual(list(store.read_range(ref, start=BLOCK_BYTES - 1, stop=BLOCK_BYTES + 1)), [b"Ae"])
+        self.assertEqual(list(store.read_range(ref, start=ref.size)), [])
+        with self.assertRaises(FileNotFoundError):
+            list(store.read_range(BlobRef(20, ref.identifier, ref.size)))
+        with self.assertRaises(FileExistsError):
+            store.write_stream(ref, [data[::-1]])
+        self.assertEqual(list(store.read_range(ref)), [data[:-3], b"end"])
+        for start, stop in ((-1, 0), (2, 1), (0, ref.size + 1)):
+            with self.assertRaises(ValueError):
+                list(store.read_range(ref, start=start, stop=stop))
+
+    def test_stream_rejects_wrong_sizes_and_leaves_no_parts(self):
+        store = LocalBlobStore(self.service.root)
+        ref = BlobRef(10, "b" * 32, 2)
+        target = store.path(10, ref.relative)
+        for data in (b"x", b"xyz"):
+            with self.assertRaises(ValueError):
+                store.write_stream(ref, [data])
+            self.assertEqual(list(target.parent.iterdir()), [])
+        empty = BlobRef(10, ref.identifier, 0)
+        store.write_stream(empty, [])
+        self.assertEqual(list(store.read_range(empty)), [])
+        with self.assertRaises(ValueError):
+            list(store.read_range(ref))
+        with self.assertRaises(ValueError):
+            BlobRef(10, "../" + ref.identifier, 2)
