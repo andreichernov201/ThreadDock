@@ -49,7 +49,12 @@ async def handle_guest_video(message: Message, app: Application) -> None:
     if not urls:
         return
     link = video_link(urls[0]) if len(urls) == 1 else None
-    await app.inline_videos.submit_guest(message.guest_query_id, message.from_user.id, link)
+    await app.inline_videos.submit_guest(
+        message.guest_query_id,
+        message.from_user.id,
+        link,
+        language=T.normalize_language(message.from_user.language_code),
+    )
 
 
 @router.inline_query()
@@ -109,7 +114,13 @@ async def handle_inline_choice(choice: ChosenInlineResult, app: Application) -> 
     if link:
         for mode in INLINE_MODES:
             if choice.result_id == pending_result_id(link, mode):
-                await app.inline_videos.submit_inline(choice.inline_message_id, choice.from_user.id, link, mode)
+                await app.inline_videos.submit_inline(
+                    choice.inline_message_id,
+                    choice.from_user.id,
+                    link,
+                    mode,
+                    language=T.normalize_language(choice.from_user.language_code),
+                )
                 return
 
 

@@ -5,11 +5,9 @@ Downloader tables store operational metadata and public URLs. The separate archi
 repository owns opt-in message storage in the same SQLite database.
 """
 
-import hashlib
 import json
 import sqlite3
 import time
-from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
@@ -17,6 +15,7 @@ from core.errors import QueueFull
 from core.fairness import RequesterRotation
 from core.models import CacheScope, Destination, Job, MediaBundle, RenderOptions
 from storage.business import BUSINESS_READY, BUSINESS_SCHEMA, BusinessDedup
+from storage.replies import REPLY_SCHEMA, ReplyStore
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -70,12 +69,11 @@ CREATE INDEX IF NOT EXISTS guest_replies_expiry ON guest_replies(expires_at);
 """
 
 
-class Database(BusinessDedup):
+class Database(BusinessDedup, ReplyStore):
     def __init__(self, path: Path, data_root: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.data_root = data_root.resolve()
         self._rotation = RequesterRotation()
-        self._transient: Counter[int] = Counter()
         self.connection = sqlite3.connect(path, timeout=1)
         self.connection.row_factory = sqlite3.Row
         self.connection.create_function(
@@ -97,7 +95,7 @@ class Database(BusinessDedup):
         version = self.connection.execute("PRAGMA user_version").fetchone()[0]
         if version > 2:
             raise RuntimeError("Database schema is newer than this application")
-        self.connection.executescript(SCHEMA + BUSINESS_SCHEMA)
+        self.connection.executescript(SCHEMA + BUSINESS_SCHEMA + REPLY_SCHEMA)
         group_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(groups)")}
         if "photo_mode" not in group_columns:
             self.connection.execute("ALTER TABLE groups ADD COLUMN photo_mode TEXT NOT NULL DEFAULT 'slideshow'")
@@ -193,24 +191,13 @@ class Database(BusinessDedup):
         if not count:
             return
         total, personal = self.connection.execute(
-            """SELECT count(*), count(*) FILTER (WHERE requester_id=?) FROM jobs
-               WHERE status IN ('queued','running','ready','sending')""",
+            """SELECT count(*), count(*) FILTER (WHERE requester_id=?) FROM (
+               SELECT requester_id FROM jobs WHERE status IN ('queued','running','ready','sending')
+               UNION ALL SELECT requester_id FROM reply_jobs WHERE requester_id IS NOT NULL)""",
             (requester,),
         ).fetchone()
-        if total + self._transient.total() + count > capacity:
+        if total + count > capacity or (user_capacity is not None and personal + count > user_capacity):
             raise QueueFull()
-        if user_capacity is not None and personal + self._transient[requester] + count > user_capacity:
-            raise QueueFull()
-
-    def reserve_reply(self, requester: int, capacity: int, user_capacity: int) -> None:
-        """Inline and guest replies share the same event loop as persistent admissions."""
-        self._check_capacity(requester, 1, capacity, user_capacity)
-        self._transient[requester] += 1
-
-    def release_reply(self, requester: int) -> None:
-        self._transient[requester] -= 1
-        if not self._transient[requester]:
-            del self._transient[requester]
 
     def enqueue(
         self,
@@ -608,16 +595,6 @@ class Database(BusinessDedup):
                 (bundle.serialize(self.data_root), time.time(), key),
             )
 
-    def claim_guest_reply(self, query_id: str) -> bool:
-        query_hash = hashlib.sha256(query_id.encode()).hexdigest()
-        now = time.time()
-        with self.connection:
-            self.connection.execute("DELETE FROM guest_replies WHERE expires_at <= ?", (now,))
-            claim = self.connection.execute(
-                "INSERT OR IGNORE INTO guest_replies VALUES (?,?)", (query_hash, now + 86400)
-            )
-            return claim.rowcount == 1
-
     def remember_delivery(self, key: str, bundle: MediaBundle) -> None:
         key = self.canonical_cache_key(key)
         with self.connection:
@@ -804,6 +781,7 @@ class Database(BusinessDedup):
     def prune_jobs(self, retention_days: int) -> None:
         cutoff = time.time() - retention_days * 86400
         with self.connection:
+            self._prune_replies(time.time())
             self.connection.execute(
                 "DELETE FROM deliveries WHERE job_id IN (SELECT id FROM jobs WHERE updated_at<? AND status IN ('done','failed','uncertain','cancelled'))",
                 (cutoff,),
