@@ -311,9 +311,7 @@ def verify(shared: Path, private: Path, frame: bytes, *, source: Path | None = N
         other = private / ("wrong-" + bad.purpose)
         other.mkdir(mode=0o700)
         for role in (DB_KEY, BLOB_KEY, BACKUP_KEY):
-            write_key(
-                other, role, os.urandom(32) if bad == role else FileKeyProvider(keys, source).read(role)
-            )
+            write_key(other, role, os.urandom(32) if bad == role else FileKeyProvider(keys, source).read(role))
         trial(keydir=other)
     require(fingerprint(inventory(source)) == pins[1] and hashlib.sha256(path.read_bytes()).hexdigest() == sha)
     print("Encrypted vault OK: SQLCipher, FTS, queue, receipt, two-block attachment; six invalid restores rejected.")
