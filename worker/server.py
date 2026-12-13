@@ -1,0 +1,188 @@
+"""Single-slot Unix worker. The connection is the lease, never a delivery receipt."""
+
+import asyncio
+import hashlib
+import tempfile
+from dataclasses import replace
+from pathlib import Path
+
+from core import texts as T
+from core.errors import MediaError
+from core.models import RenderOptions
+from services import media_wire as wire
+from services.cookies import local_scope
+from services.http import PublicHttp
+from services.links import normalize_url
+from services.media import MediaTools
+from services.pipeline import LocalMedia
+from services.preview import PREVIEW_BYTES, VIDEO_FORMATS, preview_command
+from services.processes import run_process
+from worker.settings import WorkerSettings
+
+
+async def execute(settings: WorkerSettings, op: str, params: dict, directory: Path):
+    if op == "preview":
+        result = await run_process(
+            preview_command(settings.ffmpeg, directory / "input", params["mime"]),
+            timeout=4,
+            output_limit=PREVIEW_BYTES,
+            resource="compute",
+        )
+        data = result.stdout if not result.returncode else b""
+        return {"size": len(data)}, data
+    if op == "audio":
+        asset = await MediaTools(settings).extract_audio(directory / "input", directory)
+        if not asset:
+            raise MediaError(T.DOWNLOAD_NO_AUDIO, code="no_audio")
+        path = asset.path(directory)
+        return {"size": wire.file_size(path, settings.max_upload_bytes), "duration": asset.duration}, [path]
+    wire.check(op in {"prepare", "resolve"})
+    link = normalize_url(wire.string(params.get("url"), 8192))
+    wire.check(not link.is_live)
+    async with PublicHttp() as http:
+        media = LocalMedia(settings, http)
+        if op == "resolve":
+            wire.fields(params, "url")
+            wire.check(link.is_short)
+            return {"url": (await media._resolve_short(link)).url}, []
+        wire.fields(params, "url", "photo_seconds", "live_limit", "prefer_tiktok_page")
+        render = RenderOptions(wire.integer(params["photo_seconds"], 10), wire.integer(params["live_limit"], 10))
+        prefer = wire.flag(params["prefer_tiktok_page"])
+        scope = local_scope(settings, use_cookies=bool(settings.profile))
+        comment = asyncio.create_task(media.comments.text(link)) if link.comment_id else None
+        try:
+            bundle = await media._prepare_local(
+                link.without_comment if comment else link, directory, render, prefer, scope
+            )
+            if comment:
+                bundle = replace(bundle, comment=await comment)
+        finally:
+            if comment:
+                comment.cancel()
+                await asyncio.gather(comment, return_exceptions=True)
+        return wire.encode_bundle(bundle, settings)
+
+
+async def _heartbeat(reader, writer, attempt, streaming):
+    while True:
+        await asyncio.sleep(1)
+        if streaming.is_set():
+            await asyncio.Future()
+        if reader.at_eof() or writer.is_closing():
+            raise ConnectionError
+        await wire.send(writer, attempt, "heartbeat", {})
+
+
+async def _watch_disconnect(reader):
+    # After the upload, any additional bytes or EOF are cancellation.
+    await reader.read(1)
+    raise ConnectionError
+
+
+async def _race(operation, watchdog):
+    job = asyncio.create_task(operation)
+    guard = asyncio.create_task(watchdog)
+    try:
+        await asyncio.wait([job, guard], return_when=asyncio.FIRST_COMPLETED)
+        if guard.done():
+            guard.result()
+        return job.result()
+    finally:
+        job.cancel()
+        guard.cancel()
+        await asyncio.gather(job, guard, return_exceptions=True)
+
+
+class Server:
+    def __init__(self, settings: WorkerSettings):
+        self.settings = settings
+        self.slot = asyncio.Semaphore(1)
+        self.active = set()
+        self.clients = set()
+
+    async def handle(self, reader, writer):
+        if len(self.clients) >= 32:
+            writer.close()
+            return
+        task = asyncio.current_task()
+        self.clients.add(task)
+        try:
+            attempt, kind, hello = await wire.receive(reader)
+            wire.check(kind == "hello" and hello == {"profile": self.settings.profile})
+            await wire.send(writer, attempt, "ready", hello)
+            _, op, request = await wire.receive(reader, attempt)
+            wire.check(attempt not in self.active)
+            self.active.add(attempt)
+            try:
+                await self._run(reader, writer, attempt, op, request)
+            finally:
+                self.active.remove(attempt)
+        except Exception:
+            # Protocol errors, broken pipes, untrusted exception text: fail closed.
+            pass
+        finally:
+            writer.close()
+            self.clients.discard(task)
+
+    async def shutdown(self):
+        tasks = list(self.clients)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _run(self, reader, writer, attempt, op, request):
+        wire.fields(request, "budget_ms", "limits", "params")
+        timeout = min(self.settings.request_timeout, wire.integer(request["budget_ms"], 60000, 1) / 1000)
+        limits = wire.fields(request["limits"], *wire.LIMITS)
+        params = request["params"]
+        wire.check(type(params) is dict)
+        settings = replace(
+            self.settings,
+            **{
+                key: min(getattr(self.settings, key), wire.integer(limits[key], maximum, 1))
+                for key, maximum in wire.LIMITS.items()
+            },
+        )
+        async with asyncio.timeout(timeout):
+            try:
+                streaming = asyncio.Event()
+                await _race(
+                    self._lease(reader, writer, attempt, settings, op, params, streaming),
+                    _heartbeat(reader, writer, attempt, streaming),
+                )
+            except MediaError as error:
+                await wire.send(
+                    writer,
+                    attempt,
+                    "error",
+                    {
+                        "code": error.code if error.code in wire.ERRORS else "media_error",
+                        "retryable": error.retryable,
+                        "retry_after": error.retry_after,
+                    },
+                )
+
+    async def _lease(self, reader, writer, attempt, settings, op, params, streaming):
+        async with self.slot:
+            with tempfile.TemporaryDirectory(prefix="media-") as tmp:
+                directory = Path(tmp)
+                if op in {"audio", "preview"}:
+                    if op == "preview":
+                        wire.fields(params, "size", "mime")
+                        wire.check(not settings.profile and params["mime"] in VIDEO_FORMATS)
+                    else:
+                        wire.fields(params, "size")
+                    size = wire.integer(params["size"], settings.max_download_bytes, 1)
+                    await wire.send(writer, attempt, "upload", {})
+                    await wire.receive_file(reader, directory / "input", size)
+                body, files = await _race(execute(settings, op, params, directory), _watch_disconnect(reader))
+                streaming.set()
+                await wire.send(writer, attempt, "result", body)
+                if op == "preview":
+                    writer.write(files + hashlib.sha256(files).digest())
+                    await writer.drain()
+                elif op == "audio":
+                    await wire.send_file(writer, files[0], body["size"])
+                elif op == "prepare":
+                    for path, (_, size) in zip(files, body["files"], strict=True):
+                        await wire.send_file(writer, path, size)

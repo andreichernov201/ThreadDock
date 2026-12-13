@@ -12,7 +12,13 @@ from core.errors import MediaError
 from core.models import CacheScope, Destination, Job
 
 
+def remote_profile(epoch: str) -> str:
+    return hashlib.sha256(("ipc-v1:" + epoch).encode()).hexdigest() if epoch else ""
+
+
 def _profile(settings: Settings) -> str:
+    if settings.media_mode == "isolated":
+        return remote_profile(settings.media_auth_profile)
     path = settings.cookies_file
     if not path:
         return ""

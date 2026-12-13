@@ -1,0 +1,74 @@
+"""Unix-socket media worker and active health check."""
+
+import argparse
+import asyncio
+import os
+import signal
+import socket
+import uuid
+from pathlib import Path
+
+from services.media_ipc import connect
+from services.processes import process_limits
+from services.runtime import validate_tools
+from worker.server import Server
+from worker.settings import load_worker
+
+
+def bind(path: Path):
+    if not path.is_absolute() or path.is_symlink():
+        raise ValueError("Unsafe socket path")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        if path.exists():
+            if not path.is_socket() or path.stat().st_uid != os.geteuid():
+                raise ValueError("Unsafe socket path")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(1)
+                try:
+                    probe.connect(str(path))
+                except ConnectionRefusedError:
+                    path.unlink()
+                else:
+                    raise ValueError("Socket in use")
+        sock.bind(str(path))
+        path.chmod(0o660)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+async def main(args):
+    settings = load_worker(args.authorized)
+    if args.check:
+        _, writer = await connect(str(args.socket), uuid.uuid4().hex, settings.profile)
+        writer.close()
+        await writer.wait_closed()
+        return
+    validate_tools(settings)
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+    worker = Server(settings)
+    os.umask(0o077)
+    with process_limits(network=1, compute=1), bind(args.socket) as sock:
+        server = await asyncio.start_unix_server(worker.handle, sock=sock)
+        try:
+            await stop.wait()
+        finally:
+            server.close()
+            await worker.shutdown()
+            await server.wait_closed()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--socket", type=Path, required=True)
+    parser.add_argument("--authorized", action="store_true")
+    parser.add_argument("--check", action="store_true")
+    try:
+        asyncio.run(main(parser.parse_args()))
+    except Exception:
+        raise SystemExit("Media worker startup or health check failed") from None

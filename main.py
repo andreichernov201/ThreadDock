@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import logging
 import sqlite3
+from contextlib import nullcontext
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -46,7 +47,7 @@ async def main() -> None:
             webhook = await bot.get_webhook_info()
             if webhook.url:
                 raise RuntimeError(T.MAIN_WEBHOOK_CONFLICT)
-            async with PublicHttp() as http:
+            async with PublicHttp() if settings.media_mode == "local" else nullcontext() as http:
                 app = Application(settings, database, bot, http)
                 app.archive.bot_username = identity.username or ""
                 dispatcher = Dispatcher(app=app)

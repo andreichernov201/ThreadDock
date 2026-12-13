@@ -25,6 +25,7 @@ from services.http import PublicHttp
 from services.instagram import InstagramEmbed, InstagramGalleryError, video_post_id
 from services.links import LinkError, VideoLink, normalize_url
 from services.media import MediaTools
+from services.media_ipc import RemoteMedia
 from services.ports import MediaCache, MediaExecutor
 from services.processes import directory_size, remove_directory
 from services.tiktok import PhotoModeError, TikTokPhotos
@@ -92,12 +93,11 @@ class KeyedLocks:
                 self._entries[key] = (lock, users - 1)
 
 
-class MediaPipeline:
-    def __init__(
-        self, settings: Settings, database: MediaCache, http: PublicHttp, *, executor: MediaExecutor | None = None
-    ):
-        self.settings, self.database, self.http = settings, database, http
-        self.executor = executor
+class LocalMedia:
+    """Local extraction only. No cache, delivery, Telegram session or database."""
+
+    def __init__(self, settings, http: PublicHttp):
+        self.settings, self.http = settings, http
         self.tools = MediaTools(settings)
         self.video = YtDlpAdapter(settings)
         self.photos = TikTokPhotos(settings, http, self.tools)
@@ -105,84 +105,6 @@ class MediaPipeline:
         self.instagram = InstagramEmbed(settings, http)
         self.comments = TikTokComments(http)
         self.youtube_posts = YouTubePosts(http, settings.max_photos)
-        self.locks = KeyedLocks()
-        self.leases: dict[Path, int] = {}
-        self.work = local_path(settings.data_dir, "work")
-        self.cache = local_path(settings.data_dir, "cache")
-        self.work.mkdir(parents=True, exist_ok=True)
-        self.cache.mkdir(parents=True, exist_ok=True)
-
-    def _check_roots(self) -> None:
-        local_path(self.settings.data_dir, "work")
-        local_path(self.settings.data_dir, "cache")
-
-    def clean_work(self) -> None:
-        # Called once before workers start; no active jobs can own these directories.
-        local_path(self.settings.data_dir, "work")
-        for directory in self.work.iterdir():
-            if directory.is_dir() and not directory.is_symlink():
-                remove_directory(directory, local_path(self.settings.data_dir, "work"))
-
-    @contextmanager
-    def using(self, bundle: MediaBundle):
-        self._check_roots()
-        local_path(self.cache, bundle.directory.relative_to(self.cache))
-        path = bundle.directory.resolve()
-        self.leases[path] = self.leases.get(path, 0) + 1
-        try:
-            yield
-        finally:
-            self.leases[path] -= 1
-            if not self.leases[path]:
-                del self.leases[path]
-
-    async def fetch(
-        self,
-        url: str,
-        *,
-        scope: CacheScope = CacheScope("local"),
-        force: bool = False,
-        render: RenderOptions = RenderOptions(),
-        audio: bool = False,
-    ) -> MediaBundle:
-        cookie_path(self.settings, scope)
-        link = normalize_url(url)
-        if link.is_live:
-            raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
-        cache_key = scope.key(render.cache_key(link.cache_key))
-        prefer_tiktok_page = link.is_short_tiktok or bool(link.comment_id)
-        try:
-            async with AsyncExitStack() as locks:
-                if link.is_short:
-                    await locks.enter_async_context(self.locks.hold("alias:" + cache_key))
-                    alias = self.database.get_cache_alias(cache_key)
-                    if alias:
-                        cache_key, canonical_url = alias
-                        link = normalize_url(canonical_url)
-                    elif force or not self._usable_cache(self.database.get_cache(cache_key), audio):
-                        with media_stage("resolve_share", link.platform):
-                            link = await self._resolve_short(link)
-                        if link.is_live:
-                            raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
-                        resolved_key = scope.key(render.cache_key(link.cache_key))
-                        self.database.remember_cache_alias(cache_key, resolved_key, link.url)
-                        if alias := self.database.get_cache_alias(cache_key):
-                            cache_key = alias[0]
-                await locks.enter_async_context(self.locks.hold(cache_key))
-                cookie_path(self.settings, scope)
-                result = await self._fetch(
-                    link, cache_key, prefer_tiktok_page, scope=scope, force=force, render=render, audio=audio
-                )
-                cookie_path(self.settings, scope)
-                return result
-        except OSError as error:
-            if error.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}:
-                raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True) from error
-            raise MediaError(T.SERVICES_PIPELINE_SAVE_FAILED, code="storage_error", retryable=True) from error
-        except sqlite3.OperationalError as error:
-            if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
-                raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True) from error
-            raise
 
     async def _resolve_short(self, link: VideoLink) -> VideoLink:
         if link.is_short_tiktok:
@@ -195,97 +117,6 @@ class MediaPipeline:
             if isinstance(error, MediaError):
                 preserve_limits(error)
             return link
-
-    @staticmethod
-    def _usable_cache(cached: MediaBundle | None, audio: bool) -> bool:
-        if not cached or (cached.motion_pending and not audio):
-            return False
-        # A file ID may survive local eviction, but deriving audio needs disk.
-        available = cached.audio or cached.audio_source
-        return (
-            not audio
-            or available is None
-            or available.path(cached.directory).is_file()
-            or (cached.audio_source is not None and cached.audio_source.path(cached.directory).is_file())
-        )
-
-    async def _fetch(
-        self,
-        link: VideoLink,
-        cache_key: str,
-        prefer_tiktok_page: bool,
-        *,
-        scope: CacheScope,
-        force: bool,
-        render: RenderOptions,
-        audio: bool,
-    ) -> MediaBundle:
-        # Authenticated downloads and their derived audio stay on the local route.
-        # Select before cache lookup so even an existing source stays private.
-        executor = None if scope.cookie_profile else self.executor
-        if not force:
-            with media_stage("cache_lookup", link.platform):
-                cached = self.database.get_cache(cache_key)
-            if self._usable_cache(cached, audio):
-                logger.info("media_cache hit=disk platform=%s", link.platform)
-                return await self._audio(cached, cache_key, executor) if audio else cached
-        comment_link = link if link.comment_id else None
-        if comment_link:
-            link = link.without_comment
-        logger.info("media_fetch platform=%s force=%s", link.platform, force)
-        if (
-            shutil.disk_usage(self.settings.data_dir).free
-            < self.settings.min_free_bytes + self.settings.max_download_bytes * 2
-        ):
-            self.maintain(needed_free=self.settings.min_free_bytes + self.settings.max_download_bytes * 2)
-            if (
-                shutil.disk_usage(self.settings.data_dir).free
-                < self.settings.min_free_bytes + self.settings.max_download_bytes * 2
-            ):
-                raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True)
-        self._check_roots()
-        directory = Path(tempfile.mkdtemp(prefix="job-", dir=self.work))
-        comment_task = asyncio.create_task(self.comments.text(comment_link)) if comment_link else None
-        try:
-            async with asyncio.timeout(self.settings.download_timeout + self.settings.process_timeout * 2):
-                if executor is None:
-                    bundle = await self._prepare_local(link, directory, render, prefer_tiktok_page, scope)
-                else:
-                    bundle = await executor.prepare(
-                        link, directory, render=render, prefer_tiktok_page=prefer_tiktok_page
-                    )
-                if comment_task:
-                    bundle = replace(bundle, source_url=comment_link.url, comment=await comment_task)
-                cookie_path(self.settings, scope)
-                self._check_roots()
-                local_path(self.work, directory.name)
-                keep = {asset.filename for asset in bundle.assets}
-                for path in directory.iterdir():
-                    if path.is_file() and path.name not in keep:
-                        path.unlink()
-                # Never replace files another chat may currently be sending.
-                target = self.cache / (cache_key + "-" + uuid.uuid4().hex[:16])
-                directory.replace(target)
-                bundle = replace(bundle, directory=target)
-                try:
-                    self.database.put_cache(
-                        cache_key,
-                        bundle,
-                        min(60, self.settings.cache_ttl) if bundle.motion_pending else self.settings.cache_ttl,
-                    )
-                except Exception:
-                    remove_directory(target, self.cache)
-                    raise
-                return await self._audio(bundle, cache_key, executor) if audio else bundle
-        except TimeoutError as error:
-            raise MediaError(T.SERVICES_PIPELINE_TIMEOUT, code="timeout", retryable=True) from error
-        finally:
-            if comment_task:
-                if not comment_task.done():
-                    comment_task.cancel()
-                await asyncio.gather(comment_task, return_exceptions=True)
-            if directory.exists():
-                remove_directory(directory, local_path(self.settings.data_dir, "work"))
 
     async def _prepare_local(
         self, link: VideoLink, directory: Path, render: RenderOptions, prefer_tiktok_page: bool, scope: CacheScope
@@ -403,6 +234,199 @@ class MediaPipeline:
                 video, has_audio = await tools.compatible_video(source, directory)
                 bundle = MediaBundle(directory, link.url, link.platform, title, video, has_audio=has_audio)
         return bundle
+
+
+class MediaPipeline(LocalMedia):
+    def __init__(
+        self,
+        settings: Settings,
+        database: MediaCache,
+        http: PublicHttp | None,
+        *,
+        executor: MediaExecutor | None = None,
+    ):
+        self.settings, self.database, self.http = settings, database, http
+        if settings.media_mode == "isolated":
+            if executor is not None:
+                raise ValueError("Isolated mode requires IPC")
+            self.executor = RemoteMedia(settings)
+        else:
+            super().__init__(settings, http)
+            self.executor = executor
+        self.locks = KeyedLocks()
+        self.leases: dict[Path, int] = {}
+        self.work = local_path(settings.data_dir, "work")
+        self.cache = local_path(settings.data_dir, "cache")
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.cache.mkdir(parents=True, exist_ok=True)
+
+    def _check_roots(self) -> None:
+        local_path(self.settings.data_dir, "work")
+        local_path(self.settings.data_dir, "cache")
+
+    def clean_work(self) -> None:
+        # Called once before workers start; no active jobs can own these directories.
+        local_path(self.settings.data_dir, "work")
+        for directory in self.work.iterdir():
+            if directory.is_dir() and not directory.is_symlink():
+                remove_directory(directory, local_path(self.settings.data_dir, "work"))
+
+    @contextmanager
+    def using(self, bundle: MediaBundle):
+        self._check_roots()
+        local_path(self.cache, bundle.directory.relative_to(self.cache))
+        path = bundle.directory.resolve()
+        self.leases[path] = self.leases.get(path, 0) + 1
+        try:
+            yield
+        finally:
+            self.leases[path] -= 1
+            if not self.leases[path]:
+                del self.leases[path]
+
+    async def fetch(
+        self,
+        url: str,
+        *,
+        scope: CacheScope = CacheScope("local"),
+        force: bool = False,
+        render: RenderOptions = RenderOptions(),
+        audio: bool = False,
+    ) -> MediaBundle:
+        cookie_path(self.settings, scope)
+        link = normalize_url(url)
+        if link.is_live:
+            raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
+        cache_key = scope.key(render.cache_key(link.cache_key))
+        prefer_tiktok_page = link.is_short_tiktok or bool(link.comment_id)
+        try:
+            async with AsyncExitStack() as locks:
+                if link.is_short:
+                    await locks.enter_async_context(self.locks.hold("alias:" + cache_key))
+                    alias = self.database.get_cache_alias(cache_key)
+                    if alias:
+                        cache_key, canonical_url = alias
+                        link = normalize_url(canonical_url)
+                    elif force or not self._usable_cache(self.database.get_cache(cache_key), audio):
+                        with media_stage("resolve_share", link.platform):
+                            if self.settings.media_mode == "isolated":
+                                link = await self._remote(scope).resolve(link)
+                            else:
+                                link = await self._resolve_short(link)
+                        if link.is_live:
+                            raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
+                        resolved_key = scope.key(render.cache_key(link.cache_key))
+                        self.database.remember_cache_alias(cache_key, resolved_key, link.url)
+                        if alias := self.database.get_cache_alias(cache_key):
+                            cache_key = alias[0]
+                await locks.enter_async_context(self.locks.hold(cache_key))
+                cookie_path(self.settings, scope)
+                result = await self._fetch(
+                    link, cache_key, prefer_tiktok_page, scope=scope, force=force, render=render, audio=audio
+                )
+                cookie_path(self.settings, scope)
+                return result
+        except OSError as error:
+            if error.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}:
+                raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True) from error
+            raise MediaError(T.SERVICES_PIPELINE_SAVE_FAILED, code="storage_error", retryable=True) from error
+        except sqlite3.OperationalError as error:
+            if getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
+                raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True) from error
+            raise
+
+    @staticmethod
+    def _usable_cache(cached: MediaBundle | None, audio: bool) -> bool:
+        if not cached or (cached.motion_pending and not audio):
+            return False
+        # A file ID may survive local eviction, but deriving audio needs disk.
+        available = cached.audio or cached.audio_source
+        return (
+            not audio
+            or available is None
+            or available.path(cached.directory).is_file()
+            or (cached.audio_source is not None and cached.audio_source.path(cached.directory).is_file())
+        )
+
+    def _remote(self, scope: CacheScope) -> RemoteMedia:
+        return RemoteMedia(self.settings, scope.cookie_profile) if scope.cookie_profile else self.executor
+
+    async def _fetch(
+        self,
+        link: VideoLink,
+        cache_key: str,
+        prefer_tiktok_page: bool,
+        *,
+        scope: CacheScope,
+        force: bool,
+        render: RenderOptions,
+        audio: bool,
+    ) -> MediaBundle:
+        isolated = self.settings.media_mode == "isolated"
+        executor = self._remote(scope) if isolated else (None if scope.cookie_profile else self.executor)
+        if not force:
+            with media_stage("cache_lookup", link.platform):
+                cached = self.database.get_cache(cache_key)
+            if self._usable_cache(cached, audio):
+                logger.info("media_cache hit=disk platform=%s", link.platform)
+                return await self._audio(cached, cache_key, executor) if audio else cached
+        comment_link = link if link.comment_id and not isolated else None
+        if comment_link:
+            link = link.without_comment
+        logger.info("media_fetch platform=%s force=%s", link.platform, force)
+        if (
+            shutil.disk_usage(self.settings.data_dir).free
+            < self.settings.min_free_bytes + self.settings.max_download_bytes * 2
+        ):
+            self.maintain(needed_free=self.settings.min_free_bytes + self.settings.max_download_bytes * 2)
+            if (
+                shutil.disk_usage(self.settings.data_dir).free
+                < self.settings.min_free_bytes + self.settings.max_download_bytes * 2
+            ):
+                raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True)
+        self._check_roots()
+        directory = Path(tempfile.mkdtemp(prefix="job-", dir=self.work))
+        comment_task = asyncio.create_task(self.comments.text(comment_link)) if comment_link else None
+        try:
+            async with asyncio.timeout(self.settings.download_timeout + self.settings.process_timeout * 2):
+                if executor is None:
+                    bundle = await self._prepare_local(link, directory, render, prefer_tiktok_page, scope)
+                else:
+                    bundle = await executor.prepare(
+                        link, directory, render=render, prefer_tiktok_page=prefer_tiktok_page
+                    )
+                if comment_task:
+                    bundle = replace(bundle, source_url=comment_link.url, comment=await comment_task)
+                cookie_path(self.settings, scope)
+                self._check_roots()
+                local_path(self.work, directory.name)
+                keep = {asset.filename for asset in bundle.assets}
+                for path in directory.iterdir():
+                    if path.is_file() and path.name not in keep:
+                        path.unlink()
+                # Never replace files another chat may currently be sending.
+                target = self.cache / (cache_key + "-" + uuid.uuid4().hex[:16])
+                directory.replace(target)
+                bundle = replace(bundle, directory=target)
+                try:
+                    self.database.put_cache(
+                        cache_key,
+                        bundle,
+                        min(60, self.settings.cache_ttl) if bundle.motion_pending else self.settings.cache_ttl,
+                    )
+                except Exception:
+                    remove_directory(target, self.cache)
+                    raise
+                return await self._audio(bundle, cache_key, executor) if audio else bundle
+        except TimeoutError as error:
+            raise MediaError(T.SERVICES_PIPELINE_TIMEOUT, code="timeout", retryable=True) from error
+        finally:
+            if comment_task:
+                if not comment_task.done():
+                    comment_task.cancel()
+                await asyncio.gather(comment_task, return_exceptions=True)
+            if directory.exists():
+                remove_directory(directory, local_path(self.settings.data_dir, "work"))
 
     async def _audio(self, bundle: MediaBundle, cache_key: str, executor: MediaExecutor | None) -> MediaBundle:
         if bundle.audio and bundle.audio.path(bundle.directory).is_file():

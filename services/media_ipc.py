@@ -1,0 +1,152 @@
+"""Application adapter. One connection leases one attempt. Closing it cancels work."""
+
+import asyncio
+import hashlib
+import uuid
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from pathlib import Path
+
+from config import Settings
+from core import texts as T
+from core.errors import MediaError
+from core.models import Asset, MediaBundle, RenderOptions
+from services import media_wire as wire
+from services.cookies import remote_profile
+from services.links import VideoLink
+from services.preview import PREVIEW_BYTES, VIDEO_FORMATS
+
+_deadline = ContextVar("media_deadline", default=None)
+
+
+@asynccontextmanager
+async def media_budget(seconds: float):
+    async with asyncio.timeout(seconds) as budget:
+        token = _deadline.set(budget.when())
+        try:
+            yield
+        finally:
+            _deadline.reset(token)
+
+
+async def connect(socket: str, attempt: str, profile: str):
+    async with asyncio.timeout(wire.IDLE):
+        reader, writer = await asyncio.open_unix_connection(socket)
+    try:
+        await wire.send(writer, attempt, "hello", {"profile": profile})
+        _, kind, body = await wire.receive(reader, attempt)
+        wire.check(kind == "ready" and body == {"profile": profile})
+        return reader, writer
+    except BaseException:
+        writer.close()
+        raise
+
+
+class RemoteMedia:
+    def __init__(self, settings: Settings, profile: str = ""):
+        if profile and (not settings.media_auth_socket or profile != remote_profile(settings.media_auth_profile)):
+            raise MediaError(T.text("SERVICES_DELIVERY_PERMISSION_REVOKED"), code="permission_revoked")
+        self.socket = settings.media_auth_socket if profile else settings.media_socket
+        self.profile = profile
+        self.limits = {key: getattr(settings, key) for key in wire.LIMITS}
+        self.timeout = settings.request_timeout
+
+    @asynccontextmanager
+    async def _request(self, op: str, request: dict, source: Path | None = None):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + (min(5, self.timeout) if op == "preview" else self.timeout)
+        if _deadline.get() is not None:
+            deadline = min(deadline, _deadline.get())
+        attempt = uuid.uuid4().hex
+        try:
+            async with asyncio.timeout_at(deadline):
+                reader, writer = await connect(self.socket, attempt, self.profile)
+                try:
+                    if source:
+                        request["size"] = wire.file_size(source, self.limits["max_download_bytes"])
+                    remaining = int((deadline - loop.time()) * 1000)
+                    if remaining <= 0:
+                        raise TimeoutError
+                    await wire.send(
+                        writer, attempt, op, {"budget_ms": remaining, "limits": self.limits, "params": request}
+                    )
+                    pending = source
+                    while True:
+                        _, kind, body = await wire.receive(reader, attempt)
+                        if kind == "heartbeat":
+                            wire.fields(body)
+                            continue
+                        if kind == "upload":
+                            wire.fields(body)
+                            wire.check(pending is not None)
+                            await wire.send_file(writer, pending, request["size"])
+                            pending = None
+                            continue
+                        if kind == "error":
+                            wire.fields(body, "code", "retryable", "retry_after")
+                            code = wire.string(body["code"], 32)
+                            wire.check(code in wire.ERRORS)
+                            delay = body["retry_after"]
+                            raise MediaError(
+                                T.DOWNLOAD_UNAVAILABLE,
+                                code=code,
+                                retryable=wire.flag(body["retryable"]),
+                                retry_after=wire.number(delay, 86400) if delay is not None else None,
+                            )
+                        wire.check(kind == "result" and pending is None)
+                        yield reader, body
+                        async with asyncio.timeout(wire.IDLE):
+                            wire.check(not await reader.read(1))
+                        wire.check(loop.time() < deadline)
+                        return
+                finally:
+                    # Full duplex EOF is an unambiguous cancellation signal, including during upload.
+                    writer.transport.abort()
+        except (TimeoutError, ConnectionError, FileNotFoundError, asyncio.IncompleteReadError) as exc:
+            raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="worker_unavailable", retryable=True) from exc
+        except (ValueError, TypeError, RecursionError, OverflowError) as exc:
+            raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="invalid_output") from exc
+
+    async def resolve(self, link: VideoLink) -> VideoLink:
+        async with self._request("resolve", {"url": link.url}) as (_, body):
+            wire.fields(body, "url")
+            url = wire.string(body["url"], 8192)
+            target = link if link.url == url else link.short_target(url)
+            wire.check(target is not None)
+            return target
+
+    async def prepare(
+        self, link: VideoLink, directory: Path, *, render: RenderOptions, prefer_tiktok_page: bool
+    ) -> MediaBundle:
+        params = {
+            "url": link.url,
+            "photo_seconds": render.photo_seconds,
+            "live_limit": render.live_limit,
+            "prefer_tiktok_page": prefer_tiktok_page,
+        }
+        async with self._request("prepare", params) as (reader, body):
+            bundle, files = wire.decode_bundle(body, self.limits, link, directory)
+            for path, size in files:
+                await wire.receive_file(reader, path, size, output=True)
+            return bundle
+
+    async def extract_audio(self, source: Path, directory: Path) -> Asset | None:
+        async with self._request("audio", {}, source) as (reader, body):
+            wire.fields(body, "size", "duration")
+            size = wire.integer(body["size"], self.limits["max_upload_bytes"], 1)
+            audio = Asset(
+                f"audio-{uuid.uuid4().hex}.m4a", "audio", wire.number(body["duration"], self.limits["max_duration"] + 1)
+            )
+            await wire.receive_file(reader, audio.path(directory), size, output=True)
+            return audio
+
+    async def preview(self, source: Path, mime_type: str) -> bytes:
+        wire.check(not self.profile and mime_type in VIDEO_FORMATS)
+        async with self._request("preview", {"mime": mime_type}, source) as (reader, body):
+            wire.fields(body, "size")
+            size = wire.integer(body["size"], PREVIEW_BYTES)
+            async with asyncio.timeout(wire.IDLE):
+                data = await reader.readexactly(size)
+                wire.check(await reader.readexactly(32) == hashlib.sha256(data).digest())
+            wire.check(not data or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"))
+            return data
