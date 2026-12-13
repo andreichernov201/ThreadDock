@@ -53,7 +53,10 @@ async def main(args):
         loop.add_signal_handler(sig, stop.set)
     worker = Server(settings)
     os.umask(0o077)
-    with process_limits(network=1, compute=1), bind(args.socket) as sock:
+    with (
+        process_limits(network=settings.network_processes, compute=settings.compute_processes),
+        bind(args.socket) as sock,
+    ):
         server = await asyncio.start_unix_server(worker.handle, sock=sock)
         try:
             await stop.wait()

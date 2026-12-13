@@ -34,7 +34,9 @@ async def main() -> None:
         InstanceLock(settings.data_dir / "app.lock"),
         process_limits(network=settings.network_processes, compute=settings.compute_processes),
     ):
-        database = Database(settings.data_dir / "threaddock.sqlite3", settings.data_dir)
+        database = Database(
+            settings.data_dir / "threaddock.sqlite3", settings.data_dir, request_timeout=settings.request_timeout
+        )
         session = (
             AiohttpSession(api=TelegramAPIServer.from_base(settings.api_base, is_local=True))
             if settings.api_base

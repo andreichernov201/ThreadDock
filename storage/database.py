@@ -14,6 +14,7 @@ from pathlib import Path
 from core.errors import InvalidInlineTicket, QueueFull
 from core.fairness import RequesterRotation
 from core.models import CacheScope, Destination, Job, MediaBundle, RenderOptions
+from core.scheduling import Candidate, Estimate
 from storage.business import BUSINESS_READY, BUSINESS_SCHEMA, BusinessDedup
 from storage.replies import REPLY_SCHEMA, ReplyStore
 
@@ -70,7 +71,8 @@ CREATE INDEX IF NOT EXISTS guest_replies_expiry ON guest_replies(expires_at);
 
 
 class Database(BusinessDedup, ReplyStore):
-    def __init__(self, path: Path, data_root: Path):
+    def __init__(self, path: Path, data_root: Path, *, request_timeout: float = 60):
+        self.request_timeout = request_timeout
         path.parent.mkdir(parents=True, exist_ok=True)
         self.data_root = data_root.resolve()
         self._rotation = RequesterRotation()
@@ -355,21 +357,47 @@ class Database(BusinessDedup, ReplyStore):
             RenderOptions(**json.loads(row["render_options"])),
         )
 
+    def _prepare_turn(self, requester: int, now: float) -> int:
+        # Keep the rotation across requesters. Within a turn only inspect the
+        # first four eligible rows. Never read unscoped cache aliases.
+        rows = self.connection.execute(
+            """SELECT * FROM jobs WHERE requester_id=? AND status='queued'
+            AND available_at<=? ORDER BY id LIMIT 4""",
+            (requester, now),
+        )
+        choices = []
+        for row in rows:
+            job = self._job(row)
+            cached = self.connection.execute(
+                """SELECT 1 FROM cache WHERE key=? AND expires_at>?
+                UNION ALL SELECT 1 FROM telegram_cache WHERE key=? LIMIT 1""",
+                (job.cache_key, now, job.cache_key),
+            ).fetchone()
+            estimate = Estimate(
+                cached=bool(cached), interactive=job.mode == "photos", items=2 if job.mode == "album" else 1
+            )
+            choices.append(
+                Candidate(job.id, now - row["requested_at"], estimate, self.request_timeout - row["active_elapsed"])
+            )
+        return min(choices, key=Candidate.rank).identifier
+
     def claim(self, *, parallel: bool = False) -> Job | None:
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
+            now = time.time()
             heads = dict(
                 self.connection.execute(
                     """SELECT j.requester_id, min(j.id) FROM jobs j WHERE j.status='queued' AND j.available_at<=?
                 AND (? OR NOT EXISTS (SELECT 1 FROM jobs p WHERE p.chat_id=j.chat_id
                   AND p.business_id=j.business_id AND p.status IN ('queued','running','ready','sending') AND p.id<j.id))
                 GROUP BY j.requester_id ORDER BY min(j.id)""",
-                    (time.time(), int(parallel)),
+                    (now, int(parallel)),
                 )
             )
             if not heads:
                 return None
-            job_id = heads[self._rotation.choose(heads)]
+            requester = self._rotation.choose(heads)
+            job_id = self._prepare_turn(requester, now) if parallel else heads[requester]
             now = time.time()
             self.connection.execute(
                 "UPDATE jobs SET status='running',phase='prepare',attempts=attempts+1,updated_at=?,active_since=CASE WHEN active_since=0 THEN ? ELSE active_since END WHERE id=?",

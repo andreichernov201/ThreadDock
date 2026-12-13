@@ -8,6 +8,7 @@ from contextlib import closing
 from pathlib import Path
 
 from config import load_settings
+from services.resources import metrics as resource_metrics
 
 STATES = {
     "jobs": ("queued", "running", "ready", "sending", "uncertain"),
@@ -24,6 +25,7 @@ def inspect(path: Path, metrics: bool = False) -> tuple[bool, list[str]]:
         ready = math.isfinite(age) and 0 <= age < 60
         db.execute("SELECT id FROM jobs LIMIT 1")
         if metrics:
+            lines.extend(resource_metrics(path.parent))
             lines.append(f"threaddock_heartbeat_age_seconds {age if math.isfinite(age) else -1:.3f}")
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             for table, states in STATES.items():

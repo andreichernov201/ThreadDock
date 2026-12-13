@@ -28,6 +28,9 @@ class WorkerSettings:
     ffmpeg: str = "ffmpeg"
     ffprobe: str = "ffprobe"
     deno: str = "deno"
+    slots: int = 1
+    network_processes: int = 1
+    threads: int = 0
     compute_processes: int = 1
     live_photo_limit: int = 0
     slideshow_seconds: int = 3
@@ -47,7 +50,12 @@ def load_worker(authorized: bool) -> WorkerSettings:
     encoder = os.getenv("FFMPEG_VIDEO_ENCODER", "libx264")
     if encoder not in {"libx264", "h264_nvenc"}:
         raise ValueError("Invalid encoder")
+    slots = _integer("MEDIA_SLOTS", 1, maximum=16)
     return WorkerSettings(
+        slots=slots,
+        network_processes=_integer("DOWNLOAD_NETWORK_PROCESSES", 1, maximum=slots),
+        compute_processes=_integer("MEDIA_COMPUTE_PROCESSES", 1, maximum=slots),
+        threads=_integer("MEDIA_THREADS", 2, maximum=16),
         request_timeout=_integer("REQUEST_TIMEOUT_SECONDS", 60, maximum=60),
         download_timeout=_integer("DOWNLOAD_TIMEOUT_SECONDS", 300, maximum=7200),
         extractor_timeout=_integer("EXTRACTOR_TIMEOUT_SECONDS", 45, maximum=300),
