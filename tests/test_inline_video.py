@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from contextlib import nullcontext
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -75,7 +76,7 @@ class InlineHelpTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def test_supported_link_keeps_cached_video_and_private_fallback(self):
         user = {"id": 456, "first_name": "Test", "is_bot": False, "language_code": "en"}
         url = "https://youtu.be/abcdefghijk"
-        video = InlineQueryResultCachedVideo(id="cached", video_file_id="telegram-video", title="Send video")
+        video = InlineQueryResultCachedVideo(id="cached", video_file_id="telegram-video", title="Send")
         with patch.object(
             self.app.inline_videos, "result", side_effect=lambda link, render, mode: video if mode == "video" else None
         ):
@@ -88,6 +89,29 @@ class InlineHelpTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fallback.button.text, T.text("INLINE_OPEN_BOT", "en"))
         self.assertTrue(fallback.button.start_parameter.startswith("iv_"))
         self.assertEqual(self.app.inline_videos.consume(user["id"], fallback.button.start_parameter), (url, "video"))
+
+    async def test_rejected_cached_file_offers_only_private_fallback(self):
+        url = "https://youtu.be/abcdefghijk"
+        photo = InlineQueryResultCachedPhoto(id="test", photo_file_id="photo", title="Photo")
+        query = SimpleNamespace(
+            query=url,
+            from_user=SimpleNamespace(id=456),
+            answer=AsyncMock(
+                side_effect=[
+                    TelegramBadRequest(
+                        method=AnswerInlineQuery(inline_query_id="q", results=[photo]), message="Bad Request"
+                    ),
+                    True,
+                ]
+            ),
+        )
+        with patch.object(self.app.inline_videos, "result", return_value=photo):
+            await inline_video.handle_inline(query, self.app)
+        self.assertEqual(query.answer.await_count, 2)
+        fallback = query.answer.await_args
+        self.assertEqual(fallback.args, ([],))
+        token = fallback.kwargs["button"].start_parameter
+        self.assertEqual(self.app.inline_videos.consume(456, token), (url, "video"))
 
     async def test_only_requester_can_reuse_private_delivery_in_inline_query(self):
         url = "https://youtu.be/abcdefghijk"
@@ -102,6 +126,33 @@ class InlineHelpTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         other = await self.query(dict(user, id=789), url)
         self.assertEqual(other.results, [])
         self.assertIsNotNone(other.button)
+
+    async def test_cached_album_with_originals_and_sound_offers_one_send(self):
+        user = {"id": 456, "first_name": "Test", "is_bot": False}
+        url = "https://www.instagram.com/p/example/"
+        link = inline_link(url)
+        context = self.app.inline_videos.context(456)
+        key = context.cache_key(link.cache_key)
+        bundle = self.bundle()
+        assets = (Asset("one.jpg", "photo"), Asset("two.mp4", "video"))
+
+        bundle = replace(bundle, media=assets, originals=assets[:1], audio=Asset("song.m4a", "audio"))
+        self.database.remember_delivery(key, bundle)
+        for asset in bundle.assets:
+            self.database.save_file_id(self.bot.id, key, asset.filename, asset.kind, asset.filename)
+        answer = await self.query(user, url)
+        self.assertEqual([r.title for r in answer.results], ["Отправить"])
+        self.assertIsNone(answer.button)
+        blocks = answer.results[0].input_message_content.rich_message.blocks[0].blocks
+        self.assertEqual([b.type for b in blocks], ["photo", "video"])
+
+    async def test_single_action_carries_saved_album_preference_to_private_fallback(self):
+        user = {"id": 456, "first_name": "Test", "is_bot": False}
+        url = "https://www.instagram.com/p/example/"
+        self.database.set_preference("user", 456, "mode", "photos")
+        answer = await self.query(user, url)
+        self.assertEqual(answer.results, [])
+        self.assertEqual(self.app.inline_videos.consume(456, answer.button.start_parameter), (url, "album"))
 
     def test_ticket_is_user_bound_and_single_use(self):
         raw = "https://youtu.be/abcdefghijk"
@@ -196,7 +247,7 @@ class InlineSelectionTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 SimpleNamespace(fetch=AsyncMock(return_value=bundle), using=lambda _: nullcontext()),
             )
             self.addAsyncCleanup(videos.close)
-            result = await videos._prepared_result(link, CONTEXT, "album")
+            result = await videos._prepared_result(link, CONTEXT)
             await videos._edit_inline("album", result)
         bot.send_media_group.assert_awaited_once()
         bot.delete_messages.assert_awaited_once()
@@ -356,9 +407,9 @@ class InlineSelectionTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                     self.assertIsInstance(result, InlineQueryResultArticle)
                     self.assertEqual(
                         [option.title for option in answer.results],
-                        [T.INLINE_SEND_MEDIA, T.INLINE_SEND_ALBUM, T.INLINE_SEND_PHOTOS, T.INLINE_SEND_AUDIO],
+                        [T.INLINE_SEND_MEDIA],
                     )
-                    self.assertEqual(len({option.id for option in answer.results}), 4)
+                    self.assertIsNone(answer.button)
                     self.assertEqual(result.thumbnail_url, "https://archive.example.org/assets/inline-video.png")
                     self.assertEqual(result.input_message_content.message_text, T.INLINE_LOADING)
                     self.assertTrue(result.reply_markup.inline_keyboard)
@@ -431,6 +482,13 @@ class InlineVideosTests(unittest.TestCase):
         self.assertEqual(video_mode.document_file_id, "file.pdf")
         self.assertEqual(audio_mode.audio_file_id, "track.mp3")
         self.assertNotEqual(video_mode.id, audio_mode.id)
+
+    def test_primary_audio_when_no_visual_media(self):
+        link = inline_link("https://youtu.be/abcdefghijk")
+        bundle = MediaBundle(Path("."), link.url, link.platform, "Test", None, audio=Asset("track.m4a", "audio"))
+        self.database.get_delivery_cache.return_value = bundle
+        self.database.file_id.return_value = "track"
+        self.assertEqual(self.inline.result(link, CONTEXT).audio_file_id, "track")
 
     def test_no_staging_without_config(self):
         self.assertFalse(self.inline.prepare(inline_link("https://youtu.be/abcdefghijk"), CONTEXT))

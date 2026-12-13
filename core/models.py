@@ -167,6 +167,8 @@ class MediaBundle:
             items = self.originals
         else:
             items = self.media or ((self.video,) if self.video else self.originals)
+            if not items and self.audio:
+                items = (self.audio,)
         # Some clients show native Live Photo messages as stills despite Telegram
         # storing their moving track. Deliver that full track as a regular video;
         # keep the original pair in the bundle for retention and serialization.

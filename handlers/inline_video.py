@@ -18,7 +18,6 @@ from core import texts as T
 from core.errors import InvalidInlineTicket, QueueFull
 from core.models import DeliveryMode
 from services.application import Application
-from services.inline_media import MODE_TITLE
 from services.inline_video import INLINE_MODES, inline_link, pending_result_id, video_link
 from services.links import VideoLink, extract_urls
 
@@ -27,10 +26,10 @@ HELP_START_PARAMETER = "inline_help"
 
 
 def pending_result(link: VideoLink, mode: DeliveryMode, public_url: str) -> InlineQueryResultArticle:
-    thumbnail = public_url and mode == "video"
+    thumbnail = bool(public_url)
     return InlineQueryResultArticle(
         id=pending_result_id(link, mode),
-        title=T.text(MODE_TITLE[mode]),
+        title=T.text("INLINE_SEND_MEDIA"),
         thumbnail_url=f"{public_url}/assets/inline-video.png" if thumbnail else None,
         thumbnail_width=128 if thumbnail else None,
         thumbnail_height=128 if thumbnail else None,
@@ -74,30 +73,24 @@ async def handle_inline(query: InlineQuery, app: Application) -> None:
     videos = app.inline_videos
     context = videos.context(query.from_user.id)
     can_upload = bool(app.settings.inline_cache_chat_id)
-    options = []
-    for mode in videos.modes(link, context):
-        if result := videos.result(link, context, mode):
-            options.append((mode, result))
-        elif can_upload:
-            options.append((mode, pending_result(link, mode, app.archive.config.public_url)))
-    if options:
+    # The historical "video" key denotes the primary output of the shared
+    # pipeline. Its actual type is selected from the prepared assets.
+    result = videos.result(link, context, context.preferred)
+    if result is not None:
+        if hasattr(result, "title"):
+            result = result.model_copy(update={"title": T.text("INLINE_SEND_MEDIA")})
         try:
-            await query.answer([result for _, result in options], cache_time=0, is_personal=True)
-        except TelegramBadRequest:
-            if not any(isinstance(result.input_message_content, InputRichMessageContent) for _, result in options):
-                raise
-            results = []
-            for mode, result in options:
-                if not isinstance(result.input_message_content, InputRichMessageContent):
-                    results.append(result)
-                elif can_upload:
-                    results.append(pending_result(link, mode, app.archive.config.public_url))
-            if results:
-                await query.answer(results, cache_time=0, is_personal=True)
-                return
-        else:
+            await query.answer([result], cache_time=0, is_personal=True)
             return
-    token = app.inline_videos.ticket(query.from_user.id, query.query.strip())
+        except TelegramBadRequest:
+            if not isinstance(result.input_message_content, InputRichMessageContent):
+                can_upload = False
+    if can_upload:
+        await query.answer(
+            [pending_result(link, context.preferred, app.archive.config.public_url)], cache_time=0, is_personal=True
+        )
+        return
+    token = app.inline_videos.ticket(query.from_user.id, query.query.strip(), context.preferred)
     await query.answer(
         [],
         cache_time=0,
