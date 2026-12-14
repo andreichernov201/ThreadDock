@@ -10,6 +10,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def python_checks(executable: str, platform: str) -> list[list[str]]:
+    commands = [
+        [executable, "-m", "ruff", "check", "."],
+        [executable, "-m", "ruff", "format", "--check", "."],
+        [executable, "-m", "unittest", "discover", "-s", "tests"],
+    ]
+    if platform == "linux":
+        # These exercise Linux-specific VPS behavior, not the bot's platform support.
+        commands.append([executable, "-m", "unittest", "discover", "-s", "tests", "-p", "vps_*.py"])
+    return commands
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--full", action="store_true", help="require media, Deno and browser checks")
@@ -20,11 +32,7 @@ def main() -> int:
     if missing:
         print("Missing integration tools: " + ", ".join(missing), file=sys.stderr)
         return 1
-    commands = [
-        [sys.executable, "-m", "ruff", "check", "."],
-        [sys.executable, "-m", "ruff", "format", "--check", "."],
-        [sys.executable, "-m", "unittest", "discover", "-s", "tests"],
-    ]
+    commands = python_checks(sys.executable, sys.platform)
     if arguments.full:
         commands.extend(
             [

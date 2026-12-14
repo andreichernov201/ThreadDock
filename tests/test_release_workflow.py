@@ -4,6 +4,8 @@ import re
 import unittest
 from pathlib import Path
 
+from scripts.check import python_checks
+
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "pipeline.yml"
 OWNER = "andreichernov201"
 SHA = "a" * 40
@@ -141,3 +143,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("environment: production", finish)
         self.assertIn("scripts/dispatch_protected_host.sh finish", finish)
         self.assertNotIn("scripts/deploy.sh", finish)
+
+    def test_linux_vps_suite_does_not_replace_portable_bot_checks(self):
+        portable = ["python", "-m", "unittest", "discover", "-s", "tests"]
+        vps = [*portable, "-p", "vps_*.py"]
+        for platform in ("linux", "darwin", "win32"):
+            with self.subTest(platform=platform):
+                commands = python_checks("python", platform)
+                self.assertIn(portable, commands)
+                self.assertEqual(vps in commands, platform == "linux")
