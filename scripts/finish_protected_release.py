@@ -7,11 +7,12 @@ import os
 import re
 import secrets
 import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from scripts.activate_protected_production import activate_protected, compose_sha256
-from scripts.host_maintenance import LegacyPins, _docker
+from scripts.host_maintenance import LegacyPins, _docker, _legacy_backup_quiet
 from scripts.isolated_release import unique
 from scripts.prepare_protected_production import Authorized, HostPins, prepare_model
 from scripts.protected_cutover_fence import CutoverPins
@@ -198,6 +199,7 @@ def _publish(base: Path, previous: Path, release: Path) -> None:
 
 
 def finish_protected_release(base: Path, plan: ActivationPlan) -> str:
+    _require(sys.platform == "linux", "Protected activation requires a Linux host")
     pins, host, offsite = plan.cutover, plan.host, plan.offsite
     _require(
         base.resolve(strict=True) == base
@@ -231,7 +233,7 @@ def finish_protected_release(base: Path, plan: ActivationPlan) -> str:
     )
     release = base / "releases" / pins.commit
     previous = base / "releases" / plan.legacy.commit
-    packet = protected / pins.commit
+    packet = protected / pins.commit / "offsite-receipt"
     try:
         info = packet.lstat()
         canonical = packet.resolve(strict=True)
@@ -260,6 +262,7 @@ def finish_protected_release(base: Path, plan: ActivationPlan) -> str:
     model = prepare_model(release, digests, host, authorized=plan.authorized)
 
     def verify(expected: CutoverPins) -> bool:
+        _legacy_backup_quiet()
         _current(base, previous)
         _require(
             _file(shared / "web-origin", 1024).strip() == f"https://{host.domain}".encode(),

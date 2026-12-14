@@ -4,13 +4,14 @@ import hmac
 import os
 import re
 import stat
+import sys
 import time
 from pathlib import Path
 
 from scripts.protected_cutover_fence import CutoverPins, locked_cutover
 from scripts.protected_first_start import OffsiteProof
 from scripts.protected_writer_readiness import verify_cutover_readiness
-from scripts.run_protected_migration import RestoredSource, _container, verify_backup_image
+from scripts.run_protected_migration import RestoredSource, _container, _docker, verify_backup_image
 from scripts.verify_maintenance_receipt import verify_maintenance_receipt
 
 MIB = 1024**2
@@ -173,6 +174,29 @@ def _scratch_identity(scratch: Path, maximum: int, reserve: int, *, preflight: b
     return fields[0], info.st_dev, info.st_ino
 
 
+def preflight_empty_scratch(scratch: Path, verified_backup_image: str, candidate_volume: str) -> None:
+    """Probe the exact private mount through Docker before stopping the old service."""
+    _scratch_identity(scratch, 512 * MIB, 64 * MIB)
+    if candidate_volume in _docker("volume", "ls", "--format", "{{.Name}}").splitlines():
+        raise ValueError("Protected destination volume already exists")
+    image = verify_backup_image(verified_backup_image)
+    probe = (
+        "import os; from pathlib import Path;\n"
+        + MOUNT_CHECK
+        + '\nroot = Path("/migration-scratch")\ntmpfs(root, "ro")\nrequire(not list(root.iterdir()))'
+    )
+    _require(
+        _container(
+            image,
+            [f"type=bind,source={scratch},target={SCRATCH},readonly,bind-recursive=disabled"],
+            probe,
+            seconds=20,
+        )
+        is None,
+        "Expected an empty private migration scratch",
+    )
+
+
 def copy_migration_source(
     base: Path,
     pins: CutoverPins,
@@ -186,6 +210,7 @@ def copy_migration_source(
     reserve_bytes: int = 64 * MIB,
 ) -> RestoredSource:
     """Return a stopped source only after comparison with the signed Mac restore."""
+    _require(sys.platform == "linux", "The protected source copy requires a Linux host")
     _require(
         pins.backup_sha256 is not None
         and (offsite.pins.commit, offsite.pins.snapshot_sha256) == (pins.commit, pins.backup_sha256)

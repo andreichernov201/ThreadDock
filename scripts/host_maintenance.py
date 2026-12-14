@@ -116,6 +116,28 @@ def _verify_images(pins: CutoverPins, manifest: Path, verified_manifest_sha256: 
     return images["backup"]
 
 
+def _legacy_backup_quiet() -> None:
+    marker = BASE / "shared" / "offsite" / "restart-pending"
+    if os.path.lexists(marker):
+        raise ValueError("Resolve the legacy backup recovery marker before maintenance")
+    for unit in ("threaddock-backup.timer", "threaddock-backup.service", "threaddock-backup-recover.service"):
+        result = subprocess.run(
+            ["systemctl", "show", "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState", unit],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        )
+        fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        if (
+            fields.get("ActiveState") != "inactive"
+            or fields.get("LoadState") not in {"not-found", "masked", "loaded"}
+            or fields.get("UnitFileState", "") not in {"", "disabled", "masked", "static"}
+        ):
+            raise ValueError("Disable legacy backup and recovery units before protected maintenance")
+
+
 def _preflight(image: str, recipients: bytes, digest: str, destination: Path, reserve_bytes: int) -> None:
     directory = destination.parent
     info = directory.lstat()
@@ -173,6 +195,7 @@ def stop_and_snapshot(
     ):
         raise ValueError("Invalid production snapshot scope")
     with locked_cutover(BASE) as fence:
+        _legacy_backup_quiet()
         _assert_current(legacy)
         state = _legacy_state(legacy)
         if state[0] not in ("always", "unless-stopped") or state[1] != "running":

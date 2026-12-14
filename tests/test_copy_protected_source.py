@@ -2,6 +2,7 @@
 
 import ast
 import stat
+import sys
 import unittest
 from contextlib import contextmanager
 from dataclasses import replace
@@ -127,6 +128,7 @@ class CopyTests(unittest.TestCase):
         self.start.assert_not_called()
 
 
+@unittest.skipUnless(sys.platform == "linux", "Exercise Linux VPS host APIs")
 class ScratchPolicyTests(unittest.TestCase):
     def preflight(self, mount, mem):
         fixture = {

@@ -13,6 +13,10 @@ flock -n 8
 lock_deploy() {
   exec 9>"$base/deploy.lock"
   flock -w 1800 9
+  if [[ -e "$base/shared/protected-cutover" || -L "$base/shared/protected-cutover" ]]; then
+    echo 'Legacy offsite backup and recovery are disabled during protected cutover.' >&2
+    exit 1
+  fi
 }
 
 resume_bot() {

@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,6 +25,7 @@ class MaintenanceTest(unittest.TestCase):
         for target, implementation in (
             ("BASE", self.base),
             ("_assert_current", lambda _: None),
+            ("_legacy_backup_quiet", lambda: None),
             ("_legacy_state", lambda _: self.state),
             ("_verify_images", lambda *_: "signed-backup"),
             ("_preflight", lambda *_: None),
@@ -114,3 +116,25 @@ class MaintenanceTest(unittest.TestCase):
         ):
             self.invoke()
         self.assertIn('"phase": "preparing"', self.marker.read_text())
+
+
+@unittest.skipUnless(sys.platform == "linux", "Exercise Linux VPS host APIs")
+class LegacyBackupStateTest(unittest.TestCase):
+    def test_inactive_missing_units_allow_maintenance_but_enabled_timer_refuses(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(host, "BASE", Path(work)):
+            # Use explicit state, not the command's non-zero status for missing units.
+            missing = subprocess.CompletedProcess([], 1, "LoadState=not-found\nActiveState=inactive\nUnitFileState=\n")
+            with patch.object(host.subprocess, "run", return_value=missing) as check:
+                host._legacy_backup_quiet()
+            self.assertEqual(check.call_count, 3)
+            enabled = subprocess.CompletedProcess(
+                [], 0, "LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled\n"
+            )
+            with patch.object(host.subprocess, "run", return_value=enabled), self.assertRaises(ValueError):
+                host._legacy_backup_quiet()
+            marker = Path(work) / "shared" / "offsite" / "restart-pending"
+            marker.parent.mkdir(parents=True)
+            marker.symlink_to(marker.parent / "broken")
+            with patch.object(host.subprocess, "run") as query, self.assertRaises(ValueError):
+                host._legacy_backup_quiet()
+            query.assert_not_called()

@@ -6,16 +6,17 @@ import hmac
 import json
 import re
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from scripts.activate_protected_production import ActivationRefused, _paths
+from scripts.activate_protected_production import ActivationRefused, _image_ref, _paths
 from scripts.begin_protected_release import BASE, COMMIT, HEX, Policy, _directory, _file, _unique, load_session
-from scripts.copy_protected_source import MIB, _scratch_identity, copy_migration_source
+from scripts.copy_protected_source import copy_migration_source, preflight_empty_scratch
 from scripts.finish_protected_release import ActivationPlan, LegacyCaddy, _caddy_state, _legacy_cookie_present
 from scripts.finish_protected_release import finish_protected_release as activate
-from scripts.host_maintenance import SOURCE
+from scripts.host_maintenance import SOURCE, _docker
 from scripts.prepare_protected_production import Authorized, HostPins, prepare_model
 from scripts.protected_cutover_fence import CutoverPins, FenceRefused, locked_cutover
 from scripts.protected_first_start import OffsiteProof
@@ -34,6 +35,15 @@ class Runtime:
     authorized: Authorized | None
     scratch: Path
     backup_image: str
+
+
+def _preflight_caddy(caddy: LegacyCaddy, digest: str) -> None:
+    if not HEX.fullmatch(digest):
+        raise ValueError("Invalid pinned Caddy image digest")
+    reference = "docker.io/library/caddy@sha256:" + digest
+    image, refs = json.loads(_docker("image", "inspect", "--format", "[{{json .Id}},{{json .RepoDigests}}]", reference))
+    if image != caddy.image_id or reference not in {_image_ref(ref) for ref in (refs or [])}:
+        raise ValueError("Current pinned Caddy image is not available for protected startup")
 
 
 def _runtime(base: Path, policy: Policy) -> Runtime:
@@ -89,17 +99,23 @@ def _runtime(base: Path, policy: Policy) -> Runtime:
     _paths(model, release)
     caddy = LegacyCaddy(config["caddy_container_id"], config["caddy_image_id"])
     _caddy_state(caddy, base / "releases" / policy.previous_commit)
+    _preflight_caddy(caddy, host.caddy_sha256)
     return Runtime(host, caddy, authorized, protected / "migration-scratch", manifest["images"]["backup"])
 
 
 def preflight(base: Path, commit: str, manifest_hash: str) -> None:
+    if sys.platform != "linux" or sys.version_info < (3, 11):
+        raise ValueError("Protected deployment requires Python 3.11 or later on Linux")
+    openssl = subprocess.run(["openssl", "pkeyutl", "-help"], capture_output=True, check=True, timeout=10)
+    if b"-rawin" not in openssl.stderr + openssl.stdout:
+        raise ValueError("Host OpenSSL lacks raw Ed25519 verification")
     protected = base / "shared" / "protected"
     _directory(protected)
     policy = Policy(**json.loads(_file(protected / "maintenance-policy.json", 8192), object_pairs_hook=_unique))
     if (policy.commit, policy.manifest_sha256) != (commit, manifest_hash):
         raise ValueError("Runtime preflight does not match local maintenance policy")
     host = _runtime(base, policy)
-    _scratch_identity(host.scratch, 512 * MIB, 64 * MIB)
+    preflight_empty_scratch(host.scratch, host.backup_image, host.host.volume)
 
 
 def resume(base: Path, commit: str, manifest_hash: str) -> str:
@@ -108,7 +124,7 @@ def resume(base: Path, commit: str, manifest_hash: str) -> str:
     if not session.snapshot_sha256 or policy.manifest_sha256 != manifest_hash:
         raise ValueError("No matching completed maintenance snapshot")
     runtime = _runtime(base, policy)
-    packet = base / "shared" / "protected" / commit
+    packet = base / "shared" / "protected" / commit / "offsite-receipt"
     raw = _file(packet / "receipt.json", 8192)
     receipt = json.loads(raw, object_pairs_hook=_unique)
     source_sha = receipt["source_sha256"]

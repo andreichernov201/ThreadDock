@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -17,6 +18,7 @@ from scripts.run_protected_migration import MigrationPins, MigrationReceipt
 from scripts.verify_maintenance_receipt import ReceiptPins
 
 
+@unittest.skipUnless(sys.platform == "linux", "Exercise Linux VPS host APIs")
 class FinishProtectedReleaseTests(unittest.TestCase):
     def setUp(self):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -30,8 +32,9 @@ class FinishProtectedReleaseTests(unittest.TestCase):
         (self.base / "current").symlink_to(self.previous)
         self.shared = self.base / "shared"
         self.protected = self.shared / "protected"
-        self.packet = self.protected / self.pins.commit
-        self.packet.mkdir(parents=True, mode=0o700)
+        self.packet = self.protected / self.pins.commit / "offsite-receipt"
+        self.packet.parent.mkdir(parents=True, mode=0o700)
+        self.packet.mkdir(mode=0o700)
         for file in ("receipt.json", "receipt.sig", "operator.der"):
             (self.packet / file).touch(mode=0o600)
             (self.packet / file).write_bytes(b"synthetic-only")
@@ -75,6 +78,7 @@ class FinishProtectedReleaseTests(unittest.TestCase):
             self.migration.source_sha256,
             None,
         )
+        self.enterContext(patch.object(finish, "_legacy_backup_quiet", return_value=None))
         self.model = {"verified": "synthetic-only"}
         self.render = self.enterContext(patch.object(finish, "prepare_model", return_value=self.model))
         self.start = self.enterContext(patch.object(finish, "activate_protected", side_effect=self.activate))
