@@ -138,6 +138,20 @@ class FinishProtectedReleaseTests(unittest.TestCase):
             finish.finish_protected_release(self.base, replace(self.plan, authorized=auth))
         self.ingress.assert_not_called()
 
+    def test_explicit_omission_keeps_cookies_out_of_candidate_model(self):
+        self.cookie.return_value = True
+        plan = replace(self.plan, omit_legacy_session=True)
+        self.assertEqual(finish.finish_protected_release(self.base, plan), "receipt-hash")
+        self.assertIsNone(self.render.call_args.kwargs["authorized"])
+        self.assertEqual((self.base / "current").resolve(), self.release)
+
+    def test_omission_cannot_enable_authorized_media(self):
+        self.cookie.return_value = True
+        auth = Authorized(self.protected / "authorized.cookies", "epoch", frozenset({17}))
+        with self.assertRaisesRegex(ValueError, "omitted by local policy"):
+            finish.finish_protected_release(self.base, replace(self.plan, authorized=auth, omit_legacy_session=True))
+        self.ingress.assert_not_called()
+
     def test_symlink_or_tampered_manifest_refused(self):
         self.manifest.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "manifest differs"):

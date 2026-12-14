@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from scripts.activate_protected_production import ActivationRefused, _image_ref, _paths
 from scripts.begin_protected_release import BASE, COMMIT, HEX, Policy, _directory, _file, _unique, load_session
 from scripts.copy_protected_source import copy_migration_source, preflight_empty_scratch
-from scripts.finish_protected_release import ActivationPlan, LegacyCaddy, _caddy_state, _legacy_cookie_present
+from scripts.finish_protected_release import ActivationPlan, LegacyCaddy, _caddy_state, _check_legacy_session
 from scripts.finish_protected_release import finish_protected_release as activate
 from scripts.host_maintenance import SOURCE, _docker
 from scripts.prepare_protected_production import Authorized, HostPins, prepare_model
@@ -35,6 +35,7 @@ class Runtime:
     authorized: Authorized | None
     scratch: Path
     backup_image: str
+    omit_legacy_session: bool = False
 
 
 def _preflight_caddy(caddy: LegacyCaddy, digest: str) -> None:
@@ -44,6 +45,21 @@ def _preflight_caddy(caddy: LegacyCaddy, digest: str) -> None:
     image, refs = json.loads(_docker("image", "inspect", "--format", "[{{json .Id}},{{json .RepoDigests}}]", reference))
     if image != caddy.image_id or reference not in {_image_ref(ref) for ref in (refs or [])}:
         raise ValueError("Current pinned Caddy image is not available for protected startup")
+
+
+def _authorization(raw: object, protected: Path) -> tuple[Authorized | None, bool]:
+    if raw is None:
+        return None, False
+    if raw == "omit-legacy-session":
+        return None, True
+    if not isinstance(raw, dict) or raw.keys() != {"credential_epoch", "owners"}:
+        raise ValueError("Invalid authorized worker policy")
+    if not isinstance(raw["owners"], list) or any(type(owner) is not int for owner in raw["owners"]):
+        raise ValueError("Invalid authorized worker owners")
+    owners = frozenset(raw["owners"])
+    if len(owners) != len(raw["owners"]):
+        raise ValueError("Duplicate authorized owner")
+    return Authorized(protected / "cookies.txt", raw["credential_epoch"], owners), False
 
 
 def _runtime(base: Path, policy: Policy) -> Runtime:
@@ -84,23 +100,16 @@ def _runtime(base: Path, policy: Policy) -> Runtime:
         domain,
         config["caddy_sha256"],
     )
-    auth = config["authorized"]
-    authorized = None
-    if auth is not None:
-        if auth.keys() != {"credential_epoch", "owners"} or not isinstance(auth["owners"], list):
-            raise ValueError("Invalid authorized worker policy")
-        owners = frozenset(auth["owners"])
-        if len(owners) != len(auth["owners"]):
-            raise ValueError("Duplicate authorized owner")
-        authorized = Authorized(protected / "cookies.txt", auth["credential_epoch"], owners)
-    if _legacy_cookie_present(policy.legacy()) != (authorized is not None):
-        raise ValueError("Legacy authorized media cannot be dropped or added implicitly")
+    authorized, omit_legacy_session = _authorization(config["authorized"], protected)
+    _check_legacy_session(policy.legacy(), authorized, omit_legacy_session=omit_legacy_session)
     model = prepare_model(release, pins, host, authorized=authorized)
     _paths(model, release)
     caddy = LegacyCaddy(config["caddy_container_id"], config["caddy_image_id"])
     _caddy_state(caddy, base / "releases" / policy.previous_commit)
     _preflight_caddy(caddy, host.caddy_sha256)
-    return Runtime(host, caddy, authorized, protected / "migration-scratch", manifest["images"]["backup"])
+    return Runtime(
+        host, caddy, authorized, protected / "migration-scratch", manifest["images"]["backup"], omit_legacy_session
+    )
 
 
 def preflight(base: Path, commit: str, manifest_hash: str) -> None:
@@ -178,7 +187,18 @@ def resume(base: Path, commit: str, manifest_hash: str) -> str:
             verified_backup_image=runtime.backup_image,
         )
     return activate(
-        base, ActivationPlan(cutover, old, runtime.caddy, host, receipt_pins, migrated, source_sha, runtime.authorized)
+        base,
+        ActivationPlan(
+            cutover,
+            old,
+            runtime.caddy,
+            host,
+            receipt_pins,
+            migrated,
+            source_sha,
+            runtime.authorized,
+            omit_legacy_session=runtime.omit_legacy_session,
+        ),
     )
 
 

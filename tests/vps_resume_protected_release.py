@@ -2,6 +2,7 @@ import os
 import tempfile
 import unittest
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -98,6 +99,20 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(
             self.calls, ["verified-signed-source", "lock", "legacy-fenced", "separate-volume", "unlock", "activate"]
         )
+
+    def test_only_exact_local_omission_policy_omits_legacy_credentials(self):
+        self.assertEqual(resume._authorization(None, self.base), (None, False))
+        self.assertEqual(resume._authorization("omit-legacy-session", self.base), (None, True))
+        for value in (True, "disabled", {"credential_epoch": "epoch", "owners": [True]}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                resume._authorization(value, self.base)
+
+    def test_explicit_omission_follows_migration_into_activation(self):
+        self.runtime_load.return_value = replace(self.runtime, omit_legacy_session=True)
+        self.assertEqual(resume.resume(self.base, self.policy.commit, self.policy.manifest_sha256), "running")
+        plan = self.activate.call_args.args[1]
+        self.assertTrue(plan.omit_legacy_session)
+        self.assertIsNone(plan.authorized)
 
     def test_different_release_or_failed_migration_never_activates(self):
         with self.assertRaises(ValueError):

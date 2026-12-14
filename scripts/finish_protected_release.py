@@ -64,6 +64,7 @@ class ActivationPlan:
     migration: MigrationReceipt
     expected_source_sha256: str
     authorized: Authorized | None
+    omit_legacy_session: bool = False
 
 
 def _require(condition: bool, message: str) -> None:
@@ -114,6 +115,14 @@ def _legacy_cookie_present(legacy: LegacyPins) -> bool:
         "Unexpected legacy authorization mount",
     )
     return bool(cookies)
+
+
+def _check_legacy_session(legacy: LegacyPins, authorized: Authorized | None, *, omit_legacy_session: bool) -> None:
+    present = _legacy_cookie_present(legacy)
+    _require(
+        (present and authorized is None) if omit_legacy_session else present == (authorized is not None),
+        "Legacy authorized downloads must be preserved explicitly or omitted by local policy",
+    )
 
 
 def _caddy_state(legacy: LegacyCaddy, previous: Path) -> tuple[bool, dict]:
@@ -268,10 +277,7 @@ def finish_protected_release(base: Path, plan: ActivationPlan) -> str:
             _file(shared / "web-origin", 1024).strip() == f"https://{host.domain}".encode(),
             "Established HTTPS origin changed",
         )
-        _require(
-            _legacy_cookie_present(plan.legacy) == (plan.authorized is not None),
-            "Legacy authorized downloads must be preserved explicitly",
-        )
+        _check_legacy_session(plan.legacy, plan.authorized, omit_legacy_session=plan.omit_legacy_session)
         return expected == pins and verify_migrated_volume(
             plan.migration, migration, keys=host.key_directory, verified_backup_image=document["images"]["backup"]
         )
