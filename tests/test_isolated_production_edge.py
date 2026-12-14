@@ -8,8 +8,10 @@ import sys
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.isolated_production_edge import PRODUCTION_OVERLAY, check_production_edge
+from scripts.prepare_protected_production import HostPins, prepare_model
 
 ROOT = Path(__file__).resolve().parents[1]
 CADDY = "e" * 64
@@ -77,6 +79,27 @@ class ProtectedProductionEdgeTests(unittest.TestCase):
             self.protected,
             **({"domain": DOMAIN, "caddy_sha256": CADDY, "caddyfile": ROOT / "Caddyfile"} | options),
         )
+
+    def test_production_renderer_uses_only_verified_pins_and_explicit_hosts(self):
+        host = HostPins(
+            "threaddock-protected-generation1",
+            1,
+            1,
+            1,
+            ROOT / "core-placeholder",
+            ROOT / "keys-placeholder",
+            ROOT / "recipients-placeholder",
+            DOMAIN,
+            CADDY,
+        )
+        digests = {
+            key + "_SHA256": letter * 64
+            for key, letter in zip(("CORE", "MEDIA", "EGRESS", "BACKUP"), "abcd", strict=True)
+        }
+        with patch.dict(os.environ, {"CORE_SHA256": "0" * 64, "COMPOSE_FILE": "/unexpected"}):
+            self.assertEqual(prepare_model(ROOT, digests, host), self.production)
+        with self.assertRaises(ValueError):
+            prepare_model(ROOT, {**digests, "DOCKER_HOST": "tcp://unexpected"}, host)
 
     def test_isolated_https_preserves_old_certs_without_exposing_core(self):
         self.verify(self.production)
