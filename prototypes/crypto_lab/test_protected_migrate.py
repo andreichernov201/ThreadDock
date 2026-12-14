@@ -129,6 +129,120 @@ class ProtectedMigration(ArchiveFixture, unittest.TestCase):
     def prepare(self, digest, *, fail=False):
         return self.cli("prepare", self.root, self.dest, "--stopped", "--source-sha256", digest, *self.args, fail=fail)
 
+    @staticmethod
+    def schema(db):
+        return [tuple(row) for row in db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name")]
+
+    @staticmethod
+    def early_v2(db, *, orphan=False):
+        # These triggers belong to the parent tables and survive DROP TABLE.
+        if not orphan:
+            for name in ("archive_export_lock", "archive_export_pin", "archive_export_terminal"):
+                db.execute("DROP TRIGGER " + name)
+        for name in ("archive_export_grants", "inline_tickets", "reply_jobs"):
+            db.execute("DROP TABLE " + name)
+
+    def test_early_v2_adds_only_empty_tables_after_exact_copy(self):
+        path = self.root / self.database_name
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DROP TABLE archive_vault_topic_attempts")
+            expected = self.schema(db)
+            self.early_v2(db)
+            db.execute("INSERT INTO guest_replies VALUES ('fixture-receipt', 9999999999)")
+            db.execute(
+                """INSERT INTO archive_tasks(owner_id,kind,payload,status,created_at,updated_at)
+                   VALUES (10,'export','{}','uncertain',1,1)"""
+            )
+            compared = sum(
+                db.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]
+                for table in migration.TABLES - migration.EARLY_V2_MISSING
+            )
+        digest = self.pin()
+        receipt = self.prepare(digest)
+        self.assertEqual(receipt["compared_rows"], compared)
+        self.assertEqual(receipt["promoted"], 1)
+        root = self.dest / "candidate"
+        keys = CoreKeys.load(
+            FileKeyProvider(self.pins, root), database_version=5, attachment_version=3, expected_generation=17
+        )
+        # Core initialization must not mask missing or noncanonical migration objects.
+        with closing(keys.open_existing(root / self.database_name, readonly=True)) as db:
+            self.assertEqual(self.schema(db), expected)
+            for table in migration.EARLY_V2_MISSING:
+                self.assertFalse(db.execute(f'SELECT 1 FROM "{table}"').fetchone())
+            self.assertEqual(
+                db.execute("SELECT status FROM archive_tasks WHERE kind='export'").fetchone()[0], "uncertain"
+            )
+            self.assertEqual(db.execute("SELECT query_hash FROM guest_replies").fetchone()[0], "fixture-receipt")
+            self.assertEqual(self.receipt_rows(db), self.receipts)
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchone())
+            self.assertFalse(db.execute("PRAGMA cipher_integrity_check").fetchone())
+        with closing(Database(root / self.database_name, root, cipher=keys)) as db:
+            repo = ArchiveRepository(db)
+            self.assertEqual(db.recover(), 0)
+            self.assertEqual(db.recover_replies(), [])
+            self.assertEqual(self.receipt_rows(db.connection), self.receipts)
+            self.assertTrue(repo.search(10, "syntheticfixture1")["items"])
+            self.assertFalse(repo.search(20, "syntheticfixture1")["items"])
+            self.assertFalse(repo.search(10, "syntheticfixture3")["items"])
+        self.assertEqual(self.pin(), digest)
+
+    def test_early_v2_with_optional_topics_preserves_attempts(self):
+        with closing(sqlite3.connect(self.root / self.database_name)) as db, db:
+            self.early_v2(db)
+            db.execute(
+                """INSERT INTO archive_vault_topic_attempts
+                   SELECT owner_id,id,200,500,42 FROM archive_chats WHERE owner_id=10 LIMIT 1"""
+            )
+        digest = self.pin()
+        self.prepare(digest)
+        root = self.dest / "candidate"
+        keys = CoreKeys.load(
+            FileKeyProvider(self.pins, root), database_version=5, attachment_version=3, expected_generation=17
+        )
+        with closing(keys.open_existing(root / self.database_name, readonly=True)) as db:
+            row = db.execute("SELECT owner_id,task_id FROM archive_vault_topic_attempts").fetchone()
+            self.assertEqual(tuple(row), (10, 500))
+        self.assertEqual(self.pin(), digest)
+
+    def test_reject_other_shapes_orphan_objects_and_active_exports(self):
+        path = self.root / self.database_name
+        current = path.read_bytes()
+        for scenario in (
+            "partial",
+            "extra",
+            "missing",
+            "orphan",
+            "parent",
+            "pending",
+            "running",
+            "sending",
+        ):
+            with self.subTest(scenario=scenario):
+                path.write_bytes(current)  # prepare independent synthetic fixtures before taking their fingerprints
+                with closing(sqlite3.connect(path)) as db, db:
+                    if scenario == "partial":
+                        db.execute("DROP TABLE inline_tickets")
+                    else:
+                        self.early_v2(db, orphan=scenario == "orphan")
+                    if scenario == "missing":
+                        db.execute("DROP TABLE guest_replies")
+                    elif scenario == "extra":
+                        db.execute("CREATE TABLE unexpected(value TEXT)")
+                    elif scenario == "parent":
+                        db.execute("ALTER TABLE archive_sessions RENAME COLUMN unlocked_until TO old_time")
+                    elif scenario in ("pending", "running", "sending"):
+                        db.execute(
+                            """INSERT INTO archive_tasks(owner_id,kind,payload,status,created_at,updated_at)
+                               VALUES (10,'export','{}',?,1,1)""",
+                            (scenario,),
+                        )
+                self.dest = self.dest.with_name("attempt-" + scenario)
+                digest = self.pin()
+                self.prepare(digest, fail=True)
+                self.assertEqual(self.pin(), digest)
+                self.assertFalse(list(self.dest.iterdir()))
+
     def test_receipts_owner_fts_pins_and_candidate(self):
         digest = self.pin()
         receipt = self.prepare(digest)

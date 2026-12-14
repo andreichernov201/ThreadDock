@@ -18,6 +18,7 @@ from archive.encrypted_blobs import EncryptedBlobs
 from core.paths import local_path
 from scripts import protected_backup as vault
 from storage.keys import STORAGE_BINDING, CoreKeys, FileKeyProvider, KeyID
+from storage.v2_schema import EXPORT_GRANT_DDL, REPLY_DDL
 
 # Only this reviewed ThreadDock schema family. Do not silently downgrade newer layouts.
 TABLES = frozenset(
@@ -33,6 +34,8 @@ TABLES = frozenset(
     """.split()
 )
 OPTIONAL = frozenset({"archive_vault_topic_attempts"})
+# Before export permissions and durable replies landed, none of these tables existed.
+EARLY_V2_MISSING = frozenset({"archive_export_grants", "inline_tickets", "reply_jobs"})
 
 
 def require(ok) -> None:
@@ -40,14 +43,12 @@ def require(ok) -> None:
         raise ValueError("Offline migration refused")
 
 
-def _logical_copy(db) -> int:
+def _logical_copy(db, tables: frozenset[str]) -> int:
     """Compare schema and every logical row while the read-only source remains attached."""
     schema = "SELECT type,name,tbl_name,sql FROM {}.sqlite_schema ORDER BY type,name"
     require(db.execute(schema.format("legacy")).fetchall() == db.execute(schema.format("main")).fetchall())
     rows = 0
-    for name in sorted(TABLES | OPTIONAL):
-        if name in OPTIONAL and not db.execute("SELECT 1 FROM main.sqlite_schema WHERE name=?", (name,)).fetchone():
-            continue
+    for name in sorted(tables):
         # The FTS rowid is the archive version id. Other logical ids are explicit
         # columns; implicit rowids of ordinary tables can be compacted by export.
         fields = "rowid,*" if name == "archive_search" else "*"
@@ -59,7 +60,30 @@ def _logical_copy(db) -> int:
     return rows
 
 
-def _validate_source(db) -> None:
+def _check_grant_parents(db) -> None:
+    # SQLite accepts triggers on non-existent UPDATE OF columns; check the
+    # referenced keys and fields before creating any grants or triggers.
+    for table, key, kind, fields in (
+        ("archive_tasks", "id", "INTEGER", {"owner_id": "INTEGER", "kind": "TEXT", "status": "TEXT"}),
+        ("archive_owners", "owner_id", "INTEGER", {"pin_hash": "TEXT"}),
+        ("archive_sessions", "token_hash", "TEXT", {"owner_id": "INTEGER", "unlocked_until": "REAL"}),
+    ):
+        columns = {
+            name: (column_type, required, pk)
+            for _, name, column_type, required, _, pk in db.execute(f'PRAGMA legacy.table_info("{table}")')
+        }
+        require([(name, spec[0], spec[2]) for name, spec in columns.items() if spec[2]] == [(key, kind, 1)])
+        for name, column_type in fields.items():
+            require(columns[name] == (column_type, int(name != "pin_hash"), 0))
+    require(
+        not db.execute(
+            """SELECT 1 FROM legacy.archive_tasks
+               WHERE kind='export' AND status IN ('pending','running','sending') LIMIT 1"""
+        ).fetchone()
+    )
+
+
+def _validate_source(db) -> frozenset[str]:
     require(db.execute("PRAGMA legacy.user_version").fetchone() == (2,))
     require(db.execute("PRAGMA legacy.integrity_check").fetchall() == [("ok",)])
     require(not db.execute("PRAGMA legacy.foreign_key_check").fetchone())
@@ -69,7 +93,12 @@ def _validate_source(db) -> None:
                AND type IN ('table','virtual') AND name NOT GLOB 'sqlite_*'"""
         )
     )
-    require(TABLES <= tables.keys() <= TABLES | OPTIONAL)
+    present = frozenset(tables)
+    require(present <= TABLES | OPTIONAL)
+    missing = TABLES - present
+    require(not missing or missing == EARLY_V2_MISSING)
+    if missing:
+        _check_grant_parents(db)
     require({name for name, kind in tables.items() if kind == "virtual"} == {"archive_search"})
     require(not db.execute("SELECT 1 FROM legacy.state WHERE key=?", (STORAGE_BINDING,)).fetchone())
     require(
@@ -86,6 +115,7 @@ def _validate_source(db) -> None:
                 WHERE s.rowid IS NULL"""
         ).fetchone()
     )
+    return present
 
 
 def _export(source: Path, target: Path, keys: CoreKeys) -> int:
@@ -98,7 +128,7 @@ def _export(source: Path, target: Path, keys: CoreKeys) -> int:
         db.execute("PRAGMA temp_store=MEMORY")
         require(db.execute("PRAGMA temp_store").fetchone() == (2,))
         db.execute("ATTACH DATABASE ? AS legacy KEY ''", (source.as_uri() + "?mode=ro&immutable=1",))
-        _validate_source(db)
+        tables = _validate_source(db)
         db.execute("SELECT sqlcipher_export('main','legacy')").fetchall()
         db.execute("PRAGMA main.user_version=2")
         db.execute("DETACH DATABASE legacy")
@@ -108,12 +138,22 @@ def _export(source: Path, target: Path, keys: CoreKeys) -> int:
         db.row_factory = None
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("ATTACH DATABASE ? AS legacy KEY ''", (source.as_uri() + "?mode=ro&immutable=1",))
-        rows = _logical_copy(db)
+        rows = _logical_copy(db, tables)
         db.execute("DETACH DATABASE legacy")
         db.set_authorizer(
             lambda op, table, column, schema, origin: sqlcipher3.SQLITE_DENY if origin else sqlcipher3.SQLITE_OK
         )
         with db:
+            if TABLES - tables:
+                # Only after exact comparison and DETACH. Do not run runtime
+                # initialization, backfills, pruning or implicit script commits.
+                db.execute("BEGIN IMMEDIATE")
+                for statement in REPLY_DDL + EXPORT_GRANT_DDL:
+                    # Existing object names are not a reason to reuse old DDL.
+                    db.execute(statement.replace(" IF NOT EXISTS ", " ", 1))
+                require(not db.execute("PRAGMA foreign_key_check").fetchone())
+                for table in EARLY_V2_MISSING:
+                    require(not db.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone())
             db.execute("INSERT INTO state(key, value) VALUES(?, ?)", (STORAGE_BINDING, keys.binding))
     return rows
 

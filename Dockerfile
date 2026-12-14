@@ -107,7 +107,7 @@ RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
 COPY scripts/backup.py scripts/restore.py scripts/protected_backup.py scripts/protected_migrate.py scripts/
 COPY core/paths.py core/
 COPY archive/blobs.py archive/categories.py archive/encrypted_blobs.py archive/
-COPY storage/keys.py storage/cipher.py storage/
+COPY storage/keys.py storage/cipher.py storage/v2_schema.py storage/
 ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1
 USER 10001:10001
 RUN --network=none age --version \

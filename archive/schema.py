@@ -3,6 +3,7 @@
 import json
 
 from archive.reconnect import migrate_chat_identity
+from storage.v2_schema import EXPORT_GRANT_DDL
 
 LEGACY_MEDIA_TYPES = ("photo", "video", "document", "audio", "voice", "video_note", "animation", "sticker")
 DEFAULT_MEDIA_TYPES = (*LEGACY_MEDIA_TYPES, "live_photo")
@@ -122,25 +123,7 @@ CREATE TABLE IF NOT EXISTS archive_sessions (
  csrf_hash TEXT NOT NULL, expires_at REAL NOT NULL, unlocked_until REAL NOT NULL DEFAULT 0,
  failed_unlocks INTEGER NOT NULL DEFAULT 0, blocked_until REAL NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS archive_export_grants (
- task_id INTEGER PRIMARY KEY REFERENCES archive_tasks(id) ON DELETE CASCADE,
- owner_id INTEGER NOT NULL REFERENCES archive_owners(owner_id) ON DELETE CASCADE,
- channel TEXT NOT NULL CHECK(channel IN ('web','telegram')),
- session_hash TEXT REFERENCES archive_sessions(token_hash) ON DELETE CASCADE,
- CHECK((channel='web' AND session_hash IS NOT NULL) OR (channel='telegram' AND session_hash IS NULL))
-);
-CREATE INDEX IF NOT EXISTS archive_export_session ON archive_export_grants(session_hash);
-CREATE TRIGGER IF NOT EXISTS archive_export_lock AFTER UPDATE OF unlocked_until ON archive_sessions
-WHEN new.unlocked_until=0 BEGIN
- DELETE FROM archive_export_grants WHERE session_hash=old.token_hash;
-END;
-CREATE TRIGGER IF NOT EXISTS archive_export_pin AFTER UPDATE OF pin_hash ON archive_owners BEGIN
- DELETE FROM archive_export_grants WHERE owner_id=old.owner_id;
-END;
-CREATE TRIGGER IF NOT EXISTS archive_export_terminal AFTER UPDATE OF status ON archive_tasks
-WHEN new.kind='export' AND new.status NOT IN ('pending','running','sending') BEGIN
- DELETE FROM archive_export_grants WHERE task_id=old.id;
-END;
+__EXPORT_GRANTS_DDL__
 CREATE TABLE IF NOT EXISTS archive_biometrics (
  owner_id INTEGER NOT NULL REFERENCES archive_owners(owner_id) ON DELETE CASCADE,
  device_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, PRIMARY KEY(owner_id,device_id)
@@ -184,7 +167,7 @@ CREATE TABLE IF NOT EXISTS archive_stat_media (
  PRIMARY KEY(message_id,kind)
 );
 PRAGMA user_version = 2;
-"""
+""".replace("__EXPORT_GRANTS_DDL__", "\n".join(EXPORT_GRANT_DDL))
 
 
 def migrate(connection) -> None:

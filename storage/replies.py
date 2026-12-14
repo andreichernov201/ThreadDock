@@ -7,24 +7,9 @@ from typing import Literal
 
 from core.errors import InvalidInlineTicket, QueueFull
 from core.models import DeliveryMode
+from storage.v2_schema import REPLY_DDL
 
-REPLY_SCHEMA = """
-CREATE TABLE IF NOT EXISTS reply_jobs (
- id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('inline','guest')),
- digest TEXT NOT NULL,
- target TEXT, requester_id INTEGER, url TEXT, mode TEXT, language TEXT,
- status TEXT NOT NULL CHECK(status IN ('queued','uploading','sending','rejected','done','failed','uncertain','expired')),
- expires_at REAL NOT NULL, keyboard_attempted INTEGER NOT NULL DEFAULT 0,
- UNIQUE(kind,digest)
-);
-CREATE INDEX IF NOT EXISTS reply_jobs_expiry ON reply_jobs(expires_at);
-CREATE INDEX IF NOT EXISTS reply_jobs_active ON reply_jobs(requester_id) WHERE requester_id IS NOT NULL;
-CREATE TABLE IF NOT EXISTS inline_tickets (
- digest TEXT PRIMARY KEY, requester_id INTEGER NOT NULL, url TEXT NOT NULL,
- mode TEXT NOT NULL, expires_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS inline_tickets_expiry ON inline_tickets(expires_at);
-"""
+REPLY_SCHEMA = "\n".join(REPLY_DDL)
 
 RECEIPT_TTL = 86400
 TICKET_TTL = 600
