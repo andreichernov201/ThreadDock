@@ -24,7 +24,8 @@ class FirstStartTest(unittest.TestCase):
             ReceiptPins(self.pins.commit, "c" * 64, self.pins.backup_sha256, "d" * 64, "e" * 64, 1),
         )
         with locked_cutover(self.base) as fence:
-            fence.install(self.pins)
+            fence.begin(replace(self.pins, backup_sha256=None))
+            fence.bind_backup(self.pins)
 
     def start(self, receipt=None, *, migration=None):
         return first.authorize_first_start(

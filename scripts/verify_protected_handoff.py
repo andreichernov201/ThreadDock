@@ -1,6 +1,7 @@
 """Verify an isolated image publication without granting permission to deploy."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -75,7 +76,19 @@ def main() -> None:
     parser.add_argument("packet", type=Path)
     args = parser.parse_args()
     try:
+        manifest = args.packet / "release-images.json"
+        digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        bundle = args.packet / "release-images.sigstore.json"
+        bundle_digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
         verify_handoff(args.commit, args.release_run, args.packet, os.environ)
+        if (
+            hashlib.sha256(manifest.read_bytes()).hexdigest() != digest
+            or hashlib.sha256(bundle.read_bytes()).hexdigest() != bundle_digest
+        ):
+            raise ValueError("Release packet changed during verification")
+        if output := os.environ.get("GITHUB_OUTPUT"):
+            with Path(output).open("a", encoding="ascii") as stream:
+                stream.write(f"manifest_sha256={digest}\nbundle_sha256={bundle_digest}\n")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         parser.exit(1, "Protected release handoff refused. Nothing was deployed.\n")
     print("Protected publication verified; no deployment authorized.")

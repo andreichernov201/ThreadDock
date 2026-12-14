@@ -12,6 +12,11 @@ on:
         type: string
         required: true
 
+      stage_source:
+        description: 'Stage the verified packet on the VPS; do not start or stop services'
+        type: boolean
+        default: false
+
 permissions:
   contents: read
   actions: read
@@ -28,6 +33,9 @@ jobs:
       vars.DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      manifest_sha256: ${{ steps.handoff.outputs.manifest_sha256 }}
+      bundle_sha256: ${{ steps.handoff.outputs.bundle_sha256 }}
     steps:
       - name: Validate artifact selector
         shell: bash
@@ -52,8 +60,55 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Verify the exact production publication without contacting the VPS
+        id: handoff
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_RUN: ${{ inputs.release_run }}
         run: python3 -B -m scripts.verify_protected_handoff "$GITHUB_SHA" "$RELEASE_RUN" "$RUNNER_TEMP/production-handoff"
+
+  stage:
+    needs: verify
+    if: >-
+      needs.verify.result == 'success' && inputs.stage_source == true &&
+      vars.DEPLOY_ENABLED == 'true'
+    environment: production
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run }}
+          name: release-images
+          path: ${{ runner.temp }}/production-stage
+      - name: Stage the authenticated source and image manifest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_MANIFEST_SHA256: ${{ needs.verify.outputs.manifest_sha256 }}
+          VERIFIED_BUNDLE_SHA256: ${{ needs.verify.outputs.bundle_sha256 }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          packet="$RUNNER_TEMP/production-stage"
+          bundle="$packet/release-images.sigstore.json"
+          read -r hash _ < <(sha256sum -- "$bundle")
+          test "$hash" = "$VERIFIED_BUNDLE_SHA256"
+          bash scripts/ship_protected_source.sh \
+            "$GITHUB_SHA" "$VERIFIED_MANIFEST_SHA256" "$packet/release-images.json" "$bundle"

@@ -15,9 +15,10 @@ def check_public_app(origin: str) -> None:
     origin = origin.rstrip("/")
 
     def read(path):
-        with urlopen(origin + path, timeout=15) as response:
-            if urlsplit(response.url).netloc != parsed.netloc:
-                raise ValueError("Mini App redirected to another host")
+        expected = origin + path
+        with urlopen(expected, timeout=15) as response:
+            if response.url != expected:
+                raise ValueError("Mini App returned a different HTTPS URL")
             return response.read(2 * 1024 * 1024)
 
     if json.loads(read("/healthz")).get("ok") is not True:
@@ -30,7 +31,7 @@ def check_public_app(origin: str) -> None:
         read("/api/session")
     except HTTPError as error:
         with error:
-            if error.code != 401:
+            if error.code != 401 or error.url != origin + "/api/session":
                 raise ValueError("Archive authentication check failed") from error
     else:
         raise ValueError("Archive API is accessible without authentication")

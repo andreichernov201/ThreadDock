@@ -2,6 +2,7 @@ import os
 import stat
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,7 +23,8 @@ class FenceTest(unittest.TestCase):
 
     def test_abort_requires_pins_and_proof_before_candidate_writes(self):
         with cutover.locked_cutover(self.base) as fence:
-            fence.install(PINS)
+            fence.begin(replace(PINS, backup_sha256=None))
+            fence.bind_backup(PINS)
             with self.assertRaises(cutover.FenceRefused):
                 fence.abort_before_writes(OTHER, lambda _: True)
             with self.assertRaises(cutover.FenceRefused):
@@ -31,9 +33,23 @@ class FenceTest(unittest.TestCase):
             fence.abort_before_writes(PINS, lambda p: p == PINS)
             self.assertFalse(self.marker.exists())
 
+    def test_preparing_survives_reopen_but_cannot_admit_a_writer(self):
+        pending = replace(PINS, backup_sha256=None)
+        with cutover.locked_cutover(self.base) as fence:
+            fence.begin(pending)
+        with cutover.locked_cutover(self.base) as fence:
+            self.assertTrue(fence.awaiting_snapshot(pending))
+            with self.assertRaises(cutover.FenceRefused):
+                fence.allow_candidate_writes(PINS, lambda _: self.fail("not eligible"))
+            with self.assertRaises(cutover.FenceRefused):
+                fence.bind_backup(OTHER)
+            fence.bind_backup(PINS)
+            self.assertFalse(fence.awaiting_snapshot(pending))
+
     def test_barrier_remains_across_reopens_and_denies_abort(self):
         with cutover.locked_cutover(self.base) as fence:
-            fence.install(PINS)
+            fence.begin(replace(PINS, backup_sha256=None))
+            fence.bind_backup(PINS)
             fence.allow_candidate_writes(PINS, lambda _: True)
         with (
             cutover.locked_cutover(self.base) as fence,
@@ -50,11 +66,13 @@ class FenceTest(unittest.TestCase):
         ):
             self.fail("Lock admitted a concurrent cutover")
         with self.assertRaises(cutover.FenceRefused):
-            fence.install(PINS)
+            fence.begin(replace(PINS, backup_sha256=None))
+            fence.bind_backup(PINS)
 
     def test_fsync_failure_after_barrier_rename_keeps_fence(self):
         with cutover.locked_cutover(self.base) as fence:
-            fence.install(PINS)
+            fence.begin(replace(PINS, backup_sha256=None))
+            fence.bind_backup(PINS)
             real_fsync = os.fsync
 
             def drop_directory_sync(fd):

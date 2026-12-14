@@ -113,4 +113,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
             workflow, r"(?m)^          run-id: \$\{\{ inputs\.release_run \}\}\n          name: release-images$"
         )
         self.assertIn("scripts.verify_protected_handoff", workflow)
-        self.assertNotRegex(workflow, r"(?im)\bwrite\b|\bssh\b|\bscp\b|secrets\.|^ +environment:")
+        verify, stage = workflow.split("\n  stage:\n", 1)
+        self.assertNotRegex(verify, r"(?im)\bwrite\b|\bssh\b|\bscp\b|secrets\.|^ +environment:")
+        self.assertIn("needs: verify", stage)
+        self.assertIn("inputs.stage_source == true", stage)
+        self.assertIn("environment: production", stage)
+        self.assertIn("needs.verify.outputs.manifest_sha256", stage)
+        self.assertIn("needs.verify.outputs.bundle_sha256", stage)
+        self.assertIn("scripts/ship_protected_source.sh", stage)
+        self.assertNotRegex(stage, r"(?i)deploy\.sh|docker\s|stop_and_snapshot|activate_protected")

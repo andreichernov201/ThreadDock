@@ -111,6 +111,7 @@ COPY storage/keys.py storage/cipher.py storage/v2_schema.py storage/
 ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1
 USER 10001:10001
 RUN --network=none age --version \
+    && tar --version >/dev/null && find --version >/dev/null && du --version >/dev/null \
     && python -B -m scripts.backup --help >/dev/null \
     && python -B -m scripts.restore --help >/dev/null \
     && python -B -m scripts.protected_backup --help >/dev/null \
