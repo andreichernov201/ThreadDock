@@ -69,6 +69,8 @@ class ReadinessTests(unittest.TestCase):
         args = command[3:]
         if args == ["info", "--format", "{{json .DockerRootDir}}"]:
             data = ROOT
+        elif args == ["volume", "ls", "--quiet"]:
+            return subprocess.CompletedProcess(command, 0, stdout=SOURCE + "\n")
         elif args[:3] == ["volume", "inspect", "--format"]:
             name = args[-1]
             data = [name, "local", "local", (self.candidate_options if name == CANDIDATE else None), mountpoint(name)]
@@ -150,6 +152,21 @@ class ReadinessTests(unittest.TestCase):
         self.before = 0
         with self.assertRaisesRegex(ValueError, "inventory changed"):
             self.verify()
+
+    def test_pre_migration_mode_requires_candidate_absence(self):
+        self.assertIsNone(self.verify(candidate_created=False))
+        self.assertNotIn(CANDIDATE, [command[-1] for command in self.calls])
+        original = self.fake_run
+
+        def occupied(command, **options):
+            result = original(command, **options)
+            if command[-3:] == ["volume", "ls", "--quiet"]:
+                result.stdout += CANDIDATE + "\n"
+            return result
+
+        self.fake_run = occupied
+        with self.assertRaisesRegex(ValueError, "Reserved candidate volume already exists"):
+            self.verify(candidate_created=False)
 
     def test_command_error_does_not_emit_stderr_or_assume_volume_is_unused(self):
         failure = subprocess.CalledProcessError(1, ["docker"], stderr="do-not-forward-fixture")

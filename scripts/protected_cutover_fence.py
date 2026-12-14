@@ -120,6 +120,9 @@ class _Fence:
             raise FenceRefused("Backup does not match maintenance")
         self._write(FENCED, pins)
 
+    def awaiting_first_writer(self, pins: CutoverPins) -> bool:
+        return pins.backup_sha256 is not None and self._read() == (FENCED, pins)
+
     def allow_candidate_writes(self, pins: CutoverPins, verify: Callable[[CutoverPins], bool]) -> None:
         """Persist irreversible barrier before the caller starts candidate writers."""
         if self._read() != (FENCED, pins) or verify(pins) is not True:

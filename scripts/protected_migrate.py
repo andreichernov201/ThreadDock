@@ -18,24 +18,15 @@ from archive.encrypted_blobs import EncryptedBlobs
 from core.paths import local_path
 from scripts import protected_backup as vault
 from storage.keys import STORAGE_BINDING, CoreKeys, FileKeyProvider, KeyID
-from storage.v2_schema import EXPORT_GRANT_DDL, REPLY_DDL
-
-# Only this reviewed ThreadDock schema family. Do not silently downgrade newer layouts.
-TABLES = frozenset(
-    """
-    archive_author_optouts archive_biometrics archive_chat_aliases archive_chats archive_connection_details
-    archive_current_connections archive_errors archive_events archive_export_grants archive_media
-    archive_media_cache archive_message_aliases archive_messages archive_owners archive_search archive_sessions
-    archive_stat_events archive_stat_media archive_stat_messages archive_statistics_resets archive_tasks
-    archive_unlock_limits archive_vault_copies archive_vault_requests archive_versions
-    business_chats business_event_routes business_events business_requests cache cache_aliases connections
-    deliveries download_preferences groups guest_replies inline_tickets jobs reply_jobs sender_allowlist
-    state telegram_cache telegram_files
-    """.split()
+from storage.v2_schema import (
+    EARLY_V2_MISSING,
+    EXPORT_GRANT_DDL,
+    REPLY_DDL,
+    validate_legacy_source,
 )
-OPTIONAL = frozenset({"archive_vault_topic_attempts"})
-# Before export permissions and durable replies landed, none of these tables existed.
-EARLY_V2_MISSING = frozenset({"archive_export_grants", "inline_tickets", "reply_jobs"})
+from storage.v2_schema import TABLES as LEGACY_V2_TABLES
+
+TABLES = LEGACY_V2_TABLES
 
 
 def require(ok) -> None:
@@ -60,64 +51,6 @@ def _logical_copy(db, tables: frozenset[str]) -> int:
     return rows
 
 
-def _check_grant_parents(db) -> None:
-    # SQLite accepts triggers on non-existent UPDATE OF columns; check the
-    # referenced keys and fields before creating any grants or triggers.
-    for table, key, kind, fields in (
-        ("archive_tasks", "id", "INTEGER", {"owner_id": "INTEGER", "kind": "TEXT", "status": "TEXT"}),
-        ("archive_owners", "owner_id", "INTEGER", {"pin_hash": "TEXT"}),
-        ("archive_sessions", "token_hash", "TEXT", {"owner_id": "INTEGER", "unlocked_until": "REAL"}),
-    ):
-        columns = {
-            name: (column_type, required, pk)
-            for _, name, column_type, required, _, pk in db.execute(f'PRAGMA legacy.table_info("{table}")')
-        }
-        require([(name, spec[0], spec[2]) for name, spec in columns.items() if spec[2]] == [(key, kind, 1)])
-        for name, column_type in fields.items():
-            require(columns[name] == (column_type, int(name != "pin_hash"), 0))
-    require(
-        not db.execute(
-            """SELECT 1 FROM legacy.archive_tasks
-               WHERE kind='export' AND status IN ('pending','running','sending') LIMIT 1"""
-        ).fetchone()
-    )
-
-
-def _validate_source(db) -> frozenset[str]:
-    require(db.execute("PRAGMA legacy.user_version").fetchone() == (2,))
-    require(db.execute("PRAGMA legacy.integrity_check").fetchall() == [("ok",)])
-    require(not db.execute("PRAGMA legacy.foreign_key_check").fetchone())
-    tables = dict(
-        db.execute(
-            """SELECT name,type FROM pragma_table_list WHERE schema='legacy'
-               AND type IN ('table','virtual') AND name NOT GLOB 'sqlite_*'"""
-        )
-    )
-    present = frozenset(tables)
-    require(present <= TABLES | OPTIONAL)
-    missing = TABLES - present
-    require(not missing or missing == EARLY_V2_MISSING)
-    if missing:
-        _check_grant_parents(db)
-    require({name for name, kind in tables.items() if kind == "virtual"} == {"archive_search"})
-    require(not db.execute("SELECT 1 FROM legacy.state WHERE key=?", (STORAGE_BINDING,)).fetchone())
-    require(
-        not db.execute(
-            """SELECT 1 FROM legacy.archive_messages m JOIN legacy.archive_chats c ON c.id=m.chat_id
-                WHERE m.owner_id<>c.owner_id
-               UNION ALL SELECT 1 FROM legacy.archive_versions v JOIN legacy.archive_messages m ON m.id=v.message_id
-                WHERE v.owner_id<>m.owner_id
-               UNION ALL SELECT 1 FROM legacy.archive_media a JOIN legacy.archive_messages m ON m.id=a.message_id
-                WHERE a.owner_id<>m.owner_id
-               UNION ALL SELECT 1 FROM legacy.archive_search s LEFT JOIN legacy.archive_versions v ON v.id=s.rowid
-                WHERE v.id IS NULL OR v.owner_id IS NOT s.owner_id OR v.message_id IS NOT s.message_id
-               UNION ALL SELECT 1 FROM legacy.archive_versions v LEFT JOIN legacy.archive_search s ON s.rowid=v.id
-                WHERE s.rowid IS NULL"""
-        ).fetchone()
-    )
-    return present
-
-
 def _export(source: Path, target: Path, keys: CoreKeys) -> int:
     target.touch(mode=0o600, exist_ok=False)
     with closing(sqlcipher3.connect(target.as_uri() + "?mode=rw", uri=True)) as db:
@@ -128,7 +61,7 @@ def _export(source: Path, target: Path, keys: CoreKeys) -> int:
         db.execute("PRAGMA temp_store=MEMORY")
         require(db.execute("PRAGMA temp_store").fetchone() == (2,))
         db.execute("ATTACH DATABASE ? AS legacy KEY ''", (source.as_uri() + "?mode=ro&immutable=1",))
-        tables = _validate_source(db)
+        tables = validate_legacy_source(db)
         db.execute("SELECT sqlcipher_export('main','legacy')").fetchall()
         db.execute("PRAGMA main.user_version=2")
         db.execute("DETACH DATABASE legacy")

@@ -17,6 +17,16 @@ on:
         type: boolean
         default: false
 
+      begin_maintenance:
+        description: 'Stop the pinned legacy bot and capture a snapshot after staging and owner preflight'
+        type: boolean
+        default: false
+
+      finish_release:
+        description: 'Verify the off-host receipt, migrate, and activate the protected release'
+        type: boolean
+        default: false
+
 permissions:
   contents: read
   actions: read
@@ -70,7 +80,7 @@ jobs:
   stage:
     needs: verify
     if: >-
-      needs.verify.result == 'success' && inputs.stage_source == true &&
+      needs.verify.result == 'success' && inputs.stage_source == true && inputs.begin_maintenance == false && inputs.finish_release == false &&
       vars.DEPLOY_ENABLED == 'true'
     environment: production
     concurrency:
@@ -112,3 +122,72 @@ jobs:
           test "$hash" = "$VERIFIED_BUNDLE_SHA256"
           bash scripts/ship_protected_source.sh \
             "$GITHUB_SHA" "$VERIFIED_MANIFEST_SHA256" "$packet/release-images.json" "$bundle"
+
+  begin:
+    needs: verify
+    if: >-
+      needs.verify.result == 'success' && inputs.begin_maintenance == true &&
+      inputs.stage_source == false && inputs.finish_release == false && vars.DEPLOY_ENABLED == 'true'
+    environment: production
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate staged release, then begin controlled maintenance
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          REGISTRY_USER: ${{ github.actor }}
+          VERIFIED_MANIFEST_SHA256: ${{ needs.verify.outputs.manifest_sha256 }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          bash scripts/dispatch_protected_host.sh begin "$GITHUB_SHA" "$VERIFIED_MANIFEST_SHA256"
+
+  finish:
+    needs: verify
+    if: >-
+      needs.verify.result == 'success' && inputs.finish_release == true &&
+      inputs.stage_source == false && inputs.begin_maintenance == false && vars.DEPLOY_ENABLED == 'true'
+    environment: production
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Activate only after verifying the off-host receipt and migration
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_MANIFEST_SHA256: ${{ needs.verify.outputs.manifest_sha256 }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          bash scripts/dispatch_protected_host.sh finish "$GITHUB_SHA" "$VERIFIED_MANIFEST_SHA256"

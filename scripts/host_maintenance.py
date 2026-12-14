@@ -93,7 +93,7 @@ def _assert_current(legacy: LegacyPins) -> None:
         raise ValueError("Previous image is absent or not pinned to the running container")
 
 
-def _verify_images(pins: CutoverPins, manifest: Path, verified_manifest_sha256: str) -> str:
+def _pinned_images(commit: str, manifest: Path, verified_manifest_sha256: str) -> dict[str, str]:
     # The protected GitHub job supplies the verified SHA via authenticated SSH.
     # No registry signing tools or long-lived GitHub token are needed on the VPS.
     raw = read(manifest)
@@ -101,10 +101,14 @@ def _verify_images(pins: CutoverPins, manifest: Path, verified_manifest_sha256: 
         hashlib.sha256(raw).hexdigest(), verified_manifest_sha256
     ):
         raise ValueError("Manifest differs from the signed GitHub handoff")
-    verified = compose_environment(json.loads(raw, object_pairs_hook=unique), pins.commit)
-    images = {
+    verified = compose_environment(json.loads(raw, object_pairs_hook=unique), commit)
+    return {
         role: f"{REGISTRY}{entry[3]}@sha256:{verified[COMPOSE_ENV[role]]}" for role, entry in PLANS["isolated"].items()
     }
+
+
+def _verify_images(pins: CutoverPins, manifest: Path, verified_manifest_sha256: str) -> str:
+    images = _pinned_images(pins.commit, manifest, verified_manifest_sha256)
     for reference in images.values():
         local_digests = json.loads(_docker("image", "inspect", "--format", "{{json .RepoDigests}}", reference))
         if not isinstance(local_digests, list) or reference not in local_digests:
@@ -201,3 +205,44 @@ def stop_and_snapshot(
         captured = replace(pins, backup_sha256=digest)
         fence.bind_backup(captured)
         return captured
+
+
+def prefetch(commit: str, verified_manifest_sha256: str) -> None:
+    """Pull only the authenticated release references with the runner's temporary login."""
+    if not re.fullmatch(r"[a-f0-9]{40}", commit):
+        raise ValueError("Invalid protected release commit")
+    release = BASE / "releases" / commit
+    credential_dir = Path(os.environ["DOCKER_CONFIG"])
+    info = credential_dir.lstat()
+    if (
+        release != release.resolve(strict=True)
+        or credential_dir.parent != Path("/tmp")
+        or not re.fullmatch(r"threaddock-pull\.[a-zA-Z0-9]{8}", credential_dir.name)
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != 0o700
+    ):
+        raise ValueError("Untrusted release or temporary registry credential directory")
+    for reference in _pinned_images(commit, release / "release-images.json", verified_manifest_sha256).values():
+        subprocess.run(
+            [*backup.DOCKER, "pull", reference],
+            env={"PATH": os.environ["PATH"], "LC_ALL": "C", "DOCKER_CONFIG": str(credential_dir)},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=300,
+            check=True,
+        )
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Preload a checked isolated release without changing services")
+    parser.add_argument("commit")
+    parser.add_argument("manifest_sha256")
+    args = parser.parse_args()
+    try:
+        prefetch(args.commit, args.manifest_sha256)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        parser.exit(1, "Protected images could not be preloaded. No service was changed.\n")

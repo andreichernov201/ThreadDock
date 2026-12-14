@@ -3,6 +3,7 @@
 import ast
 import json
 import subprocess
+import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -19,6 +20,18 @@ TREE = "e" * 64
 ROOT = "/var/lib/docker"
 
 
+class HostPlatformTest(unittest.TestCase):
+    def test_windows_host_refused_before_any_docker_command(self):
+        with (
+            patch.object(runner.sys, "platform", "win32"),
+            patch.object(runner.subprocess, "run") as docker,
+            self.assertRaisesRegex(runner.OfflineMigrationRefused, "only on Linux"),
+        ):
+            runner._docker("info")
+        docker.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform == "linux", "Exercise real Linux host paths")
 class OfflineMigrationTests(unittest.TestCase):
     def setUp(self):
         self.commands = []

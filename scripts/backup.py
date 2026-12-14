@@ -24,6 +24,14 @@ DATABASE = "threaddock.sqlite3"
 DATABASE_FILES = {DATABASE + suffix for suffix in ("", "-wal", "-shm", "-journal")}
 
 
+def fingerprint(files) -> str:
+    # Same canonical path/byte commitment as the offline migration rehearsal.
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        digest.update(name.encode("ascii") + b"\0" + files[name][1])
+    return digest.hexdigest()
+
+
 def age_environment() -> dict[str, str]:
     return {key: value for key, value in os.environ.items() if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR"}}
 

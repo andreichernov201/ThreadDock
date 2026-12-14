@@ -60,6 +60,7 @@ class ActivationTests(unittest.TestCase):
     def authorize(self, base, pins, offsite, **kwargs):
         self.assertEqual((base, pins), (self.base, self.pins))
         self.assertTrue(kwargs["verify_migration"](pins))
+        kwargs["before_admission"](pins)
         self.admitted = True
         self.calls.append("durably-admitted")
         try:
@@ -201,6 +202,17 @@ class ActivationTests(unittest.TestCase):
         with self.assertRaisesRegex(activation.ActivationRefused, "candidate stopped"):
             self.activate()
         self.assertEqual(self.calls[-3:], ["restart:unless-stopped", "restart:no", "stop-candidate"])
+
+    def test_current_publication_failure_does_not_stop_the_healthy_candidate(self):
+        def publication(_):
+            self.assertTrue(self.admitted)
+            self.assertEqual(self.restart, "unless-stopped")
+            raise OSError("private path must not be logged")
+
+        with self.assertRaisesRegex(activation.ActivationRefused, "healthy; current release metadata"):
+            self.activate(publish_current=publication)
+        self.assertNotIn("stop-candidate", self.calls)
+        self.assertEqual(self.restart, "unless-stopped")
 
     def test_wrong_identity_is_never_passed_to_stop_or_restart(self):
         self.bad_identity = True

@@ -21,19 +21,25 @@ class TransportTest(unittest.TestCase):
         self.repo = self.root / "repo"
         self.repo.mkdir()
         (self.repo / "source").write_text("only committed fixture")
+        (self.repo / "scripts").mkdir()
+        shutil.copyfile(
+            SCRIPT.with_name("preflight_staged_source.py"), self.repo / "scripts" / "preflight_staged_source.py"
+        )
         self.git("init", "-q")
-        self.git("add", "source")
+        self.git("add", "source", "scripts")
         self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
         self.sha = self.git("rev-parse", "HEAD").strip()
         (self.repo / "untracked").write_text("not shipped")
         self.packet = self.root / "packet"
         self.packet.mkdir()
-        manifest = json.dumps({"commit": self.sha, "profile": "isolated"}).encode()
+        manifest = json.dumps({"schema": 1, "commit": self.sha, "profile": "isolated"}).encode()
         (self.packet / "manifest").write_bytes(manifest)
         (self.packet / "bundle").write_bytes(b"synthetic bundle")
         self.hash = hashlib.sha256(manifest).hexdigest()
-        self.stage = self.root / "remote-private"
-        self.stage.mkdir(mode=0o700)
+        self.remote_base = self.root / "remote-private"
+        self.stage = self.remote_base / "staged-protected"
+        self.stage.mkdir(parents=True, mode=0o700)
+        (self.remote_base / "releases").mkdir(mode=0o700)
         fake = self.root / "ssh"
         fake.write_text(
             "#!/usr/bin/env python3\n"
@@ -44,7 +50,7 @@ class TransportTest(unittest.TestCase):
             "assert 'IdentityAgent=none' in args and args[-2] == 'server.invalid'\n"
             "assert 'SSH_PRIVATE_KEY' not in os.environ\n"
             "Path(os.environ['FAKE_CALLED']).touch()\n"
-            "program = args[-1].replace('/opt/threaddock/staged-protected', os.environ['FAKE_STAGE'])\n"
+            "program = args[-1].replace('/opt/threaddock', os.environ['FAKE_STAGE'])\n"
             "payload = sys.stdin.buffer.read()\n"
             "if os.environ.get('FAKE_CORRUPT'): payload = payload[:-1] + b'X'\n"
             "raise SystemExit(subprocess.run(['sh', '-c', program], input=payload).returncode)\n"
@@ -58,7 +64,7 @@ class TransportTest(unittest.TestCase):
             "SSH_PRIVATE_KEY": "synthetic SSH key",
             "SSH_KNOWN_HOSTS": "synthetic host key",
             "GITHUB_SHA": self.sha,
-            "FAKE_STAGE": str(self.stage),
+            "FAKE_STAGE": str(self.remote_base),
             "FAKE_CALLED": str(self.root / "called"),
         }
 
@@ -86,7 +92,11 @@ class TransportTest(unittest.TestCase):
     def test_exact_commit_and_manifest_transfer_atomically(self):
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "protected-source-staged")
+        self.assertEqual(result.stdout.splitlines(), ["protected-source-staged", "protected-checkout-ready"])
+        checkout = self.remote_base / "releases" / self.sha
+        self.assertEqual((checkout / "source").read_text(), "only committed fixture")
+        self.assertFalse((checkout / "untracked").exists())
+        self.assertEqual((checkout / "release-images.json").read_bytes(), (self.packet / "manifest").read_bytes())
         staged = self.stage / self.sha
         self.assertEqual((staged / "release-images.json").read_bytes(), (self.packet / "manifest").read_bytes())
         self.assertEqual((staged / "release-images.sigstore.json").read_bytes(), b"synthetic bundle")

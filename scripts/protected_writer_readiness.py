@@ -94,7 +94,12 @@ def _touches(mount: dict, name: str, path: PurePosixPath) -> bool:
 
 
 def verify_cutover_readiness(
-    *, old_container_id: str, old_image_id: str, source_volume: str, candidate_volume: str
+    *,
+    old_container_id: str,
+    old_image_id: str,
+    source_volume: str,
+    candidate_volume: str,
+    candidate_created: bool = True,
 ) -> None:
     """Require a stopped legacy writer and no container referencing the new volume.
 
@@ -114,7 +119,14 @@ def verify_cutover_readiness(
     )
     root = _path(json.loads(_docker("info", "--format", "{{json .DockerRootDir}}")))
     source = _volume(source_volume, root)
-    candidate = _volume(candidate_volume, root)
+    if candidate_created:
+        candidate = _volume(candidate_volume, root)
+    else:
+        _require(
+            candidate_volume not in _docker("volume", "ls", "--quiet").splitlines(),
+            "Reserved candidate volume already exists",
+        )
+        candidate = root / "volumes" / candidate_volume / "_data"
     ids = _ids()
     _require(old_container_id in ids, "Prior writer missing")
     for item in sorted(ids):

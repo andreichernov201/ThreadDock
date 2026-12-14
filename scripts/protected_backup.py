@@ -23,6 +23,7 @@ from archive.categories import RETAINED_MESSAGE
 from archive.encrypted_blobs import EncryptedBlobs
 from core.paths import local_path
 from scripts.backup import DATABASE, age_environment
+from scripts.backup import fingerprint as fingerprint
 from scripts.restore import MAX_BYTES
 from storage.keys import CoreKeys, FileKeyProvider, KeyID, _private_directory
 
@@ -143,14 +144,6 @@ def _inventory(
     visit(root)
     require(DATABASE in files)
     return files
-
-
-def fingerprint(files) -> str:
-    # Same canonical path/byte commitment as the offline migration rehearsal.
-    digest = hashlib.sha256()
-    for name in sorted(files):
-        digest.update(name.encode("ascii") + b"\0" + files[name][1])
-    return digest.hexdigest()
 
 
 def statement(

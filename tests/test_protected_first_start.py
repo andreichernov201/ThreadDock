@@ -21,13 +21,13 @@ class FirstStartTest(unittest.TestCase):
             b"receipt",
             b"proof",
             b"test public",
-            ReceiptPins(self.pins.commit, "c" * 64, self.pins.backup_sha256, "d" * 64, "e" * 64, 1),
+            ReceiptPins(self.pins.commit, "c" * 64, self.pins.backup_sha256, "d" * 64, "e" * 64, 1, "f" * 64),
         )
         with locked_cutover(self.base) as fence:
             fence.begin(replace(self.pins, backup_sha256=None))
             fence.bind_backup(self.pins)
 
-    def start(self, receipt=None, *, migration=None):
+    def start(self, receipt=None, *, migration=None, before_admission=None):
         return first.authorize_first_start(
             self.base,
             self.pins,
@@ -35,6 +35,7 @@ class FirstStartTest(unittest.TestCase):
             old_container_id="0" * 64,
             old_image_id="sha256:" + "1" * 64,
             verify_migration=migration if migration is not None else lambda _: True,
+            before_admission=before_admission,
         )
 
     def test_denies_forged_receipt_or_unverified_migration_without_admission(self):
@@ -76,3 +77,23 @@ class FirstStartTest(unittest.TestCase):
         readiness.assert_called_once()
         with locked_cutover(self.base) as fence, self.assertRaises(FenceRefused):
             fence.abort_before_writes(self.pins, lambda _: True)
+
+    def test_ingress_hook_after_readiness_before_durable_admission_under_same_lock(self):
+        order = []
+
+        def ingress(pins):
+            self.assertEqual(pins, self.pins)
+            self.assertIn('"phase": "fenced"', self.marker.read_text())
+            with self.assertRaises(BlockingIOError), locked_cutover(self.base):
+                self.fail("maintenance lock was released before ingress")
+            order.append("ingress")
+
+        with (
+            patch.object(
+                first, "verify_maintenance_receipt", side_effect=lambda *a, **k: order.append("offsite") or "verified"
+            ),
+            patch.object(first, "verify_cutover_readiness", side_effect=lambda **k: order.append("old-writer")),
+            self.start(migration=lambda _: order.append("migration") or True, before_admission=ingress),
+        ):
+            self.assertIn('"phase": "writes-allowed"', self.marker.read_text())
+        self.assertEqual(order, ["offsite", "migration", "old-writer", "ingress"])

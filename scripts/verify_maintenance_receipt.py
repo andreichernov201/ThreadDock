@@ -32,6 +32,7 @@ class ReceiptPins:
     maintenance_nonce: str
     operator_key_sha256: str
     fence_started_at: int
+    source_sha256: str
 
 
 def _unique(items: list) -> dict:
@@ -62,7 +63,10 @@ def verify_maintenance_receipt(
         or not public_key_der.startswith(KEY_PREFIX)
         or not hmac.compare_digest(hashlib.sha256(public_key_der).hexdigest(), pins.operator_key_sha256)
         or not re.fullmatch(r"[a-f0-9]{40}", pins.commit)
-        or not all(HEX.fullmatch(v) for v in (pins.manifest_sha256, pins.snapshot_sha256, pins.maintenance_nonce))
+        or not all(
+            HEX.fullmatch(v)
+            for v in (pins.manifest_sha256, pins.snapshot_sha256, pins.maintenance_nonce, pins.source_sha256)
+        )
         or not 0 < max_age_seconds <= 86400
     ):
         raise ValueError("Invalid maintenance receipt or trusted pins")
@@ -107,6 +111,7 @@ def verify_maintenance_receipt(
         "manifest_sha256": pins.manifest_sha256,
         "snapshot_sha256": pins.snapshot_sha256,
         "restored_from_sha256": pins.snapshot_sha256,
+        "source_sha256": pins.source_sha256,
         "maintenance_nonce": pins.maintenance_nonce,
         "checks": dict.fromkeys(CHECKS, "PASS"),
     }

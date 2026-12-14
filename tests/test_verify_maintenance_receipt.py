@@ -20,7 +20,7 @@ class ReceiptTest(unittest.TestCase):
         self.openssl("genpkey", "-algorithm", "ED25519", "-out", "private.pem")
         self.key = self.openssl("pkey", "-in", "private.pem", "-pubout", "-outform", "DER")
         self.pins = verifier.ReceiptPins(
-            "a" * 40, "b" * 64, "c" * 64, "d" * 64, hashlib.sha256(self.key).hexdigest(), 100
+            "a" * 40, "b" * 64, "c" * 64, "d" * 64, hashlib.sha256(self.key).hexdigest(), 100, "f" * 64
         )
         self.doc = {
             "schema": verifier.SCHEMA,
@@ -28,6 +28,7 @@ class ReceiptTest(unittest.TestCase):
             "manifest_sha256": self.pins.manifest_sha256,
             "snapshot_sha256": self.pins.snapshot_sha256,
             "restored_from_sha256": self.pins.snapshot_sha256,
+            "source_sha256": self.pins.source_sha256,
             "maintenance_nonce": self.pins.maintenance_nonce,
             "checks": dict.fromkeys(verifier.CHECKS, "PASS"),
             "snapshot_created_at": 101,
@@ -58,7 +59,7 @@ class ReceiptTest(unittest.TestCase):
 
     def test_valid_signature_does_not_override_trusted_pins(self):
         data, signature = self.sign()
-        for field in ("manifest_sha256", "snapshot_sha256", "maintenance_nonce"):
+        for field in ("manifest_sha256", "snapshot_sha256", "maintenance_nonce", "source_sha256"):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.verify(data, signature, replace(self.pins, **{field: "e" * 64}))
         with self.assertRaises(ValueError):

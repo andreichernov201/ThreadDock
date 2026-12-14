@@ -140,6 +140,8 @@ def activate_protected(
     old_container_id: str,
     old_image_id: str,
     verify_migration: Callable[[CutoverPins], bool],
+    switch_ingress: Callable[[CutoverPins], None] | None = None,
+    publish_current: Callable[[CutoverPins], None] | None = None,
 ) -> str:
     """Start only from independently pinned input, and keep the fence on any error.
 
@@ -203,13 +205,6 @@ def activate_protected(
         _require(compose_sha256(model) == verified_model_sha256, "Protected model changed at the cutover")
         _paths(model, release_dir)
         _require(not project_members(), "Protected Docker project already exists")
-        for volume in CERTIFICATES:
-            for holder in members("--filter", f"volume={volume}"):
-                status, restart = inspect(holder, _template((".State.Status", ".HostConfig.RestartPolicy")))
-                _require(
-                    status == "exited" and restart == {"Name": "no", "MaximumRetryCount": 0},
-                    "Existing HTTPS service is not stopped and fenced",
-                )
         for reference in set(references.values()):
             image, digests = json.loads(
                 docker("image", "inspect", "--format", _template((".Id", ".RepoDigests")), reference, timeout=15)
@@ -222,6 +217,17 @@ def activate_protected(
             )
             image_ids[reference] = image
         return True
+
+    def verify_ingress(expected: CutoverPins) -> None:
+        if switch_ingress is not None:
+            switch_ingress(expected)
+        for volume in CERTIFICATES:
+            for holder in members("--filter", f"volume={volume}"):
+                status, restart = inspect(holder, _template((".State.Status", ".HostConfig.RestartPolicy")))
+                _require(
+                    status == "exited" and restart == {"Name": "no", "MaximumRetryCount": 0},
+                    "Existing HTTPS service is not stopped and fenced",
+                )
 
     runtime = set(references) - {"backup"}
     first = deepcopy(model)
@@ -308,6 +314,7 @@ def activate_protected(
         old_container_id=old_container_id,
         old_image_id=old_image_id,
         verify_migration=prepare,
+        before_admission=verify_ingress,
     ) as receipt_sha256:
         started = False
         try:
@@ -356,4 +363,11 @@ def activate_protected(
             step = "startup completed, but acceptance failed" if started else "startup did not complete"
             result = "candidate stopped" if stopped else "candidate shutdown not confirmed"
             raise ActivationRefused(f"Protected {step}; {result}. Legacy remains fenced.") from None
+        if publish_current is not None:
+            try:
+                publish_current(pins)
+            except (OSError, RuntimeError, ValueError):
+                raise ActivationRefused(
+                    "Protected writer is healthy; current release metadata could not be confirmed. Legacy remains fenced."
+                ) from None
         return receipt_sha256

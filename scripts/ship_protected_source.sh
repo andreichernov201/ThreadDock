@@ -68,13 +68,6 @@ sha=$1 expected_manifest_hash=$2 manifest=$3 bundle=$4
 [[ "$sha" =~ ^[a-f0-9]{40}$ && "$expected_manifest_hash" =~ ^[a-f0-9]{64}$ ]] || refuse
 [[ "${GITHUB_SHA:-}" == "$sha" && "$(git rev-parse --verify HEAD)" == "$sha" ]] || refuse
 [[ -f "$manifest" && ! -L "$manifest" && -f "$bundle" && ! -L "$bundle" ]] || refuse
-[[ "${VPS_HOST:-}" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || refuse
-[[ "${VPS_USER:-}" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_USER" != root ]] || refuse
-port=${VPS_PORT:-22}
-[[ "$port" =~ ^[0-9]{1,5}$ ]] || refuse
-(( 10#$port > 0 && 10#$port <= 65535 )) || refuse
-[[ -n "${SSH_KNOWN_HOSTS:-}" && -n "${SSH_PRIVATE_KEY:-}" ]] || refuse
-
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 trap 'exit 130' INT
@@ -90,20 +83,21 @@ manifest_size=$(stat -c %s -- "$scratch/release-images.json")
 bundle_size=$(stat -c %s -- "$scratch/release-images.sigstore.json")
 (( source_size > 0 && source_size <= 67108864 && manifest_size > 0 && manifest_size <= 1048576
     && bundle_size > 0 && bundle_size <= 1048576 )) || refuse
-printf '%s\n' "$SSH_KNOWN_HOSTS" >"$scratch/known_hosts"
-printf '%s\n' "$SSH_PRIVATE_KEY" >"$scratch/key"
-unset SSH_PRIVATE_KEY SSH_KNOWN_HOSTS
-remote="$(declare -f file_hash receive_protected)"$'\n''receive_protected "$@"'
+# shellcheck source=scripts/protected_ssh.sh
+source "$(dirname -- "$0")/protected_ssh.sh"
+protected_ssh_setup "$scratch" || refuse
+# Run only code from the reviewed checkout. Never execute from the uploaded archive.
+extractor=$(git show "$sha:scripts/preflight_staged_source.py") || refuse
+[[ -n "$extractor" ]] || refuse
+printf -v extractor_arg '%q' "$extractor"
+remote="$(declare -f file_hash receive_protected)"$'\n''receive_protected "$@"'$'\n'
+remote+="python3 -B -c $extractor_arg \"\$1\" \"\$2\" \"\$3\" \"\$4\""
 # POSIX single-quote the fixed program for the login shell. Parameters are validated hashes/lengths.
 remote=${remote//\'/\'\\\'\'}
 reply=$(
   cat -- "$scratch/source.tar.gz" "$scratch/release-images.json" "$scratch/release-images.sigstore.json" |
-    timeout 240s ssh -F /dev/null -T -p "$port" -l "$VPS_USER" -i "$scratch/key" \
-      -o "UserKnownHostsFile=$scratch/known_hosts" -o GlobalKnownHostsFile=/dev/null \
-      -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o IdentitiesOnly=yes -o IdentityAgent=none \
-      -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
-      -- "$VPS_HOST" "bash -c '$remote' bash $sha $source_hash $expected_manifest_hash $bundle_hash $source_size $manifest_size $bundle_size" \
+    timeout 240s "${SSH_TARGET[@]}" "bash -c '$remote' bash $sha $source_hash $expected_manifest_hash $bundle_hash $source_size $manifest_size $bundle_size" \
       2>/dev/null
 ) || refuse
-[[ "$reply" == protected-source-staged ]] || refuse
+[[ "$reply" == $'protected-source-staged\nprotected-checkout-ready' ]] || refuse
 printf '%s\n' "$reply"

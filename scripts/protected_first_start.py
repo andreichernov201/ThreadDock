@@ -28,6 +28,7 @@ def authorize_first_start(
     old_container_id: str,
     old_image_id: str,
     verify_migration: Callable[[CutoverPins], bool],
+    before_admission: Callable[[CutoverPins], None] | None = None,
 ) -> Iterator[str]:
     """Yield the receipt hash after durable admission; caller starts under the lock.
 
@@ -52,6 +53,8 @@ def authorize_first_start(
             source_volume=expected.source_volume,
             candidate_volume=expected.candidate_volume,
         )
+        if before_admission is not None:
+            before_admission(expected)
         return True
 
     with locked_cutover(base) as fence:

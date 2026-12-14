@@ -6,6 +6,7 @@ import re
 import secrets
 import stat
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -138,6 +139,7 @@ def _require(ok: bool, message: str) -> None:
 
 
 def _docker(*args: str, timeout: int = 20) -> bytes:
+    _require(sys.platform == "linux", "Offline Docker migration is supported only on Linux hosts")
     try:
         return subprocess.run(
             ["docker", "--host", "unix://" + DOCKER_SOCKET, *args],
@@ -160,6 +162,10 @@ def _validated_image(pins: MigrationPins, backup_image: str) -> str:
         ),
         "Invalid offline migration pins",
     )
+    return verify_backup_image(backup_image)
+
+
+def verify_backup_image(backup_image: str) -> str:
     _require(bool(BACKUP_IMAGE.fullmatch(backup_image)), "Unpinned Backup Image")
     image, refs = json.loads(_docker("image", "inspect", "--format", _template((".Id", ".RepoDigests")), backup_image))
     _require(
@@ -236,6 +242,8 @@ def _container(
         "768m",
         "--memory-swap",
         "768m",
+        "--ulimit",
+        "core=0:0",
         "--user",
         "0:0" if provision else "10001:10001",
     ]

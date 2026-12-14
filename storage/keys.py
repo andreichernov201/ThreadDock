@@ -12,8 +12,7 @@ from pathlib import Path
 from typing import Literal
 
 from storage.cipher import SqlCipher
-
-STORAGE_BINDING = "encrypted_storage_binding_v2"
+from storage.v2_schema import STORAGE_BINDING
 
 
 @dataclass(frozen=True, slots=True)
