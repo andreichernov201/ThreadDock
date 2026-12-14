@@ -19,6 +19,13 @@ test -s "$base/shared/.env"
 mkdir -p "$base/backups"
 exec 9>"$base/deploy.lock"
 flock -w 1800 9
+# Protected cutover owns this path from the start of maintenance. Never
+# resume legacy writes when that state exists, including an incomplete file.
+cutover="$base/shared/protected-cutover"
+if [[ -e "$cutover" || -L "$cutover" ]]; then
+  echo 'Protected cutover is in progress or already active; legacy deployment is disabled.' >&2
+  exit 1
+fi
 old_release=$(readlink -f "$base/current" 2>/dev/null || true)
 [[ "$old_release" != "$release" ]] || {
   echo 'This commit is already the current release.' >&2

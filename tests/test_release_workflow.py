@@ -88,3 +88,29 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertIn('test "$GITHUB_REF" = refs/heads/main', job)
             self.assertIn('test "$ACCEPTED_SHA" = "$GITHUB_SHA"', job)
             self.assertIn('test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"', job)
+
+    def test_isolated_production_preparation_is_read_only(self):
+        workflow = WORKFLOW.with_name("isolated-production.yml").read_text(encoding="utf-8")
+        guard = condition(workflow, "verify")
+        valid = {
+            "github.event_name": "workflow_dispatch",
+            "github.ref": "refs/heads/main",
+            "github.repository": "andreichernov201/ThreadDock",
+            "github.event.sender.id": 109844848,
+            "github.actor": OWNER,
+            "github.triggering_actor": OWNER,
+            "github.run_attempt": "1",
+            "inputs.accepted_sha": SHA,
+            "github.sha": SHA,
+            "vars.DEPLOY_ENABLED": "true",
+        }
+        self.assertTrue(matches(guard, valid))
+        for key in valid:
+            with self.subTest(key=key):
+                self.assertFalse(matches(guard, valid | {key: None}))
+
+        self.assertRegex(
+            workflow, r"(?m)^          run-id: \$\{\{ inputs\.release_run \}\}\n          name: release-images$"
+        )
+        self.assertIn("scripts.verify_protected_handoff", workflow)
+        self.assertNotRegex(workflow, r"(?im)\bwrite\b|\bssh\b|\bscp\b|secrets\.|^ +environment:")

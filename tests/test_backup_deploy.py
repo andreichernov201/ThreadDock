@@ -63,6 +63,34 @@ docker() {
             check=False,
         )
 
+    def test_protected_cutover_blocks_legacy_under_the_deploy_lock(self):
+        source = DEPLOY.read_text()
+        _, lock, tail = source.partition("flock -w 1800 9\n")
+        guard, boundary, _ = tail.partition("old_release=")
+        self.assertTrue(lock and boundary)
+
+        def probe():
+            return subprocess.run(
+                ["bash", "-c", "set -eu; base=$1\n" + guard, "guard", self.base],
+                env={"PATH": os.defpath},
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+
+        path = self.shared / "protected-cutover"
+        self.assertEqual(probe().returncode, 0)
+        path.touch()
+        self.assertIn("legacy deployment is disabled", probe().stderr)
+        self.assertNotEqual(probe().returncode, 0)
+        path.unlink()
+        path.mkdir()
+        self.assertNotEqual(probe().returncode, 0)
+        path.rmdir()
+        path.symlink_to(self.base / "missing")
+        self.assertNotEqual(probe().returncode, 0)
+
     def test_first_deployment_requires_full_encrypted_backup(self):
         self.assertNotEqual(self.probe().returncode, 0)
         self.configuration.mkdir()

@@ -1,0 +1,59 @@
+name: Prepare isolated production release
+
+on:
+  workflow_dispatch:
+    inputs:
+      accepted_sha:
+        description: 'Full SHA of the accepted main commit'
+        type: string
+        required: true
+      release_run:
+        description: 'Successful isolated image publication run ID'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+  packages: read
+
+jobs:
+  verify:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'andreichernov201/ThreadDock' &&
+      github.event.sender.id == 109844848 && github.actor == 'andreichernov201' && github.triggering_actor == 'andreichernov201' &&
+      github.run_attempt == '1' && inputs.accepted_sha == github.sha &&
+      vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Validate artifact selector
+        shell: bash
+        env:
+          RELEASE_RUN: ${{ inputs.release_run }}
+        run: '[[ "$RELEASE_RUN" =~ ^[1-9][0-9]{0,19}$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run }}
+          name: release-images
+          path: ${{ runner.temp }}/production-handoff
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: v3.1.6
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Verify the exact production publication without contacting the VPS
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN: ${{ inputs.release_run }}
+        run: python3 -B -m scripts.verify_protected_handoff "$GITHUB_SHA" "$RELEASE_RUN" "$RUNNER_TEMP/production-handoff"
