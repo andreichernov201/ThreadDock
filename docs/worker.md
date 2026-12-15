@@ -132,9 +132,9 @@ Core атомарно переименовывает проверенное по
 
 ### Container profiles
 
-Use the local Compose project with `-f compose.yaml -f compose.isolated.yaml`.
+Use the local Compose project with `-f compose.yaml -f ops/compose/compose.isolated.yaml`.
 Remove legacy cookie configuration and user IDs from the public-only environment.
-For authorized requests append `-f compose.authorized.yaml`, set an explicit
+For authorized requests append `-f ops/compose/compose.authorized.yaml`, set an explicit
 COOKIES_ALLOWED_USER_IDS list, MEDIA_AUTH_PROFILE epoch and WORKER_COOKIE_PATH
 pointing to a file outside the build tree readable by UID 10002. Rotate epoch
 on credential changes. Never combine with compose.cookies.yaml. The authorization

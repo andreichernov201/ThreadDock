@@ -3,55 +3,48 @@
 [![CI](https://github.com/andreichernov201/ThreadDock/actions/workflows/pipeline.yml/badge.svg?branch=main)](https://github.com/andreichernov201/ThreadDock/actions/workflows/pipeline.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Отправь ThreadDock ссылку в Telegram, и бот пришлёт видео, фото или альбом. Если подключить архив Telegram Business, новые сообщения и правки можно искать в Mini App. Архив по умолчанию выключен. Старую историю бот не загружает.
+Отправь боту в Telegram одну или несколько ссылок. ThreadDock подготовит видео, фото, альбомы или аудио параллельно и вернёт их в порядке ссылок. Доступность медиа зависит от сайта, публикации и региона сервера.
 
-[Запустить](#запуск-в-docker) · [Команды и поддержка сайтов](docs/usage.md) · [Документация](docs/README.md) · [Приватность и удаление](docs/privacy.md)
+[Команды и источники](docs/usage.md) · [Запуск в Docker](#запуск-в-docker) · [Разработка](CONTRIBUTING.md) · [Обновление на VPS](docs/deployment.md) · [Все документы](docs/README.md)
 
-## Возможности
+[Архив Telegram Business](docs/archive.md) по умолчанию выключен. Если включить архив, в Mini App можно искать сохранённые события, смотреть правки и удаления. Старую переписку бот не загружает. PIN закрывает интерфейс, но не шифрует базу. [Что хранится и как удалить данные](docs/privacy.md).
 
-- Видео, фото, альбомы и доступные аудиодорожки из TikTok, YouTube, Instagram и [других источников](docs/usage.md#поддержка-медиа). Доступность зависит от публикации, региона сервера и ограничений сайта.
-- Личные чаты, разрешённые группы, Business Connection и inline-режим. Ссылки обрабатываются параллельно, результаты в переписке приходят по порядку. Отправка с неизвестным результатом не повторяется автоматически.
-- Поиск, вложения, избранное, уведомления, статистика, экспорт и PIN для архива. PIN блокирует интерфейс, но не шифрует данные на сервере.
+<details>
+<summary>Лента архива и история правок на тестовых данных</summary>
 
 <p>
-  <img src="docs/images/archive-feed.png" width="270" alt="Лента событий архива на демонстрационных данных">
-  <img src="docs/images/archive-event.png" width="270" alt="История правок на демонстрационных данных">
+  <img src="docs/images/archive-feed.png" width="270" alt="Лента событий архива">
+  <img src="docs/images/archive-event.png" width="270" alt="История правок сообщения">
 </p>
+</details>
 
 ## Запуск в Docker
 
-Скопируй `.env.example` в `.env` и укажи `BOT_TOKEN` от [@BotFather](https://t.me/BotFather). Если `.env` уже есть, сохрани его. Для тестов нужен отдельный бот: с одним токеном не запускай два процесса, которые читают обновления Telegram.
+Для нового локального бота нужны Docker с Compose и отдельный токен от [@BotFather](https://t.me/BotFather). В корне проекта создай `.env` из [.env.example](.env.example) и заполни `BOT_TOKEN`. Существующий `.env` не перезаписывай. Один токен используй только в одном запущенном экземпляре.
 
 ```sh
-docker compose up -d --build
-docker compose logs -f bot
+docker compose -p threaddock-dev config --quiet
+docker compose -p threaddock-dev up -d --build
+docker compose -p threaddock-dev logs -f bot
 ```
 
-База, кеш и архив хранятся в постоянном томе `threaddock-data`. `docker compose down` останавливает сервис и сохраняет том; **`docker compose down -v` удаляет том с данными**. Для публичной Mini App нужен HTTPS: [настройка VPS](docs/vps.md). Для обновления уже действующей установки см. [руководство по развёртыванию](docs/deployment.md).
+Дождись `ThreadDock started` и отправь боту `/start` и `/help`. `Ctrl+C` закроет просмотр логов. Чтобы остановить бота и сохранить данные, выполни `docker compose -p threaddock-dev down`. **Не добавляй `-v`: этот флаг удалит том с базой и файлами.**
 
-## Локальный запуск
+## Локальный запуск без Docker
 
-Нужны [uv](https://docs.astral.sh/uv/getting-started/installation/), Python 3.12+, FFmpeg/ffprobe и Deno 2. Сначала подготовь `.env` для отдельного тестового экземпляра.
+Нужны [uv](https://docs.astral.sh/uv/getting-started/installation/), Python 3.12+, FFmpeg с ffprobe и Deno 2. Проверь окружение без токена и без подключения к Telegram:
 
 ```sh
 uv sync --locked --extra media
-uv run --locked --extra media python main.py --check
-uv run --locked --extra media python main.py
+uv run --locked --extra media python main.py --check --no-token
 ```
 
-`--check` не обращается к Telegram; `--check --no-token` работает без токена. Одну папку данных может использовать только один процесс.
+Для запуска заполни `.env`, как выше, и выполни `uv run --locked --extra media python main.py`. Данные остаются в `data/`, отдельно от тома Docker.
 
-## Данные и восстановление
+[Тесты без токена](CONTRIBUTING.md#проверка-без-токена) · [Пошаговая отладка](CONTRIBUTING.md#отладка) · [Карта кода](CONTRIBUTING.md#карта-проекта) · [Настройки](docs/usage.md#конфигурация)
 
-Сохраняй [базу и файлы](docs/backups.md). Перед обновлением проверь восстановление копии. [Phase 4.5](docs/phase45-acceptance.md) пока проходит приёмку и не выпущена.
+## Рабочий сервер
 
-## Разработка и проверки
+Оба примера запускают локальный режим с обычной SQLite. Для публичной Mini App нужен [HTTPS](docs/vps.md). Перед [обновлением](docs/deployment.md) проверь восстановление копии: [обычная SQLite](docs/backups.md) или [защищённое хранилище](docs/modernization/protected-backup.md). [Изолированная версия 4.5](docs/phase45-acceptance.md) ещё проходит приёмку.
 
-Python-тесты и линтер не требуют токена или сервера. Для полной проверки, включая браузерные и медиатесты, есть Dev Container.
-
-```sh
-uv sync --locked
-uv run --locked python scripts/check.py
-```
-
-[Как сделать вклад](CONTRIBUTING.md) · [Архитектура](docs/architecture.md) · [Живая приёмка](docs/release-checklist.md) · [Изменения](CHANGELOG.md) · [Закрытый отчёт об уязвимости](SECURITY.md)
+[Изменения](CHANGELOG.md) · [Архитектура](docs/architecture.md) · [Проверка в Telegram](docs/release-checklist.md) · [Сообщить об уязвимости](SECURITY.md)

@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.isolated_production_edge import PRODUCTION_OVERLAY, check_production_edge
+from scripts.isolated_release import COMPOSE_DIRECTORY
 from scripts.prepare_protected_production import HostPins, prepare_model
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,11 +49,13 @@ class ProtectedProductionEdgeTests(unittest.TestCase):
                 [
                     "docker",
                     "compose",
+                    "--project-directory",
+                    str(ROOT),
                     "--env-file",
                     os.devnull,
                     "-p",
                     "threaddock-protected",
-                    *(arg for file in files for arg in ("-f", file)),
+                    *(arg for file in files for arg in ("-f", str(COMPOSE_DIRECTORY / file))),
                     "--profile",
                     "isolated",
                     "--profile",

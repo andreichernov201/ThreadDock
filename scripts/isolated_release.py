@@ -15,7 +15,8 @@ from pathlib import Path
 
 from scripts.release_images import compose_environment, verify_isolated
 
-TEMPLATE = Path(__file__).resolve().parents[1] / "compose.isolated-candidate.yaml"
+COMPOSE_DIRECTORY = Path("ops/compose/release")
+TEMPLATE = Path(__file__).resolve().parents[1] / COMPOSE_DIRECTORY / "compose.isolated-candidate.yaml"
 OVERLAY = TEMPLATE.with_name("compose.isolated-protected.yaml")
 BASE = "threaddock.isolated-go.v1"
 PROTECTED = "threaddock.isolated-go.v2"

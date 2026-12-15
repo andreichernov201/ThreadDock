@@ -8,7 +8,7 @@ cookie=$(mktemp)
 overrides=$(mktemp)
 chmod 444 "$cookie"
 export WORKER_COOKIE_PATH="$cookie" MEDIA_AUTH_PROFILE=fixture COOKIES_ALLOWED_USER_IDS=123
-compose=(docker compose -p "isolation-$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1}" -f compose.yaml -f compose.isolated.yaml -f compose.authorized.yaml)
+compose=(docker compose -p "isolation-$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT:-1}" -f compose.yaml -f ops/compose/compose.isolated.yaml -f ops/compose/compose.authorized.yaml)
 trap '"${compose[@]}" down -v || true; rm -f "$cookie" "$overrides"' EXIT
 up_options=(--build)
 run_options=(--build)

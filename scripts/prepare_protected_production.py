@@ -81,6 +81,8 @@ def prepare_model(
             [
                 "docker",
                 "compose",
+                "--project-directory",
+                str(release_dir),
                 "--env-file",
                 os.devnull,
                 "-p",
@@ -104,7 +106,8 @@ def prepare_model(
         ).stdout
         return json.loads(output, object_pairs_hook=isolated_release.unique)
 
-    base_files = (isolated_release.TEMPLATE.name, isolated_release.OVERLAY.name)
+    compose_dir = isolated_release.COMPOSE_DIRECTORY
+    base_files = (str(compose_dir / isolated_release.TEMPLATE.name), str(compose_dir / isolated_release.OVERLAY.name))
     base = render(base_files)
     require(base["services"].keys() == isolated_release.ROLES.keys())
     for name, role in isolated_release.ROLES.items():
@@ -116,7 +119,7 @@ def prepare_model(
     isolated_release.check_protected_model(base, env)
     isolated_preflight.topology(base, PROJECT)
 
-    final = render((*base_files, PRODUCTION_OVERLAY))
+    final = render((*base_files, str(compose_dir / PRODUCTION_OVERLAY)))
     edge = {"domain": host.domain, "caddy_sha256": host.caddy_sha256, "caddyfile": release_dir / "Caddyfile"}
     if authorized is None:
         check_production_edge(final, base, **edge)

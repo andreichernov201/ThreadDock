@@ -41,7 +41,7 @@ UTF-8 JSON без дубликатов, лишних полей и секрет�
 | `schema`, `scope`, `decision` | `threaddock.isolated-go.v1`, `isolated-stand`, `GO` |
 | `stand`, `commit` | Выделенный идентификатор вида `stand-demo` и полный принятый Git SHA |
 | `action`, `predecessor` | `stage` или `rollback`; SHA-256 последнего принятого go.json либо `initial` для нового журнала |
-| `manifest_sha256`, `compose_sha256` | SHA-256 точных байтов манифеста и файла `compose.isolated-candidate.yaml` из проверенного checkout |
+| `manifest_sha256`, `compose_sha256` | SHA-256 точных байтов манифеста и файла `compose.isolated-candidate.yaml` из `ops/compose/release/` проверенного checkout |
 | `issued_at`, `expires_at` | Уже выпущенное, не истекшее разрешение на срок не более часа. Нужны правильные часы |
 | `snapshot_sha256`, `restored_sha256` | Одинаковый SHA-256 шифротекста полной независимой копии и шифротекста, использованного при успешном восстановлении |
 | `snapshot_generation`, `snapshot_time`, `restore_seconds` | Новое положительное поколение, возраст снимка до 24 ч, успешное восстановление до выдачи разрешения за время до 4 ч |
@@ -61,7 +61,7 @@ CI-фикстура, выключенный тест или старый сни�
 
 | Поля | Требование |
 |---|---|
-| `overlay_sha256` | SHA-256 исходных байтов `compose.isolated-protected.yaml` из того же checkout |
+| `overlay_sha256` | SHA-256 исходных байтов `compose.isolated-protected.yaml` из `ops/compose/release/` того же checkout |
 | `protected_volume` | Имя внешнего тома `threaddock-<stand>-protected`, например `threaddock-stand-demo-protected`. Допустим суффикс `_` и 1–16 строчных латинских букв или цифр |
 | `database_key_version`, `attachment_key_version` | Целые номера версий ключей базы и вложений, 1…2³²−1. Сами ключи сюда не входят |
 | `storage_generation` | Доверенное поколение тома для `STORAGE_EXPECTED_GENERATION`. Оно и `snapshot_generation` — отдельные целые числа 1…2⁶³−1 |

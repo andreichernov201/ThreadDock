@@ -25,13 +25,14 @@ python scripts/release_images.py verify-isolated "$ACCEPTED_SHA" release-images.
 ```
 
 Файл digest не содержит секретов. По комментариям в
-`compose.isolated-candidate.yaml` подготовь отдельные входы стенда. Не
+`ops/compose/release/compose.isolated-candidate.yaml` подготовь отдельные входы стенда. Не
 совмещай этот Compose с legacy-файлами. Оболочка не должна переопределять
 проверенные digest. Сверь отрисованные ссылки перед стартом:
 
 ```bash
 env -u CORE_SHA256 -u MEDIA_SHA256 -u EGRESS_SHA256 -u BACKUP_SHA256 \
-  docker compose --env-file image-digests.env -f compose.isolated-candidate.yaml \
+  docker compose --project-directory . --env-file image-digests.env \
+    -f ops/compose/release/compose.isolated-candidate.yaml \
     --profile isolated --profile backup config --images
 ```
 
@@ -39,7 +40,7 @@ env -u CORE_SHA256 -u MEDIA_SHA256 -u EGRESS_SHA256 -u BACKUP_SHA256 \
 приёмку, восстановление из независимой копии и испытание возврата на предыдущую версию.
 
 Для отдельной репетиции шифрования на стенде добавь
-`-f compose.isolated-protected.yaml` после базового isolated-файла.
+`-f ops/compose/release/compose.isolated-protected.yaml` после базового isolated-файла.
 В `ISOLATED_PROTECTED_VOLUME` укажи отдельный уже мигрированный том стенда.
 Нужны закреплённые версии ключей и Linux
 с поддержкой tmpfs `noswap`. Перед включением подтверди наличие выделенного

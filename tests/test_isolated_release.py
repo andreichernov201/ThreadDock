@@ -15,7 +15,7 @@ from scripts import isolated_release as release
 from scripts import release_images
 from scripts.release_images import PLANS, REGISTRY
 
-ROOT = release.TEMPLATE.parent
+ROOT = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
 VOLUME = "threaddock-stand-test-protected"
 PROTECTED_ARGS = [

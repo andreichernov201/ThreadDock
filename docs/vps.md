@@ -14,8 +14,8 @@ Caddy и технический HTTPS-адрес настраиваются ск
 4. Запусти:
 
 ```sh
-docker compose -f compose.yaml -f compose.vps.yaml up -d --build
-docker compose -f compose.yaml -f compose.vps.yaml ps
+docker compose -f compose.yaml -f ops/compose/compose.vps.yaml up -d --build
+docker compose -f compose.yaml -f ops/compose/compose.vps.yaml ps
 ```
 
 Caddy автоматически получит сертификат и отправит запросы в приложение. При
@@ -30,8 +30,8 @@ Telegram и `/archive`. Прямое открытие сайта без Telegram
 Если HTTPS не появился, проверь DNS, доступность портов и логи Caddy:
 
 ```sh
-docker compose -f compose.yaml -f compose.vps.yaml logs --tail=100 caddy
-docker compose -f compose.yaml -f compose.vps.yaml logs --tail=100 bot
+docker compose -f compose.yaml -f ops/compose/compose.vps.yaml logs --tail=100 caddy
+docker compose -f compose.yaml -f ops/compose/compose.vps.yaml logs --tail=100 bot
 ```
 
 База и медиа сохраняются в томе `threaddock-data`; сертификаты — в отдельных томах
