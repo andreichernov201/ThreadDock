@@ -108,6 +108,8 @@ class Asset:
     width: int = 0
     height: int = 0
     photo_filename: str = ""
+    audio_title: str = ""
+    audio_performer: str = ""
 
     @property
     def parts(self) -> tuple[Asset, ...]:

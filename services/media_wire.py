@@ -155,6 +155,25 @@ async def receive_file(reader, path: Path, size: int, *, output: bool = False):
             check(await reader.readexactly(32) == digest.digest())
 
 
+def audio_labels(asset: Asset) -> dict[str, str]:
+    if not (asset.audio_title or asset.audio_performer):
+        return {}
+    check(asset.kind == "audio")
+    return {"audio_title": asset.audio_title, "audio_performer": asset.audio_performer}
+
+
+def read_audio_labels(raw: dict, kind: str, *base_keys: str) -> dict[str, str]:
+    names = ("audio_title", "audio_performer")
+    if type(raw) is dict and any(key in raw for key in names):
+        fields(raw, *base_keys, *names)
+        check(kind == "audio")
+        labels = {key: string(raw[key], 256) for key in names}
+        check(all(len(value) <= 64 and (not value or value.isprintable()) for value in labels.values()))
+        return labels
+    fields(raw, *base_keys)
+    return {}
+
+
 def encode_bundle(bundle: MediaBundle, settings) -> tuple[dict, list[Path]]:
     paths = list(dict.fromkeys(asset.path(bundle.directory) for asset in bundle.assets))
     indices = {path.name: index for index, path in enumerate(paths)}
@@ -162,7 +181,8 @@ def encode_bundle(bundle: MediaBundle, settings) -> tuple[dict, list[Path]]:
     def encode(asset):
         if not asset:
             return None
-        data = asdict(asset)
+        data = {key: value for key, value in asdict(asset).items() if key not in {"audio_title", "audio_performer"}}
+        data.update(audio_labels(asset))
         data["filename"] = indices[asset.filename]
         data["photo_filename"] = indices[asset.photo_filename] if asset.photo_filename else None
         return data
@@ -205,8 +225,8 @@ def decode_bundle(
         return path.name
 
     def asset(raw, allowed):
-        fields(raw, "kind", "duration", "width", "height", "filename", "photo_filename")
-        kind = string(raw["kind"], 10)
+        kind = string(raw.get("kind") if type(raw) is dict else None, 10)
+        labels = read_audio_labels(raw, kind, "kind", "duration", "width", "height", "filename", "photo_filename")
         check(kind in allowed)
         photo = raw["photo_filename"]
         check((photo is not None) == (kind == "live_photo"))
@@ -218,6 +238,7 @@ def decode_bundle(
             raw["width"],
             raw["height"],
             name(photo, "photo") if photo is not None else "",
+            **labels,
         )
 
     def sequence(raw):

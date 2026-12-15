@@ -162,10 +162,13 @@ class RemoteMedia:
 
     async def extract_audio(self, source: Path, directory: Path) -> Asset | None:
         async with self._request("audio", {}, source) as (reader, body):
-            wire.fields(body, "size", "duration")
+            labels = wire.read_audio_labels(body, "audio", "size", "duration")
             size = wire.integer(body["size"], self.limits["max_upload_bytes"], 1)
             audio = Asset(
-                f"audio-{uuid.uuid4().hex}.m4a", "audio", wire.number(body["duration"], self.limits["max_duration"] + 1)
+                f"audio-{uuid.uuid4().hex}.m4a",
+                "audio",
+                wire.number(body["duration"], self.limits["max_duration"] + 1),
+                **labels,
             )
             await wire.receive_file(reader, audio.path(directory), size, output=True)
             return audio

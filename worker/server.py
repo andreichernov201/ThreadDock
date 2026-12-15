@@ -37,7 +37,11 @@ async def execute(settings: WorkerSettings, op: str, params: dict, directory: Pa
         if not asset:
             raise MediaError(T.DOWNLOAD_NO_AUDIO, code="no_audio")
         path = asset.path(directory)
-        return {"size": wire.file_size(path, settings.max_upload_bytes), "duration": asset.duration}, [path]
+        return {
+            "size": wire.file_size(path, settings.max_upload_bytes),
+            "duration": asset.duration,
+            **wire.audio_labels(asset),
+        }, [path]
     wire.check(op in {"prepare", "resolve"})
     link = normalize_url(wire.string(params.get("url"), 8192))
     wire.check(not link.is_live)

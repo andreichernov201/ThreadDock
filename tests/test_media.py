@@ -4,6 +4,8 @@ from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
 from core.errors import MediaError
+from core.models import Asset
+from services import media_wire
 from services.media import MediaInfo, MediaTools, parse_probe
 from tests.support import DatabaseFixture
 
@@ -48,6 +50,17 @@ class ProbeTests(unittest.TestCase):
         for payload in (b"broken", b'{"format":{"duration":"nan"}}', b'{"format":{"duration":"inf"}}'):
             with self.subTest(payload=payload), self.assertRaises(MediaError):
                 parse_probe(payload)
+
+
+class MusicWireTests(unittest.TestCase):
+    def test_audio_metadata_round_trip_keeps_non_ascii_titles(self):
+        track = Asset("audio.m4a", "audio", audio_title="Я" * 64, audio_performer="Björk")
+        fields = media_wire.audio_labels(track)
+        self.assertEqual(media_wire.read_audio_labels({"duration": 12, **fields}, "audio", "duration"), fields)
+        self.assertEqual(media_wire.read_audio_labels({"duration": 12}, "audio", "duration"), {})
+        for raw, kind in ((fields, "video"), ({**fields, "audio_title": "Я" * 65}, "audio")):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                media_wire.read_audio_labels(raw, kind)
 
 
 class SlideshowLimitTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):

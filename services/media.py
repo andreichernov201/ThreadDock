@@ -564,7 +564,14 @@ class MediaTools:
         )
         if target.stat().st_size > self.settings.max_upload_bytes:
             raise MediaError(T.SERVICES_MEDIA_AUDIO_TOO_LARGE, code="file_too_large")
-        return Asset(target.name, "audio", info.duration)
+        tags = dict(info.music_tags)
+        return Asset(
+            target.name,
+            "audio",
+            info.duration,
+            audio_title=tags.get("title", "")[:64],
+            audio_performer=tags.get("artist", "")[:64],
+        )
 
     async def photo(self, source: Path, directory: Path, *, info: MediaInfo | None = None) -> Asset:
         info = info if info is not None else await self.probe(source)

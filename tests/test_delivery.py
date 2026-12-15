@@ -36,6 +36,19 @@ class DeliveryTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.database.file_id(123, job.cache_key, "video.mp4", "video"), "remote-1")
         self.assertEqual(self.database.get_job(job.id)["progress"], 1)
 
+    async def test_music_card_uses_source_title_and_performer_after_cache_reload(self):
+        job, bundle = self.job(mode="audio"), self.bundle()
+        asset = Asset("track.m4a", "audio", 42, audio_title="Настоящее название", audio_performer="Исполнитель")
+        asset.path(bundle.directory).write_bytes(b"fixture")
+        bundle = replace(bundle, audio=asset)
+        data_root = bundle.directory.parent.parent
+        cached = type(bundle).deserialize(bundle.serialize(data_root), data_root)
+        await self.delivery.deliver(job, cached)
+        options = self.bot.send_audio.call_args.kwargs
+        self.assertEqual(options["title"], "Настоящее название")
+        self.assertEqual(options["performer"], "Исполнитель")
+        self.assertEqual(options["duration"], 42)
+
     async def test_selected_comment_is_plain_caption_in_every_chat(self):
         for chat in (10, -123):
             self.database.set_group(chat, True)

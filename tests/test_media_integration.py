@@ -312,6 +312,7 @@ class FFmpegIntegrationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         )
         asset = await self.tools.extract_audio(src, self.root)
         self.assertIsNotNone(asset)
+        self.assertEqual((asset.audio_title, asset.audio_performer), ("Тест", "Artist"))
         output = await self.tools.probe(asset.path(self.root))
         self.assertEqual(
             dict(output.music_tags),

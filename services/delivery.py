@@ -78,9 +78,10 @@ async def send_single(bot, asset, value, options, *, title="", markup=None):
         return await bot.send_audio(
             **options,
             audio=value,
-            title=title[:64],
+            title=asset.audio_title or title[:64],
             duration=int(asset.duration),
             reply_markup=markup,
+            **({"performer": asset.audio_performer} if asset.audio_performer else {}),
         )
     if asset.kind == "photo":
         return await bot.send_photo(**options, photo=value, reply_markup=markup)
