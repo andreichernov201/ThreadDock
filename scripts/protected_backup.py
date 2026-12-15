@@ -22,7 +22,7 @@ from archive.blobs import BlobRef, new_blob, sync_directory
 from archive.categories import RETAINED_MESSAGE
 from archive.encrypted_blobs import EncryptedBlobs
 from core.paths import local_path
-from scripts.backup import DATABASE, age_environment
+from scripts.backup import DATABASE, age_environment, disposable_download_cache
 from scripts.backup import fingerprint as fingerprint
 from scripts.restore import MAX_BYTES
 from storage.keys import CoreKeys, FileKeyProvider, KeyID, _private_directory
@@ -123,8 +123,15 @@ def _inventory(
                         require(child.is_file(follow_symlinks=False))
                         continue  # Never read or copy log contents or the instance lock.
                 if child.is_dir(follow_symlinks=False):
-                    require(DIRECTORY.fullmatch(name) or (working and WORKING_DIR.fullmatch(name)))
+                    require(
+                        DIRECTORY.fullmatch(name)
+                        or (working and WORKING_DIR.fullmatch(name))
+                        or (plaintext and disposable_download_cache(name, directory=True))
+                    )
                     visit(path)
+                    continue
+                if plaintext and disposable_download_cache(name, directory=False):
+                    regular(path, MAX_BYTES)  # Check the entry without reading it.
                     continue
                 require(len(files) < MAX_FILES)
                 require(name == DATABASE or BLOB.fullmatch(name) or (working and WORKING_CACHE.fullmatch(name)))

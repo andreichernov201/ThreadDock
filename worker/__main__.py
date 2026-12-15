@@ -57,7 +57,7 @@ def bind(path: Path):
 async def main(args, *, diagnostics=False):
     settings = load_worker(args.authorized)
     if args.offline:
-        if args.authorized or os.getenv("MEDIA_EGRESS_SOCKET"):
+        if args.authorized or os.getenv("MEDIA_EGRESS_SOCKET") or settings.cobalt_socket:
             raise ValueError("Invalid offline profile")
         settings = replace(settings, profile=OFFLINE)
     if args.check:

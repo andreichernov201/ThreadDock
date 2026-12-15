@@ -18,6 +18,7 @@ from core import texts as T
 from core.errors import MediaError
 from core.models import Asset, CacheScope, MediaBundle, RenderOptions
 from core.paths import local_path
+from services.cobalt import Cobalt, IncompletePicker, public_post
 from services.comments import TikTokComments
 from services.cookies import cookie_path
 from services.gallery import GalleryAdapter
@@ -96,8 +97,9 @@ class KeyedLocks:
 class LocalMedia:
     """Local extraction only. No cache, delivery, Telegram session or database."""
 
-    def __init__(self, settings, http: PublicHttp):
+    def __init__(self, settings, http: PublicHttp, *, cobalt: Cobalt | None = None):
         self.settings, self.http = settings, http
+        self.cobalt = cobalt
         self.tools = MediaTools(settings)
         self.video = YtDlpAdapter(settings)
         self.photos = TikTokPhotos(settings, http, self.tools)
@@ -143,11 +145,36 @@ class LocalMedia:
         bundle = None
         photo_error = None
         instagram_gallery = False
+        cobalt_count = 0
         if link.youtube_post_id:
             with media_stage("youtube_post", link.platform):
                 entries = await self.youtube_posts.entries(link)
                 return await gallery.render_entries(link, directory, entries)
-        if instagram_video:
+        if self.cobalt is not None and not scope.cookie_profile and (post := public_post(link)):
+            trial = directory / "cobalt"
+            trial.mkdir()
+            published = False
+            try:
+                with media_stage("instagram_cobalt", link.platform):
+                    async with self.cobalt as cobalt:
+                        entries = await cobalt.entries(post, settings.max_photos)
+                        cobalt_count = len(entries) if len(entries) > 1 else 0
+                        result = await gallery.render_entries(link, trial, entries, fetch=cobalt.download)
+                published = True
+                return result
+            except MediaError as error:
+                # A concurrent album tunnel may have reported 429 before another failed.
+                preserve_limits(self.cobalt.cooldown or error)
+                if error.code in {"authentication", "private", "restricted"}:
+                    raise
+                if isinstance(error, IncompletePicker):
+                    cobalt_count = error.count
+                instagram_gallery = cobalt_count > 1
+                logger.info("media_stage stage=instagram_cobalt_fallback code=%s", error.code)
+            finally:
+                if not published:
+                    remove_directory(trial, directory)
+        if instagram_video and not instagram_gallery:
             try:
                 with media_stage("instagram_metadata", link.platform):
                     entries = await instagram.entries(link)
@@ -185,6 +212,8 @@ class LocalMedia:
                 try:
                     with media_stage("gallery", link.platform):
                         bundle = await gallery.download(link, directory)
+                        if cobalt_count > 1 and len(bundle.media or bundle.originals) != cobalt_count:
+                            raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="unavailable")
                 except MediaError as error:
                     preserve_limits(error)
                     logger.info("gallery_probe_failed platform=%s code=%s", link.platform, error.code)

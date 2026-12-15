@@ -17,7 +17,7 @@ import time
 from contextlib import closing
 from pathlib import Path, PurePosixPath
 
-from scripts.backup import DATABASE, age_environment, fingerprint
+from scripts.backup import DATABASE, age_environment, disposable_download_cache, fingerprint
 from scripts.restore import MAX_BYTES
 from scripts.verify_maintenance_receipt import CHECKS, HEX, KEY_PREFIX, SCHEMA
 from storage.v2_schema import validate_legacy_source
@@ -58,10 +58,11 @@ def _private(path: Path) -> None:
 def _untar(stream, root: Path) -> dict[str, int]:
     files: dict[str, int] = {}
     seen: set[str] = set()
-    budget = min(MAX_BYTES, max(0, shutil.disk_usage(root).free - 256 * 1024**2))
+    stream_budget = MAX_BYTES
+    restore_budget = min(MAX_BYTES, max(0, shutil.disk_usage(root).free - 256 * 1024**2))
     with tarfile.open(fileobj=stream, mode="r|") as archive:
         for index, entry in enumerate(archive):
-            if index >= 100_002 or entry.size < 0 or entry.size > budget:
+            if index >= 100_002 or not 0 <= entry.size <= stream_budget:
                 raise ValueError("Recovery inventory limit exceeded")
             name = entry.name.removeprefix("./")
             parts = PurePosixPath(name).parts
@@ -71,8 +72,21 @@ def _untar(stream, root: Path) -> dict[str, int]:
                 raise ValueError("Unsafe recovery path")
             seen.add(name)
             destination = root / name
-            if entry.type == tarfile.DIRTYPE and entry.size == 0 and DIR.fullmatch(name):
-                destination.mkdir(mode=0o700)
+            if entry.type == tarfile.DIRTYPE and entry.size == 0:
+                if disposable_download_cache(name, directory=True):
+                    continue
+                if DIR.fullmatch(name):
+                    destination.mkdir(mode=0o700)
+                    continue
+            stream_budget -= entry.size
+            if (
+                entry.type == tarfile.REGTYPE
+                and entry.sparse is None
+                and entry.size > 0
+                and disposable_download_cache(name, directory=False)
+            ):
+                # tarfile consumes this member on the next iteration. The full
+                # ciphertext is kept, but its disposable bytes are not restored.
                 continue
             if (
                 entry.type != tarfile.REGTYPE
@@ -80,7 +94,9 @@ def _untar(stream, root: Path) -> dict[str, int]:
                 or not (name == DATABASE or REGULAR_MEDIA.fullmatch(name) or DIAGNOSTIC.fullmatch(name))
             ):
                 raise ValueError("Unexpected legacy snapshot entry")
-            budget -= entry.size
+            restore_budget -= entry.size
+            if restore_budget < 0:
+                raise ValueError("Insufficient space for snapshot recovery")
             content = archive.extractfile(entry)
             if content is None:
                 raise ValueError("Missing recovery entry")

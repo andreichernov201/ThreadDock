@@ -47,6 +47,7 @@ from pathlib import Path
 
 from core.paths import local_path
 from scripts import protected_backup as vault
+from scripts.backup import disposable_download_cache
 
 """
     + MOUNT_CHECK
@@ -78,9 +79,16 @@ for directory, dirs, filenames in os.walk(source, followlinks=False, onerror=fai
         entries += 1
         require(entries <= vault.MAX_FILES * 2 + 2 and vault._mount(path) == source_mount)
         if stat.S_ISDIR(info.st_mode):
-            require(vault.DIRECTORY.fullmatch(relative) or vault.WORKING_DIR.fullmatch(relative))
+            require(
+                vault.DIRECTORY.fullmatch(relative)
+                or vault.WORKING_DIR.fullmatch(relative)
+                or disposable_download_cache(relative, directory=True)
+            )
             continue
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        if disposable_download_cache(relative, directory=False):
+            require(0 < info.st_size <= vault.MAX_BYTES)
+            continue
         if vault.DIAGNOSTIC.fullmatch(relative):
             continue
         require(relative == vault.DATABASE or vault.BLOB.fullmatch(relative) or vault.WORKING_CACHE.fullmatch(relative))

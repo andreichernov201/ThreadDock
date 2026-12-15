@@ -77,16 +77,26 @@ def _export(source: Path, target: Path, keys: CoreKeys) -> int:
             lambda op, table, column, schema, origin: sqlcipher3.SQLITE_DENY if origin else sqlcipher3.SQLITE_OK
         )
         with db:
+            db.execute("BEGIN IMMEDIATE")
             if TABLES - tables:
                 # Only after exact comparison and DETACH. Do not run runtime
                 # initialization, backfills, pruning or implicit script commits.
-                db.execute("BEGIN IMMEDIATE")
                 for statement in REPLY_DDL + EXPORT_GRANT_DDL:
                     # Existing object names are not a reason to reuse old DDL.
                     db.execute(statement.replace(" IF NOT EXISTS ", " ", 1))
                 require(not db.execute("PRAGMA foreign_key_check").fetchone())
                 for table in EARLY_V2_MISSING:
                     require(not db.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone())
+            # The protected runtime has a fresh disk cache. Invalidate only its
+            # local-file manifests after comparing every legacy row. Telegram
+            # file_ids, alias mappings and the attachment cache are independent.
+            require(
+                not db.execute(
+                    """SELECT 1 FROM sqlite_schema AS s, pragma_foreign_key_list(s.name) AS f
+                       WHERE s.type='table' AND f."table"='cache' COLLATE NOCASE LIMIT 1"""
+                ).fetchone()
+            )
+            db.execute("DELETE FROM cache")
             db.execute("INSERT INTO state(key, value) VALUES(?, ?)", (STORAGE_BINDING, keys.binding))
     return rows
 

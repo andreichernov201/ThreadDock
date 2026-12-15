@@ -14,7 +14,7 @@ from unittest.mock import patch
 from archive.blobs import BLOCK_BYTES, BlobRef
 from archive.encrypted_blobs import EncryptedBlobs
 from archive.repository import ArchiveRepository
-from core.models import Destination
+from core.models import Asset, Destination, MediaBundle
 from scripts import protected_backup as vault
 from scripts import protected_migrate as migration
 from storage.database import Database
@@ -244,6 +244,22 @@ class ProtectedMigration(ArchiveFixture, unittest.TestCase):
                 self.assertFalse(list(self.dest.iterdir()))
 
     def test_receipts_owner_fts_pins_and_candidate(self):
+        no_cache_bytes = self.pin()
+        cache_key = "a" * 64
+        cache = self.root / "cache" / (cache_key + "-" + "b" * 16)
+        cache.mkdir(parents=True)
+        asset = Asset("video.mp4", "video")
+        cached_movie = cache / asset.filename
+        cached_movie.write_bytes(b"fixture disposable media")
+        self.assertEqual(self.pin(), no_cache_bytes)
+        link = "https://youtu.be/fixture"
+        bundle = MediaBundle(cache, link, "YouTube", "fixture", asset)
+        alias = "c" * 64
+        with closing(Database(self.root / self.database_name, self.root)) as db:
+            db.put_cache(cache_key, bundle, 10**4)
+            db.remember_delivery(cache_key, bundle)
+            db.remember_cache_alias(alias, cache_key, link)
+            db.save_file_id(42, cache_key, asset.filename, asset.kind, "fixture-telegram-file")
         digest = self.pin()
         receipt = self.prepare(digest)
         self.assertEqual(self.pin(), digest)
@@ -265,6 +281,11 @@ class ProtectedMigration(ArchiveFixture, unittest.TestCase):
             self.assertEqual(db.recover(), 0)
             self.assertEqual(self.receipt_rows(db.connection), self.receipts)
             self.assertFalse(db.connection.execute("SELECT 1 FROM archive_media_cache").fetchone())
+            self.assertIsNone(db.get_cache(cache_key))
+            self.assertEqual(db.get_cache_alias(alias), (cache_key, link))
+            self.assertIsNotNone(db.get_delivery_cache(42, cache_key, "video"))
+            self.assertEqual(db.file_id(42, cache_key, asset.filename, asset.kind), "fixture-telegram-file")
+            self.assertFalse((root / "cache").exists())
             self.assertTrue(repo.search(10, "syntheticfixture1")["items"])
             self.assertFalse(repo.search(20, "syntheticfixture1")["items"])
             self.assertTrue(repo.search(20, "syntheticfixture2")["items"])
@@ -285,6 +306,19 @@ class ProtectedMigration(ArchiveFixture, unittest.TestCase):
                 self.assertNotIn(content, (root / "archive" / ref.relative).read_bytes())
             self.assertFalse((root / "archive" / self.refs[3][0].relative).exists())
         self.assertEqual(self.pin(), digest)
+        self.assertEqual(cached_movie.read_bytes(), b"fixture disposable media")
+        with closing(sqlite3.connect(self.root / self.database_name)) as old:
+            self.assertEqual(old.execute("SELECT key FROM cache").fetchall(), [(cache_key,)])
+
+    def test_unknown_bundle_paths_and_hardlinks_are_not_disposable(self):
+        cache = self.root / "cache" / ("a" * 64 + "-" + "b" * 16)
+        cache.mkdir(parents=True)
+        unexpected = cache / "unknown.txt"
+        unexpected.write_bytes(b"fixture")
+        self.cli("inspect", self.root, "--stopped", fail=True)
+        unexpected.unlink()
+        (cache / "video.mp4").hardlink_to(self.root / self.database_name)
+        self.cli("inspect", self.root, "--stopped", fail=True)
 
     def test_interrupted_rename_and_no_lost_pinned_media(self):
         ref, _ = self.refs[2]

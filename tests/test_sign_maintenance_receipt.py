@@ -9,7 +9,9 @@ import time
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
+from scripts import sign_maintenance_receipt as signer
 from scripts.sign_maintenance_receipt import sign_receipt
 from scripts.verify_maintenance_receipt import ReceiptPins, verify_maintenance_receipt
 from storage.v2_schema import TABLES
@@ -95,8 +97,26 @@ class SignTest(unittest.TestCase):
         sign_receipt(**(args | overrides))
 
     def test_exact_restore_produces_receipt_the_host_verifies(self):
+        for generation, variants in (
+            ("a" * 64, ("audio.m4a", "gallery-004.jpeg")),
+            ("b" * 64 + "-" + "c" * 16, ("video.mp4", "original-1000-photo.jpg", "motion-003-" + "d" * 16 + ".mp4")),
+        ):
+            cache = self.data / "cache" / generation
+            cache.mkdir(parents=True)
+            for leaf in variants:
+                (cache / leaf).write_bytes(b"fixture disposable media")
         digest = self.seal()
-        self.sign(digest)
+        actual_verify = signer._verify_tree
+
+        def verify(root, files):
+            self.assertFalse(any((root / "cache").iterdir()))
+            return actual_verify(root, files)
+
+        with patch.object(signer, "_verify_tree", side_effect=verify) as verify_tree:
+            self.sign(digest)
+        verify_tree.assert_called_once()
+        self.assertEqual(hashlib.sha256(self.snapshot.read_bytes()).hexdigest(), digest)
+        self.assertIn(b"cache/", self.command("tar", "-tf", str(self.root / "source.tar")))
         raw = (self.destination / "receipt.json").read_bytes()
         expected = hashlib.sha256()
         for path in (self.blob, self.data / "threaddock.sqlite3"):
@@ -118,6 +138,22 @@ class SignTest(unittest.TestCase):
         )
         self.assertFalse(list(self.root.glob("threaddock-maintenance-receipt.*")))
         self.assertNotIn(b"fixture", raw)
+
+    def test_unknown_download_cache_entry_does_not_sign(self):
+        cache = self.data / "cache" / ("a" * 64 + "-" + "b" * 16)
+        cache.mkdir(parents=True)
+        (cache / "unknown.txt").write_bytes(b"unexpected fixture")
+        with self.assertRaisesRegex(ValueError, "Unexpected legacy snapshot entry"):
+            self.sign(self.seal())
+        self.assertFalse(self.destination.exists())
+
+    def test_link_masquerading_as_download_cache_does_not_sign(self):
+        cache = self.data / "cache" / ("a" * 64 + "-" + "b" * 16)
+        cache.mkdir(parents=True)
+        (cache / "video.mp4").symlink_to(self.blob)
+        with self.assertRaisesRegex(ValueError, "Unexpected legacy snapshot entry"):
+            self.sign(self.seal())
+        self.assertFalse(self.destination.exists())
 
     def test_missing_attachment_does_not_sign(self):
         self.blob.unlink()
