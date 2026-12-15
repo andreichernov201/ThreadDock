@@ -7,7 +7,7 @@ from pathlib import Path
 
 from config import _boolean, _integer
 from core.scheduling import DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT
-from services.cobalt_wire import COBALT_SOCKET
+from services.cobalt_wire import COBALT_RELAY_SOCKET, COBALT_SOCKET
 from services.cookies import remote_profile
 
 
@@ -51,7 +51,7 @@ def load_worker(authorized: bool) -> WorkerSettings:
     elif path or epoch:
         raise ValueError("Unexpected public worker credentials")
     cobalt = os.getenv("MEDIA_COBALT_SOCKET", "")
-    if cobalt and (authorized or cobalt != str(COBALT_SOCKET)):
+    if cobalt and (authorized or cobalt not in {str(COBALT_SOCKET), str(COBALT_RELAY_SOCKET)}):
         raise ValueError("Invalid public Cobalt socket")
     encoder = os.getenv("FFMPEG_VIDEO_ENCODER", "libx264")
     if encoder not in {"libx264", "h264_nvenc"}:
@@ -74,5 +74,5 @@ def load_worker(authorized: bool) -> WorkerSettings:
         tiktok_live_photos=_boolean("TIKTOK_LIVE_PHOTOS", True),
         cookies_file=Path(path) if path else None,
         profile=remote_profile(epoch),
-        cobalt_socket=COBALT_SOCKET if cobalt else None,
+        cobalt_socket=Path(cobalt) if cobalt else None,
     )

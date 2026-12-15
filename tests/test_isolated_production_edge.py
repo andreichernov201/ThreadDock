@@ -156,3 +156,30 @@ class ProtectedProductionEdgeTests(unittest.TestCase):
         for path, replacement in changes:
             with self.subTest(path=path), self.assertRaises(ValueError):
                 self.verify(set_value(path, replacement))
+
+    def test_networkless_cobalt_rehearsal_cannot_be_added_to_protected_release(self):
+        repository, digest = "ghcr.io/test/cobalt-candidate", "f" * 64
+        drifted = self.render(
+            PRODUCTION_OVERLAY,
+            "../compose.cobalt-networkless.yaml",
+            COBALT_REHEARSAL_REPO=repository,
+            COBALT_REHEARSAL_SHA256=digest,
+        )
+        services = drifted["services"]
+        relay = services["cobalt-relay"]
+        cobalt = services["cobalt"]
+        self.assertEqual(relay["network_mode"], "none")
+        self.assertEqual(cobalt["network_mode"], "service:cobalt-relay")
+        self.assertFalse(any(cobalt.get(key) for key in ("ports", "volumes", "secrets", "networks")))
+        self.assertEqual(cobalt["image"], repository + "@sha256:" + digest)
+        self.assertEqual(cobalt["pull_policy"], "never")
+        self.assertEqual(services["media"]["network_mode"], "none")
+        for role in ("bot", "preview", "media", "egress"):
+            self.assertFalse({"cobalt", "cobalt-relay"}.intersection(services[role].get("depends_on", {})))
+        self.assertEqual(
+            sum(int(service["mem_limit"]) for name, service in services.items() if name != "backup"),
+            1792 * 1024**2,
+        )
+        # The unmodified, exact production policy never admits this rehearsal.
+        with self.assertRaises(ValueError):
+            self.verify(drifted)

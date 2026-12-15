@@ -18,10 +18,18 @@ from core.models import Asset, CacheScope, MediaBundle, RenderOptions
 from handlers.links import handle_links
 from services.application import Application
 from services.cobalt import JSON_BYTES, Cobalt, parse_entries, public_post
-from services.cobalt_wire import COBALT_ORIGIN, COBALT_SOCKET, post_body, relay_request
-from services.egress import CobaltGateway
+from services.cobalt_wire import (
+    COBALT_EGRESS_SOCKET,
+    COBALT_ORIGIN,
+    COBALT_RELAY_SOCKET,
+    COBALT_SOCKET,
+    post_body,
+    relay_request,
+)
+from services.egress import CobaltConnect, CobaltGateway, Gateway, cobalt_host
 from services.http import DownloadBudget, PublicHttp
 from services.links import normalize_url
+from services.network import SafeProxy
 from services.pipeline import LocalMedia
 from services.resources import Pressure
 from tests.support import DatabaseFixture
@@ -101,8 +109,9 @@ class CobaltPolicyTests(unittest.TestCase):
     def test_socket_opt_in_is_public_only_and_not_configurable_to_another_service(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(load_worker(False).cobalt_socket)
-            with patch.dict(os.environ, MEDIA_COBALT_SOCKET=str(COBALT_SOCKET)):
-                self.assertEqual(load_worker(False).cobalt_socket, COBALT_SOCKET)
+            for path in (COBALT_SOCKET, COBALT_RELAY_SOCKET):
+                with patch.dict(os.environ, MEDIA_COBALT_SOCKET=str(path)):
+                    self.assertEqual(load_worker(False).cobalt_socket, path)
             with patch.dict(os.environ, MEDIA_COBALT_SOCKET="/var/run/docker.sock"):
                 with self.assertRaises(ValueError):
                     load_worker(False)
@@ -129,6 +138,7 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.items = {}
         self.media_server = Server(WorkerSettings(cobalt_socket=COBALT_SOCKET, threads=1))
         self.gateway = CobaltGateway()
+        self.outbound = Gateway(cobalt=True)
         self.cobalt = Cobalt(COBALT_SOCKET, 4)
         self.metadata = web.json_response({"status": "tunnel", "url": tunnel(), "filename": "fake.mp4"})
         fake = web.Application()
@@ -154,8 +164,12 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def _socket_pair(self, factory, path, *args, **kwargs):
         # Exercise the actual aiohttp Unix connector and Worker IPC streams.
         # Socketpairs replace named binds, so a cloud sandbox can run this too.
-        callback = self.gateway.handle if path == str(COBALT_SOCKET) else self.media_server.handle
-        self.assertIn(path, {str(COBALT_SOCKET), str(self.media_path)})
+        callback = {
+            str(COBALT_SOCKET): self.gateway.handle,
+            str(COBALT_RELAY_SOCKET): self.gateway.handle,
+            str(COBALT_EGRESS_SOCKET): self.outbound.handle,
+            str(self.media_path): self.media_server.handle,
+        }[path]
         client, peer = socket.socketpair()
         reader, writer = await asyncio.open_connection(sock=peer, limit=8192)
         self.tasks.append(asyncio.create_task(callback(reader, writer)))
@@ -406,3 +420,93 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                     await self.cobalt.entries(POST, 2)
             self.assertEqual(raised.exception.code, "cobalt_invalid_response")
         self.assertEqual(self.downloads, [])
+
+    async def _connect_port(self):
+        relay = CobaltConnect()
+        server = await asyncio.start_server(relay.handle, "127.0.0.1", 0, limit=8192)
+        self.addCleanup(server.close)
+        return server.sockets[0].getsockname()[1]
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is not installed")
+    async def test_networkless_edge_sends_real_media_over_two_relays(self):
+        # The synthetic provider opens the actual loopback CONNECT/Unix egress
+        # edge before streaming a locally encoded video through its API tunnel.
+        self.media_server.settings = replace(self.media_server.settings, cobalt_socket=COBALT_RELAY_SOCKET)
+        port = await self._connect_port()
+        payload = self.reel()
+        cdn_requests = []
+
+        async def upstream(host, upstream_port):
+            self.assertEqual((host, upstream_port), ("scontent-fixture.cdninstagram.com", 443))
+            a, b = socket.socketpair()
+            relay_reader, relay_writer = await asyncio.open_connection(sock=a)
+            origin_reader, origin_writer = await asyncio.open_connection(sock=b)
+
+            async def origin():
+                try:
+                    cdn_requests.append(await origin_reader.readline())
+                    origin_writer.write(payload)
+                    await origin_writer.drain()
+                finally:
+                    origin_writer.close()
+
+            self.tasks.append(asyncio.create_task(origin()))
+            return relay_reader, relay_writer
+
+        async def fake_provider(_):
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(b"CONNECT scontent-fixture.cdninstagram.com:443 HTTP/1.1\r\n\r\n")
+                await writer.drain()
+                self.assertTrue((await reader.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 200"))
+                writer.write(b"fixture media request\n")
+                await writer.drain()
+                return web.Response(body=await reader.read(), content_type="video/mp4")
+            finally:
+                writer.close()
+
+        self.items["a"] = fake_provider
+        with patch.object(SafeProxy, "connect_public", side_effect=upstream) as checked:
+            bot, row = await self.telegram()
+        self.assertEqual((row["status"], row["progress"]), ("done", 1))
+        bot.send_video.assert_awaited_once()
+        checked.assert_awaited_once()
+        self.assertEqual(cdn_requests, [b"fixture media request\n"])
+
+    async def test_networkless_edge_refuses_non_meta_private_resolution_and_wrong_port(self):
+        port = await self._connect_port()
+        self.assertTrue(cobalt_host("scontent-fixture.cdninstagram.com"))
+        self.assertFalse(cobalt_host("cdninstagram.com.example.test"))
+        loop = asyncio.get_running_loop()
+        answers = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.2", 443))]
+        with patch.object(loop, "getaddrinfo", new=AsyncMock(return_value=answers)) as dns:
+            for endpoint in ("localhost:443", "media.example.test:443", "i.instagram.com:80", "i.instagram.com:443"):
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                try:
+                    writer.write(f"CONNECT {endpoint} HTTP/1.1\r\n\r\n".encode())
+                    await writer.drain()
+                    self.assertTrue((await reader.read()).startswith(b"HTTP/1.1 403"))
+                finally:
+                    writer.close()
+        dns.assert_awaited_once_with("i.instagram.com", 443, type=socket.SOCK_STREAM)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is not installed")
+    async def test_missing_networkless_cobalt_does_not_prevent_public_video_fallback(self):
+        self.media_server.settings = replace(self.media_server.settings, cobalt_socket=COBALT_RELAY_SOCKET)
+        self.gateway.active = 8  # Simulate the optional API socket not serving requests.
+        fixture = self.reel()
+
+        async def public_video(_, directory):
+            source = directory / "fallback.mp4"
+            source.write_bytes(fixture)
+            return source, "Public fallback"
+
+        with (
+            patch("services.instagram.InstagramEmbed.entries", side_effect=MediaError("fixture", code="unavailable")),
+            patch("services.ytdlp.YtDlpAdapter.download", side_effect=public_video) as fallback,
+        ):
+            bot, row = await self.telegram()
+        self.assertEqual((row["status"], row["progress"]), ("done", 1))
+        fallback.assert_awaited_once()
+        bot.send_video.assert_awaited_once()
+        self.assertEqual(self.posts, [])

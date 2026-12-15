@@ -6,7 +6,11 @@ from pathlib import Path
 
 COBALT_HOST, COBALT_PORT = "127.0.0.1", 9000
 COBALT_ORIGIN = f"http://{COBALT_HOST}:{COBALT_PORT}"
+# The older disposable stage and the networkless profile use distinct mounts.
 COBALT_SOCKET = Path("/run/egress/cobalt.sock")
+COBALT_RELAY_SOCKET = Path("/run/cobalt/api.sock")
+COBALT_EGRESS_SOCKET = Path("/run/egress-cobalt/connect.sock")
+COBALT_PROXY_PORT = 9001
 POST_BYTES = 512
 CANONICAL = re.compile(r"https://www\.instagram\.com/(?:p|reel)/[A-Za-z0-9_-]{1,64}/")
 TUNNEL = re.compile(

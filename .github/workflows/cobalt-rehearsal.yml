@@ -1,0 +1,23 @@
+name: Cobalt rehearsal
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/cobalt-rehearsal.yml
+      - ops/cobalt/**
+      - scripts/check-cobalt-image.sh
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Cobalt build, scan and networkless startup
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and verify the source-patched Cobalt candidate
+        run: bash scripts/check-cobalt-image.sh
