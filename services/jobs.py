@@ -24,6 +24,7 @@ from core.models import Job, RenderOptions
 from services.cookies import job_permitted
 from services.delivery import TelegramDelivery
 from services.links import LinkError, normalize_url
+from services.media_failures import classify
 from services.media_ipc import media_budget
 from services.phase_metrics import KEY, PhaseMetrics
 from services.pipeline import KeyedLocks, MediaPipeline
@@ -325,7 +326,8 @@ class JobQueue:
             if error.code == "request_expired" or remaining <= 0 or (error.retryable and remaining <= delay):
                 await self._expire(job, bundle, defer=prepare_only)
                 return
-            if error.retryable and job.attempts <= self.settings.retries:
+            will_retry = error.retryable and job.attempts <= self.settings.retries
+            if will_retry:
                 self.database.status(job.id, "queued", error.code, delay=delay)
             else:
                 self.database.status(job.id, "failed", error.code)
@@ -337,10 +339,12 @@ class JobQueue:
                 else:
                     await self._notify(job, message, retry=error.retryable)
             logger.warning(
-                "download_failed stage=%s code=%s retryable=%s elapsed_ms=%s",
+                "download_failed stage=%s code=%s retryable=%s platform=%s disposition=%s elapsed_ms=%s",
                 stage,
                 error.code,
                 error.retryable,
+                classify(job.url),
+                "retry_queued" if will_retry else "failed",
                 round((time.monotonic() - started) * 1000),
             )
         except Exception:
