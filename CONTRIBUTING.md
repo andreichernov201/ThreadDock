@@ -1,53 +1,131 @@
-# Разработка
+# Разработка ThreadDock
 
-## Окружение
+[Проверка без токена](#проверка-без-токена) · [Запуск бота](#тестовый-бот) · [Отладка](#отладка) · [Медиа и Mini App](#медиа-и-mini-app) · [Карта проекта](#карта-проекта)
 
-Для тестов Python нужны Python 3.12+ и [uv](https://docs.astral.sh/uv/getting-started/installation/).
-Команды одинаковы в PowerShell, Linux и macOS:
+## Проверка без токена
+
+Нужны Git, Python 3.12+ и [uv](https://docs.astral.sh/uv/getting-started/installation/).
+Команды подходят для Linux, macOS и PowerShell в Windows. Если репозиторий
+уже есть, открой его корень и начни с `uv sync`.
 
 ```sh
 git clone https://github.com/andreichernov201/ThreadDock.git
 cd ThreadDock
 uv sync --locked
-uv run python scripts/check.py
+uv run --locked python scripts/check.py
 ```
 
-Активация `.venv` не нужна. Тесты используют временные базы и подставные ответы
-сервисов. Токен Telegram и доступ к VPS не требуются. При отсутствии FFmpeg,
-yt-dlp или Deno соответствующие интеграционные тесты пропускаются с указанием причины.
+`uv` создаёт `.venv` и сам выбирает интерпретатор. Скрипт проверяет код и
+форматирование через Ruff, затем запускает unittest. В Linux отдельно идут
+тесты `vps_*.py` на временных данных. Доступ к серверу и `.env` не нужны.
+Если каких-то внешних программ нет, часть интеграционных тестов пропускается.
 
-Полная среда описана в `.devcontainer/`: открой проект через **Dev Containers:
-Reopen in Container** в VS Code или создай GitHub Codespace. Она содержит Python,
-uv, Git/GitHub CLI, FFmpeg, Deno, Node.js и Chromium; приложение автоматически не запускается.
-Docker нужен только для локального Dev Container и сборки production-образа.
+## Тестовый бот
 
-Для полной проверки на своей машине установи FFmpeg/ffprobe, Deno 2 и Node.js 24:
+Для [запуска в Docker](README.md#запуск-в-docker) Python на машине не нужен.
+Чтобы запускать код прямо из редактора или терминала, добавь в `PATH`
+`ffmpeg`, `ffprobe` и `deno` версии 2. Загрузчики установит `uv`:
 
 ```sh
 uv sync --locked --extra media
-npm ci
-npx playwright install chromium
-uv run python scripts/check.py --full
+uv run --locked --extra media python main.py --check --no-token
 ```
 
-На Linux системные зависимости Chromium устанавливаются командой
-`npx playwright install-deps chromium`. Снимки интерфейса сохраняются в
-`.deploy-work/threaddock-ui/`, в CI — в артефакте `archive-ui`.
+Ожидаемый ответ: «Настройки и зависимости выбранного режима проверены».
+Теперь создай `.env`, только если его нет:
+
+- Linux и macOS: `cp -n .env.example .env`
+- Windows PowerShell: `if (!(Test-Path .env)) { Copy-Item .env.example .env }`
+
+Заполни `BOT_TOKEN` отдельного бота из [@BotFather](https://t.me/BotFather).
+Проверь, что терминал не унаследовал рабочий токен или путь к базе:
+переменные окружения имеют приоритет над `.env`. Для новой копии оставь
+`DATA_DIR=data`. Не запускай второй процесс с тем же токеном или каталогом данных.
+
+```sh
+uv run --locked --extra media python main.py --check
+uv run --locked --extra media python main.py
+```
+
+`--check` проверяет формат токена, но не обращается к Telegram. После
+`ThreadDock started` отправь боту `/start` и `/help`. Остановка: `Ctrl+C`.
+В обычном запуске логи идут в терминал и `data/logs/app.log`. При ошибке
+загрузки сопоставь `job`, `attempt`, `stage` и `code`. Если результат
+отправки неизвестен, сначала проверь чат: [правила повторной доставки](docs/usage.md#очередь-и-повторная-доставка).
+
+## Отладка
+
+Для ошибки распознавания ссылок запусти только [тесты разбора](tests/test_links.py):
+
+```sh
+uv run --locked python -m unittest -v tests.test_links
+```
+
+Чтобы пройти один пример по шагам без токена, запусти встроенный отладчик:
+
+```sh
+uv run --locked python -m pdb -m unittest tests.test_links.ExtractUrlsTests.test_no_urls
+```
+
+В приглашении `(Pdb)` введи по одной строке:
+
+```text
+from services.links import extract_urls
+b extract_urls
+c
+p text
+```
+
+Отладчик остановится в [`extract_urls`](services/links.py) и покажет
+`'Привет!'` из теста. `n` выполняет следующую строку, `c` продолжает тест,
+`q` закрывает отладчик. Проверяй содержимое переменных только на тестовых данных.
+
+## Медиа и Mini App
+
+В VS Code выбери **Dev Containers: Reopen in Container** или открой
+GitHub Codespace. [Dev Container](.devcontainer/devcontainer.json) подготовит
+зависимости и Chromium, но не запустит бота. Перейди к команде с `--full`.
+
+На своей машине к окружению тестового бота добавь Node.js 24.
+Для тестов зашифрованных копий нужен `age`. Установи браузер и запусти проверку:
+
+```sh
+npm ci --ignore-scripts
+npx playwright install chromium
+uv run --locked --extra media python scripts/check.py --full
+```
+
+Если в Linux не хватает системных библиотек Chromium, используй Dev Container
+или установи их через `npx playwright install-deps chromium`.
+`--full` добавляет к проверкам Python форматирование и тесты Deno, затем
+прогон Mini App в Chromium. Только интерфейс: `npm run test:ui`.
+Снимки экрана: `.deploy-work/threaddock-ui/`, в CI смотри артефакт `archive-ui`.
+Отдельно проверь [реальные источники и Telegram](docs/release-checklist.md).
+
+## Карта проекта
+
+| Что меняешь | Где искать |
+| --- | --- |
+| Запуск и конфигурацию | [main.py](main.py), [config.py](config.py), [.env.example](.env.example) |
+| Команды и кнопки Telegram | [handlers/](handlers/), [тексты бота](core/texts.py) |
+| Загрузку, очередь и выдачу | [services/](services/), [storage/](storage/), [медиаворкер](worker/) |
+| Архив и интерфейс | [archive/](archive/), [Mini App](archive/web/), [переводы](archive/web/texts.js) |
+| Проверки и обслуживание | [tests/](tests/), [scripts/](scripts/), [ops/](ops/) |
+| Compose-профили | [локальный вход](compose.yaml), [дополнительные профили](ops/compose/), [шаблоны защищённого релиза](ops/compose/release/) |
 
 ## Изменения
 
-Создай ветку от актуальной `main`. Перед PR запусти `scripts/check.py`, для
-изменений медиа или интерфейса — с `--full`. Укажи воспроизводимый сценарий,
-результат и выполненные проверки. Сетевую приёмку перечисляй отдельно: локальная
-фикстура не проверяет доступность TikTok или Telegram.
+Создай ветку от актуальной `main`. Перед PR запусти проверку без токена,
+а для медиа или интерфейса добавь `--full`. Укажи, как повторить сценарий,
+что проверено на тестовых данных и что получилось в Telegram.
 
-Python форматируется через `uv run ruff format .`, JavaScript интерфейса — через
-`deno fmt --no-config archive/web tests/web_test.js`. Тексты интерфейса хранятся
-отдельно от обработчиков. Контракты модулей: [docs/architecture.md](docs/architecture.md).
+Python форматируется через `uv run --locked ruff format .`, JavaScript через
+`deno fmt --no-config archive/web tests/web_test.js tests/archive_fixture.mjs`.
+При изменении поведения обнови [контракты модулей](docs/architecture.md).
 
 После изменения Python-зависимостей выполни `uv lock`, затем `uv sync --locked`.
-Зависимости загрузчика находятся в extra `media`; Docker использует тот же lock.
-При изменении Playwright обнови `package.json` и `package-lock.json` через npm.
+Для загрузчика добавь `--extra media`. При изменении Playwright обнови
+`package.json` и `package-lock.json` через npm.
 
 ## Тексты
 
@@ -77,5 +155,3 @@ PR не публикует образы и не получает секреты 
 из этого workflow не обновляется.
 
 Не коммить `.env`, cookies, `data/`, резервные копии или содержимое переписок.
-Для ручного запуска скопируй `.env.example` в `.env` и заполни свой токен.
-Используй отдельный `DATA_DIR`, если рабочий экземпляр уже запущен.
