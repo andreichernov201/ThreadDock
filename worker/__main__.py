@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import logging
 import os
 import signal
 import socket
@@ -9,11 +10,24 @@ import uuid
 from dataclasses import replace
 from pathlib import Path
 
+from core.logging import SafeFormatter
 from services.media_ipc import connect
 from services.media_wire import OFFLINE
 from services.processes import process_limits
 from services.runtime import validate_tools
 from worker.settings import load_worker
+
+
+def enable_media_diagnostics() -> None:
+    # Report only the media stages we own; never turn on third-party debug logs.
+    handler = logging.StreamHandler()
+    handler.setFormatter(SafeFormatter("%(asctime)s | %(message)s"))
+    handler.addFilter(lambda record: record.getMessage().startswith("media_stage "))
+    for name in ("services.pipeline", "services.media", "services.http", "services.processes"):
+        logger = logging.getLogger(name)
+        logger.handlers[:] = [handler]
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
 
 
 def bind(path: Path):
@@ -53,6 +67,8 @@ async def main(args):
         return
     from worker.server import Server
 
+    if args.diagnostics and not args.offline and not args.authorized:
+        enable_media_diagnostics()
     if not args.offline:
         validate_tools(settings)
     else:
@@ -85,6 +101,7 @@ if __name__ == "__main__":
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--authorized", action="store_true")
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--diagnostics", action="store_true", help="Log public media stages without source links")
     try:
         asyncio.run(main(parser.parse_args()))
     except Exception:

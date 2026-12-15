@@ -222,17 +222,18 @@ class LocalMedia:
                         raise photo_error from video_error
                     raise
             if bundle is None:
-                if isinstance(source, list):
-                    media = []
-                    for index, item in enumerate(source):
-                        asset, _ = await tools.compatible_video(item, directory)
-                        target = directory / f"media-{index:03}.mp4"
-                        asset.path(directory).replace(target)
-                        media.append(Asset(target.name, "video", asset.duration, asset.width, asset.height))
-                    bundle = MediaBundle(directory, link.url, link.platform, title, None, media=tuple(media))
-            if bundle is None:
-                video, has_audio = await tools.compatible_video(source, directory)
-                bundle = MediaBundle(directory, link.url, link.platform, title, video, has_audio=has_audio)
+                with media_stage("video_prepare", link.platform):
+                    if isinstance(source, list):
+                        media = []
+                        for index, item in enumerate(source):
+                            asset, _ = await tools.compatible_video(item, directory)
+                            target = directory / f"media-{index:03}.mp4"
+                            asset.path(directory).replace(target)
+                            media.append(Asset(target.name, "video", asset.duration, asset.width, asset.height))
+                        bundle = MediaBundle(directory, link.url, link.platform, title, None, media=tuple(media))
+                    else:
+                        video, has_audio = await tools.compatible_video(source, directory)
+                        bundle = MediaBundle(directory, link.url, link.platform, title, video, has_audio=has_audio)
         return bundle
 
 
