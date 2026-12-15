@@ -111,7 +111,7 @@ class CobaltPolicyTests(unittest.TestCase):
                 os.environ,
                 {
                     "MEDIA_COBALT_SOCKET": str(COBALT_SOCKET),
-                    "WORKER_COOKIES_FILE": "/fixture-cookies",
+                    "WORKER_COOKIES_FILE": os.path.abspath("fixture-cookies"),
                     "MEDIA_AUTH_PROFILE": "generation",
                 },
                 clear=True,
