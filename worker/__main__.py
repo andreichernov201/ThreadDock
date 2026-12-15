@@ -54,7 +54,7 @@ def bind(path: Path):
         raise
 
 
-async def main(args):
+async def main(args, *, diagnostics=False):
     settings = load_worker(args.authorized)
     if args.offline:
         if args.authorized or os.getenv("MEDIA_EGRESS_SOCKET"):
@@ -67,7 +67,7 @@ async def main(args):
         return
     from worker.server import Server
 
-    if args.diagnostics and not args.offline and not args.authorized:
+    if diagnostics and not args.offline and not args.authorized:
         enable_media_diagnostics()
     if not args.offline:
         validate_tools(settings)
@@ -103,6 +103,7 @@ if __name__ == "__main__":
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--diagnostics", action="store_true", help="Log public media stages without source links")
     try:
-        asyncio.run(main(parser.parse_args()))
+        args = parser.parse_args()
+        asyncio.run(main(args, diagnostics=args.diagnostics))
     except Exception:
         raise SystemExit("Media worker startup or health check failed") from None
