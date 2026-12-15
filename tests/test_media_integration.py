@@ -261,6 +261,87 @@ class FFmpegIntegrationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(info.duration, 3, delta=0.15)
         self.assertEqual(info.video_codec, "h264")
 
+    async def test_audio_only_preserves_real_music_tags_and_embedded_cover(self):
+        src = self.root / "track.m4a"
+        cover = self.fixture("cover.jpg", "blue")
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=1",
+                "-i",
+                str(cover),
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-c:a",
+                "aac",
+                "-c:v",
+                "copy",
+                "-disposition:v",
+                "attached_pic",
+                "-metadata",
+                "title=Тест",
+                "-metadata",
+                "artist=Artist",
+                "-metadata",
+                "album=Album",
+                "-metadata",
+                "album_artist=Ensemble",
+                "-metadata",
+                "track=2/12",
+                "-metadata",
+                "disc=1/2",
+                "-metadata",
+                "date=2026",
+                "-metadata",
+                "genre=Jazz",
+                "-metadata",
+                "comment=https://private.example",
+                str(src),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+        asset = await self.tools.extract_audio(src, self.root)
+        self.assertIsNotNone(asset)
+        output = await self.tools.probe(asset.path(self.root))
+        self.assertEqual(
+            dict(output.music_tags),
+            {
+                "title": "Тест",
+                "artist": "Artist",
+                "album": "Album",
+                "album_artist": "Ensemble",
+                "track": "2/12",
+                "disc": "1/2",
+                "date": "2026",
+                "genre": "Jazz",
+            },
+        )
+        self.assertIsNotNone(output.cover_stream)
+        info = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format_tags=comment",
+                "-of",
+                "json",
+                str(asset.path(self.root)),
+            ],
+            timeout=10,
+        )
+        self.assertNotIn(b"private.example", info)
+
     async def test_audio_is_extracted_from_cached_video_only_when_requested(self):
         source = self.root / "source.mp4"
         subprocess.run(

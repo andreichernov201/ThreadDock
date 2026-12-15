@@ -21,6 +21,8 @@ class MediaInfo:
     mp4_metadata_safe: bool = False
     audio_bitrate: int = 0
     transfer: str = ""
+    music_tags: tuple[tuple[str, str], ...] = ()
+    cover_stream: int | None = None
 
     @property
     def hdr(self) -> bool:

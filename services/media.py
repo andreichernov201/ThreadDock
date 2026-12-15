@@ -44,6 +44,23 @@ MP4_CONTAINERS = {
     b"\xa9too": {b"data"},
 }
 MP4_BOX_HEADERS = {b"meta": 4, b"stsd": 8, b"avc1": 78, b"avc3": 78, b"mp4a": 28}
+MUSIC_TAGS = {
+    "title": "title",
+    "tracktitle": "title",
+    "artist": "artist",
+    "album": "album",
+    "album_artist": "album_artist",
+    "albumartist": "album_artist",
+    "date": "date",
+    "year": "date",
+    "genre": "genre",
+    "composer": "composer",
+    "track": "track",
+    "tracknumber": "track",
+    "disc": "disc",
+    "discnumber": "disc",
+    "copyright": "copyright",
+}
 LOCAL_MP4_REFERENCE = bytes.fromhex("00000000 00000001 0000000C 75726C20 00000001")
 
 
@@ -61,6 +78,33 @@ def _frame_rate(value: str) -> float:
         return max(0, int(numerator) / int(denominator))
     except (AttributeError, ValueError, ZeroDivisionError):
         return 0
+
+
+def _music_tags(*sources: dict[str, str]) -> tuple[tuple[str, str], ...]:
+    tags = {}
+    for source in sources:
+        for key, value in source.items():
+            name = MUSIC_TAGS.get(key.casefold())
+            if not name or not isinstance(value, str) or name in tags:
+                continue
+            value = " ".join(value.split())
+            if not value or len(value) > 512 or any(not char.isprintable() for char in value):
+                continue
+            if name in {"track", "disc"} and not re.fullmatch(r"[1-9][0-9]{0,3}(?:/[1-9][0-9]{0,3})?", value):
+                continue
+            tags[name] = value
+    return tuple(sorted(tags.items()))
+
+
+def _cover_stream(streams: list[dict]) -> int | None:
+    for stream in streams:
+        if stream.get("codec_name") not in {"mjpeg", "png"} or not stream.get("disposition", {}).get("attached_pic"):
+            continue
+        index = stream.get("index")
+        width, height = stream.get("width"), stream.get("height")
+        if type(index) is int and 0 <= index < 64 and all(type(n) is int and 1 <= n <= 2048 for n in (width, height)):
+            return index
+    return None
 
 
 def parse_probe(payload: bytes) -> MediaInfo:
@@ -93,6 +137,8 @@ def parse_probe(payload: bytes) -> MediaInfo:
             stream_count=len(streams),
             audio_bitrate=max(0, int(audio.get("bit_rate") or 0)) if audio.get("bit_rate") != "N/A" else 0,
             transfer=video.get("color_transfer", ""),
+            music_tags=_music_tags(tags, audio.get("tags", {})) if audio and not video else (),
+            cover_stream=_cover_stream(streams) if audio and not video else None,
             video_duration=video_duration,
             audio_duration=audio_duration,
             mp4_metadata_safe=(
@@ -210,7 +256,8 @@ class MediaTools:
                 *LOCAL_INPUT,
                 "-show_entries",
                 "format=format_name,duration:format_tags:"
-                "stream=codec_type,codec_name,profile,pix_fmt,width,height,duration,channels,avg_frame_rate,bit_rate,color_transfer:"
+                "stream=index,codec_type,codec_name,profile,pix_fmt,width,height,duration,channels,avg_frame_rate,bit_rate,color_transfer:"
+                "stream_tags:"
                 "stream_disposition=attached_pic",
                 "-of",
                 "json",
@@ -496,10 +543,16 @@ class MediaTools:
                 str(source),
                 "-map",
                 "0:a:0",
+                *(
+                    ["-map", f"0:{info.cover_stream}", "-c:v", "copy", "-disposition:v:0", "attached_pic"]
+                    if info.cover_stream is not None
+                    else []
+                ),
                 "-map_metadata",
                 "-1",
                 "-map_chapters",
                 "-1",
+                *(arg for key, value in info.music_tags for arg in ("-metadata", f"{key}={value}")),
                 "-c:a",
                 "copy" if info.audio_codec == "aac" else "aac",
                 *([] if info.audio_codec == "aac" else ["-b:a", bitrate]),
