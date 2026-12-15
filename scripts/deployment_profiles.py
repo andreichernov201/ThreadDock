@@ -73,12 +73,12 @@ def compose_model(authorized: bool) -> dict:
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         args = ["docker", "compose", "-p", "tdfixture", "--profile", "web"]
-        files = ["compose.production.yaml", "compose.isolated.yaml"]
+        files = [Path("compose.production.yaml"), Path("ops/compose/compose.isolated.yaml")]
         if authorized:
-            files.append("compose.authorized.yaml")
+            files.append(Path("ops/compose/compose.authorized.yaml"))
         for name in files:
-            shutil.copyfile(ROOT / name, directory / name)
-            args.extend(["-f", name])
+            shutil.copyfile(ROOT / name, directory / name.name)
+            args.extend(["-f", name.name])
         (directory / ".env").touch()
         env = {
             "PATH": os.environ["PATH"],

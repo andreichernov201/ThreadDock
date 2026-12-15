@@ -1,4 +1,4 @@
-# docker compose -f compose.yaml -f compose.vps.yaml up -d --build
+# docker compose -f compose.yaml -f ops/compose/compose.vps.yaml up -d --build
 services:
   bot:
     environment:

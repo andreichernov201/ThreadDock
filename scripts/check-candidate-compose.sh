@@ -11,8 +11,8 @@ if docker volume inspect "$volume" >/dev/null 2>&1; then
   exit 1
 fi
 work=$(mktemp -d)
-compose=(docker compose --env-file "$work/pins.env" -p "$project"
-         -f compose.isolated-candidate.yaml -f "$work/ci.yaml" --profile isolated)
+compose=(docker compose --project-directory "$PWD" --env-file "$work/pins.env" -p "$project"
+         -f ops/compose/release/compose.isolated-candidate.yaml -f "$work/ci.yaml" --profile isolated)
 cleanup() {
   "${compose[@]}" down -v || true
   docker volume rm "$volume" >/dev/null || true

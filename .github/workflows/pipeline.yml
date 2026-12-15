@@ -152,7 +152,7 @@ jobs:
       - run: cp .env.example .env
       - run: docker compose config --quiet
       - run: bash scripts/check-isolation.sh
-      - run: ARCHIVE_DOMAIN=archive.example.org docker compose -f compose.yaml -f compose.vps.yaml config --quiet
+      - run: ARCHIVE_DOMAIN=archive.example.org docker compose -f compose.yaml -f ops/compose/compose.vps.yaml config --quiet
       - run: THREDDOCK_IMAGE=threaddock:ci docker compose -f compose.production.yaml config --quiet
       - run: ARCHIVE_DOMAIN=archive.example.org THREDDOCK_IMAGE=threaddock:ci docker compose -f compose.production.yaml --profile web config --quiet
   image:
