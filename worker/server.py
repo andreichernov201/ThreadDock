@@ -165,7 +165,7 @@ class Server:
                     attempt,
                     "error",
                     {
-                        "code": error.code if error.code in wire.ERRORS else "media_error",
+                        "code": wire.error_code(error.code),
                         "retryable": error.retryable,
                         "retry_after": error.retry_after,
                     },

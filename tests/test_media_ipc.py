@@ -47,6 +47,14 @@ async def synthetic(link, directory, render, prefer, scope):
     )
 
 
+class WorkerErrorCodeTests(unittest.TestCase):
+    def test_network_failures_keep_a_specific_compatible_code(self):
+        self.assertEqual(wire.error_code("network"), "source_temporary")
+        self.assertEqual(wire.error_code("empty_response"), "source_temporary")
+        self.assertEqual(wire.error_code("authentication"), "authentication")
+        self.assertEqual(wire.error_code("unknown"), "media_error")
+
+
 class SharedAdmissionTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     """Drive real request framing with in-memory streams, without a socket or worker."""
 

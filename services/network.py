@@ -104,10 +104,14 @@ class SafeProxy:
     async def connect_public(host: str, port: int):
         addresses = await resolve_public_addresses(host, port)
         last_error: OSError | None = None
-        for family, address in addresses:
+        for index, (family, address) in enumerate(addresses):
             try:
                 # Передаём проверенный IP, чтобы не запрашивать DNS повторно.
-                return await asyncio.open_connection(address, port, family=family)
+                # Leave time for another checked address when one route stalls.
+                # The caller still owns the overall connection deadline.
+                timeout = 2 if index + 1 < len(addresses) else None
+                async with asyncio.timeout(timeout):
+                    return await asyncio.open_connection(address, port, family=family)
             except OSError as error:
                 last_error = error
         raise OSError(T.SERVICES_NETWORK_CONNECTION_FAILED) from last_error

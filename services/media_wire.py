@@ -38,6 +38,13 @@ photo_metadata photo_metadata_missing source_blocked source_temporary source_htt
 )
 
 
+def error_code(code: str) -> str:
+    # Use an existing wire code so a mixed stand still understands the result.
+    if code in {"network", "empty_response"}:
+        return "source_temporary"
+    return code if code in ERRORS else "media_error"
+
+
 def operation_timeout(op: str, configured: float) -> float:
     if op == "preview":
         return min(5, configured)
