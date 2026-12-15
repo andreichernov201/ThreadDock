@@ -113,8 +113,7 @@ def build_command(
         str(directory / "source-%(autonumber)03d.%(ext)s"),
     ]
     if link.platform == "Instagram":
-        # Higher-resolution VP9 variants can consume the entire minute in
-        # conversion alone. Prefer Full HD while retaining a fallback above it.
+        # Prefer Full HD to avoid an expensive VP9 conversion; retain a fallback above it.
         command += ["--format-sort", "res:1080"]
     if original := cookie_path(settings, scope):
         # yt-dlp writes back its cookie jar: never modify the operator's original.
@@ -181,7 +180,8 @@ class YtDlpAdapter:
         async with SafeProxy() as proxy:
             result = await run_process(
                 build_command(self.settings, link, directory, proxy.url, scope=self.scope),
-                timeout=min(self.settings.download_timeout, self.settings.extractor_timeout),
+                timeout=self.settings.download_timeout,
+                progress_timeout=self.settings.extractor_timeout,
                 resource="network",
                 watch_directory=directory,
                 max_disk_bytes=self.settings.max_download_bytes * 3,

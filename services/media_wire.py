@@ -13,12 +13,14 @@ from dataclasses import asdict
 from pathlib import Path
 
 from core.models import Asset, MediaBundle
+from core.scheduling import INTERACTIVE_TIMEOUT, MAX_REQUEST_TIMEOUT
 from services.links import VideoLink
 
 OFFLINE = "offline-preview-v1"
 HEADER_LIMIT = 1024 * 1024
 CHUNK = 64 * 1024
 IDLE = 6
+MAX_BUDGET_MS = MAX_REQUEST_TIMEOUT * 1000
 EXTENSIONS = {
     "photo": {".jpeg", ".jpg", ".png"},
     "video": {".mp4"},
@@ -34,6 +36,14 @@ encoder_unavailable format_unavailable gallery_metadata instagram_embed_missing 
 photo_metadata photo_metadata_missing source_blocked source_temporary source_http extractor_failed authentication download_failed unavailable private restricted unsupported unsupported_url
 """.split()
 )
+
+
+def operation_timeout(op: str, configured: float) -> float:
+    if op == "preview":
+        return min(5, configured)
+    if op == "resolve":
+        return min(INTERACTIVE_TIMEOUT, configured)
+    return configured
 
 
 def check(condition) -> None:

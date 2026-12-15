@@ -49,7 +49,7 @@ services:
       COOKIES_ALLOWED_USER_IDS: ""
       MAX_DOWNLOAD_MB: "64"
       MAX_UPLOAD_MB: "49"
-      REQUEST_TIMEOUT_SECONDS: "60"
+      REQUEST_TIMEOUT_SECONDS: "600"
     ports: ["127.0.0.1:18080:8080"]
     networks: [core-outbound]
     stop_grace_period: 45s

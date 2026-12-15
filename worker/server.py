@@ -45,7 +45,7 @@ async def execute(settings: WorkerSettings, op: str, params: dict, directory: Pa
     wire.check(op in {"prepare", "resolve"})
     link = normalize_url(wire.string(params.get("url"), 8192))
     wire.check(not link.is_live)
-    async with PublicHttp() as http:
+    async with PublicHttp(download_timeout=settings.download_timeout) as http:
         media = LocalMedia(settings, http)
         if op == "resolve":
             wire.fields(params, "url")
@@ -140,7 +140,8 @@ class Server:
 
     async def _run(self, reader, writer, attempt, op, request):
         wire.fields(request, "budget_ms", "limits", "params")
-        timeout = min(self.settings.request_timeout, wire.integer(request["budget_ms"], 60000, 1) / 1000)
+        remaining = wire.integer(request["budget_ms"], wire.MAX_BUDGET_MS, 1) / 1000
+        timeout = min(wire.operation_timeout(op, self.settings.request_timeout), remaining)
         limits = wire.fields(request["limits"], *wire.LIMITS)
         params = request["params"]
         wire.check(type(params) is dict)

@@ -41,6 +41,39 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(call.kwargs["proxy"], "http://guarded-proxy")
             self.assertFalse(call.kwargs["allow_redirects"])
 
+    async def test_long_file_transfer_preserves_short_idle_timeouts_and_guarded_redirects(self):
+        client = self.client(
+            [Response(), Response(status=302, headers={"Location": "https://cdn.example/clip"}), Response()]
+        )
+        await client.get("https://site.example/page", 100)
+        with tempfile.TemporaryDirectory() as temporary:
+            await client.get("https://site.example/clip", 100, destination=Path(temporary) / "clip")
+        metadata, *media = client.session.get.call_args_list
+        self.assertNotIn("timeout", metadata.kwargs)
+        for call in media:
+            timeout = call.kwargs["timeout"]
+            self.assertEqual((timeout.total, timeout.connect, timeout.sock_read), (300, 8, 8))
+            self.assertEqual(call.kwargs["proxy"], "http://guarded-proxy")
+            self.assertFalse(call.kwargs["allow_redirects"])
+
+    async def test_file_timeout_discards_temporary_download_and_releases_budget(self):
+        class Stalled(Response):
+            async def iter_chunked(self, size):
+                yield b"first"
+                await asyncio.Future()
+
+        client = PublicHttp(download_timeout=0.05)
+        client.proxy = SimpleNamespace(url="http://guarded-proxy")
+        client.session = SimpleNamespace(get=Mock(return_value=Stalled()))
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            budget = DownloadBudget(100)
+            with self.assertRaises(MediaError) as caught:
+                await client.get("https://site.example/clip", 100, destination=directory / "clip", budget=budget)
+            self.assertEqual(caught.exception.code, "network")
+            self.assertEqual(budget.remaining, 100)
+            self.assertFalse(list(directory.iterdir()))
+
     async def test_http_redirect_is_blocked_before_request(self):
         client = self.client([Response(status=302, headers={"Location": "http://127.0.0.1/secret"})])
         with self.assertRaises(MediaError):

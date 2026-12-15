@@ -14,7 +14,7 @@ from pathlib import Path
 from core.errors import InvalidInlineTicket, QueueFull
 from core.fairness import RequesterRotation
 from core.models import CacheScope, Destination, Job, MediaBundle, RenderOptions
-from core.scheduling import Candidate, Estimate
+from core.scheduling import DEFAULT_REQUEST_TIMEOUT, Candidate, Estimate
 from storage.business import BUSINESS_READY, BUSINESS_SCHEMA, BusinessDedup
 from storage.cipher import SqlCipher
 from storage.keys import CoreKeys
@@ -74,7 +74,12 @@ CREATE INDEX IF NOT EXISTS guest_replies_expiry ON guest_replies(expires_at);
 
 class Database(BusinessDedup, ReplyStore):
     def __init__(
-        self, path: Path, data_root: Path, *, request_timeout: float = 60, cipher: SqlCipher | CoreKeys | None = None
+        self,
+        path: Path,
+        data_root: Path,
+        *,
+        request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
+        cipher: SqlCipher | CoreKeys | None = None,
     ):
         self.request_timeout = request_timeout
         self.data_root = data_root.resolve()

@@ -79,6 +79,39 @@ class DeliveryTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.database.save_file_id(123, job.cache_key, "video.mp4", "video", "cached")
         await self.delivery.deliver(job, bundle)
         self.assertEqual(self.bot.send_video.call_args.kwargs["video"], "cached")
+        self.assertEqual(self.bot.send_video.call_args.kwargs["request_timeout"], 60)
+
+    async def test_multipart_upload_counts_only_new_bytes_and_obeys_remaining_time(self):
+        job, bundle = self.job(mode="photos"), self.bundle(photos=3)
+        for asset in bundle.originals:
+            with asset.path(bundle.directory).open("wb") as stream:
+                stream.truncate(8 * 1024**2)
+        self.database.save_file_id(123, job.cache_key, bundle.originals[0].filename, "document", "cached")
+        self.bot.send_media_group.return_value = [sent(i + 1, "document") for i in range(3)]
+        await self.delivery.deliver(job, bundle)
+        self.assertEqual(self.bot.send_media_group.await_args.kwargs["request_timeout"], 84)
+
+    async def test_stale_file_retry_recomputes_remaining_time(self):
+        job, bundle = self.job(), self.bundle()
+        self.database.save_file_id(123, job.cache_key, "video.mp4", "video", "stale")
+        with bundle.video.path(bundle.directory).open("wb") as stream:
+            stream.truncate(32 * 1024**2)
+
+        async def send(**options):
+            if options["video"] == "stale":
+                with self.database.connection as db:
+                    db.execute(
+                        "UPDATE jobs SET active_elapsed=? WHERE id=?", (self.settings.request_timeout - 12, job.id)
+                    )
+                raise TelegramBadRequest(method=SendVideo(chat_id=10, video="stale"), message="wrong file identifier")
+            return sent()
+
+        self.bot.send_video.side_effect = send
+        await self.delivery.deliver(job, bundle)
+        retries = self.bot.send_video.await_args_list
+        self.assertEqual(len(retries), 2)
+        self.assertEqual(retries[0].kwargs["request_timeout"], 60)
+        self.assertTrue(0 < retries[1].kwargs["request_timeout"] <= 12)
 
     async def test_stale_file_id_retries_from_disk(self):
         job, bundle = self.job(), self.bundle()
@@ -133,7 +166,9 @@ class DeliveryTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         job, bundle = self.job(mode="photos"), self.bundle(photos=11)
 
         async def accepted(**kwargs):
-            self.database.connection.execute("UPDATE jobs SET active_elapsed=61 WHERE id=?", (job.id,))
+            self.database.connection.execute(
+                "UPDATE jobs SET active_elapsed=? WHERE id=?", (self.settings.request_timeout + 1, job.id)
+            )
             self.database.connection.commit()
             return [sent(index + 1, "document") for index in range(10)]
 

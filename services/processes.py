@@ -222,7 +222,15 @@ async def _run_process(
     output_limit: int,
     watch_directory: Path | None,
     max_disk_bytes: int | None,
+    progress_timeout: float | None,
 ) -> ProcessResult:
+    high_water = 0
+    poll = 0.2
+    if progress_timeout is not None:
+        if not watch_directory or not max_disk_bytes:
+            raise ValueError("A progress timeout requires a bounded output directory")
+        high_water = directory_size(watch_directory)
+        poll = min(poll, progress_timeout / 4)
     flags = (
         {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
         if os.name == "nt"
@@ -248,13 +256,20 @@ async def _run_process(
             asyncio.create_task(process.wait()),
         ]
         if watch_directory and max_disk_bytes:
-            while not all(task.done() for task in tasks):
-                for task in tasks:
-                    if task.done() and not task.cancelled() and task.exception():
-                        raise task.exception()
-                if directory_size(watch_directory) > max_disk_bytes:
-                    raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
-                await asyncio.wait(tasks, timeout=0.2, return_when=asyncio.FIRST_EXCEPTION)
+            async with asyncio.timeout(progress_timeout) as idle:
+                while not all(task.done() for task in tasks):
+                    for task in tasks:
+                        if task.done() and not task.cancelled() and task.exception():
+                            raise task.exception()
+                    size = directory_size(watch_directory)
+                    if size > max_disk_bytes:
+                        raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
+                    # Reuse the disk guard. A rename, a rewrite or a heartbeat is
+                    # not progress. Never move the outer download/request timers.
+                    if progress_timeout is not None and size - high_water >= 65536:
+                        high_water = size
+                        idle.reschedule(asyncio.get_running_loop().time() + progress_timeout)
+                    await asyncio.wait(tasks, timeout=poll, return_when=asyncio.FIRST_EXCEPTION)
         stdout, stderr, returncode = await asyncio.gather(*tasks)
         if watch_directory and max_disk_bytes and directory_size(watch_directory) > max_disk_bytes:
             raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
@@ -271,6 +286,7 @@ async def run_process(
     output_limit: int = 8 * 1024**2,
     watch_directory: Path | None = None,
     max_disk_bytes: int | None = None,
+    progress_timeout: float | None = None,
     resource: Resource | None = None,
     estimate: Estimate = Estimate(),
 ) -> ProcessResult:
@@ -294,6 +310,7 @@ async def run_process(
                 output_limit=output_limit,
                 watch_directory=watch_directory,
                 max_disk_bytes=max_disk_bytes,
+                progress_timeout=progress_timeout,
             )
         outcome = "nonzero" if result.returncode else "ok"
         return result

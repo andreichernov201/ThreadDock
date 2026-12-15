@@ -21,7 +21,11 @@ async def download(url: str, *, use_cookies: bool = False) -> None:
     with InstanceLock(settings.data_dir / "app.lock"):
         database = storage.open_database(settings)
         try:
-            async with PublicHttp() if settings.media_mode == "local" else nullcontext() as http:
+            async with (
+                PublicHttp(download_timeout=settings.download_timeout)
+                if settings.media_mode == "local"
+                else nullcontext() as http
+            ):
                 pipeline = MediaPipeline(settings, database, http, media_root=storage.media_root)
                 pipeline.clean_work()
                 bundle = await pipeline.fetch(url, scope=local_scope(settings, use_cookies=use_cookies))

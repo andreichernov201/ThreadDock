@@ -34,7 +34,7 @@ class ConfigurationTests(unittest.TestCase):
             {"DOWNLOAD_WORKERS": "0"},
             {"QUEUE_USER_CAPACITY": "0"},
             {"DOWNLOAD_TIMEOUT_SECONDS": "nan"},
-            {"REQUEST_TIMEOUT_SECONDS": "61"},
+            {"REQUEST_TIMEOUT_SECONDS": "1801"},
             {"REQUEST_TIMEOUT_SECONDS": "0"},
             {"ENABLE_BUSINESS": "maybe"},
             {"ALLOWED_GROUP_IDS": "text"},
@@ -44,6 +44,19 @@ class ConfigurationTests(unittest.TestCase):
         ):
             with self.subTest(environment=environment), self.assertRaises(ValueError):
                 self.settings(environment)
+
+    def test_worker_and_core_share_a_finite_request_ceiling(self):
+        from worker.settings import load_worker
+
+        for value, expected in ((None, 600), ("45", 45), ("1800", 1800)):
+            environment = {"REQUEST_TIMEOUT_SECONDS": value} if value else {}
+            self.assertEqual(self.settings(environment).request_timeout, expected)
+            with patch.dict(os.environ, environment, clear=True):
+                self.assertEqual(load_worker(False).request_timeout, expected)
+        with patch.dict(os.environ, {"REQUEST_TIMEOUT_SECONDS": "1801"}, clear=True), self.assertRaises(ValueError):
+            load_worker(False)
+        with self.assertRaises(ValueError):
+            Settings(token="", request_timeout=1801)
 
     def test_personal_queue_limit_is_configurable(self):
         self.assertEqual(self.settings({}).queue_user_capacity, 20)

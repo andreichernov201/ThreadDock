@@ -80,7 +80,7 @@ class RemoteMedia:
         if self.profile == wire.OFFLINE and op != "preview":
             raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="permission_revoked")
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + (min(5, self.timeout) if op == "preview" else self.timeout)
+        deadline = loop.time() + wire.operation_timeout(op, self.timeout)
         if _deadline.get() is not None:
             deadline = min(deadline, _deadline.get())
         attempt = uuid.uuid4().hex

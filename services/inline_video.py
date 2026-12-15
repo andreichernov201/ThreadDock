@@ -21,6 +21,7 @@ from aiogram.types import (
 from core import texts as T
 from core.errors import QueueFull
 from core.models import Asset, CacheScope, DeliveryMode, RenderOptions
+from core.scheduling import INTERACTIVE_TIMEOUT
 from services.delivery import send_group, send_single, sent_file_id
 from services.inline_media import InlineResult, edit_media, inline_result
 from services.links import LinkError, VideoLink, extract_urls, normalize_url
@@ -83,6 +84,11 @@ class InlineVideos:
         self._started = False
         self._closing = False
 
+    @property
+    def _reply_timeout(self) -> float:
+        # Inline edits and guest answers must not hold up the user's next reply.
+        return min(INTERACTIVE_TIMEOUT, self.settings.request_timeout)
+
     def context(self, user_id: int) -> InlineContext:
         prefs = self.database.preferences("user", user_id)
         return InlineContext(
@@ -133,7 +139,7 @@ class InlineVideos:
                 link.url if link else None,
                 "video",
                 language,
-                time.time() + self.settings.request_timeout,
+                time.time() + self._reply_timeout,
             )
         )
 
@@ -148,7 +154,7 @@ class InlineVideos:
                 link.url,
                 mode,
                 language,
-                time.time() + self.settings.request_timeout,
+                time.time() + self._reply_timeout,
             )
         )
 
@@ -171,7 +177,7 @@ class InlineVideos:
 
     def _schedule(self, job_id: int, request: ReplyRequest, keyboard_attempted: bool) -> None:
         turn = self.replies.reserve(request.requester_id)
-        remaining = min(self.settings.request_timeout, request.expires_at - time.time())
+        remaining = min(self._reply_timeout, request.expires_at - time.time())
         deadline = asyncio.get_running_loop().time() + max(0, remaining)
         tasks = self.guest_tasks if request.kind == "guest" else self.inline_tasks
         with T.use_language(request.language):
@@ -228,7 +234,7 @@ class InlineVideos:
             logger.warning("inline_keyboard_remove_failed type=%s", type(error).__name__)
 
     def _timeout_message(self) -> str:
-        return T.text("DOWNLOAD_TIME_LIMIT").format(seconds=int(self.settings.request_timeout))
+        return T.text("DOWNLOAD_TIME_LIMIT").format(seconds=int(self._reply_timeout))
 
     async def _edit_status(self, message_id: str, text: str, regular: tuple[int, str, DeliveryMode] | None) -> None:
         markup = None
@@ -428,7 +434,7 @@ class InlineVideos:
     ) -> InlineResult | None:
         try:
             if deadline is None:
-                deadline = asyncio.get_running_loop().time() + self.settings.request_timeout
+                deadline = asyncio.get_running_loop().time() + self._reply_timeout
             if asyncio.get_running_loop().time() >= deadline:
                 return None
             async with media_budget(deadline - asyncio.get_running_loop().time()):

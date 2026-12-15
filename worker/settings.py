@@ -6,12 +6,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from config import _boolean, _integer
+from core.scheduling import DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT
 from services.cookies import remote_profile
 
 
 @dataclass(frozen=True)
 class WorkerSettings:
-    request_timeout: int = 60
+    request_timeout: int = DEFAULT_REQUEST_TIMEOUT
     download_timeout: int = 300
     extractor_timeout: int = 45
     process_timeout: int = 300
@@ -56,7 +57,7 @@ def load_worker(authorized: bool) -> WorkerSettings:
         network_processes=_integer("DOWNLOAD_NETWORK_PROCESSES", 1, maximum=slots),
         compute_processes=_integer("MEDIA_COMPUTE_PROCESSES", 1, maximum=slots),
         threads=_integer("MEDIA_THREADS", 2, maximum=16),
-        request_timeout=_integer("REQUEST_TIMEOUT_SECONDS", 60, maximum=60),
+        request_timeout=_integer("REQUEST_TIMEOUT_SECONDS", DEFAULT_REQUEST_TIMEOUT, maximum=MAX_REQUEST_TIMEOUT),
         download_timeout=_integer("DOWNLOAD_TIMEOUT_SECONDS", 300, maximum=7200),
         extractor_timeout=_integer("EXTRACTOR_TIMEOUT_SECONDS", 45, maximum=300),
         process_timeout=_integer("PROCESS_TIMEOUT_SECONDS", 300, maximum=7200),

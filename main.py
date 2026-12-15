@@ -45,7 +45,11 @@ async def main() -> None:
             webhook = await bot.get_webhook_info()
             if webhook.url:
                 raise RuntimeError(T.MAIN_WEBHOOK_CONFLICT)
-            async with PublicHttp() if settings.media_mode == "local" else nullcontext() as http:
+            async with (
+                PublicHttp(download_timeout=settings.download_timeout)
+                if settings.media_mode == "local"
+                else nullcontext() as http
+            ):
                 app = Application(
                     settings, database, bot, http, blob_store=storage.blobs, media_root=storage.media_root
                 )

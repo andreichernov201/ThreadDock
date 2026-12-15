@@ -6,8 +6,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from core.errors import MediaError
+from handlers.links import handle_links
+from services.application import Application
 from services.jobs import JobQueue
 from tests.support import DatabaseFixture
+from tests.test_handlers import incoming
 
 
 class RequestDeadlineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
@@ -22,9 +25,45 @@ class RequestDeadlineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         )
         self.queue = JobQueue(self.settings, self.database, self.pipeline, self.delivery)
 
+    async def test_link_handler_resumes_a_large_video_after_a_minute_without_resetting_the_budget(self):
+        async def prepare(link, directory, **options):
+            bundle = replace(self.bundle(), directory=directory)
+            with bundle.video.path(directory).open("wb") as stream:
+                stream.truncate(32 * 1024**2)
+            return bundle
+
+        bot = SimpleNamespace(
+            id=123,
+            send_message=AsyncMock(),
+            send_video=AsyncMock(
+                return_value=SimpleNamespace(message_id=55, video=SimpleNamespace(file_id="uploaded"))
+            ),
+        )
+        settings = replace(self.settings, max_download_bytes=64 * 1024**2)
+        executor = SimpleNamespace(prepare=AsyncMock(side_effect=prepare))
+        app = Application(settings, self.database, bot, None, executor=executor)
+        await handle_links(incoming("https://www.youtube.com/watch?v=fixture1234"), app)
+        job = self.database.claim(parallel=True)
+        with self.database.connection as db:
+            db.execute("UPDATE jobs SET active_elapsed=75 WHERE id=?", (job.id,))
+        await app.queue._process(job, prepare_only=True)
+        self.assertEqual(self.database.get_job(job.id)["status"], "ready")
+        app.queue.prepared.clear()
+        self.database.recover()
+        await app.queue._deliver_ready(self.database.claim_ready())
+        executor.prepare.assert_awaited_once()
+        bot.send_video.assert_awaited_once()
+        self.assertEqual(bot.send_video.await_args.kwargs["request_timeout"], 148)
+        row = self.database.get_job(job.id)
+        self.assertEqual((row["status"], row["progress"]), ("done", 1))
+        self.assertGreaterEqual(row["active_elapsed"], 75)
+        self.assertIsNone(self.database.claim())
+
     async def test_exhausted_active_budget_never_sends_even_with_telegram_cache(self):
         job = self.job()
-        self.database.connection.execute("UPDATE jobs SET active_elapsed=61 WHERE id=?", (job.id,))
+        self.database.connection.execute(
+            "UPDATE jobs SET active_elapsed=? WHERE id=?", (self.settings.request_timeout + 1, job.id)
+        )
         self.database.connection.commit()
         self.delivery.cached = lambda j: self.bundle()
         await self.queue._process(job)
@@ -68,7 +107,7 @@ class RequestDeadlineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def test_retry_after_cannot_extend_active_deadline(self):
         job = self.job()
         self.pipeline.fetch.side_effect = MediaError(
-            "temporary", code="source_rate_limited", retryable=True, retry_after=65
+            "temporary", code="source_rate_limited", retryable=True, retry_after=self.settings.request_timeout + 5
         )
         await self.queue._process(job, prepare_only=True)
         row = self.database.get_job(job.id)
@@ -89,7 +128,9 @@ class RequestDeadlineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_successful_processing_does_not_extend_an_expired_delivery_window(self):
         async def fetch(*args, **kwargs):
-            self.database.connection.execute("UPDATE jobs SET active_elapsed=61 WHERE id=?", (job.id,))
+            self.database.connection.execute(
+                "UPDATE jobs SET active_elapsed=? WHERE id=?", (self.settings.request_timeout + 1, job.id)
+            )
             self.database.connection.commit()
             # This models a source client that returns after consuming its budget.
             return self.bundle()

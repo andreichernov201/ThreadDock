@@ -90,6 +90,22 @@ class SharedAdmissionTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             await wire.send(response, attempt, "result", {"url": self.link.url})
         reader.feed_eof()
 
+    async def test_worker_accepts_long_budgets_but_never_extends_a_shorter_local_limit(self):
+        server = Server(WorkerSettings(request_timeout=120))
+        request = {"budget_ms": 180000, "limits": {k: getattr(self.settings, k) for k in wire.LIMITS}, "params": {}}
+        for op, budget in (("prepare", 120), ("audio", 120), ("resolve", 60), ("preview", 5)):
+            with (
+                self.subTest(op=op),
+                patch.object(server, "_lease", new_callable=AsyncMock) as work,
+                patch("worker.server.asyncio.timeout", wraps=asyncio.timeout) as timer,
+            ):
+                await server._run(None, None, "job", op, request)
+                timer.assert_called_once_with(budget)
+                work.assert_awaited_once()
+        for bad in (0, True, 1800001):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                await server._run(None, None, "job", "prepare", {**request, "budget_ms": bad})
+
     async def test_cancelled_wait_and_active_lease_then_disconnect_without_replay(self):
         self.clients(1)
         with patch("services.media_ipc.connect", side_effect=self.open) as opened:

@@ -109,6 +109,58 @@ class ProcessTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 await run_process(command, timeout=10, output_limit=1024)
         self.assertEqual(raised.exception.code, "output_limit")
 
+    async def test_growing_extractor_output_survives_the_idle_window(self):
+        process = FakeProcess(delay=0.65)
+        sizes = iter(range(0, 100 * 65536, 65536))
+        with (
+            patch("services.processes.asyncio.create_subprocess_exec", AsyncMock(return_value=process)),
+            patch("services.processes.stop_process", AsyncMock()),
+            patch("services.processes.directory_size", side_effect=lambda _: next(sizes)),
+        ):
+            result = await run_process(
+                ["program"], timeout=4, progress_timeout=0.4, watch_directory=self.root, max_disk_bytes=10 * 1024**2
+            )
+        self.assertEqual(result.returncode, 0)
+
+    async def test_stalled_or_rewritten_output_expires_even_if_the_child_is_alive(self):
+        process = FakeProcess(delay=60)
+        with (
+            patch("services.processes.asyncio.create_subprocess_exec", AsyncMock(return_value=process)),
+            patch("services.processes.stop_process", AsyncMock()) as stop,
+            patch("services.processes.directory_size", side_effect=lambda _: 128 * 1024),
+        ):
+            async with asyncio.timeout(2):
+                with self.assertRaises(MediaError) as caught:
+                    await run_process(
+                        ["program"],
+                        timeout=4,
+                        progress_timeout=0.1,
+                        watch_directory=self.root,
+                        max_disk_bytes=10 * 1024**2,
+                    )
+                self.assertEqual(caught.exception.code, "timeout")
+                stop.assert_awaited_once_with(process)
+
+    async def test_progress_does_not_extend_the_outer_download_limit(self):
+        process = FakeProcess(delay=60)
+        sizes = iter(range(0, 100 * 65536, 65536))
+        with (
+            patch("services.processes.asyncio.create_subprocess_exec", AsyncMock(return_value=process)),
+            patch("services.processes.stop_process", AsyncMock()) as stop,
+            patch("services.processes.directory_size", side_effect=lambda _: next(sizes)),
+        ):
+            async with asyncio.timeout(2):
+                with self.assertRaises(MediaError) as caught:
+                    await run_process(
+                        ["program"],
+                        timeout=0.3,
+                        progress_timeout=1,
+                        watch_directory=self.root,
+                        max_disk_bytes=10 * 1024**2,
+                    )
+                self.assertEqual(caught.exception.code, "timeout")
+                stop.assert_awaited_once_with(process)
+
     async def test_disk_limit_stops_unknown_length_download(self):
         process = FakeProcess(delay=60)
         (self.root / "part").write_bytes(b"x" * 1024)

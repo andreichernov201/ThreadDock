@@ -76,7 +76,15 @@
 из своих и переданных Core значений MAX_DOWNLOAD_MB, MAX_UPLOAD_MB,
 MAX_PHOTOS, MAX_DURATION_SECONDS. По умолчанию это 64 МиБ на скачивание
 и 49 МБ на отправку у воркера. Сумма выходных файлов ограничена удвоенным
-лимитом скачивания. REQUEST_TIMEOUT_SECONDS не превышает 60 секунд.
+лимитом скачивания.
+
+Для `prepare` и `audio` Core передаёт остаток времени в `budget_ms`
+(от 1 до 1 800 000 мс). Воркер применяет меньший из этого остатка и
+`REQUEST_TIMEOUT_SECONDS` (по умолчанию 600 с). Для `resolve` дополнительно
+действует предел 60 с, для `preview` — 5 с. Heartbeat подтверждает связь
+и не продлевает срок. Обновляй Core и воркер вместе: старый воркер
+отклонит бюджет свыше 60 000 мс.
+
 Воркер отдельно читает DOWNLOAD_TIMEOUT_SECONDS, EXTRACTOR_TIMEOUT_SECONDS,
 PROCESS_TIMEOUT_SECONDS, FFMPEG_VIDEO_ENCODER и TIKTOK_LIVE_PHOTOS.
 

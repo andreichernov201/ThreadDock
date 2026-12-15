@@ -1,6 +1,20 @@
 """Pure scheduling estimates. Hints never confer access or change delivery order."""
 
+import math
 from dataclasses import dataclass
+
+# One hard cap across preparation, retry delays and Telegram sends.
+DEFAULT_REQUEST_TIMEOUT = 600
+MAX_REQUEST_TIMEOUT = 1800
+INTERACTIVE_TIMEOUT = 60
+
+
+def upload_timeout(size: int, remaining: float) -> int:
+    # Preserve the normal transport window for small uploads and file_ids.
+    # Large multipart requests get 20 s plus 1 s per 256 KiB. aiogram treats
+    # zero as unlimited; the enclosing request timer keeps sub-second precision.
+    estimate = max(INTERACTIVE_TIMEOUT, 20 + math.ceil(size / (256 * 1024)))
+    return max(1, min(estimate, int(remaining)))
 
 
 @dataclass(frozen=True)
