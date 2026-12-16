@@ -1,0 +1,190 @@
+# Standalone Linux/amd64 rehearsal only. Do not layer onto existing Compose files.
+# Preload and verify each signature, attestation and 64-hex manifest digest first.
+# Supply non-secret pins and paths via --env-file. Check rendered image refs against
+# the verified manifest: inherited shell variables can override --env-file values.
+# Only Core reads /app/.env. Provision it as a regular file, UID 10001, mode 0400.
+# --profile isolated runs the public-only stack. --profile backup is independent.
+# The pre-provisioned disposable volume must be owned by 10001:10001, mode 0700.
+name: threaddock-isolated-candidate
+
+x-restricted: &restricted
+  platform: linux/amd64
+  pull_policy: never
+  restart: "no"
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+x-runtime: &runtime
+  <<: *restricted
+  profiles: [isolated]
+  logging:
+    driver: local
+    options: {max-size: 2m, max-file: "2"}
+
+x-worker: &worker
+  <<: *runtime
+  image: ghcr.io/andreichernov201/threaddock/media-worker-minimal@sha256:${MEDIA_SHA256:?Set verified media digest hex}
+  user: "10002:10001"
+  network_mode: none
+
+services:
+  bot:
+    <<: *runtime
+    image: ghcr.io/andreichernov201/threaddock/core-isolated@sha256:${CORE_SHA256:?Set verified Core digest hex}
+    user: "10001:10001"
+    environment:
+      DATA_DIR: /app/data
+      ARCHIVE_HOST: 0.0.0.0
+      ARCHIVE_PORT: "8080"
+      MEDIA_MODE: isolated
+      MEDIA_SOCKET: /run/media/public.sock
+      MEDIA_PREVIEW_SOCKET: /run/preview/offline.sock
+      MEDIA_SHARED_SLOTS: ${MEDIA_SHARED_SLOTS:-2}
+      MEDIA_EXTRA_SOCKETS: ""
+      MEDIA_AUTH_SOCKET: ""
+      MEDIA_AUTH_PROFILE: ""
+      COOKIES_FILE: ""
+      COOKIES_ALLOWED_USER_IDS: ""
+      MAX_DOWNLOAD_MB: "64"
+      MAX_UPLOAD_MB: "49"
+      REQUEST_TIMEOUT_SECONDS: "600"
+    ports: ["127.0.0.1:18080:8080"]
+    networks: [core-outbound]
+    stop_grace_period: 45s
+    cpu_shares: 2048
+    mem_limit: 384m
+    memswap_limit: 384m
+    pids_limit: 128
+    tmpfs: ["/tmp:size=128m,mode=1777,nosuid,nodev,noexec"]
+    volumes:
+      - type: bind
+        source: ${ISOLATED_CORE_ENV_FILE:?Set dedicated Core environment file}
+        target: /app/.env
+        read_only: true
+        bind: {create_host_path: false}
+      - type: volume
+        source: candidate-data
+        target: /app/data
+        volume: {nocopy: true}
+      - public-ipc:/run/media:ro
+      - offline-ipc:/run/preview:ro
+    depends_on:
+      media: {condition: service_healthy}
+      preview: {condition: service_healthy}
+
+  media:
+    <<: *worker
+    command: ["--socket", "/run/media/public.sock"]
+    environment:
+      MEDIA_EGRESS_SOCKET: /run/egress/connect.sock
+      MAX_DOWNLOAD_MB: "64"
+      MAX_UPLOAD_MB: "49"
+      MEDIA_THREADS: "1"
+      MEDIA_SLOTS: "1"
+      MEDIA_COMPUTE_PROCESSES: "1"
+    cpu_shares: 512
+    mem_limit: 832m
+    memswap_limit: 832m
+    pids_limit: 128
+    tmpfs: ["/tmp:size=320m,mode=1777,nosuid,nodev,noexec"]
+    volumes:
+      - gateway:/run/egress:ro
+      - public-ipc:/run/media
+    depends_on:
+      egress: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-m", "worker", "--socket", "/run/media/public.sock", "--check"]
+      interval: 20s
+      timeout: 8s
+      retries: 3
+
+  preview:
+    <<: *worker
+    command: ["--socket", "/run/preview/offline.sock", "--offline"]
+    environment: {MAX_DOWNLOAD_MB: "64"}
+    cpu_shares: 256
+    mem_limit: 192m
+    memswap_limit: 192m
+    pids_limit: 48
+    tmpfs: ["/tmp:size=88m,mode=1777,nosuid,nodev,noexec"]
+    volumes: ["offline-ipc:/run/preview"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "worker", "--socket", "/run/preview/offline.sock", "--offline", "--check"]
+      interval: 20s
+      timeout: 8s
+      retries: 3
+
+  egress:
+    <<: *runtime
+    image: ghcr.io/andreichernov201/threaddock/egress@sha256:${EGRESS_SHA256:?Set verified gateway digest hex}
+    user: "10003:10001"
+    networks: [outbound]
+    cpu_shares: 768
+    mem_limit: 64m
+    memswap_limit: 64m
+    pids_limit: 32
+    volumes: ["gateway:/run/egress"]
+    healthcheck:
+      test: ["CMD", "python", "-B", "-c", "import socket; socket.socket(socket.AF_UNIX).connect('/run/egress/connect.sock')"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  # No dependency on Core, no Docker socket, no SSH or decryption key, no output mount.
+  # Default: validate recipients and estimate bytes only. For a full encrypted stream,
+  # first lock and stop ALL writers, verify the volume is idle, then use
+  # --profile backup run --rm --no-deps -T backup - and capture stdout privately.
+  # The host must enforce the writer lock, free space, exit status and atomic publication.
+  backup:
+    <<: *restricted
+    profiles: [backup]
+    image: ghcr.io/andreichernov201/threaddock/backup@sha256:${BACKUP_SHA256:?Set verified backup digest hex}
+    user: "10001:10001"
+    network_mode: none
+    logging: {driver: none}
+    cpu_shares: 256
+    mem_limit: 128m
+    memswap_limit: 128m
+    pids_limit: 32
+    entrypoint: ["python", "-B", "-m", "scripts.backup", "--recipients", "/recipients.txt", "/source"]
+    command: ["--check", "-"]
+    volumes:
+      - type: volume
+        source: candidate-data
+        target: /source
+        read_only: true
+        volume: {nocopy: true}
+      - type: bind
+        source: ${BACKUP_RECIPIENTS_PATH:?Set path to public age recipients}
+        target: /recipients.txt
+        read_only: true
+        bind: {create_host_path: false}
+
+volumes:
+  candidate-data:
+    name: threaddock-isolated-candidate-data
+    external: true
+  gateway:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,nr_inodes=32,uid=10003,gid=10001,mode=0750,nosuid,nodev,noexec"
+  public-ipc:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,nr_inodes=32,uid=10002,gid=10001,mode=0750,nosuid,nodev,noexec"
+  offline-ipc:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,nr_inodes=32,uid=10002,gid=10001,mode=0750,nosuid,nodev,noexec"
+
+networks:
+  core-outbound:
+  outbound:

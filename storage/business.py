@@ -37,7 +37,8 @@ AND NOT EXISTS (
 
 
 class BusinessDedup:
-    def _business_event(self, destination, fingerprint: str) -> int:
+    def _business_event(self, destination, fingerprint: str) -> int | None:
+        """Return None for a repeated route, including a mirror admitted without extra work."""
         if not fingerprint or not destination.business_id:
             return 0
         info = self.connection_info(destination.business_id)
@@ -49,7 +50,7 @@ class BusinessDedup:
             "SELECT event_id FROM business_event_routes WHERE owner_id=? AND peer_id=? AND message_id=?", route
         ).fetchone()
         if existing:
-            return existing[0]
+            return None
         conversation = ":".join(map(str, sorted((owner, peer))))
         # Repeated identical messages in one second are separate occurrences.
         # Only a route from the other account can join an existing occurrence.

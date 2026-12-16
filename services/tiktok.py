@@ -182,7 +182,7 @@ class TikTokPhotos:
                 # CDN addresses sometimes use an HTTP spelling but also support HTTPS.
                 if url.startswith("http://"):
                     url = "https://" + url[7:]
-                async with asyncio.timeout(min(60, self.settings.download_timeout)):
+                async with asyncio.timeout(self.settings.download_timeout):
                     return (await self.http.get(url, limit, destination=target)).content_type
             except MediaError as error:
                 if error.retry_after is not None or error.code in {"file_too_large", "source_rate_limited"}:
@@ -226,7 +226,9 @@ class TikTokPhotos:
             source = directory / "tiktok-source.mp4"
             last_error = None
             try:
-                async with asyncio.timeout(self.settings.extractor_timeout):
+                # Candidate URLs are already resolved. Share one download
+                # window across them, including probes and rejected responses.
+                async with asyncio.timeout(self.settings.download_timeout):
                     for url in urls[:5]:
                         try:
                             await self._download_candidates((url,), source, self.settings.max_download_bytes)

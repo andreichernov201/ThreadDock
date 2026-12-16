@@ -1,0 +1,93 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts.release_images import (
+    COMPOSE_ENV,
+    IDENTITY,
+    ISSUER,
+    PLANS,
+    REGISTRY,
+    REPOSITORY,
+    WORKFLOW,
+    compose_environment,
+    manifest,
+    verify_isolated,
+)
+
+COMMIT = "a" * 40
+
+
+class ReleaseImageManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.refs = {
+            role: REGISTRY + spec[3] + "@sha256:" + f"{index:x}" * 64
+            for index, (role, spec) in enumerate(PLANS["isolated"].items(), 1)
+        }
+
+    def test_isolated_requires_all_images_bound_to_their_roles(self):
+        model = manifest("isolated", COMMIT, self.refs)
+        configured = compose_environment(model, COMMIT)
+        self.assertEqual(set(configured), set(COMPOSE_ENV.values()))
+        self.assertEqual(configured["MEDIA_SHA256"], "2" * 64)
+        for role in self.refs:
+            with self.subTest(role=role), self.assertRaises(ValueError):
+                manifest("isolated", COMMIT, {k: v for k, v in self.refs.items() if k != role})
+        with self.assertRaises(ValueError):
+            manifest("isolated", COMMIT, self.refs | {"minimal_worker": self.refs["backup"]})
+        with self.assertRaises(ValueError):
+            manifest("isolated", COMMIT, self.refs | {"backup": REGISTRY + "/backup:latest"})
+
+    def test_legacy_or_stale_manifest_cannot_configure_isolated_profile(self):
+        with self.assertRaises(ValueError):
+            compose_environment(manifest("isolated", COMMIT, self.refs), "b" * 40)
+        with self.assertRaises(ValueError):
+            compose_environment({"schema": 1, "profile": "legacy", "commit": COMMIT, "images": self.refs}, COMMIT)
+        self.assertNotEqual(PLANS["legacy"]["worker"][3], PLANS["isolated"]["minimal_worker"][3])
+
+    def test_verifier_checks_blob_then_every_image_and_attestation(self):
+        with tempfile.TemporaryDirectory() as work:
+            doc = Path(work) / "manifest.json"
+            bundle = Path(work) / "signature.json"
+            doc.write_text(json.dumps(manifest("isolated", COMMIT, self.refs)))
+            bundle.write_text("{}")
+            with patch("scripts.release_images.subprocess.run") as cosign:
+                configured = verify_isolated(doc, bundle, COMMIT)
+            calls = [call.args[0] for call in cosign.call_args_list]
+            self.assertEqual(calls[0][:2], ["cosign", "verify-blob"])
+            self.assertEqual(len(calls), 13)
+            self.assertEqual(set(configured), set(COMPOSE_ENV.values()))
+            for args in (args for args in calls if args[0] == "cosign"):
+                self.assertIn(IDENTITY, args)
+                self.assertIn(ISSUER, args)
+            for ref in self.refs.values():
+                self.assertEqual([args[1] for args in calls if args[-1] == ref], ["verify", "verify-attestation"])
+                provenance = [args for args in calls if f"oci://{ref}" in args]
+                self.assertEqual(len(provenance), 1)
+                args = provenance[0]
+                self.assertEqual(args[:3], ["gh", "attestation", "verify"])
+                for flag, value in {
+                    "--repo": REPOSITORY,
+                    "--signer-workflow": WORKFLOW,
+                    "--source-ref": "refs/heads/main",
+                    "--source-digest": COMMIT,
+                    "--signer-digest": COMMIT,
+                }.items():
+                    self.assertEqual(args[args.index(flag) + 1], value)
+                self.assertIn("--deny-self-hosted-runners", args)
+            with patch(
+                "scripts.release_images.subprocess.run", side_effect=subprocess.CalledProcessError(1, ["cosign"])
+            ):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    verify_isolated(doc, bundle, COMMIT)
+
+            def no_provenance(args, **kwargs):
+                if args[0] == "gh":
+                    raise subprocess.CalledProcessError(1, args)
+
+            with patch("scripts.release_images.subprocess.run", side_effect=no_provenance):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    verify_isolated(doc, bundle, COMMIT)

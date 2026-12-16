@@ -63,6 +63,21 @@ class NetworkTests(unittest.IsolatedAsyncioTestCase):
                 connect.assert_awaited_once_with("8.8.8.8", 443, family=socket.AF_INET)
                 dns.assert_awaited_once()
 
+    async def test_stalled_dns_address_does_not_consume_the_connection_window(self):
+        async def dial(ip, port, *, family):
+            if family == socket.AF_INET6:
+                await asyncio.sleep(30)
+            return "reader", "writer"
+
+        addresses = [(socket.AF_INET6, "2606:4700:4700::1111"), (socket.AF_INET, "8.8.8.8")]
+        with (
+            patch("services.network.resolve_public_addresses", AsyncMock(return_value=addresses)),
+            patch("services.network.asyncio.open_connection", AsyncMock(side_effect=dial)) as connect,
+        ):
+            async with asyncio.timeout(3):
+                self.assertEqual(await SafeProxy.connect_public("public.example", 443), ("reader", "writer"))
+        self.assertEqual([call.args[0] for call in connect.await_args_list], [ip for _, ip in addresses])
+
     async def proxy_request(self, proxy, target, auth=True, method="CONNECT"):
         reader = asyncio.StreamReader()
         writer = MemoryWriter()

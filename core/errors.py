@@ -2,7 +2,7 @@ from core import texts as T
 
 
 class MediaError(Exception):
-    """Safe to display; never contains upstream URLs or credentials."""
+    """Callers must supply a display-safe message without upstream URLs or credentials."""
 
     def __init__(
         self, message: str, *, code: str = "media_error", retryable: bool = False, retry_after: float | None = None
@@ -17,6 +17,11 @@ class MediaError(Exception):
 class MissingAsset(MediaError):
     def __init__(self):
         super().__init__(T.text("CORE_ERRORS_CACHE_MISSING"), code="cache_miss")
+
+
+class InvalidInlineTicket(MediaError):
+    def __init__(self):
+        super().__init__(T.text("INLINE_EXPIRED"), code="invalid_inline_ticket")
 
 
 class QueueFull(MediaError):

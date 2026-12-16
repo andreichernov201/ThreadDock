@@ -1,0 +1,68 @@
+# Replacement image rehearsal only. Never layer onto production Compose.
+# The candidate image must pass an independent scan and use the HTTP CONNECT
+# proxy for Instagram requests AND streams. Stock v11 does not proxy streams.
+x-cobalt-limits: &cobalt-limits
+  init: true
+  restart: "no"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging: {driver: none}
+
+services:
+  egress:
+    environment: {ENABLE_COBALT_EGRESS: "1"}
+    volumes: ["cobalt-egress:/run/egress-cobalt"]
+  media:
+    environment: {MEDIA_COBALT_SOCKET: /run/cobalt/api.sock}
+    volumes: ["cobalt-api:/run/cobalt:ro"]
+  cobalt-relay:
+    <<: *cobalt-limits
+    build: {context: ., target: egress}
+    command: ["python", "-B", "-m", "services.egress", "--cobalt-relay"]
+    network_mode: none
+    user: "10003:10001"
+    volumes: ["cobalt-api:/run/cobalt", "cobalt-egress:/run/egress-cobalt:ro"]
+    cpu_shares: 128
+    mem_limit: 64m
+    memswap_limit: 64m
+    pids_limit: 32
+  cobalt:
+    <<: *cobalt-limits
+    image: ${COBALT_REHEARSAL_REPO:?Set the reviewed Cobalt repository}@sha256:${COBALT_REHEARSAL_SHA256:?Pin the scanned replacement digest}
+    pull_policy: never
+    network_mode: service:cobalt-relay
+    environment:
+      API_URL: http://127.0.0.1:9000/
+      API_LISTEN_ADDRESS: "127.0.0.1"
+      API_PORT: "9000"
+      DISABLED_SERVICES: bilibili,bsky,dailymotion,facebook,loom,newgrounds,ok,pinterest,reddit,rutube,snapchat,soundcloud,streamable,tiktok,tumblr,twitch,twitter,vimeo,vk,youtube
+      TUNNEL_LIFESPAN: "600"
+      HTTP_PROXY: http://127.0.0.1:9001
+      HTTPS_PROXY: http://127.0.0.1:9001
+      http_proxy: http://127.0.0.1:9001
+      https_proxy: http://127.0.0.1:9001
+      # Cobalt hands streams through its own loopback /itunnel.
+      NO_PROXY: "127.0.0.1"
+      no_proxy: "127.0.0.1"
+      ALL_PROXY: ""
+      all_proxy: ""
+    user: "1000:1000"
+    tmpfs: ["/tmp:size=32m,mode=1777,nosuid,nodev,noexec"]
+    mem_limit: 192m
+    memswap_limit: 192m
+    cpu_shares: 128
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9000/').then(r=>r.ok?r.json():null).then(x=>{if(JSON.stringify(x?.cobalt?.services)!=='[\"instagram\"]')process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  cobalt-api:
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=1m,nr_inodes=32,uid=10003,gid=10001,mode=0750,nosuid,nodev,noexec"}
+  cobalt-egress:
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=1m,nr_inodes=32,uid=10003,gid=10001,mode=0750,nosuid,nodev,noexec"}

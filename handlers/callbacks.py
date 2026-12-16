@@ -6,6 +6,7 @@ from core.errors import MediaError
 from core.models import Destination
 from services.access import sender_permitted
 from services.application import Application
+from services.cookies import media_permitted
 
 router = Router()
 
@@ -44,6 +45,7 @@ async def media_action(query: CallbackQuery, app: Application) -> None:
     )
     if (
         not app.accepting
+        or not media_permitted(app.settings, destination, row["cache_key"])
         or not app.delivery.permitted(destination)
         or not await sender_permitted(app.bot, app.database, destination)
     ):
@@ -52,11 +54,16 @@ async def media_action(query: CallbackQuery, app: Application) -> None:
     try:
         if parts[0] == "r" or parts[2] == "video":
             accepted = app.database.retry_job(
-                row["id"], int(parts[2]) if parts[0] == "r" else row["attempts"], app.settings.queue_capacity
+                row["id"],
+                int(parts[2]) if parts[0] == "r" else row["attempts"],
+                app.settings.queue_capacity,
+                user_capacity=app.settings.queue_user_capacity,
             )
             outcome = "accepted" if accepted else row["status"]
         else:
-            outcome = app.database.request_media(row["id"], parts[2], app.settings.queue_capacity)
+            outcome = app.database.request_media(
+                row["id"], parts[2], app.settings.queue_capacity, user_capacity=app.settings.queue_user_capacity
+            )
     except MediaError as error:
         await query.answer(str(error), show_alert=True)
         return

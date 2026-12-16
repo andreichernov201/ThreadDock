@@ -29,7 +29,7 @@ class JobTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def test_audio_job_requests_track_preparation(self):
         job = self.job(mode="audio")
         await self.queue._process(job)
-        self.pipeline.fetch.assert_awaited_once_with(job.url, audio=True)
+        self.pipeline.fetch.assert_awaited_once_with(job.url, scope=job.cache_scope, audio=True)
 
     async def test_silent_audio_job_has_a_clear_reply(self):
         from core import texts as T
@@ -116,7 +116,7 @@ class JobTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.database.delivered_piece(job.id, 0, [11])
         self.delivery.deliver.side_effect = [MissingAsset(), None]
         await self.queue._process(job)
-        self.assertEqual(self.pipeline.fetch.call_args.kwargs, {"force": True})
+        self.assertEqual(self.pipeline.fetch.call_args.kwargs, {"scope": job.cache_scope, "force": True})
         self.assertEqual(self.delivery.deliver.call_args.args[0].progress, 1)
 
     async def test_revoked_permission_prevents_download(self):

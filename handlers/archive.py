@@ -117,7 +117,7 @@ async def archive_command(message: Message, app: Application):
         if format_name not in FORMATS:
             await message.answer(T.text("HANDLERS_ARCHIVE_EXPORT_FORMATS"))
             return
-        repository.enqueue(owner["owner_id"], "export", {"format": format_name})
+        repository.request_export(owner["owner_id"], {"format": format_name}, session_hash=None)
         await message.answer(T.text("HANDLERS_ARCHIVE_EXPORT_QUEUED"))
     elif command == "/delete_me":
         await message.answer(

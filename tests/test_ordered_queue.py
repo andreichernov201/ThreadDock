@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 from core.errors import MediaError
 from core.models import Destination
 from services.jobs import JobQueue
+from services.links import normalize_url
 from tests.support import DatabaseFixture
 
 
@@ -22,7 +23,10 @@ class OrderedQueueTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
 
     def enqueue_pair(self):
         self.database.enqueue(
-            [("one", "https://youtu.be/one", "one"), ("two", "https://youtu.be/two", "two")],
+            [
+                (slug, "https://youtu.be/" + slug, normalize_url("https://youtu.be/" + slug).cache_key)
+                for slug in ("one", "two")
+            ],
             Destination(10, 1, 20),
             "video",
             100,
@@ -33,7 +37,7 @@ class OrderedQueueTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         first, second = self.enqueue_pair()
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def fetch(url):
+        async def fetch(url, *, scope):
             if url.endswith("one"):
                 entered.set()
                 await release.wait()
@@ -76,6 +80,45 @@ class OrderedQueueTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.database.get_job(second.id)["status"], "cancelled")
         self.delivery.deliver.assert_not_awaited()
 
+    async def test_invalid_alias_stops_only_the_ambiguous_delivery(self):
+        first, second = self.enqueue_pair()
+        self.database.remember_cache_alias(first.cache_key, second.cache_key, "invalid")
+        self.database.status(first.id, "uncertain", "delivery_uncertain")
+        await self.queue._process(second, prepare_only=True)
+        await self.queue._deliver_ready(self.database.claim_ready())
+        self.assertEqual(self.database.get_job(second.id)["error_code"], "invalid_delivery_identity")
+        self.delivery.deliver.assert_not_awaited()
+        later = self.job(message_id=2)
+        await self.queue._process(later, prepare_only=True)
+        await self.queue._deliver_ready(self.database.claim_ready())
+        self.delivery.deliver.assert_awaited_once()
+
+    async def test_callback_can_request_a_different_mode_despite_previous_delivery(self):
+        first = self.job()
+        self.database.complete_job(first.id)
+        self.assertEqual(self.database.request_media(first.id, "audio", 100), "accepted")
+        callback = self.database.claim()
+        await self.queue._process(callback, prepare_only=True)
+        await self.queue._deliver_ready(self.database.claim_ready())
+        self.delivery.deliver.assert_awaited_once()
+
+    async def test_pruning_preserves_legacy_and_scoped_aliases_for_delivery_evidence(self):
+        first, second = self.enqueue_pair()
+        self.database.remember_cache_alias(first.media_key, second.media_key, second.url)
+        self.database.remember_cache_alias(second.cache_key, first.cache_key, first.url)
+        self.database.status(first.id, "uncertain", "delivery_uncertain")
+        self.database.complete_job(second.id)
+        with self.database.connection as db:
+            db.execute("UPDATE cache_aliases SET resolved_at=0")
+        self.database.prune_jobs(7)
+        self.assertEqual(self.database.canonical_cache_key(first.media_key), second.media_key)
+        self.assertEqual(self.database.canonical_cache_key(second.cache_key), first.cache_key)
+        with self.database.connection as db:
+            db.execute("UPDATE jobs SET updated_at=0")
+        self.database.prune_jobs(7)
+        self.assertIsNone(self.database.get_cache_alias(first.media_key))
+        self.assertIsNone(self.database.get_cache_alias(second.cache_key))
+
     async def test_ready_bundle_survives_restart(self):
         job = self.job()
         bundle = self.bundle()
@@ -115,7 +158,7 @@ class OrderedQueueTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.queue.settings = replace(self.settings, request_timeout=0.02)
         self.pipeline.fetch.side_effect = lambda *a: None
 
-        async def slow(*args):
+        async def slow(*args, **kwargs):
             await asyncio.sleep(1)
 
         self.pipeline.fetch.side_effect = slow
@@ -159,7 +202,7 @@ class OrderedQueueTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         job = self.job()
         self.database.status(job.id, "uncertain", "delivery_uncertain")
         self.assertFalse(self.database.retry_job(job.id, job.attempts, 100))
-        request = [("new-message", job.url, job.cache_key)]
+        request = [("new-message", job.url, job.media_key)]
         destination = replace(job.destination, message_id=2)
         self.assertEqual(self.database.enqueue(request, destination, "video", 100), 1)
         self.assertEqual(self.database.enqueue(request, destination, "video", 100), 0)

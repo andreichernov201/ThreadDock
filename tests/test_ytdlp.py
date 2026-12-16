@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from core.errors import MediaError
+from services.cookies import local_scope
 from services.links import normalize_url
 from services.processes import ProcessResult
 from services.ytdlp import YtDlpAdapter, build_command, source_error
@@ -54,6 +55,20 @@ class AdapterTests(DatabaseFixture, unittest.TestCase):
 
 
 class SessionPreservationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_downloading_a_file_uses_a_separate_progress_window(self):
+        settings = replace(self.settings, download_timeout=215, extractor_timeout=30)
+        with (
+            patch("services.ytdlp.SafeProxy") as proxy,
+            patch("services.ytdlp.run_process", return_value=ProcessResult(0, b"", b"")) as process,
+        ):
+            proxy.return_value.__aenter__.return_value = SimpleNamespace(url="http://guard")
+            (self.root / "source-001.mp4").write_bytes(b"fixture")
+            await YtDlpAdapter(settings).download(normalize_url("https://youtu.be/abc"), self.root)
+        options = process.await_args.kwargs
+        self.assertEqual((options["timeout"], options["progress_timeout"]), (215, 30))
+        self.assertEqual(options["watch_directory"], self.root)
+        self.assertEqual(options["max_disk_bytes"], settings.max_download_bytes * 3)
+
     async def test_filtered_live_status_has_a_specific_nonretryable_error(self):
         for marker in (b'true:false:"is_live"', b'false:true:"is_upcoming"', b'false:false:"post_live"'):
             with (
@@ -92,7 +107,7 @@ class SessionPreservationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase
                 work = self.root / name
                 work.mkdir()
                 with self.assertRaises(MediaError):
-                    await YtDlpAdapter(settings).download(
+                    await YtDlpAdapter(settings, scope=local_scope(settings, use_cookies=True)).download(
                         normalize_url("https://www.instagram.com/reel/example/"), work
                     )
         self.assertEqual(copies, [b"fixture-session", b"fixture-session"])

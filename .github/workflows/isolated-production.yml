@@ -1,0 +1,216 @@
+name: Prepare isolated production release
+
+on:
+  workflow_dispatch:
+    inputs:
+      accepted_sha:
+        description: 'Full SHA of the accepted main commit'
+        type: string
+        required: true
+      release_run:
+        description: 'Successful isolated image publication run ID'
+        type: string
+        required: true
+
+      stage_source:
+        description: 'Stage the verified packet on the VPS; do not start or stop services'
+        type: boolean
+        default: false
+
+      begin_maintenance:
+        description: 'Stop the pinned legacy bot and capture a snapshot after staging and owner preflight'
+        type: boolean
+        default: false
+
+      finish_release:
+        description: 'Verify the off-host receipt, migrate, and activate the protected release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+  packages: read
+
+jobs:
+  verify:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'andreichernov201/ThreadDock' &&
+      github.event.sender.id == 109844848 && github.actor == 'andreichernov201' && github.triggering_actor == 'andreichernov201' &&
+      github.run_attempt == '1' && inputs.accepted_sha == github.sha &&
+      vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      manifest_sha256: ${{ steps.handoff.outputs.manifest_sha256 }}
+      bundle_sha256: ${{ steps.handoff.outputs.bundle_sha256 }}
+    steps:
+      - name: Validate artifact selector
+        shell: bash
+        env:
+          RELEASE_RUN: ${{ inputs.release_run }}
+        run: '[[ "$RELEASE_RUN" =~ ^[1-9][0-9]{0,19}$ ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run }}
+          name: release-images
+          path: ${{ runner.temp }}/production-handoff
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: v3.1.6
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Verify the exact production publication without contacting the VPS
+        id: handoff
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN: ${{ inputs.release_run }}
+        run: python3 -B -m scripts.verify_protected_handoff "$GITHUB_SHA" "$RELEASE_RUN" "$RUNNER_TEMP/production-handoff"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run }}
+          name: cobalt-release-reference
+          path: ${{ runner.temp }}/production-cobalt
+      - name: Verify the optional Cobalt image for the VPS operator
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          reference=$(cat "$RUNNER_TEMP/production-cobalt/cobalt-reference.txt")
+          [[ "$reference" =~ ^ghcr\.io/andreichernov201/threaddock/cobalt@sha256:[0-9a-f]{64}$ ]]
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/pipeline.yml@refs/heads/main"
+          verify=(--certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com)
+          cosign verify "${verify[@]}" "$reference" >/dev/null
+          cosign verify-attestation "${verify[@]}" --type cyclonedx "$reference" >/dev/null
+          gh attestation verify "oci://$reference" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/pipeline.yml" \
+            --source-ref refs/heads/main --source-digest "$GITHUB_SHA" \
+            --signer-digest "$GITHUB_SHA" --deny-self-hosted-runners >/dev/null
+          printf 'Verified public Cobalt: `%s`\n' "$reference" >> "$GITHUB_STEP_SUMMARY"
+
+  stage:
+    needs: verify
+    if: >-
+      needs.verify.result == 'success' && inputs.stage_source == true && inputs.begin_maintenance == false && inputs.finish_release == false &&
+      vars.DEPLOY_ENABLED == 'true'
+    environment: production
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run }}
+          name: release-images
+          path: ${{ runner.temp }}/production-stage
+      - name: Stage the authenticated source and image manifest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_MANIFEST_SHA256: ${{ needs.verify.outputs.manifest_sha256 }}
+          VERIFIED_BUNDLE_SHA256: ${{ needs.verify.outputs.bundle_sha256 }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          packet="$RUNNER_TEMP/production-stage"
+          bundle="$packet/release-images.sigstore.json"
+          read -r hash _ < <(sha256sum -- "$bundle")
+          test "$hash" = "$VERIFIED_BUNDLE_SHA256"
+          bash scripts/ship_protected_source.sh \
+            "$GITHUB_SHA" "$VERIFIED_MANIFEST_SHA256" "$packet/release-images.json" "$bundle"
+
+  begin:
+    needs: verify
+    if: >-
+      needs.verify.result == 'success' && inputs.begin_maintenance == true &&
+      inputs.stage_source == false && inputs.finish_release == false && vars.DEPLOY_ENABLED == 'true'
+    environment: production
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate staged release, then begin controlled maintenance
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          REGISTRY_USER: ${{ github.actor }}
+          VERIFIED_MANIFEST_SHA256: ${{ needs.verify.outputs.manifest_sha256 }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          bash scripts/dispatch_protected_host.sh begin "$GITHUB_SHA" "$VERIFIED_MANIFEST_SHA256"
+
+  finish:
+    needs: verify
+    if: >-
+      needs.verify.result == 'success' && inputs.finish_release == true &&
+      inputs.stage_source == false && inputs.begin_maintenance == false && vars.DEPLOY_ENABLED == 'true'
+    environment: production
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Activate only after verifying the off-host receipt and migration
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_MANIFEST_SHA256: ${{ needs.verify.outputs.manifest_sha256 }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          bash scripts/dispatch_protected_host.sh finish "$GITHUB_SHA" "$VERIFIED_MANIFEST_SHA256"

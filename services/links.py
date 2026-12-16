@@ -164,7 +164,10 @@ def _trim_punctuation(url: str) -> str:
 
 
 def extract_urls(text: str, entities: Sequence[UrlEntity] = ()) -> list[str]:
-    """Учитывает скрытые ссылки, UTF-16 offsets Telegram, порядок и дубли."""
+    """Возвращает ссылки, в том числе скрытые, без повторов и в порядке появления.
+
+    Telegram задаёт позиции в кодовых единицах UTF-16.
+    """
     encoded = text.encode("utf-16-le")
     found: list[tuple[int, str]] = []
     covered: list[tuple[int, int]] = []
@@ -189,7 +192,6 @@ def extract_urls(text: str, entities: Sequence[UrlEntity] = ()) -> list[str]:
         if not any(start < right and end > left for left, right in covered):
             found.append((start, _trim_punctuation(match.group())))
 
-    # dict сохраняет порядок и убирает повторения.
     return list(dict.fromkeys(url for _, url in sorted(found, key=lambda item: item[0])))
 
 

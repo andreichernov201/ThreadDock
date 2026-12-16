@@ -48,3 +48,26 @@ class PublicationTests(unittest.TestCase):
 
         with patch("scripts.check_web.urlopen", side_effect=response), self.assertRaises(ValueError):
             check_public_app("https://archive.example.org")
+
+    def test_public_check_rejects_https_downgrade_and_redirected_auth_failure(self):
+        origin = "https://archive.example.org"
+
+        def response(url, timeout):
+            if url.endswith("/api/session"):
+                raise HTTPError("https://elsewhere.example.org/api/session", 401, "Unauthorized", {}, None)
+            body = {"/healthz": b'{"ok":true}', "/": b'<script src="/assets/app.js">', "/assets/app.js": b"/api/events"}
+            result = io.BytesIO(body[url.removeprefix(origin)])
+            result.url = url
+            return result
+
+        for downgrade in (False, True):
+            with self.subTest(downgrade=downgrade):
+
+                def checked(url, timeout):
+                    result = response(url, timeout)
+                    if downgrade:
+                        result.url = url.replace("https:", "http:", 1)
+                    return result
+
+                with patch("scripts.check_web.urlopen", side_effect=checked), self.assertRaises(ValueError):
+                    check_public_app(origin)

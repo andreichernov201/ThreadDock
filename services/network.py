@@ -1,7 +1,8 @@
-"""Локальный HTTPS-прокси: DNS проверяется при каждом CONNECT, IP фиксируется.
+"""Локальный прокси принимает только CONNECT на порт 443.
 
-yt-dlp и HTTP-адаптеры получают этот прокси. HTTP, внутренние сети и другие
-порты закрыты. FFmpeg читает только локальные файлы с ограничением протоколов.
+Прокси проверяет все адреса в ответе DNS и подключается к публичному IP.
+Если задан MEDIA_EGRESS_SOCKET, эту проверку выполняет шлюз. FFmpeg
+читает только локальные файлы и не использует прокси.
 """
 
 from __future__ import annotations
@@ -10,6 +11,8 @@ import asyncio
 import base64
 import hmac
 import ipaddress
+import os
+import re
 import secrets
 import socket
 from urllib.parse import urlsplit
@@ -37,6 +40,7 @@ async def resolve_public_addresses(host: str, port: int) -> list[tuple[int, str]
         raise UnsafeAddressError(T.SERVICES_NETWORK_HTTPS_REQUIRED)
     results = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     addresses: list[tuple[int, str]] = []
+    # Один запрещённый адрес делает недействительным весь ответ DNS.
     for family, _, _, _, sockaddr in results:
         check_public_ip(sockaddr[0])
         item = (family, sockaddr[0])
@@ -44,7 +48,6 @@ async def resolve_public_addresses(host: str, port: int) -> list[tuple[int, str]
             addresses.append(item)
     if not addresses:
         raise UnsafeAddressError(T.SERVICES_NETWORK_DNS_FAILED)
-    # Если DNS вернул смесь публичных и приватных IP, отклоняется весь ответ.
     return addresses
 
 
@@ -81,12 +84,34 @@ class SafeProxy:
         self._server = None
 
     async def _connect(self, host: str, port: int):
+        gateway = os.getenv("MEDIA_EGRESS_SOCKET")
+        if not gateway:
+            return await self.connect_public(host, port)
+        if port != 443 or not re.fullmatch(r"[A-Za-z0-9.:_-]{1,253}", host):
+            raise UnsafeAddressError(T.SERVICES_NETWORK_HTTPS_REQUIRED)
+        reader, writer = await asyncio.open_unix_connection(gateway)
+        try:
+            writer.write(host.encode("ascii") + b"\n")
+            await writer.drain()
+            if await reader.read(1) != b"+":
+                raise OSError(T.SERVICES_NETWORK_CONNECTION_FAILED)
+            return reader, writer
+        except BaseException:
+            writer.close()
+            raise
+
+    @staticmethod
+    async def connect_public(host: str, port: int):
         addresses = await resolve_public_addresses(host, port)
         last_error: OSError | None = None
-        for family, address in addresses:
+        for index, (family, address) in enumerate(addresses):
             try:
-                # Соединяемся с проверенным ЧИСЛОВЫМ IP: повторного DNS нет.
-                return await asyncio.open_connection(address, port, family=family)
+                # Передаём проверенный IP, чтобы не запрашивать DNS повторно.
+                # Leave time for another checked address when one route stalls.
+                # The caller still owns the overall connection deadline.
+                timeout = 2 if index + 1 < len(addresses) else None
+                async with asyncio.timeout(timeout):
+                    return await asyncio.open_connection(address, port, family=family)
             except OSError as error:
                 last_error = error
         raise OSError(T.SERVICES_NETWORK_CONNECTION_FAILED) from last_error

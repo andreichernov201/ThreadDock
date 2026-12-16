@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
 
+from core.paths import local_path
+
 DeliveryMode = Literal["video", "album", "photos", "audio"]
 
 
@@ -25,6 +27,46 @@ class RenderOptions:
 
 
 @dataclass(frozen=True)
+class CacheScope:
+    """A media audience, independent of the owner of the render preferences."""
+
+    kind: Literal["user", "group", "business", "local"]
+    subject: int = 0
+    business_id: str = ""
+    cookie_profile: str = ""
+
+    @classmethod
+    def user(cls, user_id: int) -> CacheScope:
+        return cls("user", user_id)
+
+    @classmethod
+    def route(cls, chat_id: int, requester_id: int, business_id: str) -> CacheScope:
+        if business_id:
+            return cls("business", chat_id, business_id)
+        if chat_id < 0:
+            return cls("group", chat_id)
+        return cls.user(requester_id)
+
+    def media_key(self, base: str) -> str:
+        # Only explicitly authenticated jobs carry a profile. Existing jobs and
+        # callbacks never gain privileges when an operator expands the allowlist.
+        return f"cookies-v1:{self.cookie_profile}:{base}" if self.cookie_profile else base
+
+    def for_job(self, media_key: str) -> CacheScope:
+        if media_key.startswith("cookies-v1:"):
+            return replace(self, cookie_profile=media_key.split(":", 2)[1])
+        return self
+
+    def key(self, base: str) -> str:
+        return self.stored_key(self.media_key(base))
+
+    def stored_key(self, media_key: str, *, legacy: bool = False) -> str:
+        # v1 could mix public and authenticated responses. Use only for dedup.
+        identity = ["cache-v1" if legacy else "cache-v2", self.kind, self.subject, self.business_id, media_key]
+        return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
 class Destination:
     chat_id: int
     message_id: int
@@ -39,12 +81,23 @@ class Destination:
 class Job:
     id: int
     url: str
-    cache_key: str
+    media_key: str
     destination: Destination
     mode: DeliveryMode
     attempts: int
     progress: int = 0
     render: RenderOptions = RenderOptions()
+
+    @property
+    def cache_scope(self) -> CacheScope:
+        d = self.destination
+        return CacheScope.route(d.chat_id, d.requester_id, d.business_id).for_job(self.media_key)
+
+    @property
+    def cache_key(self) -> str:
+        # The persisted media identity predates audience isolation. Also scope
+        # jobs restored from old databases, including retries and callbacks.
+        return self.cache_scope.stored_key(self.media_key)
 
 
 @dataclass(frozen=True)
@@ -55,6 +108,8 @@ class Asset:
     width: int = 0
     height: int = 0
     photo_filename: str = ""
+    audio_title: str = ""
+    audio_performer: str = ""
 
     @property
     def parts(self) -> tuple[Asset, ...]:
@@ -63,7 +118,12 @@ class Asset:
     def path(self, directory: Path) -> Path:
         if Path(self.filename).name != self.filename or self.filename in {"", ".", ".."}:
             raise ValueError("Invalid asset filename")
-        result = directory / self.filename
+        local_path(directory.parent, directory.name)
+        # Before publication FFmpeg may keep a source and output linked.
+        cached = directory.parent.name == "cache"
+        if cached:
+            local_path(directory.parent.parent, directory.parent.name)
+        result = local_path(directory, self.filename, allow_hardlink=not cached)
         if result.is_symlink() or result.resolve().parent != directory.resolve():
             raise ValueError("Asset escapes its directory")
         return result
@@ -109,6 +169,8 @@ class MediaBundle:
             items = self.originals
         else:
             items = self.media or ((self.video,) if self.video else self.originals)
+            if not items and self.audio:
+                items = (self.audio,)
         # Some clients show native Live Photo messages as stills despite Telegram
         # storing their moving track. Deliver that full track as a regular video;
         # keep the original pair in the bundle for retention and serialization.
@@ -118,17 +180,38 @@ class MediaBundle:
 
     def serialize(self, data_root: Path) -> str:
         data = asdict(self)
-        data["directory"] = self.directory.resolve().relative_to(data_root.resolve()).as_posix()
+        if self.directory.parent.parent.resolve() != data_root.resolve():
+            raise ValueError("Invalid data root")
+        relative = (Path(self.directory.parent.name) / self.directory.name).as_posix()
+        self._cache_directory(data_root, relative)
+        for asset in self.assets:
+            asset.path(self.directory)
+        data["directory"] = relative
         return json.dumps(data, ensure_ascii=False)
 
-    @classmethod
-    def deserialize(cls, payload: str, data_root: Path) -> MediaBundle:
-        data = json.loads(payload)
-        directory = (data_root / data.pop("directory")).resolve()
-        if not directory.is_relative_to(data_root.resolve()) or directory == data_root.resolve():
+    @staticmethod
+    def _cache_directory(data_root: Path, relative: str) -> Path:
+        directory = local_path(data_root, relative)
+        if directory.parent != data_root / "cache":
             raise ValueError("Invalid cache directory")
+        return directory
+
+    @classmethod
+    def deserialize(cls, payload: str, data_root: Path, *, cache_key: str | None = None) -> MediaBundle:
+        data = json.loads(payload)
+        if not isinstance(data, dict):
+            raise ValueError("Invalid cache manifest")
+        directory = cls._cache_directory(data_root, data.pop("directory"))
+        # Production generations are <sha256> or <sha256>-<nonce>.
+        # Aliases must pass the canonical key from the row, never the request key.
+        prefix = directory.name.partition("-")[0]
+        if cache_key is not None and len(prefix) == 64 and prefix != cache_key:
+            raise ValueError("Mismatched cache generation")
         data["video"] = Asset(**data["video"]) if data["video"] else None
         data["originals"] = tuple(Asset(**item) for item in data["originals"])
         data["audio"] = Asset(**data["audio"]) if data["audio"] else None
         data["media"] = tuple(Asset(**item) for item in data.get("media", ()))
-        return cls(directory=directory, **data)
+        bundle = cls(directory=directory, **data)
+        for asset in bundle.assets:
+            asset.path(directory)
+        return bundle

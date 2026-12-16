@@ -3,9 +3,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from core import texts as T
 from core.errors import MediaError
 from core.models import RenderOptions
-from handlers.preferences import change_preference
+from handlers.preferences import change_preference, panel
 from services.application import Application
 from services.delivery import TelegramDelivery
 from tests.support import DatabaseFixture
@@ -23,7 +24,17 @@ class PreferenceTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         )
         self.app = Application(self.settings, self.database, self.bot, None)
 
-    async def test_default_result_is_identical_in_private_group_and_both_business_directions(self):
+    def test_photo_mode_buttons_follow_the_current_language_without_changing_actions(self):
+        for language, labels in (("ru", ["Слайдшоу", "Фото"]), ("en", ["Slideshow", "Photos"])):
+            with self.subTest(language=language), T.use_language(language):
+                _, keyboard = panel("user", 99, self.app)
+                modes = keyboard.inline_keyboard[0]
+                self.assertEqual([button.text.removeprefix("✓ ") for button in modes], labels)
+                self.assertEqual(
+                    [button.callback_data for button in modes], ["pref:mode:slideshow", "pref:mode:photos"]
+                )
+
+    async def test_default_render_preserves_separate_private_group_and_business_caches(self):
         self.database.set_group(-123, True)
         self.database.save_connection("conn", 99, True, True)
         self.database.touch_business_chat("conn", 10, time.time())
@@ -40,8 +51,9 @@ class PreferenceTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             job = self.database.claim(parallel=True)
             results.append((job.cache_key, job.mode, job.render))
             self.database.complete_job(job.id)
-        self.assertEqual(len(set(results)), 1)
-        self.assertEqual(results[0][1:], ("video", RenderOptions()))
+        self.assertEqual(len({result[0] for result in results}), 3)
+        self.assertEqual(results[2], results[3])
+        self.assertEqual({result[1:] for result in results}, {("video", RenderOptions())})
 
     async def test_personal_settings_follow_owner_and_do_not_affect_another_owner_or_group(self):
         self.database.set_preference("user", 99, "photo_seconds", 5)
@@ -56,7 +68,7 @@ class PreferenceTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.database.preferences("user", 20)["photo_seconds"], 3)
         self.assertEqual(self.database.preferences("group", -123)["live_limit"], 0)
         self.database.set_preference("user", 99, "photo_seconds", 2)
-        self.assertEqual(self.database.get_job(job.id)["cache_key"], job.cache_key)
+        self.assertEqual(self.database.get_job(job.id)["cache_key"], job.media_key)
         self.assertEqual(job.render.photo_seconds, 5)
         self.database.complete_job(job.id)
         self.database.request_media(job.id, "photos", 100)

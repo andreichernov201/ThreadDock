@@ -2,25 +2,28 @@
 
 import asyncio
 from collections import OrderedDict
+from contextlib import nullcontext
 from os import stat_result
 from pathlib import Path
 
 from core.errors import MediaError
+from services.media_ipc import RemoteMedia
+from services.preview import PREVIEW_BYTES, preview_command
+from services.preview import VIDEO_FORMATS as VIDEO_FORMATS
 from services.processes import run_process
 
-VIDEO_FORMATS = {"video/mp4": "mov", "video/webm": "matroska"}
-PREVIEW_BYTES = 64 * 1024
 PREVIEW_LIMIT = 64
 PREVIEW_CONCURRENCY = 2
 
 
 class VideoPreviews:
-    def __init__(self, ffmpeg: str):
+    def __init__(self, ffmpeg: str, remote: RemoteMedia | None = None):
+        self.remote = remote
         self.ffmpeg = ffmpeg
         self._cached: OrderedDict[Path, tuple[int, int, bytes]] = OrderedDict()
         self._rendering: dict[Path, asyncio.Future[bytes | None]] = {}
 
-    async def get(self, path: Path, mime_type: str) -> bytes | None:
+    async def get(self, path: Path, mime_type: str, *, materialize=None) -> bytes | None:
         try:
             stat = path.stat()
         except FileNotFoundError:
@@ -37,53 +40,25 @@ class VideoPreviews:
         pending = self._rendering[path] = asyncio.get_running_loop().create_future()
         data = None
         try:
-            data = await self._render(path, mime_type, stat)
+            data = await self._render(path, mime_type, stat, materialize)
             return data
         finally:
             pending.set_result(data)
             del self._rendering[path]
 
-    async def _render(self, path: Path, mime_type: str, stat: stat_result) -> bytes | None:
+    async def _render(self, path: Path, mime_type: str, stat: stat_result, materialize=None) -> bytes | None:
         try:
-            async with asyncio.timeout(5):
-                result = await run_process(
-                    [
-                        self.ffmpeg,
-                        "-nostdin",
-                        "-v",
-                        "error",
-                        "-protocol_whitelist",
-                        "file",
-                        "-f",
-                        VIDEO_FORMATS[mime_type],
-                        "-max_pixels",
-                        "16777216",
-                        "-threads",
-                        "1",
-                        "-i",
-                        str(path),
-                        "-map",
-                        "0:V:0",
-                        "-filter_threads",
-                        "1",
-                        "-vf",
-                        "scale=w='min(384,iw)':h='min(384,ih)':force_original_aspect_ratio=decrease,setsar=1",
-                        "-frames:v",
-                        "1",
-                        "-threads",
-                        "1",
-                        "-c:v",
-                        "libwebp",
-                        "-quality",
-                        "65",
-                        "-f",
-                        "webp",
-                        "pipe:1",
-                    ],
-                    timeout=4,
-                    output_limit=PREVIEW_BYTES,
-                    resource="compute",
-                )
+            async with asyncio.timeout(5), materialize() if materialize else nullcontext(path) as source:
+                if self.remote:
+                    data = await self.remote.preview(source, mime_type)
+                else:
+                    result = await run_process(
+                        preview_command(self.ffmpeg, source, mime_type),
+                        timeout=4,
+                        output_limit=PREVIEW_BYTES,
+                        resource="compute",
+                    )
+                    data = result.stdout if result.returncode == 0 else b""
         except (MediaError, OSError, TimeoutError):
             return None
         try:
@@ -92,8 +67,7 @@ class VideoPreviews:
             return None
         if (actual.st_mtime_ns, actual.st_size) != (stat.st_mtime_ns, stat.st_size):
             return None
-        data = result.stdout
-        if result.returncode or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        if data[:4] != b"RIFF" or data[8:12] != b"WEBP":
             data = b""
         self._cached[path] = (stat.st_mtime_ns, stat.st_size, data)
         if len(self._cached) > PREVIEW_LIMIT:

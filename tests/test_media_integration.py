@@ -162,6 +162,38 @@ class FFmpegIntegrationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mux[mux.index("-c:v") + 1], "copy")
         self.assertEqual((await tools.probe(asset.path(self.root))).stream_count, 2)
 
+    async def test_fit_preserves_aac_packets_and_timing(self):
+        source = self.video_fixture("large.mp4", extra=("-crf", "0"))
+        limit = source.stat().st_size * 2 // 3
+        tools = MediaTools(replace(self.settings, max_upload_bytes=limit))
+        asset, _ = await tools.compatible_video(source, self.root)
+        target = asset.path(self.root)
+        self.assertLessEqual(target.stat().st_size, limit)
+        before, after = await tools.probe(source), await tools.probe(target)
+        self.assertAlmostEqual(before.audio_duration, after.audio_duration, delta=0.03)
+        self.assertAlmostEqual(after.video_duration, after.audio_duration, delta=0.05)
+
+        def audio(path):
+            return subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a", "-c", "copy", "-f", "hash", "-"],
+                capture_output=True,
+                check=True,
+                timeout=20,
+            ).stdout
+
+        self.assertEqual(audio(source), audio(target))
+
+    async def test_pq_tagged_source_tone_maps_to_bt709(self):
+        filters = subprocess.run(["ffmpeg", "-filters"], capture_output=True, timeout=20).stdout
+        if b"zscale" not in filters or b"tonemap " not in filters:
+            self.skipTest("FFmpeg lacks SDR conversion filters")
+        source = self.video_fixture(
+            "pq.mp4", extra=("-x264-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc")
+        )
+        self.assertTrue((await self.tools.probe(source)).hdr)
+        asset, _ = await self.tools.compatible_video(source, self.root)
+        self.assertEqual((await self.tools.probe(asset.path(self.root))).transfer, "bt709")
+
     async def test_incompatible_audio_preserves_compatible_video(self):
         source = self.video_fixture("opus.mkv", audio="libopus")
         self.tools.ffmpeg = AsyncMock(wraps=self.tools.ffmpeg)
@@ -228,6 +260,88 @@ class FFmpegIntegrationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(has_audio)
         self.assertAlmostEqual(info.duration, 3, delta=0.15)
         self.assertEqual(info.video_codec, "h264")
+
+    async def test_audio_only_preserves_real_music_tags_and_embedded_cover(self):
+        src = self.root / "track.m4a"
+        cover = self.fixture("cover.jpg", "blue")
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=1",
+                "-i",
+                str(cover),
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-c:a",
+                "aac",
+                "-c:v",
+                "copy",
+                "-disposition:v",
+                "attached_pic",
+                "-metadata",
+                "title=Тест",
+                "-metadata",
+                "artist=Artist",
+                "-metadata",
+                "album=Album",
+                "-metadata",
+                "album_artist=Ensemble",
+                "-metadata",
+                "track=2/12",
+                "-metadata",
+                "disc=1/2",
+                "-metadata",
+                "date=2026",
+                "-metadata",
+                "genre=Jazz",
+                "-metadata",
+                "comment=https://private.example",
+                str(src),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+        asset = await self.tools.extract_audio(src, self.root)
+        self.assertIsNotNone(asset)
+        self.assertEqual((asset.audio_title, asset.audio_performer), ("Тест", "Artist"))
+        output = await self.tools.probe(asset.path(self.root))
+        self.assertEqual(
+            dict(output.music_tags),
+            {
+                "title": "Тест",
+                "artist": "Artist",
+                "album": "Album",
+                "album_artist": "Ensemble",
+                "track": "2/12",
+                "disc": "1/2",
+                "date": "2026",
+                "genre": "Jazz",
+            },
+        )
+        self.assertIsNotNone(output.cover_stream)
+        info = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format_tags=comment",
+                "-of",
+                "json",
+                str(asset.path(self.root)),
+            ],
+            timeout=10,
+        )
+        self.assertNotIn(b"private.example", info)
 
     async def test_audio_is_extracted_from_cached_video_only_when_requested(self):
         source = self.root / "source.mp4"

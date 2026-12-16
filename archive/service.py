@@ -7,8 +7,11 @@ import logging
 import os
 import secrets
 import shutil
+import tempfile
 import time
 import uuid
+from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from threading import Event
@@ -23,14 +26,26 @@ from aiogram.exceptions import (
 )
 from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
 
+from archive.blobs import (
+    ArchiveBlobStore,
+    BlobRef,
+    LocalBlobStore,
+    ProtectedBlobStore,
+    ensure_directory,
+    sync_publication,
+)
 from archive.config import PREFETCH_TTL, ArchiveSettings
 from archive.content import message_payload
 from archive.exports import bundle_export, write_export
+from archive.outbox import VaultTopicBusy, VaultTopicUncertain
 from archive.previews import VideoPreviews
+from archive.protected import EXPORT_BYTES, SCRATCH_BYTES, AttachmentInput, Scratch, bound_ref, finish_io
 from archive.repository import RETAINED_MESSAGE, ArchiveRepository
 from archive.timezones import zone_info, zoned_quiet_delay
 from core import texts as T
 from core.errors import MediaError
+from core.paths import local_path
+from services.media_ipc import RemoteMedia
 from services.processes import remove_directory
 
 logger = logging.getLogger(__name__)
@@ -63,16 +78,38 @@ def quiet_delay(owner: dict, now: float | None = None) -> float:
 
 
 class ArchiveService:
-    def __init__(self, settings, database, bot, config: ArchiveSettings | None = None):
+    def __init__(
+        self,
+        settings,
+        database,
+        bot,
+        config: ArchiveSettings | None = None,
+        *,
+        blob_store: ArchiveBlobStore | ProtectedBlobStore | None = None,
+        media_admission: asyncio.BoundedSemaphore | None = None,
+    ):
         self.settings, self.database, self.bot = settings, database, bot
         self.config = config or ArchiveSettings.from_environment()
         self.repository = ArchiveRepository(database)
-        self.previews = VideoPreviews(settings.ffmpeg)
-        self.root = settings.data_dir / "archive"
+        self.previews = VideoPreviews(
+            settings.ffmpeg,
+            RemoteMedia.offline_preview(settings, admission=media_admission)
+            if settings.media_mode == "isolated"
+            else None,
+        )
+        self.root = local_path(settings.data_dir, "archive")
+        self.blob_store = blob_store if blob_store is not None else LocalBlobStore(self.root)
+        self.protected = blob_store if isinstance(blob_store, ProtectedBlobStore) else None
+        self.scratch = None
+        if self.protected is not None:
+            if self.protected.root != self.root:
+                raise ValueError("Archive store root mismatch")
+            self.protected.verify_existing(self.repository.db)
+            self.scratch = Scratch(self.protected.scratch)
         self.blobs, self.exports, self.uploads = (self.root / name for name in ("blobs", "exports", "uploads"))
         self.prefetch_cache = self.root / "cache"
         for path in (self.blobs, self.exports, self.uploads, self.prefetch_cache):
-            path.mkdir(parents=True, exist_ok=True)
+            ensure_directory(local_path(self.root, path.name))
         self.stopping = asyncio.Event()
         self._urgent_ready = asyncio.Event()
         self.task: asyncio.Task | None = None
@@ -235,7 +272,8 @@ class ArchiveService:
         removed = self.repository.stage_untriggered_media()
         for relative_path in removed:
             self.safe_path(relative_path, self.blobs).unlink(missing_ok=True)
-        self._migrate_legacy_prefetch()
+        if self.protected is None:
+            self._migrate_legacy_prefetch()
         self._maintain_prefetch_cache(time.time(), reconcile=True)
         cancelled = self.repository.retire_caption_downloads()
         logger.info("archive_policy retired_blobs=%s cancelled_caption_jobs=%s", len(removed), cancelled)
@@ -381,7 +419,7 @@ class ArchiveService:
                     elif task["kind"] == "reply":
                         self.repository.task_status(identifier, "failed", code="reply_retired")
                         if upload := task["payload"].get("upload"):
-                            self.safe_path(upload, self.uploads).unlink(missing_ok=True)
+                            self.safe_path(upload, self.uploads / str(owner["owner_id"])).unlink(missing_ok=True)
                         return
                     elif task["kind"] == "vault_prompt":
                         await self._vault_prompt(task, owner)
@@ -403,6 +441,11 @@ class ArchiveService:
                     code="shutdown",
                 )
             raise
+        except VaultTopicBusy:
+            self.repository.task_status(identifier, "pending", code="vault_topic_busy", delay=0.5)
+        except VaultTopicUncertain:
+            self.repository.task_status(identifier, "uncertain", code="vault_topic_uncertain")
+            self.repository.record_error("vault_topic_uncertain")
         except TelegramRetryAfter as error:
             self.repository.task_status(identifier, "pending", code="rate_limit", delay=error.retry_after + 1)
         except (TelegramNetworkError, TelegramServerError, TimeoutError):
@@ -421,7 +464,7 @@ class ArchiveService:
             code = error.code if isinstance(error, MediaError) else type(error).__name__
             self.repository.task_status(identifier, "failed", code=code)
             self.repository.record_error(code)
-            logger.exception("archive_task=%s kind=%s code=%s", identifier, task["kind"], code)
+            logger.error("archive_task=%s kind=%s code=%s", identifier, task["kind"], code)
 
     async def _notify(self, task: dict, owner: dict):
         if not owner["notify_enabled"] or owner["paused"]:
@@ -592,40 +635,45 @@ class ArchiveService:
             self._promote_prefetched(media)
             media = lookup(owner["owner_id"], media["id"])
         elif media["cache_expires_at"] is not None and media["cache_expires_at"] <= time.time():
-            self._discard_prefetch(media)
+            if not self._discard_prefetch(media):
+                return
         if media["size"] <= self.config.media_download_bytes and not media["local_path"]:
             budget = self._archive_download_budget(media["size"], prefetch)
             reserved = min(budget, media["size"] or self.config.media_download_bytes)
             if budget > 0 and budget >= media["size"]:
                 path = self._media_path(media, self.prefetch_cache if prefetch else self.blobs)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                partial = path.with_suffix(".part")
-                self._reserved_bytes += reserved
+                ensure_directory(path.parent)
+                partial = path.with_name(f"{path.name}.{uuid.uuid4().hex}.part")
+                charged = self.protected.stored_size(reserved) if self.protected else reserved
+                self._reserved_bytes += charged
                 try:
-                    with partial.open("wb") as output:
-                        await self.bot.download(
-                            media["file_id"],
-                            destination=LimitedWriter(output, reserved),
-                            timeout=30 if task["payload"].get("urgent") else 60,
-                        )
-                    # An event or an opt-out may have arrived while the file was downloading.
+                    actual = await self._receive_media(media, partial, reserved, task["payload"].get("urgent"))
+                    self.safe_path(partial.relative_to(self.root), path.parent)
+                    # Consent or retention may have changed during the download or encryption.
                     current = self.repository.media(owner["owner_id"], media["id"])
-                    if current:
-                        self._store_archive_file(current, partial)
+                    if current and not current["local_path"]:
+                        self._store_archive_file(current, partial, actual)
                     elif prefetch and self.repository.staged_media(owner["owner_id"], media["id"]):
+                        if self.protected and path.exists():
+                            raise FileExistsError("Archive cache entry already present")
                         partial.replace(path)
-                        with self.repository.db:
-                            self.repository.db.execute(
-                                "INSERT INTO archive_media_cache(media_id,size,expires_at) VALUES (?,?,?)",
-                                (media["id"], path.stat().st_size, time.time() + PREFETCH_TTL),
-                            )
+                        sync_publication(partial, path)
+                        try:
+                            with self.repository.db:
+                                self.repository.db.execute(
+                                    "INSERT INTO archive_media_cache(media_id,size,expires_at) VALUES (?,?,?)",
+                                    (media["id"], actual, time.time() + PREFETCH_TTL),
+                                )
+                        except BaseException:
+                            path.unlink(missing_ok=True)
+                            raise
                 except (TelegramBadRequest, TelegramForbiddenError, MediaError, OSError) as error:
                     code = "get_file_rejected" if isinstance(error, TelegramAPIError) else type(error).__name__
                     self.repository.record_error(f"archive_media:{code}")
                     self._media_status(media, "protected" if media["protected"] else "remote", prefetch)
                 finally:
-                    self._reserved_bytes -= reserved
-                    partial.unlink(missing_ok=True)
+                    self._reserved_bytes -= charged
+                    self.safe_path(partial.relative_to(self.root), path.parent).unlink(missing_ok=True)
             else:
                 self._media_status(media, "storage_full", prefetch)
         elif media["size"] > self.config.media_download_bytes:
@@ -643,14 +691,51 @@ class ArchiveService:
             if current := self.repository.media(owner["owner_id"], media["id"]):
                 await self._copy_to_vault(task, owner, current)
 
+    async def _receive_media(self, media: dict, partial: Path, limit: int, urgent: bool) -> int:
+        async def receive(output):
+            writer = LimitedWriter(output, limit)
+            await self.bot.download(media["file_id"], destination=writer, timeout=30 if urgent else 60)
+            return writer.written
+
+        if not self.protected:
+            with partial.open("xb") as output:
+                await receive(output)
+                output.flush()
+                await finish_io(os.fsync, output.fileno())
+            return partial.stat().st_size
+        # The plaintext descriptor has no directory entry and never touches the data volume.
+        with self.scratch.reserve(limit), tempfile.TemporaryFile(dir=self.scratch.root) as output:
+            size = await receive(output)
+            if not size or (media["size"] and media["size"] != size):
+                raise OSError("Incomplete archive download")
+            ref = BlobRef(media["owner_id"], media["id"], size)
+            await finish_io(self.protected.seal_partial, ref, output, partial)
+            return size
+
     def _archive_download_budget(self, size: int, prefetch: bool) -> int:
         stored = self.repository.db.execute(
             """SELECT (SELECT coalesce(sum(size),0) FROM archive_media WHERE local_path IS NOT NULL)
             + (SELECT coalesce(sum(size),0) FROM archive_media_cache)"""
         ).fetchone()[0]
         free = shutil.disk_usage(self.root).free
-        available = min(self.config.storage_bytes - stored, free - self.settings.min_free_bytes) - self._reserved_bytes
         required = size or self.config.media_download_bytes
+        overhead = 0
+        if self.protected:
+            if required > SCRATCH_BYTES - self.scratch.reserved:
+                return 0
+            overhead = self.protected.stored_size(required) - required
+            count, blocks = self.repository.db.execute(
+                """SELECT count(*),coalesce(sum((size+65535)/65536),0) FROM (
+                   SELECT size FROM archive_media WHERE local_path IS NOT NULL UNION ALL
+                   SELECT size FROM archive_media_cache)"""
+            ).fetchone()
+            prefix = self.protected.stored_size(0)
+            stored += count * prefix + blocks * (self.protected.stored_size(1) - prefix - 1)
+        available = (
+            min(self.config.storage_bytes - stored, free - self.settings.min_free_bytes)
+            - self._reserved_bytes
+            - overhead
+        )
         if prefetch or available >= required:
             return min(available, self.config.media_download_bytes)
         candidates = self.repository.db.execute(
@@ -661,14 +746,17 @@ class ArchiveService:
             if row["id"] in self._media_in_flight:
                 continue
             try:
-                self._discard_prefetch(row)
+                if not self._discard_prefetch(row):
+                    continue
             except OSError:
-                logger.warning("archive_cache eviction_failed media=%s", row["id"], exc_info=True)
+                logger.warning("archive_cache eviction_failed media=%s", row["id"])
                 continue
-            stored -= row["size"]
+            stored -= self.protected.stored_size(row["size"]) if self.protected else row["size"]
             free = shutil.disk_usage(self.root).free
             available = (
-                min(self.config.storage_bytes - stored, free - self.settings.min_free_bytes) - self._reserved_bytes
+                min(self.config.storage_bytes - stored, free - self.settings.min_free_bytes)
+                - self._reserved_bytes
+                - overhead
             )
             if available >= required:
                 break
@@ -676,35 +764,62 @@ class ArchiveService:
 
     def _media_path(self, media: dict, parent: Path) -> Path:
         relative = parent.relative_to(self.root) / str(media["owner_id"]) / media["id"]
-        return self.safe_path(relative, parent)
-
-    def _store_archive_file(self, media: dict, source: Path) -> None:
-        target = self._media_path(media, self.blobs)
-        size = source.stat().st_size
-        if source != target:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            source.replace(target)
-        with self.repository.db:
-            self.repository.db.execute(
-                "UPDATE archive_media SET local_path=?,size=?,status='ready' WHERE owner_id=? AND id=?",
-                (target.relative_to(self.root).as_posix(), size, media["owner_id"], media["id"]),
+        if self.protected:
+            return self.protected.encrypted_path(
+                BlobRef(media["owner_id"], media["id"], 0), cached=parent == self.prefetch_cache
             )
-            self.repository.db.execute("DELETE FROM archive_media_cache WHERE media_id=?", (media["id"],))
+        if parent == self.blobs:
+            return self.blob_store.path(media["owner_id"], relative.as_posix())
+        return self.safe_path(relative, parent / str(media["owner_id"]))
+
+    def _store_archive_file(self, media: dict, source: Path, actual: int | None = None) -> None:
+        if self.protected:
+            ref = BlobRef(media["owner_id"], media["id"], media["size"] if actual is None else actual)
+            stored = self.protected.promote(ref, source)
+        else:
+            stored = self.blob_store.publish(media["owner_id"], media["id"], source)
+        try:
+            with self.repository.db:
+                saved = self.repository.db.execute(
+                    "UPDATE archive_media SET local_path=?,size=?,status='ready' WHERE owner_id=? AND id=?",
+                    (stored.relative, stored.size, media["owner_id"], media["id"]),
+                )
+                if saved.rowcount != 1:
+                    raise LookupError("Attachment no longer retained")
+                self.repository.db.execute("DELETE FROM archive_media_cache WHERE media_id=?", (media["id"],))
+        except BaseException:
+            if self.protected and (target := self.protected.encrypted_path(ref)) != source:
+                target.rename(source)
+                sync_publication(target, source)
+            raise
 
     def _promote_prefetched(self, media: dict) -> None:
         cached = self._media_path(media, self.prefetch_cache)
         # Recover a move interrupted between the file rename and the database commit.
         source = cached if cached.is_file() else self._media_path(media, self.blobs)
         if source.is_file():
-            self._store_archive_file(media, source)
+            if self.protected:
+                row = self.repository.db.execute(
+                    "SELECT size FROM archive_media_cache WHERE media_id=? AND pinned=1", (media["id"],)
+                ).fetchone()
+                if not row:
+                    raise LookupError("Missing pinned attachment receipt")
+                self._store_archive_file(media, source, row[0])
+            else:
+                self._store_archive_file(media, source)
+        elif self.protected:
+            raise FileNotFoundError("Missing pinned archive attachment")
         else:
             with self.repository.db:
                 self.repository.db.execute("DELETE FROM archive_media_cache WHERE media_id=?", (media["id"],))
 
-    def _discard_prefetch(self, media: dict) -> None:
-        self._media_path(media, self.prefetch_cache).unlink(missing_ok=True)
-        with self.repository.db:
-            self.repository.db.execute("DELETE FROM archive_media_cache WHERE media_id=?", (media["id"],))
+    def _discard_prefetch(self, media: dict) -> bool:
+        path = self._media_path(media, self.prefetch_cache)
+        if not self.repository.drop_prefetch_cache(media["owner_id"], media["id"]):
+            return False
+        # A failed unlink leaves only an orphan: the next sweep can retry it.
+        path.unlink(missing_ok=True)
+        return True
 
     def _migrate_legacy_prefetch(self) -> None:
         rows = self.repository.db.execute(
@@ -712,24 +827,28 @@ class ArchiveService:
         ).fetchall()
         now = time.time()
         for media in rows:
-            legacy = self.safe_path(media["local_path"], self.blobs)
+            legacy = self.blob_store.path(media["owner_id"], media["local_path"])
             cached = self._media_path(media, self.prefetch_cache)
             source = legacy if legacy.is_file() else cached
+            expired = False
             with self.repository.db:
                 if source.is_file():
                     file = source.stat()
                     expires = file.st_mtime + PREFETCH_TTL
                     if expires > now:
                         if source != cached:
-                            cached.parent.mkdir(parents=True, exist_ok=True)
+                            ensure_directory(cached.parent)
                             source.replace(cached)
+                            sync_publication(source, cached)
                         self.repository.db.execute(
                             "INSERT OR IGNORE INTO archive_media_cache(media_id,size,expires_at) VALUES (?,?,?)",
                             (media["id"], file.st_size, expires),
                         )
                     else:
-                        source.unlink(missing_ok=True)
+                        expired = True
                 self.repository.db.execute("UPDATE archive_media SET local_path=NULL WHERE id=?", (media["id"],))
+            if expired:
+                source.unlink(missing_ok=True)
 
     def _media_status(self, media: dict, status: str, prefetch: bool):
         if not prefetch:
@@ -748,15 +867,35 @@ class ArchiveService:
             or await self.bot.get_chat_member_count(owner["vault_chat_id"]) > 2
         ):
             raise MediaError(T.text("ARCHIVE_SERVICE_VAULT_NOT_PRIVATE"), code="vault_not_private")
-        topic_id = media["topic_id"]
+        # Privacy checks yield to other workers. Re-read the destination and topic before any side effect.
+        vault_id = owner["vault_chat_id"]
+        current_owner = self.repository.owner(owner["owner_id"])
+        current = self.repository.media(owner["owner_id"], media["id"])
+        if (
+            not current_owner
+            or current_owner["vault_chat_id"] != vault_id
+            or not current
+            or current["vault_message_id"]
+            or current["protected"]
+            or current["ephemeral"]
+        ):
+            return
+        topic_id = current["topic_id"]
         if topic_id is None:
-            topic = await self.bot.create_forum_topic(owner["vault_chat_id"], name=media["chat_title"][:128])
-            topic_id = topic.message_thread_id
-            with self.repository.db:
-                self.repository.db.execute(
-                    "UPDATE archive_chats SET topic_id=? WHERE owner_id=? AND id=?",
-                    (topic_id, owner["owner_id"], media["chat_id"]),
-                )
+            chat_id = current["chat_id"]
+            self.repository.begin_vault_topic(task, chat_id, vault_id)
+            try:
+                topic = await self.bot.create_forum_topic(vault_id, name=current["chat_title"][:128])
+                topic_id = topic.message_thread_id
+                if type(topic_id) is not int or topic_id <= 0:
+                    raise VaultTopicUncertain
+                self.repository.finish_vault_topic(task, chat_id, vault_id, topic_id)
+            except (TelegramRetryAfter, TelegramBadRequest, TelegramForbiddenError):
+                self.repository.finish_vault_topic(task, chat_id, vault_id, None)
+                raise
+            except Exception as error:
+                # A malformed response or a failed receipt transaction is also an unknown outcome.
+                raise VaultTopicUncertain from error
         message = self.repository.message(owner["owner_id"], media["message_id"])
         current = self.repository.media(owner["owner_id"], media["id"])
         if message is None or current is None or current["protected"] or current["ephemeral"]:
@@ -792,6 +931,25 @@ class ArchiveService:
         )
         return f"{label} · {message['chat_title']}\n{message['body']}"[:1000]
 
+    def _attachment_input(self, media):
+        if not media["local_path"]:
+            return None
+        if not self.protected:
+            path = self.blob_store.path(media["owner_id"], media["local_path"])
+            return FSInputFile(path, filename=media["filename"]) if path.is_file() else None
+        ref = bound_ref(media)
+        path = self.protected.encrypted_path(ref)
+        if not path.is_file():
+            return None
+        self.protected.check_file(ref, path)
+
+        def authorize():
+            current = self.repository.media(ref.owner_id, ref.identifier)
+            if not current or current["protected"] or bound_ref(current) != ref:
+                raise LookupError("Attachment no longer available")
+
+        return AttachmentInput(media["filename"], self.protected, ref, authorize)
+
     async def _send_file(
         self, chat_id: int, media: dict, *, caption: str = "", topic_id=None, business_id=None, reply_to=None
     ):
@@ -803,13 +961,15 @@ class ArchiveService:
 
             options["reply_parameters"] = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
         kind, value = media["kind"], media["file_id"]
-        local = self.safe_path(media["local_path"], self.blobs) if media["local_path"] else None
+        local = self._attachment_input(media)
         if kind == "live_photo":
-            if not local or not local.is_file():
+            if not local:
                 raise MediaError(T.text("ARCHIVE_WEB_REMOTE_MEDIA"), code="live_photo_unavailable")
-            kind, value = "video", FSInputFile(local, filename=media["filename"])
-        elif media["ephemeral"] and local is not None:
-            value = FSInputFile(local, filename=media["filename"])
+            kind, value = "video", local
+        elif media["ephemeral"]:
+            if local is None:
+                raise MediaError(T.text("ARCHIVE_WEB_EPHEMERAL_COPY_MISSING"), code="ephemeral_copy_missing")
+            value = local
         if kind not in {"sticker", "video_note"}:
             options["caption"] = caption
         send = getattr(self.bot, f"send_{kind}")
@@ -818,12 +978,11 @@ class ArchiveService:
         except TelegramBadRequest as error:
             if (
                 not local
-                or not local.is_file()
                 or not isinstance(value, str)
                 or not any(text in error.message.lower() for text in ("file identifier", "file reference"))
             ):
                 raise
-            return await send(**options, **{kind: FSInputFile(local, filename=media["filename"])})
+            return await send(**options, **{kind: local})
 
     async def _sync_copies(self, task: dict, owner: dict):
         if not owner["vault_chat_id"]:
@@ -873,14 +1032,18 @@ class ArchiveService:
     def check_media_send(self, media: dict) -> None:
         if media["protected"]:
             raise MediaError(T.text("ARCHIVE_WEB_PROTECTED_MEDIA"), code="protected_media")
-        if media["ephemeral"] and (
-            not media["local_path"] or not self.safe_path(media["local_path"], self.blobs).is_file()
-        ):
+        if media["ephemeral"] and self._attachment_input(media) is None:
             raise MediaError(T.text("ARCHIVE_WEB_EPHEMERAL_COPY_MISSING"), code="ephemeral_copy_missing")
 
     async def _export(self, task: dict, owner: dict) -> dict:
         owner_id = owner["owner_id"]
-        folder = self.exports / str(owner_id) / uuid.uuid4().hex
+        if not self.repository.export_authorized(owner_id, task["id"]):
+            raise MediaError(T.text("ARCHIVE_SERVICE_EXPORT_INVALIDATED"), code="export_invalidated")
+        folder = self.safe_path(Path("exports") / str(owner_id) / uuid.uuid4().hex, self.exports)
+        with self.scratch.directory(EXPORT_BYTES) if self.scratch else nullcontext(folder) as workspace:
+            return await self._pack_and_deliver(task, owner_id, workspace)
+
+    async def _pack_and_deliver(self, task: dict, owner_id: int, folder: Path) -> dict:
         format_name = task["payload"].get("format", "json")
         chat_id = self.repository.chat_id_for(owner_id, task["payload"].get("chat_id", 0))
         limit = self.settings.max_upload_bytes
@@ -893,31 +1056,44 @@ class ArchiveService:
                 format_name=format_name,
                 chat_id=chat_id,
                 max_part_bytes=min(10_000_000, limit - 131_072),
+                max_total_bytes=EXPORT_BYTES // 2 if self.scratch else None,
             )
             rows = self.repository.db.execute(
-                f"""SELECT a.id,a.filename,a.kind,a.status,a.local_path,c.telegram_id AS chat_id,
-                m.telegram_id AS message_id FROM archive_media a JOIN archive_messages m ON m.id=a.message_id
-                JOIN archive_chats c ON m.chat_id=c.id
+                f"""SELECT a.id,a.filename,a.kind,a.status,a.local_path,a.size,a.owner_id,c.telegram_id AS chat_id,
+                m.telegram_id AS message_id FROM archive_media a JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id
+                JOIN archive_chats c ON m.chat_id=c.id AND c.owner_id=m.owner_id
                 WHERE a.owner_id=? AND {RETAINED_MESSAGE} AND (?=0 OR m.chat_id=?) ORDER BY m.id,a.rowid""",
                 (owner_id, chat_id, chat_id),
             ).fetchall()
             attachments = []
             for row in rows:
                 item = dict(row)
-                relative = item.pop("local_path")
-                path = self.safe_path(relative, self.blobs) if relative else None
-                item["path"] = path if path and path.is_file() else None
-                item["status"] = "included" if item["path"] else "missing_local_file" if path else row["status"]
+                relative = item["local_path"]
+                if self.protected and relative:
+                    ref = bound_ref(item)
+                    path = self.protected.encrypted_path(ref)
+                    if path.is_file():
+                        item["stream"] = (self.protected, ref)
+                    item["path"] = None
+                else:
+                    path = self.blob_store.path(owner_id, relative) if relative else None
+                    item["path"] = path if path and path.is_file() else None
+                for field in ("owner_id", "size", "local_path"):
+                    del item[field]
+                if relative:
+                    item["status"] = "included" if item["path"] or item.get("stream") else "missing_local_file"
                 attachments.append(item)
-            packing = asyncio.create_task(asyncio.to_thread(bundle_export, files, attachments, limit, stopped))
-            try:
-                files = await asyncio.shield(packing)
-            except asyncio.CancelledError:
-                stopped.set()
-                await asyncio.gather(packing, return_exceptions=True)
-                raise
+            files = await finish_io(
+                bundle_export,
+                files,
+                attachments,
+                limit,
+                stopped,
+                on_cancel=stopped.set,
+                **({"max_total_bytes": EXPORT_BYTES} if self.scratch else {}),
+            )
             for index, path in enumerate(files):
-                if stopped.is_set():
+                if stopped.is_set() or not self.repository.export_authorized(owner_id, task["id"]):
                     raise MediaError(T.text("ARCHIVE_SERVICE_EXPORT_INVALIDATED"), code="export_invalidated")
                 self.repository.task_status(task["id"], "sending")
                 try:
@@ -939,7 +1115,7 @@ class ArchiveService:
             return {"parts": len(files)}
         finally:
             self._active_exports.pop(owner_id)
-            if folder.exists():
+            if not self.scratch and folder.exists():
                 remove_directory(folder, self.exports)
 
     def invalidate_export(self, owner_id: int):
@@ -948,26 +1124,34 @@ class ArchiveService:
 
     def safe_path(self, relative: str, parent: Path | None = None) -> Path:
         parent = parent or self.root
-        original = self.root / relative
-        path = original.resolve()
-        if not path.is_relative_to(parent.resolve()) or path == parent.resolve() or original.is_symlink():
+        local_path(self.root.parent, self.root.name)
+        path = local_path(self.root, relative)
+        if not path.is_relative_to(parent) or path == parent:
             raise ValueError("Invalid archive path")
         return path
 
+    def _retained_blob_paths(self, owner_id: int | None = None) -> set[str]:
+        # A pinned promotion may have moved the file but not committed its final path.
+        rows = self.repository.db.execute(
+            """SELECT a.local_path,a.owner_id,a.id,p.size FROM archive_media a
+               LEFT JOIN archive_media_cache p ON p.media_id=a.id
+               WHERE (a.local_path IS NOT NULL OR p.pinned=1) AND (? IS NULL OR a.owner_id=?)""",
+            (owner_id, owner_id),
+        )
+        return {
+            path if path is not None else BlobRef(owner, identifier, size).relative
+            for path, owner, identifier, size in rows
+        }
+
     def cleanup_owner_blobs(self, owner_id: int):
         folder = self.blobs / str(owner_id)
-        known = {
-            row[0]
-            for row in self.repository.db.execute(
-                "SELECT local_path FROM archive_media WHERE owner_id=? AND local_path IS NOT NULL", (owner_id,)
-            )
-        }
+        known = self._retained_blob_paths(owner_id)
         for path in folder.glob("*"):
             if (
                 path.is_file()
                 and not path.is_symlink()
                 and path.relative_to(self.root).as_posix() not in known
-                and path.stem not in self._media_in_flight
+                and path.name.split(".", 1)[0] not in self._media_in_flight
             ):
                 self.safe_path(path.relative_to(self.root).as_posix(), folder).unlink()
         self._clean_prefetch_orphans(owner_id)
@@ -982,7 +1166,7 @@ class ArchiveService:
             if (
                 not path.is_symlink()
                 and path.is_file()
-                and path.stem not in self._media_in_flight
+                and path.name.split(".", 1)[0] not in self._media_in_flight
                 and (path.parent.name, path.name) not in known
             ):
                 self.safe_path(path.relative_to(self.root), self.prefetch_cache).unlink(missing_ok=True)
@@ -1004,10 +1188,10 @@ class ArchiveService:
                 ):
                     self._discard_prefetch(row)
             except OSError:
-                logger.warning("archive_cache maintenance_failed media=%s", row["id"], exc_info=True)
+                logger.warning("archive_cache maintenance_failed media=%s", row["id"])
         self._clean_prefetch_orphans()
 
-    async def bind_vault(self, owner_id: int, chat_id: int):
+    async def bind_vault(self, owner_id: int, chat_id: int, *, reauthorize: Callable[[], object] | None = None):
         chat = await self.bot.get_chat(chat_id)
         owner_member = await self.bot.get_chat_member(chat_id, owner_id)
         bot_member = await self.bot.get_chat_member(chat_id, self.bot.id)
@@ -1021,6 +1205,8 @@ class ArchiveService:
             or await self.bot.get_chat_member_count(chat_id) > 2
         ):
             raise ValueError(T.text("ARCHIVE_SERVICE_VAULT_REQUIREMENTS"))
+        if reauthorize is not None:
+            reauthorize()
         if self.repository.owner(owner_id)["vault_chat_id"] == chat_id:
             return
         with self.repository.db:
@@ -1110,21 +1296,22 @@ class ArchiveService:
                 (now - 7 * 86400,),
             )
         self._maintain_prefetch_cache(now)
-        known = {
-            row[0]
-            for row in self.repository.db.execute("SELECT local_path FROM archive_media WHERE local_path IS NOT NULL")
-        }
+        known = self._retained_blob_paths()
         for path in self.blobs.glob("*/*"):
             if (
                 path.is_file()
                 and not path.is_symlink()
                 and path.relative_to(self.root).as_posix() not in known
+                and path.name.split(".", 1)[0] not in self._media_in_flight
                 and path.stat().st_mtime < now - 3600
             ):
-                path.unlink()
+                self.safe_path(path.relative_to(self.root), self.blobs).unlink()
         self.previews.forget_missing()
         for parent in (self.exports, self.uploads):
             for path in parent.glob("*/*"):
+                if path.is_symlink() or path.parent.is_symlink():
+                    continue
+                path = self.safe_path(path.relative_to(self.root), parent)
                 if path.stat().st_mtime < now - 86400:
                     if path.is_dir():
                         remove_directory(path, parent)

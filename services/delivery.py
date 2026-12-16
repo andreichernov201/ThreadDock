@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+from pathlib import Path
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
@@ -20,8 +21,10 @@ from config import Settings
 from core import texts as T
 from core.errors import MediaError, MissingAsset
 from core.models import Asset, Destination, Job, MediaBundle
+from core.scheduling import upload_timeout
 from services.access import sender_permitted
 from services.comments import comment_caption
+from services.cookies import job_permitted
 from storage.database import Database
 
 logger = logging.getLogger(__name__)
@@ -77,9 +80,10 @@ async def send_single(bot, asset, value, options, *, title="", markup=None):
         return await bot.send_audio(
             **options,
             audio=value,
-            title=title[:64],
+            title=asset.audio_title or title[:64],
             duration=int(asset.duration),
             reply_markup=markup,
+            **({"performer": asset.audio_performer} if asset.audio_performer else {}),
         )
     if asset.kind == "photo":
         return await bot.send_photo(**options, photo=value, reply_markup=markup)
@@ -113,13 +117,19 @@ class TelegramDelivery:
             await self.bot.send_message(**target_options(destination), text=text, reply_markup=markup)
 
     def cached(self, job: Job) -> MediaBundle | None:
+        if not job_permitted(self.settings, job):
+            return None
         return self.database.get_delivery_cache(self.bot.id, job.cache_key, job.mode)
 
-    def _check_deadline(self, job: Job) -> None:
-        if self.database.request_remaining(job.id, self.settings.request_timeout) <= 0:
+    def _check_send(self, job: Job) -> float:
+        if not job_permitted(self.settings, job):
+            raise MediaError(T.text("SERVICES_DELIVERY_PERMISSION_REVOKED"), code="permission_revoked")
+        remaining = self.database.request_remaining(job.id, self.settings.request_timeout)
+        if remaining <= 0:
             raise MediaError(
                 T.text("DOWNLOAD_TIME_LIMIT").format(seconds=int(self.settings.request_timeout)), code="request_expired"
             )
+        return remaining
 
     def _input(self, job: Job, bundle: MediaBundle, asset: Asset, *, use_cache: bool = True):
         cached = self.database.file_id(self.bot.id, job.cache_key, asset.filename, asset.kind) if use_cache else None
@@ -150,7 +160,10 @@ class TelegramDelivery:
 
     async def _send_piece(self, job: Job, bundle: MediaBundle, assets: tuple[Asset, ...], use_cache: bool, caption=""):
         inputs = [self._input(job, bundle, asset, use_cache=use_cache) for asset in assets]
+        size = sum(Path(value.path).stat().st_size for value in inputs if isinstance(value, FSInputFile))
         options = target_options(job.destination)
+        options["request_timeout"] = upload_timeout(size, self._check_send(job))
+        self.database.status(job.id, "sending")
         caption_options = {"caption": comment_caption(caption), "parse_mode": None} if caption else {}
         if len(assets) > 1:
             return await send_group(self.bot, assets, inputs, options, caption_options)
@@ -163,7 +176,11 @@ class TelegramDelivery:
     async def deliver(self, job: Job, bundle: MediaBundle) -> None:
         if not self.database.business_delivery_allowed(job.id):
             raise MediaError("", code="business_standby")
-        if not self.permitted(job.destination) or not await sender_permitted(self.bot, self.database, job.destination):
+        if (
+            not job_permitted(self.settings, job)
+            or not self.permitted(job.destination)
+            or not await sender_permitted(self.bot, self.database, job.destination)
+        ):
             raise MediaError(T.text("SERVICES_DELIVERY_PERMISSION_REVOKED"), code="permission_revoked")
         items = bundle.items(job.mode)
         if not items:
@@ -181,10 +198,8 @@ class TelegramDelivery:
                 index > job.progress and not await sender_permitted(self.bot, self.database, job.destination)
             ):
                 raise MediaError(T.text("SERVICES_DELIVERY_SEND_PERMISSION_REVOKED"), code="permission_revoked")
-            self._check_deadline(job)
             started = time.monotonic()
             outcome = "error"
-            self.database.status(job.id, "sending")
             try:
                 caption = bundle.comment if index == 0 and job.mode != "audio" else ""
                 try:
@@ -200,8 +215,6 @@ class TelegramDelivery:
                         self.bot, self.database, job.destination
                     ):
                         raise MediaError(T.text("SERVICES_DELIVERY_SEND_PERMISSION_REVOKED"), code="permission_revoked")
-                    self._check_deadline(job)
-                    self.database.status(job.id, "sending")
                     messages = await self._send_piece(job, bundle, piece, use_cache=False, caption=caption)
                 # Save checkpoint before cache writes: a crash must not replay an accepted album.
                 self.database.delivered_piece(job.id, index, [message.message_id for message in messages])

@@ -79,6 +79,9 @@ def response_error(status: int, headers: Mapping[str, str]) -> MediaError:
 
 
 class PublicHttp:
+    def __init__(self, *, download_timeout: float = 300):
+        self.file_timeout = aiohttp.ClientTimeout(total=download_timeout, connect=8, sock_read=8)
+
     async def __aenter__(self) -> PublicHttp:
         self.proxy = await SafeProxy().__aenter__()
         self.session = aiohttp.ClientSession(
@@ -166,7 +169,8 @@ class PublicHttp:
         try:
             for attempt in range(2):
                 try:
-                    result = await self._get(url, limit, destination, budget)
+                    async with asyncio.timeout(self.file_timeout.total if destination is not None else None):
+                        result = await self._get(url, limit, destination, budget)
                 except MediaError as error:
                     if (
                         attempt
@@ -181,6 +185,9 @@ class PublicHttp:
                 else:
                     outcome = "ok"
                     return result
+        except TimeoutError as error:
+            outcome = "network"
+            raise MediaError(T.SERVICES_HTTP_SOURCE_UNAVAILABLE, code="network", retryable=True) from error
         except OSError:
             outcome = "storage_error"
             raise
@@ -192,10 +199,11 @@ class PublicHttp:
             )
 
     async def _get(self, url: str, limit: int, destination: Path | None, budget: DownloadBudget | None) -> HttpResult:
+        options = {"timeout": self.file_timeout} if destination is not None else {}
         try:
             for _ in range(8):
                 check_https_url(url)
-                async with self.session.get(url, proxy=self.proxy.url, allow_redirects=False) as response:
+                async with self.session.get(url, proxy=self.proxy.url, allow_redirects=False, **options) as response:
                     if response.status in REDIRECT_STATUS:
                         if not (location := response.headers.get("Location")):
                             break

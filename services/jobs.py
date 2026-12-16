@@ -21,22 +21,36 @@ from core import texts as T
 from core.errors import MediaError, MissingAsset
 from core.logging import log_context
 from core.models import Job, RenderOptions
+from services.cookies import job_permitted
 from services.delivery import TelegramDelivery
+from services.links import LinkError, normalize_url
+from services.media_failures import classify
+from services.media_ipc import media_budget
+from services.phase_metrics import KEY, PhaseMetrics
 from services.pipeline import KeyedLocks, MediaPipeline
-from storage.database import Database
+from services.ports import JobQueueStore, JobState
 
 logger = logging.getLogger(__name__)
 
 
 class JobQueue:
-    def __init__(self, settings: Settings, database: Database, pipeline: MediaPipeline, delivery: TelegramDelivery):
+    def __init__(
+        self, settings: Settings, database: JobQueueStore, pipeline: MediaPipeline, delivery: TelegramDelivery
+    ):
         self.settings, self.database, self.pipeline, self.delivery = settings, database, pipeline, delivery
+        self.metrics = PhaseMetrics()
         self.stopping = asyncio.Event()
         self.changed = asyncio.Event()
         self.tasks: list[asyncio.Task] = []
         self.prepared = {}
         self.processing: dict[int, asyncio.Task] = {}
         self.delivery_locks = KeyedLocks()
+
+    def _active_job(self, job_id: int) -> JobState:
+        row = self.database.get_job(job_id)
+        if row is None:
+            raise RuntimeError("Claimed job disappeared")
+        return row
 
     def start(self) -> None:
         self.database.recover()
@@ -106,16 +120,48 @@ class JobQueue:
             finally:
                 self.wake()
 
+    def _delivery_identity(self, job: Job) -> str:
+        # A mirrored route can have a different audience. Compare publication
+        # identities only, never use the other side's files or Telegram IDs.
+        # Older unscoped aliases are evidence only. A mirror may have different
+        # render preferences, so compare the publication before rendering.
+        alias = (
+            self.database.get_cache_alias(job.cache_key)
+            or self.database.get_cache_alias(job.cache_scope.stored_key(job.media_key, legacy=True))
+            or self.database.get_cache_alias(job.media_key)
+        )
+        return normalize_url(alias[1] if alias else job.url).cache_key
+
+    def _has_matching_delivery(self, job: Job) -> bool:
+        if job.progress:
+            return False
+        previous = self.database.related_deliveries(job.id)
+        if not previous:
+            return False
+        identity = self._delivery_identity(job)
+        return any(self._delivery_identity(other) == identity for other in previous)
+
     async def _deliver_ready(self, job: Job) -> None:
         with T.use_language(job.destination.language):
             self.database.pause_request(job.id)
             key = self.database.business_lock(job.id, f"{job.destination.business_id}:{job.destination.chat_id}")
             async with self.delivery_locks.hold(key):
-                row = self.database.get_job(job.id)
+                row = self._active_job(job.id)
                 if row["status"] == "cancelled":
                     self.prepared.pop(job.id, None)
                     return
-                if self.database.has_matching_delivery(job.id):
+                if not job_permitted(self.settings, job):
+                    self.prepared.pop(job.id, None)
+                    self.database.status(job.id, "cancelled", "permission_revoked")
+                    return
+                try:
+                    duplicate = self._has_matching_delivery(job)
+                except LinkError:
+                    # An obsolete alias cannot establish that this send is safe.
+                    self.prepared.pop(job.id, None)
+                    self.database.status(job.id, "cancelled", "invalid_delivery_identity")
+                    return
+                if duplicate:
                     self.prepared.pop(job.id, None)
                     self.database.status(job.id, "cancelled", "duplicate_delivered")
                     return
@@ -160,35 +206,40 @@ class JobQueue:
             T.use_language(job.destination.language),
             log_context(
                 job=job.id,
-                chat=job.destination.chat_id,
-                message=job.destination.message_id,
                 business=bool(job.destination.business_id),
                 mode=job.mode,
                 attempt=job.attempts,
-                media=job.cache_key[:12],
             ),
         ):
-            await self._run_job(job, prepare_only=prepare_only, bundle=bundle)
+            start = time.monotonic()
+            try:
+                await self._run_job(job, prepare_only=prepare_only, bundle=bundle)
+            finally:
+                self.metrics.observe(prepare_only, time.monotonic() - start)
 
     async def _run_job(self, job: Job, *, prepare_only: bool = False, bundle=None) -> None:
         started = time.monotonic()
         stage = "permission"
         try:
-            if self.database.get_job(job.id)["status"] == "cancelled":
+            if self._active_job(job.id)["status"] == "cancelled":
                 return
             remaining = self.database.request_remaining(job.id, self.settings.request_timeout)
             if remaining <= 0:
                 await self._expire(job, defer=prepare_only)
                 return
-            async with asyncio.timeout(remaining):
-                if not self.delivery.permitted(job.destination):
+            async with media_budget(remaining):
+                if not job_permitted(self.settings, job) or not self.delivery.permitted(job.destination):
                     raise MediaError(T.text("SERVICES_JOBS_CHAT_DISABLED"), code="permission_revoked")
                 bundle = bundle or self.delivery.cached(job)
+                if prepare_only:
+                    self.metrics.counts["prepared"] += 1
+                    self.metrics.counts["telegram_hits"] += int(bool(bundle))
+                    self.metrics.counts["retried"] += int(job.attempts > 1)
                 logger.info("download_start cache=%s progress=%s", "telegram" if bundle else "miss", job.progress)
                 if bundle is None:
                     stage = "download"
                     bundle = await self._fetch(job)
-                if self.database.get_job(job.id)["status"] == "cancelled":
+                if self._active_job(job.id)["status"] == "cancelled":
                     return
                 if prepare_only:
                     self.prepared[job.id] = bundle
@@ -199,7 +250,7 @@ class JobQueue:
                     with self.pipeline.using(bundle):
                         await self.delivery.deliver(job, bundle)
                 except MissingAsset:
-                    row = self.database.get_job(job.id)
+                    row = self._active_job(job.id)
                     if row["business_request_id"] and not row["progress"]:
                         # Rebuild through a preparation worker. Holding the
                         # conversation lock during a refetch would prevent an
@@ -208,7 +259,7 @@ class JobQueue:
                         self.database.status(job.id, "queued", "cache_miss")
                         return
                     bundle = await self._fetch(job, force=True)
-                    row = self.database.get_job(job.id)
+                    row = self._active_job(job.id)
                     with self.pipeline.using(bundle):
                         await self.delivery.deliver(replace(job, progress=row["progress"]), bundle)
                 self.database.complete_job(job.id)
@@ -220,7 +271,7 @@ class JobQueue:
         except TimeoutError:
             await self._expire(job, bundle, defer=prepare_only)
         except asyncio.CancelledError:
-            row = self.database.get_job(job.id)
+            row = self._active_job(job.id)
             if row["status"] != "sending":
                 self.database.pause_request(job.id)
             status = "uncertain" if row["status"] == "sending" else "ready" if not prepare_only and bundle else "queued"
@@ -275,7 +326,8 @@ class JobQueue:
             if error.code == "request_expired" or remaining <= 0 or (error.retryable and remaining <= delay):
                 await self._expire(job, bundle, defer=prepare_only)
                 return
-            if error.retryable and job.attempts <= self.settings.retries:
+            will_retry = error.retryable and job.attempts <= self.settings.retries
+            if will_retry:
                 self.database.status(job.id, "queued", error.code, delay=delay)
             else:
                 self.database.status(job.id, "failed", error.code)
@@ -287,15 +339,17 @@ class JobQueue:
                 else:
                     await self._notify(job, message, retry=error.retryable)
             logger.warning(
-                "download_failed stage=%s code=%s retryable=%s elapsed_ms=%s",
+                "download_failed stage=%s code=%s retryable=%s platform=%s disposition=%s elapsed_ms=%s",
                 stage,
                 error.code,
                 error.retryable,
+                classify(job.url),
+                "retry_queued" if will_retry else "failed",
                 round((time.monotonic() - started) * 1000),
             )
         except Exception:
             # SafeFormatter drops exception text and preserves code locations.
-            row = self.database.get_job(job.id)
+            row = self._active_job(job.id)
             self.database.status(job.id, "uncertain" if row["status"] == "sending" else "failed", "internal_error")
             logger.exception("download_failed stage=%s code=internal_error", stage)
             if prepare_only:
@@ -322,7 +376,7 @@ class JobQueue:
         started = time.monotonic()
         outcome = "error"
         try:
-            bundle = await self.pipeline.fetch(job.url, **options)
+            bundle = await self.pipeline.fetch(job.url, scope=job.cache_scope, **options)
             outcome = "ok"
             return bundle
         except asyncio.CancelledError:
@@ -336,7 +390,7 @@ class JobQueue:
             )
 
     async def _expire(self, job: Job, bundle=None, *, defer: bool = False) -> None:
-        row = self.database.get_job(job.id)
+        row = self._active_job(job.id)
         pieces = (len(bundle.items(job.mode)) + 9) // 10 if bundle else 0
         if pieces and row["progress"] >= pieces:
             # All media has accepted receipts; an optional keyboard edit timed out.
@@ -382,5 +436,6 @@ class JobQueue:
             if any(task.done() for task in self.tasks if task is not asyncio.current_task()):
                 raise RuntimeError("A download worker stopped unexpectedly")
             self.database.set_state("heartbeat", str(time.time()))
+            self.database.set_state(KEY, self.metrics.snapshot())
             self.pipeline.maintain()
             await self._idle(10)

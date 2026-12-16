@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily ThreadDock encrypted offsite snapshot
+Wants=threaddock-backup-recover.service
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+Persistent=true
+Unit=threaddock-backup.service
+
+[Install]
+WantedBy=timers.target

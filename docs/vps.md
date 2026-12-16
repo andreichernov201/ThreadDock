@@ -1,7 +1,8 @@
 # Запуск на VPS с HTTPS
 
-При настроенном [автодеплое GitHub](deployment.md) Caddy и технический HTTPS-адрес
-публикуются автоматически. Собственный домен необязателен; ниже описан ручной запуск.
+При запуске поддерживаемого [релиза legacy через GitHub Actions](deployment.md)
+Caddy и технический HTTPS-адрес настраиваются скриптом развёртывания. Собственный
+домен для этого маршрута необязателен; ниже описан ручной запуск с доменом.
 
 Понадобятся Linux VPS с Docker Engine/Compose и домен. DNS-записи A (и AAAA, только
 если IPv6 действительно работает) должны указывать на VPS. Открой входящие TCP
@@ -13,8 +14,8 @@
 4. Запусти:
 
 ```sh
-docker compose -f compose.yaml -f compose.vps.yaml up -d --build
-docker compose -f compose.yaml -f compose.vps.yaml ps
+docker compose -f compose.yaml -f ops/compose/compose.vps.yaml up -d --build
+docker compose -f compose.yaml -f ops/compose/compose.vps.yaml ps
 ```
 
 Caddy автоматически получит сертификат и отправит запросы в приложение. При
@@ -29,8 +30,8 @@ Telegram и `/archive`. Прямое открытие сайта без Telegram
 Если HTTPS не появился, проверь DNS, доступность портов и логи Caddy:
 
 ```sh
-docker compose -f compose.yaml -f compose.vps.yaml logs --tail=100 caddy
-docker compose -f compose.yaml -f compose.vps.yaml logs --tail=100 bot
+docker compose -f compose.yaml -f ops/compose/compose.vps.yaml logs --tail=100 caddy
+docker compose -f compose.yaml -f ops/compose/compose.vps.yaml logs --tail=100 bot
 ```
 
 База и медиа сохраняются в томе `threaddock-data`; сертификаты — в отдельных томах

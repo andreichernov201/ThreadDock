@@ -5,16 +5,20 @@ Downloader tables store operational metadata and public URLs. The separate archi
 repository owns opt-in message storage in the same SQLite database.
 """
 
-import hashlib
 import json
 import sqlite3
 import time
 from dataclasses import asdict
 from pathlib import Path
 
-from core.errors import QueueFull
-from core.models import Destination, Job, MediaBundle, RenderOptions
+from core.errors import InvalidInlineTicket, QueueFull
+from core.fairness import RequesterRotation
+from core.models import CacheScope, Destination, Job, MediaBundle, RenderOptions
+from core.scheduling import DEFAULT_REQUEST_TIMEOUT, Candidate, Estimate
 from storage.business import BUSINESS_READY, BUSINESS_SCHEMA, BusinessDedup
+from storage.cipher import SqlCipher
+from storage.keys import CoreKeys
+from storage.replies import REPLY_SCHEMA, ReplyStore
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -68,18 +72,55 @@ CREATE INDEX IF NOT EXISTS guest_replies_expiry ON guest_replies(expires_at);
 """
 
 
-class Database(BusinessDedup):
-    def __init__(self, path: Path, data_root: Path):
-        path.parent.mkdir(parents=True, exist_ok=True)
+class Database(BusinessDedup, ReplyStore):
+    def __init__(
+        self,
+        path: Path,
+        data_root: Path,
+        *,
+        request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
+        cipher: SqlCipher | CoreKeys | None = None,
+    ):
+        self.request_timeout = request_timeout
         self.data_root = data_root.resolve()
-        self.connection = sqlite3.connect(path, timeout=1)
-        self.connection.row_factory = sqlite3.Row
+        self._rotation = RequesterRotation()
+        if cipher is None:
+            self.error_types = (sqlite3.Error,)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.connection = sqlite3.connect(path, timeout=1)
+            self.connection.row_factory = sqlite3.Row
+        else:
+            import sqlcipher3
+
+            self.error_types = (sqlite3.Error, sqlcipher3.Error)
+            self.connection = cipher.open_existing(path)
+        try:
+            self._initialize()
+        except BaseException:
+            self.connection.close()
+            raise
+
+    def _initialize(self) -> None:
+        self.connection.create_function(
+            "scoped_key",
+            4,
+            lambda chat, requester, business, base: CacheScope.route(chat, requester, business).stored_key(base),
+            deterministic=True,
+        )
+        self.connection.create_function(
+            "previous_scoped_key",
+            4,
+            lambda chat, requester, business, base: CacheScope.route(chat, requester, business).stored_key(
+                base, legacy=True
+            ),
+            deterministic=True,
+        )
         self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.execute("PRAGMA foreign_keys=ON")
         version = self.connection.execute("PRAGMA user_version").fetchone()[0]
         if version > 2:
             raise RuntimeError("Database schema is newer than this application")
-        self.connection.executescript(SCHEMA + BUSINESS_SCHEMA)
+        self.connection.executescript(SCHEMA + BUSINESS_SCHEMA + REPLY_SCHEMA)
         group_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(groups)")}
         if "photo_mode" not in group_columns:
             self.connection.execute("ALTER TABLE groups ADD COLUMN photo_mode TEXT NOT NULL DEFAULT 'slideshow'")
@@ -171,6 +212,18 @@ class Database(BusinessDedup):
             )
         return result.rowcount
 
+    def _check_capacity(self, requester: int, count: int, capacity: int, user_capacity: int | None) -> None:
+        if not count:
+            return
+        total, personal = self.connection.execute(
+            """SELECT count(*), count(*) FILTER (WHERE requester_id=?) FROM (
+               SELECT requester_id FROM jobs WHERE status IN ('queued','running','ready','sending')
+               UNION ALL SELECT requester_id FROM reply_jobs WHERE requester_id IS NOT NULL)""",
+            (requester,),
+        ).fetchone()
+        if total + count > capacity or (user_capacity is not None and personal + count > user_capacity):
+            raise QueueFull()
+
     def enqueue(
         self,
         requests: list[tuple[str, str, str]],
@@ -180,12 +233,20 @@ class Database(BusinessDedup):
         render: RenderOptions = RenderOptions(),
         *,
         business_event: str = "",
+        user_capacity: int | None = None,
+        inline_ticket: str | None = None,
     ) -> int:
         """Admit the entire message atomically, preserving URL order."""
         now = time.time()
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
+            if inline_ticket is not None:
+                if len(requests) != 1 or destination.business_id or destination.chat_id != destination.requester_id:
+                    raise InvalidInlineTicket()
+                self._redeem_ticket(inline_ticket, destination.requester_id, requests[0][1], mode)
             event_id = self._business_event(destination, business_event)
+            if event_id is None:
+                return 0
             new = [
                 (*item, self._business_request(event_id, slot))
                 for slot, item in enumerate(requests)
@@ -208,11 +269,24 @@ class Database(BusinessDedup):
                     (item[3],),
                 ).fetchone()
             ]
-            count = self.connection.execute(
-                "SELECT count(*) FROM jobs WHERE status IN ('queued','running','ready','sending')"
-            ).fetchone()[0]
-            if count + len(new) > capacity:
-                raise QueueFull()
+            try:
+                self._check_capacity(destination.requester_id, len(new), capacity, user_capacity)
+            except QueueFull:
+                if not event_id:
+                    raise
+                # Keep the route binding without charging twice for links that
+                # are already in progress on the other side of this event.
+                covered = {
+                    row[0]
+                    for row in self.connection.execute(
+                        """SELECT r.id FROM business_requests r JOIN jobs j ON j.business_request_id=r.id
+                        WHERE r.event_id=? AND j.business_id!=? AND j.status IN ('queued','running','ready','sending')
+                        AND (j.status!='ready' OR j.error_code IS NULL)""",
+                        (event_id, destination.business_id),
+                    )
+                }
+                new = [item for item in new if item[3] not in covered]
+                self._check_capacity(destination.requester_id, len(new), capacity, user_capacity)
             self.connection.executemany(
                 "INSERT INTO jobs(request_key,url,cache_key,chat_id,message_id,requester_id,thread_id,business_id,mode,created_at,updated_at,requested_at,render_options,business_request_id,language) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 [
@@ -238,7 +312,7 @@ class Database(BusinessDedup):
             )
         return len(new)
 
-    def request_media(self, source_id: int, mode: str, capacity: int) -> str:
+    def request_media(self, source_id: int, mode: str, capacity: int, *, user_capacity: int | None = None) -> str:
         """Reuse a failed job or admit one alternative format, atomically per source."""
         now = time.time()
         with self.connection:
@@ -254,11 +328,7 @@ class Database(BusinessDedup):
             ).fetchone()
             if row and row["status"] in {"queued", "running", "ready", "sending", "done", "uncertain"}:
                 return row["status"]
-            active = self.connection.execute(
-                "SELECT count(*) FROM jobs WHERE status IN ('queued','running','ready','sending')"
-            ).fetchone()[0]
-            if active >= capacity:
-                raise QueueFull()
+            self._check_capacity((row or source)["requester_id"], 1, capacity, user_capacity)
             if row:
                 # Keep accepted album checkpoints: retry only the remaining pieces.
                 self.connection.execute(
@@ -310,24 +380,79 @@ class Database(BusinessDedup):
             RenderOptions(**json.loads(row["render_options"])),
         )
 
+    def _prepare_turn(self, requester: int, now: float) -> int:
+        # Keep the rotation across requesters. Within a turn only inspect the
+        # first four eligible rows. Never read unscoped cache aliases.
+        rows = self.connection.execute(
+            """SELECT id,chat_id,business_id,cache_key,mode,requested_at,active_elapsed
+            FROM jobs WHERE requester_id=? AND status='queued'
+            AND available_at<=? ORDER BY id LIMIT 4""",
+            (requester, now),
+        ).fetchall()
+        if len(rows) == 1:
+            return rows[0]["id"]
+        has_cache = self.connection.execute(
+            "SELECT EXISTS(SELECT 1 FROM cache) OR EXISTS(SELECT 1 FROM telegram_cache)"
+        ).fetchone()[0]
+        choices = []
+        for row in rows:
+            cached = False
+            if has_cache:
+                scope = CacheScope.route(row["chat_id"], requester, row["business_id"])
+                key = scope.stored_key(row["cache_key"])
+                cached = (
+                    self.connection.execute(
+                        """SELECT 1 FROM cache WHERE key=? AND expires_at>?
+                    UNION ALL SELECT 1 FROM telegram_cache WHERE key=? LIMIT 1""",
+                        (key, now, key),
+                    ).fetchone()
+                    is not None
+                )
+            estimate = Estimate(
+                cached=cached, interactive=row["mode"] == "photos", items=2 if row["mode"] == "album" else 1
+            )
+            choices.append(
+                Candidate(row["id"], now - row["requested_at"], estimate, self.request_timeout - row["active_elapsed"])
+            )
+        return min(choices, key=Candidate.rank).identifier
+
     def claim(self, *, parallel: bool = False) -> Job | None:
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
-            row = self.connection.execute(
-                """SELECT j.* FROM jobs j WHERE j.status='queued' AND j.available_at<=?
+            now = time.time()
+            heads = dict(
+                self.connection.execute(
+                    """SELECT j.requester_id, min(j.id) FROM jobs j WHERE j.status='queued' AND j.available_at<=?
                 AND (? OR NOT EXISTS (SELECT 1 FROM jobs p WHERE p.chat_id=j.chat_id
                   AND p.business_id=j.business_id AND p.status IN ('queued','running','ready','sending') AND p.id<j.id))
-                ORDER BY j.id LIMIT 1""",
-                (time.time(), int(parallel)),
-            ).fetchone()
-            if row is None:
+                GROUP BY j.requester_id ORDER BY min(j.id)""",
+                    (now, int(parallel)),
+                )
+            )
+            if not heads:
                 return None
+            # Only active preparation competes for media work. Do not charge
+            # ordered delivery waits, cooldowns or already-completed attempts.
+            active_cost = None
+            if parallel and len(heads) > 1:
+                active_cost = dict(
+                    self.connection.execute(
+                        """SELECT requester_id, sum(
+                           CASE WHEN mode='album' THEN 2 ELSE 1 END +
+                           CASE WHEN active_since>0 THEN
+                           min(6, max(0, cast((?-active_since)/5 AS INTEGER))) ELSE 0 END
+                           ) FROM jobs WHERE status='running' AND phase='prepare' GROUP BY requester_id""",
+                        (now,),
+                    )
+                )
+            requester = self._rotation.choose(heads, active_cost=active_cost)
+            job_id = self._prepare_turn(requester, now) if parallel else heads[requester]
             now = time.time()
             self.connection.execute(
                 "UPDATE jobs SET status='running',phase='prepare',attempts=attempts+1,updated_at=?,active_since=CASE WHEN active_since=0 THEN ? ELSE active_since END WHERE id=?",
-                (now, now, row["id"]),
+                (now, now, job_id),
             )
-            return self._job(self.get_job(row["id"]))
+            return self._job(self.get_job(job_id))
 
     def retry_poll_interval(self) -> float:
         now = time.time()
@@ -409,35 +534,23 @@ class Database(BusinessDedup):
         with self.connection:
             self.connection.execute("UPDATE jobs SET retryable=1 WHERE id=? AND status='failed'", (job_id,))
 
-    def has_matching_delivery(self, job_id: int) -> bool:
+    def related_deliveries(self, job_id: int) -> list[Job]:
+        """Delivery evidence for this message and its mirrored Business routes only."""
         row = self.get_job(job_id)
-        if row is None or row["progress"]:
-            return False
-        # Two aliases may have been admitted before their shared identity was
-        # resolved. Check the original message and its mirrored Business routes.
-        return (
-            self.connection.execute(
-                """WITH candidates AS (
-                SELECT p.* FROM jobs p WHERE p.business_id=? AND p.chat_id=? AND p.message_id=?
-                UNION ALL
+        if row is None:
+            return []
+        rows = self.connection.execute(
+            """WITH candidates AS (
+                SELECT p.* FROM jobs p WHERE p.business_id=? AND p.chat_id=? AND p.message_id=? AND p.mode=?
+                UNION
                 SELECT p.* FROM business_requests current
                 JOIN business_requests related ON related.event_id=current.event_id
                 JOIN jobs p ON p.business_request_id=related.id WHERE current.id=?
-            ) SELECT 1 FROM candidates p LEFT JOIN cache_aliases a ON a.alias_key=p.cache_key
-            WHERE p.id!=? AND p.mode=? AND coalesce(a.cache_key,p.cache_key)=?
-            AND (p.status IN ('done','uncertain') OR p.progress>0) LIMIT 1""",
-                (
-                    row["business_id"],
-                    row["chat_id"],
-                    row["message_id"],
-                    row["business_request_id"],
-                    job_id,
-                    row["mode"],
-                    self.canonical_cache_key(row["cache_key"]),
-                ),
-            ).fetchone()
-            is not None
+            ) SELECT * FROM candidates
+            WHERE id!=? AND (status IN ('done','uncertain') OR progress>0)""",
+            (row["business_id"], row["chat_id"], row["message_id"], row["mode"], row["business_request_id"], job_id),
         )
+        return [self._job(other) for other in rows]
 
     def complete_job(self, job_id: int) -> None:
         """A confirmed delivery supersedes queued retries of the same message and media."""
@@ -468,7 +581,7 @@ class Database(BusinessDedup):
                 ),
             )
 
-    def retry_job(self, job_id: int, attempt: int, capacity: int) -> bool:
+    def retry_job(self, job_id: int, attempt: int, capacity: int, *, user_capacity: int | None = None) -> bool:
         """Consume one failure's retry button atomically; keep delivery checkpoints."""
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
@@ -478,11 +591,7 @@ class Database(BusinessDedup):
             business = self.business_state(job_id)
             if business["business_request_id"] and business["winner"] not in (0, job_id):
                 return False
-            count = self.connection.execute(
-                "SELECT count(*) FROM jobs WHERE status IN ('queued','running','ready','sending')"
-            ).fetchone()[0]
-            if count >= capacity:
-                raise QueueFull()
+            self._check_capacity(row["requester_id"], 1, capacity, user_capacity)
             self.connection.execute(
                 "UPDATE jobs SET status='queued',retryable=0,error_code=NULL,available_at=0,active_elapsed=0,active_since=0,updated_at=?,requested_at=? WHERE id=?",
                 (time.time(), time.time(), job_id),
@@ -534,7 +643,7 @@ class Database(BusinessDedup):
         with self.connection:
             self.connection.execute("UPDATE cache SET accessed_at=? WHERE key=?", (time.time(), key))
         try:
-            return MediaBundle.deserialize(row[0], self.data_root)
+            return MediaBundle.deserialize(row[0], self.data_root, cache_key=key)
         except (ValueError, KeyError, TypeError):
             self.delete_cache(key)
             return None
@@ -568,16 +677,6 @@ class Database(BusinessDedup):
                 (bundle.serialize(self.data_root), time.time(), key),
             )
 
-    def claim_guest_reply(self, query_id: str) -> bool:
-        query_hash = hashlib.sha256(query_id.encode()).hexdigest()
-        now = time.time()
-        with self.connection:
-            self.connection.execute("DELETE FROM guest_replies WHERE expires_at <= ?", (now,))
-            claim = self.connection.execute(
-                "INSERT OR IGNORE INTO guest_replies VALUES (?,?)", (query_hash, now + 86400)
-            )
-            return claim.rowcount == 1
-
     def remember_delivery(self, key: str, bundle: MediaBundle) -> None:
         key = self.canonical_cache_key(key)
         with self.connection:
@@ -592,7 +691,7 @@ class Database(BusinessDedup):
         if row is None:
             return None
         try:
-            bundle = MediaBundle.deserialize(row[0], self.data_root)
+            bundle = MediaBundle.deserialize(row[0], self.data_root, cache_key=key)
         except (ValueError, KeyError, TypeError):
             return None
         if bundle.motion_pending and mode != "audio":
@@ -606,16 +705,19 @@ class Database(BusinessDedup):
 
     def cache_candidates(self):
         return self.connection.execute("""SELECT key,bundle,expires_at FROM cache c
-            WHERE NOT EXISTS(SELECT 1 FROM jobs j WHERE j.status IN ('running','ready','sending')
-            AND (j.cache_key=c.key OR j.cache_key IN
-              (SELECT alias_key FROM cache_aliases WHERE cache_key=c.key)))
+            WHERE key NOT IN (
+                SELECT coalesce(a.cache_key, j.scoped) FROM (
+                    SELECT scoped_key(chat_id,requester_id,business_id,cache_key) AS scoped
+                    FROM jobs WHERE status IN ('running','ready','sending')
+                ) j LEFT JOIN cache_aliases a ON a.alias_key=j.scoped
+            )
             ORDER BY accessed_at""").fetchall()
 
     def cache_keys(self) -> set[Path]:
         paths = set()
-        for row in self.connection.execute("SELECT bundle FROM cache"):
+        for row, key in self.connection.execute("SELECT bundle,key FROM cache"):
             try:
-                paths.add(MediaBundle.deserialize(row[0], self.data_root).directory)
+                paths.add(MediaBundle.deserialize(row, self.data_root, cache_key=key).directory)
             except (ValueError, TypeError, KeyError):
                 continue
         return paths
@@ -761,6 +863,7 @@ class Database(BusinessDedup):
     def prune_jobs(self, retention_days: int) -> None:
         cutoff = time.time() - retention_days * 86400
         with self.connection:
+            self._prune_replies(time.time())
             self.connection.execute(
                 "DELETE FROM deliveries WHERE job_id IN (SELECT id FROM jobs WHERE updated_at<? AND status IN ('done','failed','uncertain','cancelled'))",
                 (cutoff,),
@@ -770,10 +873,12 @@ class Database(BusinessDedup):
             )
             self.connection.execute("DELETE FROM business_chats WHERE incoming_at<?", (cutoff,))
             self.connection.execute(
-                """DELETE FROM telegram_cache WHERE accessed_at<? AND NOT EXISTS
-                (SELECT 1 FROM jobs j WHERE j.status IN ('queued','running','ready','sending')
-                AND (j.cache_key=telegram_cache.key OR j.cache_key IN
-                  (SELECT alias_key FROM cache_aliases WHERE cache_key=telegram_cache.key)))""",
+                """DELETE FROM telegram_cache WHERE accessed_at<? AND key NOT IN (
+                    SELECT coalesce(a.cache_key, j.scoped) FROM (
+                        SELECT scoped_key(chat_id,requester_id,business_id,cache_key) AS scoped
+                        FROM jobs WHERE status IN ('queued','running','ready','sending')
+                    ) j LEFT JOIN cache_aliases a ON a.alias_key=j.scoped
+                )""",
                 (time.time() - 30 * 86400,),
             )
             self.connection.execute(
@@ -781,9 +886,14 @@ class Database(BusinessDedup):
                 (SELECT key FROM cache UNION SELECT key FROM telegram_cache)"""
             )
             self.connection.execute(
-                """DELETE FROM cache_aliases
-                WHERE resolved_at<? AND NOT EXISTS (SELECT 1 FROM jobs j
-                    WHERE j.cache_key=cache_aliases.alias_key AND j.status IN ('queued','running','ready','sending'))""",
+                """WITH evidence AS (
+                    SELECT chat_id,requester_id,business_id,cache_key FROM jobs
+                    WHERE status IN ('queued','running','ready','sending','done','uncertain') OR progress>0
+                ) DELETE FROM cache_aliases WHERE resolved_at<? AND alias_key NOT IN (
+                    SELECT scoped_key(chat_id,requester_id,business_id,cache_key) FROM evidence
+                    UNION ALL SELECT previous_scoped_key(chat_id,requester_id,business_id,cache_key) FROM evidence
+                    UNION ALL SELECT cache_key FROM evidence
+                )""",
                 (time.time() - 30 * 86400,),
             )
             self._business_prune()

@@ -833,8 +833,8 @@ function galleryCard(media) {
   }</button><div class="media-info"><strong>${
     e(media.filename)
   }</strong><small>${e(attachmentName(media.kind))} · ${
-    e(media.chat_title)
-  } · ${size(media.size)}</small><span class="badge ${
+    size(media.size)
+  }<span>${e(media.chat_title)}</span></small><span class="badge ${
     media.status === "ready" ? "green" : ""
   }">${e(attachmentStatus(media))}</span>${
     media.protected || (media.ephemeral && media.status !== "ready")

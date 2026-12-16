@@ -1,0 +1,45 @@
+# Opt-in for a stopped, migrated, synthetic stand only. Append to
+# compose.isolated-candidate.yaml, never to the legacy production files.
+# Never point this overlay at an original plaintext volume: startup rejects it.
+services:
+  bot:
+    environment:
+      STORAGE_MODE: sqlcipher
+      STORAGE_EXPECTED_GENERATION: ${STORAGE_EXPECTED_GENERATION:?Set the independently accepted storage generation}
+      STORAGE_KEY_DIRECTORY: /run/threaddock-keys
+      STORAGE_MEDIA_SCRATCH: /run/threaddock-media
+      DATABASE_KEY_VERSION: ${DATABASE_KEY_VERSION:?Set the pinned database key version}
+      ATTACHMENT_KEY_VERSION: ${ATTACHMENT_KEY_VERSION:?Set the pinned attachment key version}
+      MEDIA_SCRATCH_MIN_FREE_MB: "16"
+      CACHE_MAX_MB: "32"
+    volumes:
+      - type: volume
+        source: protected-scratch
+        target: /run/threaddock-media
+        volume: {nocopy: true}
+      - type: bind
+        source: ${ISOLATED_KEY_DIRECTORY:?Set the separate dedicated stand key directory}
+        target: /run/threaddock-keys
+        read_only: true
+        bind: {create_host_path: false}
+  backup:
+    # Do not let the plaintext SQLite tool pass an options-only preflight on
+    # a SQLCipher volume. Protected recovery is rehearsed separately.
+    entrypoint:
+      - python
+      - -B
+      - -c
+      - "raise SystemExit('Protected storage requires the separately verified offline backup path')"
+    command: []
+    volumes: !reset []
+volumes:
+  # The local volume driver passes noswap through to the Linux mount syscall.
+  protected-scratch:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=192m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec,noswap"
+  candidate-data:
+    name: ${ISOLATED_PROTECTED_VOLUME:?Set the separate migrated stand volume name}
+    external: true

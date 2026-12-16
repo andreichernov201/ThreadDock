@@ -68,6 +68,7 @@ uv run python scripts/check.py --full
   `package.json` and `package-lock.json` in sync for browser tooling.
 - Run the relevant checks before committing. Report results and skipped checks.
   Record fixture-based tests and live Telegram or source acceptance separately.
-- Push feature branches and use repository CI. PR checks do not deploy. A merge to
-  `main` can deploy to production when `DEPLOY_ENABLED=true`. See the
-  [deployment guide](docs/deployment.md) for operational changes.
+- Push feature branches and use repository CI. A PR or push to `main` runs checks
+  only. Production deploy requires a separate owner dispatch on the current main
+  SHA. Follow the [deployment guide](docs/deployment.md).
+- For bot, Mini App and README copy, follow the [project text guide](CONTRIBUTING.md#тексты).

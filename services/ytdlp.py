@@ -8,6 +8,8 @@ from pathlib import Path
 from config import Settings
 from core import texts as T
 from core.errors import MediaError
+from core.models import CacheScope
+from services.cookies import cookie_path
 from services.links import VideoLink
 from services.network import SafeProxy
 from services.processes import run_process
@@ -43,7 +45,9 @@ def preferred_format(settings: Settings, link: VideoLink) -> str:
     return f"{preferred}/{generic}"
 
 
-def build_command(settings: Settings, link: VideoLink, directory: Path, proxy: str) -> list[str]:
+def build_command(
+    settings: Settings, link: VideoLink, directory: Path, proxy: str, *, scope: CacheScope | None = None
+) -> list[str]:
     command = [
         settings.ytdlp,
         "--ignore-config",
@@ -109,13 +113,12 @@ def build_command(settings: Settings, link: VideoLink, directory: Path, proxy: s
         str(directory / "source-%(autonumber)03d.%(ext)s"),
     ]
     if link.platform == "Instagram":
-        # Higher-resolution VP9 variants can consume the entire minute in
-        # conversion alone. Prefer Full HD while retaining a fallback above it.
+        # Prefer Full HD to avoid an expensive VP9 conversion; retain a fallback above it.
         command += ["--format-sort", "res:1080"]
-    if settings.cookies_file:
+    if original := cookie_path(settings, scope):
         # yt-dlp writes back its cookie jar: never modify the operator's original.
         cookies = directory / "cookies.txt"
-        shutil.copyfile(settings.cookies_file, cookies)
+        shutil.copyfile(original, cookies)
         command += ["--cookies", str(cookies)]
     return [*command, "--", link.url]
 
@@ -169,14 +172,16 @@ def source_error(stderr: bytes) -> MediaError:
 
 
 class YtDlpAdapter:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, scope: CacheScope | None = None):
+        self.scope = scope
         self.settings = settings
 
     async def download(self, link: VideoLink, directory: Path) -> tuple[Path | list[Path], str]:
         async with SafeProxy() as proxy:
             result = await run_process(
-                build_command(self.settings, link, directory, proxy.url),
-                timeout=min(self.settings.download_timeout, self.settings.extractor_timeout),
+                build_command(self.settings, link, directory, proxy.url, scope=self.scope),
+                timeout=self.settings.download_timeout,
+                progress_timeout=self.settings.extractor_timeout,
                 resource="network",
                 watch_directory=directory,
                 max_disk_bytes=self.settings.max_download_bytes * 3,

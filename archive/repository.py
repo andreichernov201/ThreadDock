@@ -1,4 +1,4 @@
-"""Archive persistence. Every read and mutation is explicitly scoped to owner_id."""
+"""Scope archive access by owner_id. Author opt-outs and maintenance can affect multiple owners."""
 
 import hashlib
 import json
@@ -8,9 +8,10 @@ import time
 import uuid
 
 from archive.auth import new_token, token_hash
-from archive.categories import FEED_CATEGORIES, event_category
+from archive.categories import FEED_CATEGORIES, RECORD_KINDS, RETAINED_MESSAGE, event_category
 from archive.config import PREFETCH_TTL
 from archive.content import keyword_matches, visible_content, word_diff
+from archive.outbox import ArchiveOutbox
 from archive.reconnect import LATEST_VERSION, version_order, version_position
 from archive.schema import DEFAULT_MEDIA_TYPES, DEFAULT_MEDIA_TYPES_JSON, migrate
 from archive.timezones import local_timestamp, zone_info
@@ -31,24 +32,14 @@ BOOLEAN_SETTINGS = {
     "auto_delete_disconnected",
 }
 MEDIA_TYPES = set(DEFAULT_MEDIA_TYPES)
-RECORD_KINDS = repr(
-    tuple(kind for category, kinds in FEED_CATEGORIES.items() if category != "profile" for kind in kinds)
-)
 FEED_KINDS = RECORD_KINDS[:-1] + ",'profile')"
-RETAINED_MESSAGE = (
-    """EXISTS (SELECT 1 FROM archive_events retained
- WHERE retained.message_id=m.id AND retained.owner_id=m.owner_id
- AND retained.kind IN """
-    + RECORD_KINDS
-    + ")"
-)
 
 
 def _dict(row):
     return dict(row) if row is not None else None
 
 
-class ArchiveRepository:
+class ArchiveRepository(ArchiveOutbox):
     def __init__(self, database):
         self.database = database
         self.db = database.connection
@@ -850,7 +841,7 @@ class ArchiveRepository:
                 AND NOT EXISTS(SELECT 1 FROM archive_media a WHERE a.message_id=archive_events.message_id AND a.ephemeral=1)"""
             )
             rows = self.db.execute(
-                f"SELECT a.id,a.local_path FROM archive_media a JOIN archive_messages m ON m.id=a.message_id WHERE NOT ({RETAINED_MESSAGE}) AND a.status!='staged'"
+                f"SELECT a.id,a.owner_id,a.local_path FROM archive_media a JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id WHERE NOT ({RETAINED_MESSAGE}) AND a.status!='staged'"
             ).fetchall()
             self.db.executemany(
                 "UPDATE archive_media SET status='staged',local_path=NULL WHERE id=?",
@@ -863,14 +854,18 @@ class ArchiveRepository:
             )
             live_photos = self.db.execute(
                 f"""SELECT a.owner_id,a.message_id,max(a.ephemeral) AS urgent FROM archive_media a
-                JOIN archive_messages m ON m.id=a.message_id JOIN archive_owners o ON o.owner_id=a.owner_id
+                JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id JOIN archive_owners o ON o.owner_id=a.owner_id
                 WHERE a.kind='live_photo' AND a.status='staged' AND o.enabled=1 AND o.paused=0
                 AND EXISTS(SELECT 1 FROM json_each(o.media_types) WHERE value='live_photo') AND {RETAINED_MESSAGE}
                 GROUP BY a.owner_id,a.message_id"""
             ).fetchall()
             for row in live_photos:
                 self._activate_media(row["owner_id"], row["message_id"], ["live_photo"], urgent=bool(row["urgent"]))
-        return [row["local_path"] for row in rows if row["local_path"]]
+        return [
+            row["local_path"]
+            for row in rows
+            if row["local_path"] and row["local_path"].startswith(f"blobs/{row['owner_id']}/")
+        ]
 
     def previous_version(self, owner_id: int, message_id: int, version_id: int) -> dict | None:
         return _dict(
@@ -904,7 +899,7 @@ class ArchiveRepository:
             self.db.execute(
                 """SELECT m.*,c.title AS chat_title,c.username AS chat_username,c.connection_id,
                 c.telegram_id AS source_chat_id FROM archive_messages m
-                JOIN archive_chats c ON c.id=m.chat_id WHERE m.owner_id=? AND m.id=?""",
+                JOIN archive_chats c ON c.id=m.chat_id AND c.owner_id=m.owner_id WHERE m.owner_id=? AND m.id=?""",
                 (owner_id, identifier),
             ).fetchone()
         )
@@ -930,7 +925,7 @@ class ArchiveRepository:
             ]
             versions = self.db.execute(
                 f"""SELECT v.*, e.kind AS event_kind FROM archive_versions v LEFT JOIN archive_events e
-                ON e.version_id=v.id AND e.kind IN ('new','edited')
+                ON e.version_id=v.id AND e.owner_id=v.owner_id AND e.message_id=v.message_id AND e.kind IN ('new','edited')
                 WHERE v.owner_id=? AND v.message_id=?
                 ORDER BY {version_order("v")}""",
                 (owner_id, identifier),
@@ -959,8 +954,8 @@ class ArchiveRepository:
             raise LookupError("Chat not found")
         conditions = {
             "all": RETAINED_MESSAGE,
-            "deleted": "deleted_at IS NOT NULL",
-            "edited": "edited_at IS NOT NULL",
+            "deleted": f"deleted_at IS NOT NULL AND {RETAINED_MESSAGE}",
+            "edited": f"edited_at IS NOT NULL AND {RETAINED_MESSAGE}",
             "favorites": f"favorite=1 AND {RETAINED_MESSAGE}",
         }
         if mode not in conditions:
@@ -1028,7 +1023,7 @@ class ArchiveRepository:
             match_cte = f"""WITH matches AS (
                 SELECT s.message_id,v.body AS match_text,v.payload,
                 row_number() OVER (PARTITION BY s.message_id ORDER BY {version_order("v", descending=True)}) AS position
-                FROM archive_search s JOIN archive_versions v ON v.id=s.rowid AND v.owner_id=s.owner_id
+                FROM archive_search s JOIN archive_versions v ON v.id=s.rowid AND v.owner_id=s.owner_id AND v.message_id=s.message_id
                 WHERE archive_search MATCH ? AND s.owner_id=?
             )"""
             match_params = (" AND ".join('"' + word + '"*' for word in words), owner_id)
@@ -1059,7 +1054,7 @@ class ArchiveRepository:
             FROM archive_events e JOIN archive_chats c ON c.id=e.chat_id AND c.owner_id=e.owner_id
             {match_join}
             LEFT JOIN archive_messages m ON m.id=e.message_id AND m.owner_id=e.owner_id
-            LEFT JOIN archive_versions v ON v.id=e.version_id AND v.owner_id=e.owner_id {order}""",
+            LEFT JOIN archive_versions v ON v.id=e.version_id AND v.owner_id=e.owner_id AND v.message_id=e.message_id {order}""",
             (*match_params, *values, limit + 1),
         ).fetchall()
         items = [
@@ -1124,8 +1119,9 @@ class ArchiveRepository:
             f"""SELECT m.*,c.title AS chat_title,c.username,v.body AS match_text,
               (SELECT group_concat(json_extract(a.value,'$.filename'),', ')
                FROM json_each(v.payload,'$.media') a) AS match_filenames FROM archive_messages m
-            JOIN archive_chats c ON c.id=m.chat_id JOIN archive_versions v ON v.id=(
+            JOIN archive_chats c ON c.id=m.chat_id AND c.owner_id=m.owner_id JOIN archive_versions v ON v.id=(
               SELECT s.rowid FROM archive_search s JOIN archive_versions matched ON matched.id=s.rowid
+              AND matched.owner_id=s.owner_id AND matched.message_id=s.message_id
               WHERE archive_search MATCH ? AND s.owner_id=? AND s.message_id=m.id
               ORDER BY {version_order("matched", descending=True)} LIMIT 1)
             WHERE m.owner_id=? AND (?=0 OR m.chat_id=?) AND (?=0 OR m.id<?) AND ({where})
@@ -1170,8 +1166,8 @@ class ArchiveRepository:
             self.db.execute(
                 f"""SELECT a.*,m.chat_id,c.topic_id,c.telegram_id AS source_chat_id,c.title AS chat_title,c.connection_id,
                 p.pinned AS cache_pinned,p.expires_at AS cache_expires_at
-                FROM archive_media a JOIN archive_messages m ON m.id=a.message_id
-                JOIN archive_chats c ON c.id=m.chat_id LEFT JOIN archive_media_cache p ON p.media_id=a.id
+                FROM archive_media a JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id
+                JOIN archive_chats c ON c.id=m.chat_id AND c.owner_id=m.owner_id LEFT JOIN archive_media_cache p ON p.media_id=a.id
                 WHERE a.owner_id=? AND a.id=? AND a.status!='staged' AND {RETAINED_MESSAGE}""",
                 (owner_id, identifier),
             ).fetchone()
@@ -1187,12 +1183,22 @@ class ArchiveRepository:
             ).fetchone()
         )
 
+    def drop_prefetch_cache(self, owner_id: int, identifier: str) -> bool:
+        """Commit removal of an unpinned receipt before the caller unlinks its file."""
+        with self.db:
+            deleted = self.db.execute(
+                """DELETE FROM archive_media_cache WHERE pinned=0
+                   AND media_id IN (SELECT id FROM archive_media WHERE owner_id=? AND id=?)""",
+                (owner_id, identifier),
+            )
+        return deleted.rowcount == 1
+
     def media_for_message(self, owner_id: int, identifier: int) -> list[dict]:
         # file_id and physical paths are deliberately excluded from API responses.
         return [
             dict(row)
             for row in self.db.execute(
-                f"SELECT a.id,a.kind,a.filename,a.mime_type,a.size,a.status,a.protected,a.ephemeral,a.vault_message_id FROM archive_media a JOIN archive_messages m ON m.id=a.message_id WHERE a.owner_id=? AND a.message_id=? AND a.status!='staged' AND {RETAINED_MESSAGE} ORDER BY a.created_at,a.id",
+                f"SELECT a.id,a.kind,a.filename,a.mime_type,a.size,a.status,a.protected,a.ephemeral,a.vault_message_id FROM archive_media a JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id WHERE a.owner_id=? AND a.message_id=? AND a.status!='staged' AND {RETAINED_MESSAGE} ORDER BY a.created_at,a.id",
                 (owner_id, identifier),
             )
         ]
@@ -1201,7 +1207,7 @@ class ArchiveRepository:
         chat_id = self.chat_id_for(owner_id, chat_id)
         # A timestamp alone loses media when an album has identical creation times.
         rows = self.db.execute(
-            f"SELECT a.rowid AS position,a.id,a.kind,a.filename,a.mime_type,a.size,a.status,a.protected,a.ephemeral,a.created_at,a.message_id,m.chat_id,c.title AS chat_title FROM archive_media a JOIN archive_messages m ON m.id=a.message_id JOIN archive_chats c ON c.id=m.chat_id WHERE a.owner_id=? AND a.status!='staged' AND {RETAINED_MESSAGE} AND (?=0 OR m.chat_id=?) AND (?=0 OR a.rowid<?) ORDER BY a.rowid DESC LIMIT ?",
+            f"SELECT a.rowid AS position,a.id,a.kind,a.filename,a.mime_type,a.size,a.status,a.protected,a.ephemeral,a.created_at,a.message_id,m.chat_id,c.title AS chat_title FROM archive_media a JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id JOIN archive_chats c ON c.id=m.chat_id AND c.owner_id=m.owner_id WHERE a.owner_id=? AND a.status!='staged' AND {RETAINED_MESSAGE} AND (?=0 OR m.chat_id=?) AND (?=0 OR a.rowid<?) ORDER BY a.rowid DESC LIMIT ?",
             (owner_id, chat_id, chat_id, cursor, cursor, limit + 1),
         ).fetchall()
         items = [dict(row) for row in rows[:limit]]
@@ -1218,6 +1224,32 @@ class ArchiveRepository:
     def enqueue(self, owner_id: int, kind: str, payload: dict, *, dedupe: str | None = None) -> int:
         with self.db:
             return self._enqueue(owner_id, kind, payload, dedupe)
+
+    def request_export(self, owner_id: int, payload: dict, *, session_hash: str | None) -> int:
+        """Only the trusted private-chat command uses the non-web channel."""
+        with self.db:
+            job = self._enqueue(owner_id, "export", payload)
+            self.db.execute(
+                "INSERT INTO archive_export_grants(task_id,owner_id,channel,session_hash) VALUES (?,?,?,?)",
+                (job, owner_id, "telegram" if session_hash is None else "web", session_hash),
+            )
+            if not self.export_authorized(owner_id, job):
+                raise LookupError("Export authorization unavailable")
+            return job
+
+    def export_authorized(self, owner_id: int, task_id: int) -> bool:
+        now = time.time()
+        row = self.db.execute(
+            """SELECT 1 FROM archive_export_grants g
+            JOIN archive_tasks t ON t.id=g.task_id AND t.owner_id=g.owner_id
+            JOIN archive_owners o ON o.owner_id=g.owner_id
+            LEFT JOIN archive_sessions s ON s.token_hash=g.session_hash AND s.owner_id=g.owner_id
+            WHERE g.owner_id=? AND g.task_id=? AND t.kind='export' AND t.status IN ('pending','running','sending')
+            AND ((g.channel='telegram' AND o.pin_hash IS NULL)
+              OR (g.channel='web' AND s.expires_at>? AND (o.pin_hash IS NULL OR s.unlocked_until>?)))""",
+            (owner_id, task_id, now, now),
+        ).fetchone()
+        return row is not None
 
     def request_media(
         self, owner_id: int, media_id: str, *, retry: bool, confirmed_retry: tuple[int, float] | None = None
@@ -1279,58 +1311,19 @@ class ArchiveRepository:
             "external_copies_require_manual_deletion": True,
         }
 
-    def recover(self) -> None:
+    def reserve_unlock_attempt(self, owner_id: int) -> bool:
+        """Charge before verification. Cancellation or restart leaves the charge in place."""
+        now = time.time()
         with self.db:
-            self.db.execute("UPDATE archive_tasks SET status='pending' WHERE status='running'")
-            self.db.execute(
-                "UPDATE archive_tasks SET status='uncertain',error_code='interrupted_send' WHERE status='sending'"
+            result = self.db.execute(
+                """INSERT INTO archive_unlock_limits(owner_id, failures) VALUES (?, 1)
+                   ON CONFLICT(owner_id) DO UPDATE SET
+                     failures=CASE WHEN failures >= 4 THEN 0 ELSE failures + 1 END,
+                     blocked_until=CASE WHEN failures >= 4 THEN ? ELSE 0 END
+                   WHERE blocked_until <= ?""",
+                (owner_id, now + 300, now),
             )
-
-    def claim(self, *, lane: str = "all", busy_owners: set[int] | None = None) -> dict | None:
-        urgent = "(kind='media' AND coalesce(json_extract(payload,'$.urgent'),0)=1)"
-        conditions = {
-            "urgent": urgent,
-            "standard": f"NOT {urgent}",
-            "all": "1",
-        }
-        busy = tuple(busy_owners or ())
-        placeholders = ",".join("?" for _ in busy)
-        with self.db:
-            row = self.db.execute(
-                f"""SELECT * FROM archive_tasks t WHERE status='pending' AND available_at<=?
-                AND ({conditions[lane]}) AND owner_id NOT IN ({placeholders})
-                ORDER BY {"coalesce((SELECT max(updated_at) FROM archive_tasks recent WHERE recent.owner_id=t.owner_id AND recent.attempts>0),0)," if lane == "standard" else ""}
-                CASE WHEN {urgent} THEN -1 WHEN kind='media' THEN 0 WHEN kind='notify' THEN 1
-                     WHEN kind='prefetch' THEN 3 ELSE 2 END,id LIMIT 1""",
-                (time.time(), *busy),
-            ).fetchone()
-            if row is None:
-                return None
-            self.db.execute(
-                "UPDATE archive_tasks SET status='running',attempts=attempts+1,updated_at=? WHERE id=?",
-                (time.time(), row["id"]),
-            )
-        return {**dict(row), "payload": json.loads(row["payload"]), "attempts": row["attempts"] + 1}
-
-    def task_status(
-        self, identifier: int, status: str, *, code: str | None = None, delay: float = 0, result: dict | None = None
-    ):
-        with self.db:
-            self.db.execute(
-                "UPDATE archive_tasks SET status=?,error_code=?,available_at=?,updated_at=?,result=? WHERE id=?",
-                (status, code, time.time() + delay, time.time(), json.dumps(result) if result else None, identifier),
-            )
-
-    def task(self, owner_id: int, identifier: int) -> dict | None:
-        row = _dict(
-            self.db.execute(
-                "SELECT id,kind,status,error_code,result,created_at FROM archive_tasks WHERE owner_id=? AND id=?",
-                (owner_id, identifier),
-            ).fetchone()
-        )
-        if row and row["result"]:
-            row["result"] = json.loads(row["result"])
-        return row
+            return result.rowcount == 1
 
     def session(self, raw_token: str) -> dict | None:
         return _dict(

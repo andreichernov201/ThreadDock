@@ -1,7 +1,7 @@
 import argparse
 import asyncio
 import logging
-import sqlite3
+from contextlib import nullcontext
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -19,7 +19,6 @@ from services.http import PublicHttp
 from services.processes import process_limits
 from services.runtime import check_configuration, validate_runtime
 from services.telegram_setup import configure_telegram, localize_update
-from storage.database import Database
 from storage.lock import InstanceLock
 
 logger = logging.getLogger(__name__)
@@ -27,13 +26,13 @@ logger = logging.getLogger(__name__)
 
 async def main() -> None:
     settings = load_settings()
+    storage = validate_runtime(settings)
     configure_logging(settings.data_dir / "logs")
-    validate_runtime(settings)
     with (
         InstanceLock(settings.data_dir / "app.lock"),
         process_limits(network=settings.network_processes, compute=settings.compute_processes),
     ):
-        database = Database(settings.data_dir / "threaddock.sqlite3", settings.data_dir)
+        database = storage.open_database(settings)
         session = (
             AiohttpSession(api=TelegramAPIServer.from_base(settings.api_base, is_local=True))
             if settings.api_base
@@ -46,8 +45,14 @@ async def main() -> None:
             webhook = await bot.get_webhook_info()
             if webhook.url:
                 raise RuntimeError(T.MAIN_WEBHOOK_CONFLICT)
-            async with PublicHttp() as http:
-                app = Application(settings, database, bot, http)
+            async with (
+                PublicHttp(download_timeout=settings.download_timeout)
+                if settings.media_mode == "local"
+                else nullcontext() as http
+            ):
+                app = Application(
+                    settings, database, bot, http, blob_store=storage.blobs, media_root=storage.media_root
+                )
                 app.archive.bot_username = identity.username or ""
                 dispatcher = Dispatcher(app=app)
 
@@ -67,12 +72,11 @@ async def main() -> None:
                 @dispatcher.errors()
                 async def safe_error(event: ErrorEvent) -> bool:
                     logger.error(
-                        "update_failed update=%s type=%s",
-                        event.update.update_id,
+                        "update_failed type=%s",
                         type(event.exception).__name__,
                         exc_info=(type(event.exception), event.exception, event.exception.__traceback__),
                     )
-                    if isinstance(event.exception, sqlite3.Error) or (
+                    if isinstance(event.exception, database.error_types) or (
                         (
                             event.update.business_message
                             or event.update.edited_business_message
@@ -89,6 +93,7 @@ async def main() -> None:
                 await configure_telegram(bot, app.archive.config)
                 web_runner = await start_web_server(app.archive)
                 app.queue.start()
+                app.inline_videos.start()
                 app.archive.start()
                 polling = asyncio.create_task(
                     dispatcher.start_polling(
@@ -139,7 +144,7 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         logger.info("ThreadDock stopped")
     except (ValueError, RuntimeError) as error:
-        logger.error("Startup stopped: %s", error)
+        logger.error("Startup stopped type=%s", type(error).__name__)
         raise SystemExit(1)
     except Exception as error:
         logger.error("Startup failed type=%s", type(error).__name__)

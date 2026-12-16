@@ -35,23 +35,22 @@ class MaintenanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "data"
+            blob = "archive/blobs/10/" + "a" * 32
             for filename in (
                 "threaddock.sqlite3",
                 "threaddock.sqlite3-wal",
-                "archive/blobs/10/photo",
+                blob,
                 "cache/rebuildable",
                 "archive/uploads/private",
                 "app.lock",
             ):
                 path = source / filename
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"fixture")
+                path.touch()
             destination = root / "backup.tar.gz"
             backup(source, destination)
             with tarfile.open(destination) as archive:
-                self.assertEqual(
-                    set(archive.getnames()), {"threaddock.sqlite3", "threaddock.sqlite3-wal", "archive/blobs/10/photo"}
-                )
+                self.assertEqual(set(archive.getnames()), {"threaddock.sqlite3", "threaddock.sqlite3-wal", blob})
 
     def test_backup_inside_volume_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

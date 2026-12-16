@@ -18,7 +18,7 @@ from archive.config import PREFETCH_TTL
 from archive.exports import bundle_export
 from archive.service import ArchiveService
 from archive.web import create_web_app
-from scripts.backup import backup
+from scripts.backup import DATABASE, backup
 from storage.database import Database
 from tests.test_archive import ArchiveFixture, signed_data
 
@@ -33,6 +33,40 @@ class PrefetchLifecycleTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
 
     def cached_row(self, media_id):
         return self.repo.db.execute("SELECT * FROM archive_media_cache WHERE media_id=?", (media_id,)).fetchone()
+
+    async def test_eviction_commits_before_unlink_and_rechecks_pinning(self):
+        message = self.ingest(media=[self.photo("file")])
+        await self.service._process(self.repo.claim())
+        row = self.media_row(message)
+        path = self.service.prefetch_cache / "10" / row["id"]
+        with self.repo.db:
+            self.repo.db.execute(
+                """CREATE TEMP TRIGGER stop_eviction BEFORE DELETE ON archive_media_cache
+                   BEGIN SELECT RAISE(ABORT, 'synthetic storage failure'); END"""
+            )
+        with self.assertRaises(self.database.error_types):
+            self.service._discard_prefetch(row)
+        self.assertEqual(path.read_bytes(), b"file")
+        self.assertEqual(self.cached_row(row["id"])["pinned"], 0)
+        with self.repo.db:
+            self.repo.db.execute("DROP TRIGGER stop_eviction")
+        self.assertFalse(self.repo.drop_prefetch_cache(20, row["id"]))
+        self.repo.delete_messages(10, "connection-10", 30, [1], "Test chat")
+        self.assertFalse(self.service._discard_prefetch(row))
+        self.assertEqual(self.cached_row(row["id"])["pinned"], 1)
+        self.assertEqual(path.read_bytes(), b"file")
+
+    async def test_failed_eviction_unlink_leaves_only_a_recoverable_orphan(self):
+        message = self.ingest(media=[self.photo("file")])
+        await self.service._process(self.repo.claim())
+        row = self.media_row(message)
+        path = self.service.prefetch_cache / "10" / row["id"]
+        with patch.object(Path, "unlink", side_effect=OSError), self.assertRaises(OSError):
+            self.service._discard_prefetch(row)
+        self.assertIsNone(self.cached_row(row["id"]))
+        self.assertTrue(path.is_file())
+        self.service._clean_prefetch_orphans()
+        self.assertFalse(path.exists())
 
     async def test_ordinary_copy_expires_but_late_deletion_can_download_again(self):
         message = self.ingest(media=[self.photo("file")])
@@ -111,6 +145,8 @@ class PrefetchLifecycleTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         local.parent.mkdir()
         (self.service.prefetch_cache / "10" / media["id"]).replace(local)
         self.assertIsNone(self.media_row(message)["local_path"])
+        self.service.cleanup_owner_blobs(10)
+        self.assertEqual(local.read_bytes(), b"file")
         self.service._maintain_prefetch_cache(time.time(), reconcile=True)
         self.assertEqual(
             self.repo.media(10, media["id"])["local_path"], local.relative_to(self.service.root).as_posix()
@@ -168,6 +204,8 @@ class PrefetchLifecycleTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
 
 
 class ArchiveRestorationTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
+    database_name = DATABASE
+
     async def test_full_backup_restores_text_versions_search_and_archive_file(self):
         at = int(time.time()) - 100
         attachment = self.photo(filename="Contract.pdf")
@@ -189,7 +227,7 @@ class ArchiveRestorationTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             with tarfile.open(copy) as archive:
                 self.assertNotIn(f"archive/cache/10/{cached}", archive.getnames())
                 archive.extractall(restored_root, filter="data")
-            restored_db = Database(restored_root / "test.sqlite3", restored_root)
+            restored_db = Database(restored_root / DATABASE, restored_root)
             try:
                 service = ArchiveService(replace(self.settings, data_dir=restored_root), restored_db, self.bot)
                 service._maintain_prefetch_cache(time.time(), reconcile=True)
@@ -253,6 +291,217 @@ class ArchiveIsolationTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             auth = await response.json()
             self.assertEqual(auth["user"]["id"], owner)
             self.sessions[owner] = {"Authorization": "Bearer " + auth["token"], "X-CSRF-Token": auth["csrf"]}
+
+    async def _queue_web_export(self, owner=10):
+        response = await self.client.post("/api/export", headers=self.sessions[owner], json={"format": "json"})
+        self.assertEqual(response.status, 202)
+        identifier = (await response.json())["task_id"]
+        self.assertTrue(self.repo.export_authorized(owner, identifier))
+        return identifier
+
+    async def test_export_log_out_revokes_only_initiating_session(self):
+        first = await self._queue_web_export()
+        response = await self.client.post(
+            "/api/auth", json={"init_data": signed_data(self.settings.token, user_id=10, query_id="second")}
+        )
+        auth = await response.json()
+        original_headers = self.sessions[10]
+        self.sessions[10] = {"Authorization": "Bearer " + auth["token"], "X-CSRF-Token": auth["csrf"]}
+        second = await self._queue_web_export()
+        other_owner = await self._queue_web_export(20)
+        self.assertEqual((await self.client.post("/api/logout", headers=original_headers)).status, 200)
+        self.assertFalse(self.repo.export_authorized(10, first))
+        self.assertTrue(self.repo.export_authorized(10, second))
+        self.assertTrue(self.repo.export_authorized(20, other_owner))
+        self.bot.send_document = AsyncMock()
+        job = self.repo.claim()
+        self.assertEqual(job["id"], first)
+        await self.service._process(job)
+        self.bot.send_document.assert_not_awaited()
+        self.assertEqual(self.repo.task(10, first)["error_code"], "export_invalidated")
+
+    async def test_export_session_end_and_optional_pin_change(self):
+        first = await self._queue_web_export()
+        with self.repo.db:
+            self.repo.db.execute("UPDATE archive_sessions SET expires_at=0 WHERE owner_id=10")
+        self.assertFalse(self.repo.export_authorized(10, first))
+        other = await self._queue_web_export(20)
+        command = self.repo.request_export(20, {"format": "json"}, session_hash=None)
+        self.assertTrue(self.repo.export_authorized(20, command))
+        response = await self.client.post("/api/pin", headers=self.sessions[20], json={"new_pin": "123456"})
+        self.assertEqual(response.status, 200)
+        self.assertFalse(self.repo.export_authorized(20, other))
+        self.assertFalse(self.repo.export_authorized(20, command))
+        current = await self._queue_web_export(20)
+        self.assertEqual((await self.client.post("/api/lock", headers=self.sessions[20])).status, 200)
+        response = await self.client.post("/api/unlock", headers=self.sessions[20], json={"pin": "123456"})
+        self.assertEqual(response.status, 200)
+        self.assertFalse(self.repo.export_authorized(20, current))
+        auto_lock = await self._queue_web_export(20)
+        with self.repo.db:
+            self.repo.db.execute("UPDATE archive_sessions SET unlocked_until=? WHERE owner_id=20", (time.time() - 1,))
+        self.assertFalse(self.repo.export_authorized(20, auto_lock))
+        response = await self.client.post("/api/unlock", headers=self.sessions[20], json={"pin": "123456"})
+        self.assertEqual(response.status, 200)
+        self.assertFalse(self.repo.export_authorized(20, auto_lock))
+        await self._queue_web_export(20)
+
+    async def test_export_reauthorizes_before_each_part_and_cleans_up(self):
+        job_id = await self._queue_web_export()
+
+        async def complete_first_part(owner, document, **_):
+            self.assertEqual(owner, 10)
+            self.assertTrue(Path(document.path).is_file())
+            self.assertEqual((await self.client.post("/api/logout", headers=self.sessions[10])).status, 200)
+
+        self.bot.send_document = AsyncMock(side_effect=complete_first_part)
+        with patch("archive.service.bundle_export", side_effect=lambda files, *_: [files[0], files[0]]):
+            await self.service._process(self.repo.claim())
+        self.bot.send_document.assert_awaited_once()
+        self.assertEqual(self.repo.task(10, job_id)["error_code"], "export_invalidated")
+        self.assertFalse(list((self.service.exports / "10").iterdir()))
+
+    async def test_export_requires_new_grant_after_upgrade(self):
+        legacy = self.repo.enqueue(10, "export", {"format": "json"})
+        self.bot.send_document = AsyncMock()
+        await self.service._process(self.repo.claim())
+        self.bot.send_document.assert_not_awaited()
+        self.assertEqual(self.repo.task(10, legacy)["error_code"], "export_invalidated")
+        current = await self._queue_web_export()
+        await self.service._process(self.repo.claim())
+        self.bot.send_document.assert_awaited_once()
+        self.assertEqual(self.repo.task(10, current)["status"], "done")
+        self.assertFalse(self.repo.db.execute("SELECT 1 FROM archive_export_grants").fetchone())
+
+    async def test_logout_while_deletion_waits_for_owner_lock(self):
+        message = self.ingest(archived=True)
+        headers = self.sessions[10]
+        entered = asyncio.Event()
+        lock = self.service.owner_lock(10)
+
+        def observe_lock(owner_id):
+            self.assertEqual(owner_id, 10)
+            entered.set()
+            return lock
+
+        with patch.object(self.service, "owner_lock", side_effect=observe_lock):
+            async with lock:
+                request = asyncio.create_task(
+                    self.client.post("/api/delete-me", headers=headers, json={"confirmation": "delete_archive"})
+                )
+                await asyncio.wait_for(entered.wait(), 2)
+                self.assertEqual((await self.client.post("/api/logout", headers=headers)).status, 200)
+            self.assertEqual((await request).status, 401)
+        self.assertTrue(self.repo.owner(10)["enabled"])
+        self.assertTrue(self.repo.retained(10, message))
+
+    async def test_logout_during_body_read_invalidates_export(self):
+        headers = self.sessions[10]
+        reading = asyncio.Event()
+        release = asyncio.Event()
+        from aiohttp.web import Request
+
+        read = Request.read
+
+        async def paused(request):
+            if request.path == "/api/export":
+                reading.set()
+                await release.wait()
+            return await read(request)
+
+        with patch.object(Request, "read", paused):
+            job = asyncio.create_task(self.client.post("/api/export", headers=headers, json={}))
+            try:
+                await asyncio.wait_for(reading.wait(), 2)
+                self.assertEqual((await self.client.post("/api/logout", headers=headers)).status, 200)
+            finally:
+                release.set()
+            self.assertEqual((await job).status, 401)
+        self.assertFalse(self.repo.db.execute("SELECT 1 FROM archive_tasks WHERE kind='export'").fetchone())
+
+    async def test_hidden_history_stays_hidden_across_filters(self):
+        message = self.ingest()
+        chat = self.repo.message(10, message)["chat_id"]
+        with self.repo.db:
+            self.repo.db.execute(
+                "UPDATE archive_messages SET edited_at=1,deleted_at=2,favorite=1 WHERE id=?", (message,)
+            )
+        self.assertFalse(self.repo.retained(10, message))
+        for mode in ("all", "edited", "deleted", "favorites"):
+            response = await self.client.get(f"/api/chats/{chat}/messages?mode={mode}", headers=self.sessions[10])
+            self.assertEqual((await response.json())["items"], [])
+
+    async def test_hidden_message_deletion_is_not_a_public_operation(self):
+        message = self.ingest(media=[self.photo()])
+        self.assertFalse(self.repo.retained(10, message))
+        original = self.repo.message(10, message)
+        self.assertIsNotNone(original)
+        for owner in (10, 20):
+            response = await self.client.post(
+                f"/api/messages/{message}/delete", headers=self.sessions[owner], json={"confirmation": "delete_message"}
+            )
+            self.assertEqual(response.status, 404)
+            self.assertEqual(self.repo.message(10, message), original)
+
+    async def test_only_explicit_empty_string_disables_pin(self):
+        headers = self.sessions[10]
+        route = "/api/pin"
+        self.assertEqual((await self.client.post(route, headers=headers, json={"new_pin": "123456"})).status, 200)
+        original = self.repo.owner(10)["pin_hash"]
+        self.assertTrue(original)
+        for payload in ({}, {"new_pin": None}, {"new_pin": False}, {"new_pin": []}, {"new_pin": 0}):
+            response = await self.client.post(route, headers=headers, json={"current_pin": "123456", **payload})
+            self.assertEqual(response.status, 400)
+            self.assertTrue(self.repo.owner(10)["pin_hash"] == original)
+        response = await self.client.post(route, headers=headers, json={"current_pin": "123456", "new_pin": ""})
+        self.assertEqual(response.status, 200)
+        self.assertIsNone(self.repo.owner(10)["pin_hash"])
+
+    async def test_inconsistent_index_and_attachment_owner_fail_closed(self):
+        own = self.ingest(archived=True)
+        other = self.ingest(owner=20, archived=True, body="uniqueindex", media=[self.photo()])
+        media = self.repo.message(20, other)["media"][0]["id"]
+        with self.repo.db:
+            self.repo.db.execute("UPDATE archive_search SET owner_id=?,message_id=? WHERE owner_id=?", (10, own, 20))
+            self.repo.db.execute("UPDATE archive_media SET owner_id=10 WHERE id=?", (media,))
+        for route in ("/api/search?q=uniqueindex", "/api/events?q=uniqueindex", "/api/gallery"):
+            result = await self.client.get(route, headers=self.sessions[10])
+            self.assertEqual((await result.json())["items"], [])
+        result = await self.client.get(f"/api/media/{media}/file", headers=self.sessions[10])
+        self.assertEqual(result.status, 404)
+
+    async def test_ambiguous_malformed_or_compressed_requests_fail_closed(self):
+        headers = {**self.sessions[10], "Content-Type": "application/json"}
+        for raw in (
+            b'{"format":"json","format":"csv"}',
+            b'{"chat_id":Infinity}',
+            b'{"chat_id":1e999}',
+            b'{"format":[]}',
+            b'{"chat_id":9223372036854775808}',
+            b'{"x":' + b"[" * 1500 + b"]" * 1500 + b"}",
+            b'{"x":"\xff"}',
+        ):
+            result = await self.client.post("/api/export", headers=headers, data=raw)
+            self.assertEqual(result.status, 400)
+        compressed = await self.client.post("/api/export", headers={**headers, "Content-Encoding": "gzip"}, data=b"{}")
+        self.assertEqual(compressed.status, 415)
+        duplicate = await self.client.post(
+            "/api/export", headers=[*headers.items(), ("Origin", "null"), ("Origin", "null")], data=b"{}"
+        )
+        self.assertEqual(duplicate.status, 400)
+        self.assertEqual((await self.client.get(f"/api/tasks/{2**63}", headers=headers)).status, 400)
+
+    async def test_internal_errors_do_not_log_exception_payload(self):
+        marker = "synthetic-private-marker"
+        with (
+            patch.object(self.repo, "chats", side_effect=RuntimeError(marker)),
+            self.assertLogs("archive.web", level="ERROR") as logs,
+        ):
+            response = await self.client.get("/api/chats", headers=self.sessions[10])
+        self.assertEqual(response.status, 500)
+        self.assertNotIn(marker, await response.text())
+        self.assertNotIn(marker, " ".join(logs.output))
+        self.assertFalse(any(record.exc_info for record in logs.records))
 
     async def test_bootstrap_filter_and_poll_data_stay_in_the_signed_in_archive(self):
         messages = {
@@ -378,7 +627,8 @@ class ArchiveIsolationTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         item = self.photo("stored-video", filename="clip.mp4", kind="video", mime_type="video/mp4")
         message = self.ingest(media=[item], archived=True)
         media = self.repo.message(10, message)["media"][0]
-        source = self.service.root / "source"
+        source = self.service.prefetch_cache / "10" / media["id"]
+        source.parent.mkdir(exist_ok=True)
         source.write_bytes(b"synthetic video")
         self.service._store_archive_file(self.repo.media(10, media["id"]), source)
         route = f"/api/media/{media['id']}/preview"

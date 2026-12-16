@@ -33,7 +33,7 @@ class DatabaseTests(DatabaseFixture, unittest.TestCase):
     def test_pending_same_video_in_one_chat_is_deduplicated(self):
         first = self.job()
         self.assertEqual(
-            self.database.enqueue([("different-message", first.url, first.cache_key)], first.destination, "video", 100),
+            self.database.enqueue([("different-message", first.url, first.media_key)], first.destination, "video", 100),
             0,
         )
 
@@ -57,8 +57,8 @@ class DatabaseTests(DatabaseFixture, unittest.TestCase):
             (first.id,),
         )
         self.database.connection.commit()
-        self.database.enqueue([("other-chat", first.url, first.cache_key)], Destination(11, 1, 20), "video", 100)
-        self.database.enqueue([("audio", first.url, first.cache_key)], first.destination, "audio", 100)
+        self.database.enqueue([("other-chat", first.url, first.media_key)], Destination(11, 1, 20), "video", 100)
+        self.database.enqueue([("audio", first.url, first.media_key)], first.destination, "audio", 100)
         self.database.complete_job(first.id)
         duplicate = self.database.connection.execute(
             "SELECT * FROM jobs WHERE request_key='legacy-duplicate'"
@@ -71,7 +71,7 @@ class DatabaseTests(DatabaseFixture, unittest.TestCase):
     def test_recovery_does_not_cancel_new_message_for_previously_delivered_url(self):
         first = self.job()
         self.database.complete_job(first.id)
-        self.database.enqueue([("new-post", first.url, first.cache_key)], Destination(10, 2, 20), "video", 100)
+        self.database.enqueue([("new-post", first.url, first.media_key)], Destination(10, 2, 20), "video", 100)
         later = self.database.claim()
         self.database.connection.execute("UPDATE jobs SET created_at=0 WHERE id=?", (later.id,))
         self.database.connection.commit()

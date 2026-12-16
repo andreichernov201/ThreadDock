@@ -1,0 +1,60 @@
+# Apply after compose.isolated-candidate.yaml and compose.isolated-protected.yaml.
+# Render and verify before the maintenance window. The host cutover controls restart.
+services:
+  bot:
+    ports: !reset []
+    networks:
+      archive-ingress: {}
+  caddy:
+    image: docker.io/library/caddy@sha256:${CADDY_SHA256:?Set the independently verified Caddy digest hex}
+    profiles: [isolated]
+    platform: linux/amd64
+    pull_policy: never
+    restart: "no"
+    read_only: true
+    init: true
+    environment:
+      ARCHIVE_DOMAIN: ${ARCHIVE_DOMAIN:?Set the established HTTPS hostname}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    networks: [archive-ingress, edge-outbound]
+    volumes:
+      - type: bind
+        source: ./Caddyfile
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind: {create_host_path: false}
+      - type: volume
+        source: caddy-data
+        target: /data
+        volume: {nocopy: true}
+      - type: volume
+        source: caddy-config
+        target: /config
+        volume: {nocopy: true}
+    depends_on:
+      bot: {condition: service_healthy}
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 64m
+    memswap_limit: 64m
+    pids_limit: 64
+    logging:
+      driver: local
+      options: {max-size: 2m, max-file: "2"}
+
+volumes:
+  caddy-data:
+    name: threaddock_caddy-data
+    external: true
+  caddy-config:
+    name: threaddock_caddy-config
+    external: true
+
+networks:
+  archive-ingress:
+    internal: true
+  edge-outbound: {}

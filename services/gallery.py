@@ -11,12 +11,14 @@ import logging
 import re
 import shutil
 from pathlib import Path
+from typing import Protocol
 from urllib.parse import urlsplit
 
 from config import Settings
 from core import texts as T
 from core.errors import MediaError
-from core.models import Asset, MediaBundle
+from core.models import Asset, CacheScope, MediaBundle
+from services.cookies import cookie_path
 from services.http import DownloadBudget, PublicHttp
 from services.links import VideoLink, normalize_url
 from services.media import MediaTools
@@ -26,6 +28,10 @@ from services.tiktok import PhotoPost, TikTokPhotos, photo_motion_urls
 from services.ytdlp import source_error
 
 logger = logging.getLogger(__name__)
+
+
+class FetchEntry(Protocol):
+    async def __call__(self, url: str, limit: int, *, destination: Path, budget: DownloadBudget): ...
 
 
 def gallery_target(link: VideoLink) -> tuple[str, str]:
@@ -69,7 +75,8 @@ def parse_gallery(payload: bytes, maximum: int, story_id: str = "") -> list[tupl
 
 
 class GalleryAdapter:
-    def __init__(self, settings: Settings, http: PublicHttp, tools: MediaTools):
+    def __init__(self, settings: Settings, http: PublicHttp, tools: MediaTools, *, scope: CacheScope | None = None):
+        self.scope = scope
         self.settings, self.http, self.tools = settings, http, tools
 
     async def download(self, link: VideoLink, directory: Path) -> MediaBundle:
@@ -106,9 +113,9 @@ class GalleryAdapter:
                 "-o",
                 "extractor.tiktok.audio=true",
             ]
-            if self.settings.cookies_file:
+            if original := cookie_path(self.settings, self.scope):
                 cookies = directory / "gallery-cookies.txt"
-                shutil.copyfile(self.settings.cookies_file, cookies)
+                shutil.copyfile(original, cookies)
                 command += ["--cookies", str(cookies)]
             result = await run_process(
                 command + ["--", target],
@@ -122,15 +129,17 @@ class GalleryAdapter:
         entries = parse_gallery(result.stdout, self.settings.max_photos, story_id)
         return await self.render_entries(link, directory, entries)
 
-    async def _download_entry(self, url: str, directory: Path, index: int, metadata: dict, budget: DownloadBudget):
+    async def _download_entry(
+        self, url: str, directory: Path, index: int, metadata: dict, budget: DownloadBudget, fetch: FetchEntry | None
+    ):
         extension = str(metadata.get("extension", "")).lower()
         is_music = metadata.get("type") == "audio" or extension in {"mp3", "m4a", "aac", "ogg", "opus", "wav"}
         suffix = extension if extension.isalnum() and len(extension) < 8 else "bin"
         source = directory / f"gallery-{index:03}.{suffix}"
-        if url.startswith("http://"):
+        if fetch is None and url.startswith("http://"):
             url = "https://" + url[7:]
         try:
-            await self.http.get(url, self.settings.max_download_bytes, destination=source, budget=budget)
+            await (fetch or self.http.get)(url, self.settings.max_download_bytes, destination=source, budget=budget)
         except (MediaError, TimeoutError) as error:
             if not is_music:
                 raise
@@ -138,7 +147,9 @@ class GalleryAdapter:
             return None
         return source, extension, is_music, metadata
 
-    async def render_entries(self, link: VideoLink, directory: Path, entries: list[tuple[str, dict]]) -> MediaBundle:
+    async def render_entries(
+        self, link: VideoLink, directory: Path, entries: list[tuple[str, dict]], *, fetch: FetchEntry | None = None
+    ) -> MediaBundle:
         # The same motion discovery/rendering must run when the independent
         # extractor succeeds after the direct page failed.
         image_entries = [(url, metadata) for url, metadata in entries if metadata.get("type") == "image"]
@@ -167,7 +178,7 @@ class GalleryAdapter:
         budget = DownloadBudget(self.settings.max_download_bytes * 3)
         for offset in range(0, len(entries), 3):
             downloads = [
-                asyncio.create_task(self._download_entry(url, directory, offset + index, metadata, budget))
+                asyncio.create_task(self._download_entry(url, directory, offset + index, metadata, budget, fetch))
                 for index, (url, metadata) in enumerate(entries[offset : offset + 3])
             ]
             try:
@@ -180,9 +191,13 @@ class GalleryAdapter:
                         info = await self.tools.probe(source)
                         if is_music:
                             audio = await self.tools.extract_audio(source, directory)
-                        elif info.duration > 0 and (
-                            info.video_codec in {"h264", "hevc", "vp8", "vp9", "gif"}
-                            or extension not in {"jpg", "jpeg", "png", "webp", "avif", "heic"}
+                        elif (fetch is not None and metadata["type"] == "video") or (
+                            fetch is None
+                            and info.duration > 0
+                            and (
+                                info.video_codec in {"h264", "hevc", "vp8", "vp9", "gif"}
+                                or extension not in {"jpg", "jpeg", "png", "webp", "avif", "heic"}
+                            )
                         ):
                             asset, sound = await self.tools.compatible_video(source, directory, info=info)
                             has_audio = has_audio or sound

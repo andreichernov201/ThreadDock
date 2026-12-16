@@ -1,0 +1,21 @@
+[Unit]
+Description=ThreadDock encrypted offsite snapshot
+After=docker.service network-online.target threaddock-backup-recover.service
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=threaddock-deploy
+SupplementaryGroups=docker
+EnvironmentFile=/opt/threaddock/shared/offsite/target.conf
+ExecStart=/bin/bash /opt/threaddock/current/scripts/offsite-backup.sh
+ExecStopPost=/bin/bash /opt/threaddock/current/scripts/offsite-backup.sh --recover
+TimeoutStartSec=2h
+TimeoutStopSec=5min
+KillMode=mixed
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/threaddock/shared/offsite /opt/threaddock/deploy.lock

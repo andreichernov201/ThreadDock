@@ -5,11 +5,72 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      production_sha:
+        description: 'Full, accepted main SHA to publish and deploy; blank runs CI only'
+        required: false
+        type: string
+      release_profile:
+        description: 'Isolated publishes a verified image set for controlled acceptance, never deploys it'
+        type: choice
+        default: legacy
+        options: [legacy, isolated]
 
 permissions:
   contents: read
 
 jobs:
+  security:
+    name: Gitleaks and pip-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan commit history without publishing findings
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o gitleaks.tgz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tgz' | sha256sum -c -
+          tar xzf gitleaks.tgz gitleaks
+          ./gitleaks git --no-banner --redact=100 --log-opts=HEAD "$GITHUB_WORKSPACE"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          version: "0.13.10"
+      - name: Audit pinned Python dependencies including media
+        run: |
+          uv export --locked --no-dev --extra media --no-emit-project --no-hashes -o "$RUNNER_TEMP/runtime.txt" >/dev/null
+          uvx --from pip-audit==2.10.1 pip-audit --disable-pip --no-deps -r "$RUNNER_TEMP/runtime.txt"
+      - name: Audit pinned SQLCipher runtime dependencies
+        run: |
+          uv export --locked --no-dev --group crypto-lab --no-emit-project --no-hashes -o "$RUNNER_TEMP/core-crypto.txt" >/dev/null
+          uvx --python 3.13 --from pip-audit==2.10.1 pip-audit --disable-pip --no-deps -r "$RUNNER_TEMP/core-crypto.txt"
+  codeql:
+    name: CodeQL / ${{ matrix.language }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, javascript-typescript]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: /language:${{ matrix.language }}
   compatibility:
     name: Python ${{ matrix.python }} / ${{ matrix.os }}
     strategy:
@@ -63,10 +124,18 @@ jobs:
           node-version: "24"
           cache: npm
       - run: uv sync --locked --extra media
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - run: npm ci
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg age
+      - run: npm ci --ignore-scripts
+      - run: npm audit --audit-level=high
       - run: npx playwright install --with-deps chromium
       - run: uv run --locked --extra media python scripts/check.py --full
+      - name: Test synthetic SQLCipher and encrypted media
+        run: |
+          suites=(prototypes.crypto_lab.test_crypto prototypes.crypto_lab.test_protected_backup
+                  prototypes.crypto_lab.test_protected_migrate tests.test_storage_keys)
+          uv run --locked --python 3.13 --group crypto-lab python -m unittest -v "${suites[@]}"
+          uv run --locked --python 3.15 --group crypto-lab python -m unittest -v "${suites[@]}"
+          uv run --locked --python 3.15 --group crypto-lab python -B -m prototypes.crypto_lab.migration_rehearsal
       - name: Save archive screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -75,23 +144,29 @@ jobs:
           path: ${{ runner.temp }}/threaddock-ui/*.png
           if-no-files-found: ignore
           retention-days: 7
+      - name: Measure Python coverage
+        run: |
+          uv run --locked --extra media --with coverage==7.18.0 coverage run --source=archive,services,storage,handlers,core,worker -m unittest discover -s tests
+          uv run --locked --extra media --with coverage==7.18.0 coverage report --fail-under=70
       - run: for file in scripts/*.sh; do bash -n "$file"; done
       - run: cp .env.example .env
       - run: docker compose config --quiet
-      - run: ARCHIVE_DOMAIN=archive.example.org docker compose -f compose.yaml -f compose.vps.yaml config --quiet
+      - run: bash scripts/check-isolation.sh
+      - run: ARCHIVE_DOMAIN=archive.example.org docker compose -f compose.yaml -f ops/compose/compose.vps.yaml config --quiet
       - run: THREDDOCK_IMAGE=threaddock:ci docker compose -f compose.production.yaml config --quiet
       - run: ARCHIVE_DOMAIN=archive.example.org THREDDOCK_IMAGE=threaddock:ci docker compose -f compose.production.yaml --profile web config --quiet
   image:
+    # Produce image evidence even if a separate compatibility job fails.
+    # Publication still depends on this job and all independent checks.
     concurrency:
       group: image-${{ github.ref }}
       cancel-in-progress: true
     permissions:
       contents: read
-      packages: write
-    outputs:
-      reference: ${{ steps.publish.outputs.reference }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      isolated_proof: ${{ steps.isolated_export.outputs.proof }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,10 +181,331 @@ jobs:
           cache-from: type=gha,scope=threaddock-amd64
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=threaddock-amd64' || '' }}
       - name: Verify runtime as the container user
+        if: '!cancelled()'
         run: >-
-          docker run --rm --read-only --tmpfs /tmp:size=256m,mode=1777
+          docker run --rm --pull never --read-only --tmpfs /tmp:size=256m,mode=1777
           --cap-drop ALL --security-opt no-new-privileges:true
           threaddock:ci python main.py --check --no-token
+      - name: Build isolated targets for verification
+        if: '!cancelled()'
+        run: |
+          failed=0
+          for target in media-worker egress; do
+            docker build --target "$target" -t "threaddock:$target" . || failed=1
+          done
+          exit "$failed"
+      - name: Check candidate Core without local media tools
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --target core-isolated -t threaddock:core-isolated .
+          run=(docker run --rm --pull never --read-only --network none --tmpfs /tmp:size=64m,mode=1777
+            --cap-drop ALL --security-opt no-new-privileges:true)
+          "${run[@]}" threaddock:core-isolated python main.py --check --no-token
+          if "${run[@]}" -e MEDIA_MODE=local threaddock:core-isolated python main.py --check --no-token; then
+            echo 'Core unexpectedly accepted local media mode' >&2
+            exit 1
+          fi
+      - name: Build opt-in media candidate
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        run: docker build --build-arg MEDIA_VARIANT=minimal --target media-worker -t threaddock:media-worker-minimal .
+      - name: Build the backup image
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        run: docker build --target backup -t threaddock:backup .
+      - name: Pin isolated image IDs before scanning
+        id: isolated_pin
+        if: >-
+          github.event_name == 'pull_request' ||
+          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_profile == 'isolated')
+        run: |
+          pin=$(python3 -B -m scripts.isolated_transfer pin)
+          printf 'pin=%s\n' "$pin" >> "$GITHUB_OUTPUT"
+      - name: Trivy scan of the verified runtime image
+        if: '!cancelled()'
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          RELEASE_PROFILE: ${{ inputs.release_profile || 'legacy' }}
+        run: |
+          curl -fsSL --retry 3 https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz -o trivy.tgz
+          echo 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tgz' | sha256sum -c -
+          tar xzf trivy.tgz trivy
+          plan=$(python "$GITHUB_WORKSPACE/scripts/release_images.py" plan "$RELEASE_PROFILE")
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            isolated=$(python "$GITHUB_WORKSPACE/scripts/release_images.py" plan isolated)
+            plan+=$'\n'"$isolated"
+          fi
+          mapfile -t targets < <(awk '!seen[$2]++ {print $2}' <<< "$plan")
+          failed=0
+          for target in "${targets[@]}"; do
+            image="threaddock:$target"
+            if ! docker image inspect "$image" >/dev/null 2>&1; then
+              printf 'No local image to scan: %s\n' "$image" >&2
+              failed=1
+              continue
+            fi
+            ./trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL --no-progress "$image" || failed=1
+            ./trivy image --image-src docker --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress "$image" || failed=1
+            ./trivy image --image-src docker --format cyclonedx --output "$RUNNER_TEMP/$target.cdx.json" "$image" || failed=1
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: '!cancelled()'
+        with:
+          name: image-sbom
+          path: ${{ runner.temp }}/*.cdx.json
+          if-no-files-found: error
+      - name: Apply the strict release threshold to opt-in images
+        if: '!cancelled() && github.event_name == ''pull_request'''
+        working-directory: ${{ runner.temp }}
+        run: |
+          plan=$(python "$GITHUB_WORKSPACE/scripts/release_images.py" plan isolated)
+          failed=0
+          while read -r role target _; do
+            ./trivy image --image-src docker --scanners vuln --severity CRITICAL --exit-code 1 --no-progress "threaddock:$target" || failed=1
+            ./trivy image --image-src docker --scanners vuln --severity HIGH --ignore-unfixed --exit-code 1 --no-progress "threaddock:$target" || failed=1
+          done <<< "$plan"
+          exit "$failed"
+      - name: Exercise isolation with the built candidate images
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        run: |
+          cp .env.example .env
+          bash scripts/check-isolation.sh candidate
+      - name: Verify the backup image
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        run: |
+          docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            --entrypoint python threaddock:backup -B -m scripts.backup --help
+          docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            --entrypoint python threaddock:backup -B -m scripts.restore --help
+          bash scripts/check-backup-image.sh threaddock:backup
+      - name: Rehearse offline migration with the exact Core and Backup images
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        run: bash scripts/check-protected-migration.sh
+      - name: Exercise standalone isolated Compose without Telegram
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        run: bash scripts/check-candidate-compose.sh
+      - name: Verify the exact Core image with protected storage
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        run: bash scripts/check-encrypted-core-image.sh
+      - name: Exercise bounded shared cgroups on the hosted Linux runner
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=$(docker image inspect --format '{{.Id}}' threaddock:ci)
+          checkout_sha=$(git rev-parse HEAD)
+          mkdir -p "$RUNNER_TEMP/hosted-cgroup-rehearsal"
+          failed=0
+          for profile in small medium; do
+            target="$RUNNER_TEMP/hosted-cgroup-rehearsal/$profile.json"
+            if python3 -B -m scripts.staging_local --github-hosted-ci --run --profile "$profile" --image-id "$image" \
+              >"$target.partial" \
+              && jq -e --arg image "$image" --arg checkout "$checkout_sha" \
+                --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+                '. + {image_id:$image, checkout_sha:$checkout, run_id:$run, run_attempt:$attempt}' \
+                "$target.partial" >"$target.ready"; then
+              mv -- "$target.ready" "$target"
+              cat -- "$target"
+            else
+              failed=1
+            fi
+            rm -f -- "$target.partial" "$target.ready"
+          done
+          exit "$failed"
+      - name: Retain hosted cgroup measurements
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: hosted-cgroup-rehearsal
+          path: ${{ runner.temp }}/hosted-cgroup-rehearsal/*.json
+          if-no-files-found: error
+      - name: Measure protected Core under separate worker cgroup pressure
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        shell: bash
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          results=$(mktemp -d "$RUNNER_TEMP/split-pressure.XXXXXX")
+          trap 'rm -rf -- "$results"' EXIT
+          failed=0
+          for profile in small medium; do
+            if python3 -B -m scripts.split_pressure --profile "$profile" >"$results/$profile.json" \
+              && jq -es --arg profile "$profile" --arg sha "$GITHUB_SHA" \
+                --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+                'length == 1 and (.[0] | .profile == $profile and .checkout_sha == $sha and
+                 .run_id == $run and .run_attempt == $attempt and .image_ids.core != .image_ids.worker and
+                 .archive_writes > 0 and .conversions > 0)' "$results/$profile.json" >/dev/null; then
+              mkdir -p "$RUNNER_TEMP/split-pressure-results"
+              mv -- "$results/$profile.json" "$RUNNER_TEMP/split-pressure-results/$profile.json"
+              cat -- "$RUNNER_TEMP/split-pressure-results/$profile.json"
+            else
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Retain isolated Core pressure measurements
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: isolated-core-pressure
+          path: ${{ runner.temp }}/split-pressure-results/*.json
+          if-no-files-found: error
+      - name: Measure both workers sharing one hosted cgroup
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        shell: bash
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          result="$RUNNER_TEMP/hosted-shared-pool.json"
+          trap 'rm -f -- "$result.partial"' EXIT
+          python3 -B -m scripts.split_pressure --profile small --shared-pool >"$result.partial"
+          jq -es --arg sha "$GITHUB_SHA" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+            'length == 1 and (.[0] | .profile == "small" and .checkout_sha == $sha and
+             .run_id == $run and .run_attempt == $attempt and .scope == "two-processes-one-worker-cgroup" and
+             (.sampled_phases | keys == ["A", "B", "P"]))' "$result.partial" >/dev/null
+          mv -- "$result.partial" "$result"
+          cat -- "$result"
+      - name: Retain hosted shared-pool measurements
+        if: '!cancelled() && (github.event_name == ''pull_request'' || inputs.release_profile == ''isolated'')'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: hosted-shared-pool
+          path: ${{ runner.temp }}/hosted-shared-pool.json
+          if-no-files-found: error
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: v3.1.6
+      - run: cosign version
+      - name: Block publication on any critical or fixable high finding
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        working-directory: ${{ runner.temp }}
+        env:
+          RELEASE_PROFILE: ${{ inputs.release_profile || 'legacy' }}
+        run: |
+          plan=$(python "$GITHUB_WORKSPACE/scripts/release_images.py" plan "$RELEASE_PROFILE")
+          while read -r role target _; do
+            ./trivy image --image-src docker --scanners vuln --severity CRITICAL --exit-code 1 --no-progress "threaddock:$target"
+            ./trivy image --image-src docker --scanners vuln --severity HIGH --ignore-unfixed --exit-code 1 --no-progress "threaddock:$target"
+          done <<< "$plan"
+      - name: Seal the isolated image and SBOM transfer
+        id: isolated_export
+        if: >-
+          github.event_name == 'pull_request' ||
+          (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_profile == 'isolated')
+        env:
+          IMAGE_PIN: ${{ steps.isolated_pin.outputs.pin }}
+        run: |
+          proof=$(python3 -B -m scripts.isolated_transfer seal "$IMAGE_PIN")
+          printf 'proof=%s\n' "$proof" >> "$GITHUB_OUTPUT"
+      - name: Rehearse the isolated transfer without registry access
+        if: github.event_name == 'pull_request'
+        env:
+          TRANSFER: ${{ steps.isolated_export.outputs.proof }}
+        run: python3 -B -m scripts.isolated_transfer rehearse "$TRANSFER"
+      - name: Export scanned image for publication
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && inputs.release_profile != 'isolated'
+        env:
+          RELEASE_PROFILE: ${{ inputs.release_profile || 'legacy' }}
+        run: |
+          plan=$(python "$GITHUB_WORKSPACE/scripts/release_images.py" plan "$RELEASE_PROFILE")
+          tags=()
+          while read -r role target _; do tags+=("threaddock:$target"); done <<< "$plan"
+          docker save "${tags[@]}" -o "$RUNNER_TEMP/runtime.tar"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          name: scanned-runtime
+          path: ${{ runner.temp }}/runtime.tar
+          retention-days: 1
+          if-no-files-found: error
+  cobalt-build:
+    name: Build and scan the isolated release Cobalt
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'andreichernov201/ThreadDock' &&
+      github.event.sender.id == 109844848 && github.actor == 'andreichernov201' && github.triggering_actor == 'andreichernov201' &&
+      github.run_attempt == '1' && inputs.production_sha == github.sha && vars.RELEASE_IMAGES_ENABLED == 'true' &&
+      inputs.release_profile == 'isolated'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      transfer_sha256: ${{ steps.seal.outputs.transfer_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Seal the scanned Cobalt image and SBOM
+        id: seal
+        run: |
+          set -euo pipefail
+          bash scripts/check-cobalt-image.sh --export "$RUNNER_TEMP/cobalt"
+          cd "$RUNNER_TEMP/cobalt"
+          sha256sum cobalt.tar cobalt.cdx.json image-id > SHA256SUMS
+          printf 'transfer_sha256=%s\n' "$(sha256sum SHA256SUMS | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: scanned-cobalt
+          path: ${{ runner.temp }}/cobalt/
+          retention-days: 1
+          if-no-files-found: error
+  release:
+    needs: [security, codeql, compatibility, test, development, image]
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'andreichernov201/ThreadDock' &&
+      github.event.sender.id == 109844848 && github.actor == 'andreichernov201' && github.triggering_actor == 'andreichernov201' &&
+      github.run_attempt == '1' && inputs.production_sha == github.sha && vars.RELEASE_IMAGES_ENABLED == 'true'
+    permissions:
+      contents: read
+      packages: write
+      security-events: read
+      id-token: write
+      attestations: write
+    outputs:
+      worker: ${{ steps.publish.outputs.worker }}
+      gateway: ${{ steps.publish.outputs.gateway }}
+      reference: ${{ steps.publish.outputs.reference }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scanned-runtime
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: image-sbom
+          path: ${{ runner.temp }}
+      - name: Verify the isolated transfer before registry login
+        if: inputs.release_profile == 'isolated'
+        env:
+          TRANSFER: ${{ needs.image.outputs.isolated_proof }}
+        run: python3 -B -m scripts.isolated_transfer load "$TRANSFER"
+      - run: docker load -i "$RUNNER_TEMP/runtime.tar"
+        if: inputs.release_profile == 'legacy'
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: v3.1.6
+      - run: cosign version
+      - name: Require clean release scans
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACCEPTED_SHA: ${{ inputs.production_sha }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$ACCEPTED_SHA" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          alerts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/code-scanning/alerts?state=open&ref=refs/heads/main" --jq '.[] | select(.rule.security_severity_level=="high" or .rule.security_severity_level=="critical") | .number')
+          test -z "$alerts"
       - name: Sign in to GitHub Container Registry
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -121,15 +517,144 @@ jobs:
         id: publish
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         shell: bash
+        env:
+          RELEASE_PROFILE: ${{ inputs.release_profile || 'legacy' }}
         run: |
           set -euo pipefail
-          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          plan=$(python "$GITHUB_WORKSPACE/scripts/release_images.py" plan "$RELEASE_PROFILE")
+          verified="$RUNNER_TEMP/verified-images.txt"
+          : > "$verified"
+          subjects="$RUNNER_TEMP/provenance-subjects.txt"
+          : > "$subjects"
+          while read -r key target _target _variant repository; do
+            tag="$repository:$GITHUB_SHA"
+            docker tag "threaddock:$target" "$tag"
+            docker push "$tag"
+            reference=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" | awk -v prefix="$repository@" 'index($0,prefix)==1 {print;exit}')
+            [[ "$reference" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]
+            identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/pipeline.yml@refs/heads/main"
+            verify=(--certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com)
+            cosign sign --yes "$reference"
+            cosign attest --yes --type cyclonedx --predicate "$RUNNER_TEMP/$target.cdx.json" "$reference"
+            cosign verify "${verify[@]}" "$reference" >/dev/null
+            cosign verify-attestation "${verify[@]}" --type cyclonedx "$reference" >/dev/null
+            echo "$reference" >> "$GITHUB_STEP_SUMMARY"
+            printf '%s=%s\n' "$key" "$reference" >> "$GITHUB_OUTPUT"
+            printf '%s=%s\n' "$key" "$reference" >> "$verified"
+            printf '%s  %s\n' "${reference##*:}" "$repository" >> "$subjects"
+          done <<< "$plan"
+          python "$GITHUB_WORKSPACE/scripts/release_images.py" manifest "$RELEASE_PROFILE" "$GITHUB_SHA" \
+            < "$verified" > "$RUNNER_TEMP/release-images.json"
+          cosign sign-blob --yes --bundle "$RUNNER_TEMP/release-images.sigstore.json" "$RUNNER_TEMP/release-images.json"
+          cosign verify-blob "$RUNNER_TEMP/release-images.json" --bundle "$RUNNER_TEMP/release-images.sigstore.json" "${verify[@]}" >/dev/null
+      - name: Attest the isolated image set to the build commit
+        if: inputs.release_profile == 'isolated'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/provenance-subjects.txt
+      - name: Verify the isolated image set before handing off
+        if: inputs.release_profile == 'isolated'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python scripts/release_images.py verify-isolated "$GITHUB_SHA"
+          "$RUNNER_TEMP/release-images.json" "$RUNNER_TEMP/release-images.sigstore.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-images
+          path: |
+            ${{ runner.temp }}/release-images.json
+            ${{ runner.temp }}/release-images.sigstore.json
+          if-no-files-found: error
+  cobalt-publish:
+    name: Sign and publish the isolated release Cobalt
+    needs: [release, cobalt-build]
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'andreichernov201/ThreadDock' &&
+      github.event.sender.id == 109844848 && github.actor == 'andreichernov201' && github.triggering_actor == 'andreichernov201' &&
+      github.run_attempt == '1' && inputs.production_sha == github.sha && vars.RELEASE_IMAGES_ENABLED == 'true' &&
+      inputs.release_profile == 'isolated'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: scanned-cobalt
+          path: ${{ runner.temp }}/cobalt
+      - name: Verify the transfer before registry login
+        env:
+          EXPECTED_TRANSFER: ${{ needs.cobalt-build.outputs.transfer_sha256 }}
+          ACCEPTED_SHA: ${{ inputs.production_sha }}
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}/cobalt
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$ACCEPTED_SHA" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          [[ "$EXPECTED_TRANSFER" =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  SHA256SUMS\n' "$EXPECTED_TRANSFER" | sha256sum --strict --check -
+          sha256sum --strict --check SHA256SUMS
+          image=$(cat image-id)
+          [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]]
+          jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' cobalt.cdx.json >/dev/null
+          docker load -i cobalt.tar
+          test "$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' threaddock:cobalt-verified)" = "$image linux/amd64"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: v3.1.6
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish and sign the verified Cobalt image
+        id: publish
+        working-directory: ${{ runner.temp }}/cobalt
+        run: |
+          set -euo pipefail
+          readonly repository=ghcr.io/andreichernov201/threaddock/cobalt
           tag="$repository:$GITHUB_SHA"
-          docker tag threaddock:ci "$tag"
+          docker tag "$(cat image-id)" "$tag"
           docker push "$tag"
-          reference=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" | awk -v prefix="$repository@" 'index($0,prefix)==1 {print;exit}')
-          [[ "$reference" =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]
-          printf 'reference=%s\n' "$reference" >> "$GITHUB_OUTPUT"
+          reference=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" | awk -v prefix="$repository@sha256:" 'index($0,prefix)==1 {print;exit}')
+          [[ "${reference#"$repository"@sha256:}" =~ ^[a-f0-9]{64}$ ]]
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/pipeline.yml@refs/heads/main"
+          verify=(--certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com)
+          cosign sign --yes "$reference"
+          cosign attest --yes --type cyclonedx --predicate cobalt.cdx.json "$reference"
+          cosign verify "${verify[@]}" "$reference" >/dev/null
+          cosign verify-attestation "${verify[@]}" --type cyclonedx "$reference" >/dev/null
+          echo "digest=${reference##*@}" >> "$GITHUB_OUTPUT"
+          echo "reference=$reference" >> "$GITHUB_OUTPUT"
+      - name: Attest Cobalt to the release commit
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ghcr.io/andreichernov201/threaddock/cobalt
+          subject-digest: ${{ steps.publish.outputs.digest }}
+      - name: Verify Cobalt provenance before handoff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REFERENCE: ${{ steps.publish.outputs.reference }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://$REFERENCE" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/pipeline.yml" \
+            --source-ref refs/heads/main --source-digest "$GITHUB_SHA" \
+            --signer-digest "$GITHUB_SHA" --deny-self-hosted-runners >/dev/null
+          printf 'Cobalt: `%s`\n' "$REFERENCE" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$REFERENCE" > "$RUNNER_TEMP/cobalt-reference.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cobalt-release-reference
+          path: ${{ runner.temp }}/cobalt-reference.txt
+          if-no-files-found: error
   development:
     name: Development container
     concurrency:
@@ -152,17 +677,20 @@ jobs:
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=threaddock-dev' || '' }}
       - name: Run checks inside the development environment
         run: |
-          docker run --rm -v "$PWD:/workspace" -w /workspace threaddock:dev sh -ec '
+          docker run --rm --pull never -v "$PWD:/workspace" -w /workspace threaddock:dev sh -ec '
             uv sync --locked --extra media
-            npm ci
+            npm ci --ignore-scripts
             npx playwright install --with-deps chromium
             uv run --locked --extra media python scripts/check.py --full
           '
   deploy:
-    needs: [compatibility, test, image, development]
+    needs: [compatibility, test, image, development, security, codeql, release]
     if: >-
-      github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
-      vars.DEPLOY_ENABLED == 'true'
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'andreichernov201/ThreadDock' &&
+      github.event.sender.id == 109844848 && github.actor == 'andreichernov201' && github.triggering_actor == 'andreichernov201' &&
+      github.run_attempt == '1' && inputs.production_sha == github.sha && vars.DEPLOY_ENABLED == 'true'
+      && inputs.release_profile == 'legacy'
     environment: production
     permissions:
       contents: read
@@ -176,6 +704,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Reject superseded runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACCEPTED_SHA: ${{ inputs.production_sha }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$ACCEPTED_SHA" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
       - name: Deploy the tested commit
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
@@ -183,7 +719,7 @@ jobs:
           VPS_PORT: ${{ secrets.VPS_PORT }}
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
           SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
-          IMAGE_REFERENCE: ${{ needs.image.outputs.reference }}
+          IMAGE_REFERENCE: ${{ needs.release.outputs.reference }}
           REGISTRY_USER: ${{ github.actor }}
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
@@ -222,10 +758,10 @@ jobs:
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "mkdir -p /opt/threaddock/releases/$GITHUB_SHA"
           scp -F "$RUNNER_TEMP/deploy-ssh/config" "$RUNNER_TEMP/source.tar.gz" "deploy:/opt/threaddock/releases/$GITHUB_SHA/source.tar.gz"
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "set -eu; cd /opt/threaddock/releases/$GITHUB_SHA; tar -xzf source.tar.gz"
-          printf '%s' "$REGISTRY_TOKEN" | ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "cd /opt/threaddock/releases/$GITHUB_SHA; bash scripts/deploy.sh $GITHUB_SHA $IMAGE_REFERENCE $REGISTRY_USER $VPS_HOST"
+          printf '%s' "$REGISTRY_TOKEN" | ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "cd /opt/threaddock/releases/$GITHUB_SHA; bash scripts/deploy.sh $GITHUB_SHA $IMAGE_REFERENCE $REGISTRY_USER"
           archive_url=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "cat /opt/threaddock/shared/web-origin")
           [[ "$archive_url" =~ ^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(:443)?$ ]] || fail 'Invalid archive HTTPS origin.'
-          curl --fail --silent --show-error --max-time 20 --retry 3 --retry-delay 3 "$archive_url/healthz"
+          curl --fail --silent --show-error --max-time 20 --retry 3 --retry-delay 3 "$archive_url/healthz" -o /dev/null
           curl --fail --silent --show-error --max-time 20 "$archive_url/" -o "$RUNNER_TEMP/archive.html"
           grep -q '/assets/app.js' "$RUNNER_TEMP/archive.html" || fail 'Archive HTML did not load.'
           for asset in app.js style.css texts.js; do

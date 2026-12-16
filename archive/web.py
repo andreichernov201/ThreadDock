@@ -1,27 +1,35 @@
 """Same-origin Mini App API. Owner identity is derived only from signed Telegram data."""
 
 import asyncio
-import hmac
+import json
 import logging
+import math
+import re
 import time
 import uuid
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from aiohttp import web
 
 from archive.analytics import statistics_for
+from archive.attachment_http import stream_attachment
 from archive.auth import AuthenticationError, hash_pin, new_token, token_hash, validate_init_data, verify_pin
+from archive.blobs import BlobRef, LocalBlobStore, StreamingBlobStore
 from archive.dashboard import dashboard_for
 from archive.exports import FORMATS
 from archive.previews import VIDEO_FORMATS
+from archive.protected import bound_ref
+from archive.request_limits import RequestLimits
+from archive.sessions import ArchiveLocked, current_owner
 from archive.timezones import date_bounds
 from core import texts as T
 from core.errors import MediaError
 from services.processes import remove_directory
 
 ASSETS = Path(__file__).parent / "web"
-OPEN_WHEN_LOCKED = {"/api/session", "/api/unlock", "/api/unlock-biometric", "/api/lock", "/api/logout"}
 logger = logging.getLogger(__name__)
+OPERATION = web.RequestKey("operation_id", str)
 
 
 def confirm_deletion(body: dict, action: str) -> None:
@@ -39,13 +47,46 @@ def number(request, key, default=0, maximum=10**16):
         raise ValueError(T.ARCHIVE_WEB_INVALID_QUERY) from error
 
 
-async def body_json(request) -> dict:
+def strict_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    # All API bodies are flat objects. Settings may contain short string lists.
+    for value in result.values():
+        if isinstance(value, dict) or (
+            isinstance(value, list) and (len(value) > 50 or any(not isinstance(item, str) for item in value))
+        ):
+            raise ValueError
+    return result
+
+
+def finite_number(raw):
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError
+    return value
+
+
+async def body_json(request, repository) -> dict:
     try:
-        body = await request.json()
+        async with asyncio.timeout(10):
+            if request.content_type != "application/json":
+                raise ValueError
+            body = json.loads(
+                (await request.read()).decode("utf-8"),
+                object_pairs_hook=strict_object,
+                parse_constant=finite_number,
+                parse_float=finite_number,
+            )
         if not isinstance(body, dict):
             raise ValueError
+        # A session may expire, lock or be revoked while the body is arriving.
+        if request.path != "/api/auth":
+            current_owner(request, repository)
         return body
-    except (ValueError, TypeError) as error:
+    except TimeoutError as error:
+        raise web.HTTPRequestTimeout() from error
+    except (ValueError, TypeError, RecursionError) as error:
         raise ValueError(T.ARCHIVE_WEB_JSON_OBJECT_REQUIRED) from error
 
 
@@ -92,14 +133,38 @@ def api_problem(request, status, code, message_key, fallback, *, headers=None, o
     return web.json_response(payload, status=status, headers=headers)
 
 
-def create_web_app(service) -> web.Application:
+def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = None) -> web.Application:
     repository, config = service.repository, service.config
-    auth_attempts: dict[str, tuple[float, int]] = {}
+    # Never infer an identity from client-controlled forwarding headers.
+    ingress = RequestLimits(capacity=300, per_minute=1800, max_keys=1)
+    authentication = RequestLimits(capacity=60, per_minute=120, max_keys=1)
+    reads = RequestLimits(capacity=120, per_minute=600)
+    writes = RequestLimits(capacity=40, per_minute=120)
+    auth_attempts: dict[int, tuple[float, int]] = {}
+
+    def admit(limits, key=0):
+        if delay := limits.retry_after(key):
+            raise web.HTTPTooManyRequests(headers={"Retry-After": str(delay)})
 
     @web.middleware
     async def boundary(request, handler):
         operation = uuid.uuid4().hex
+        request[OPERATION] = operation
         try:
+            if request.path.startswith("/api/"):
+                if request.path not in {"/api/lock", "/api/logout"}:
+                    admit(ingress)
+                if request.path == "/api/auth":
+                    admit(authentication)
+                if "Content-Encoding" in request.headers:
+                    raise web.HTTPUnsupportedMediaType()
+                if any(
+                    len(request.headers.getall(name, [])) > 1
+                    for name in ("Origin", "Authorization", "X-CSRF-Token", "Content-Type")
+                ):
+                    raise web.HTTPBadRequest()
+                if request.content_length and request.content_length > 65536:
+                    raise web.HTTPRequestEntityTooLarge(max_size=65536, actual_size=request.content_length)
             origin = request.headers.get("Origin")
             if request.path.startswith("/api/") and origin:
                 allowed = (
@@ -110,30 +175,15 @@ def create_web_app(service) -> web.Application:
                 if origin not in allowed:
                     raise web.HTTPForbidden(reason="Unexpected origin")
             if request.path.startswith("/api/") and request.path != "/api/auth":
-                authorization = request.headers.get("Authorization", "")
-                if not authorization.startswith("Bearer ") or len(authorization) > 200:
-                    raise web.HTTPUnauthorized()
-                session = repository.session(authorization[7:])
-                if session is None:
-                    raise web.HTTPUnauthorized()
-                owner = repository.owner(session["owner_id"])
-                if owner is None:
-                    raise web.HTTPUnauthorized()
-                request["session"], request["owner"] = session, owner
-                if request.method not in {"GET", "HEAD"}:
-                    csrf = request.headers.get("X-CSRF-Token", "")
-                    if not csrf or not hmac.compare_digest(token_hash(csrf), session["csrf_hash"]):
-                        raise web.HTTPForbidden(reason="Invalid CSRF token")
-                if (
-                    owner["pin_hash"]
-                    and session["unlocked_until"] <= time.time()
-                    and request.path not in OPEN_WHEN_LOCKED
-                ):
-                    response = api_problem(request, 423, "locked", "locked", T.ARCHIVE_WEB_ARCHIVE_LOCKED)
-                else:
-                    response = await handler(request)
-            else:
-                response = await handler(request)
+                owner = current_owner(request, repository)
+                if request.path not in {"/api/lock", "/api/logout"}:
+                    admit(reads if request.method in {"GET", "HEAD"} else writes, owner["owner_id"])
+            identifier = request.match_info.get("id", "")
+            if identifier and "/api/media/" not in request.path and (len(identifier) > 19 or int(identifier) >= 2**63):
+                raise ValueError(T.ARCHIVE_WEB_INVALID_QUERY)
+            response = await handler(request)
+        except ArchiveLocked:
+            response = api_problem(request, 423, "locked", "locked", T.ARCHIVE_WEB_ARCHIVE_LOCKED)
         except AuthenticationError as error:
             fallback = (
                 T.ARCHIVE_AUTH_OPEN_FROM_TELEGRAM
@@ -182,9 +232,7 @@ def create_web_app(service) -> web.Application:
             resource = request.match_info.route.resource
             route = resource.canonical if resource else "unmatched"
             code = type(error).__name__
-            logger.exception(
-                "archive_http operation=%s method=%s route=%s code=%s", operation, request.method, route, code
-            )
+            logger.error("archive_http operation=%s method=%s route=%s code=%s", operation, request.method, route, code)
             try:
                 repository.record_error(f"http:{code}")
             except Exception:
@@ -192,19 +240,23 @@ def create_web_app(service) -> web.Application:
             response = api_problem(
                 request, 500, "internal", "internal", T.ARCHIVE_WEB_INTERNAL_ERROR, operation_id=operation
             )
+        if not response.prepared:
+            response_headers(request, response)
+        return response
+
+    def response_headers(request, response):
         response.headers.setdefault("Cache-Control", "no-store")
         response.headers.update(
             {
-                "X-Operation-Id": operation,
+                "X-Operation-Id": request[OPERATION],
                 "X-Content-Type-Options": "nosniff",
                 "Referrer-Policy": "no-referrer",
                 "Content-Security-Policy": "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org",
                 "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
             }
         )
-        return response
 
-    app = web.Application(middlewares=[boundary], client_max_size=service.settings.max_upload_bytes + 100_000)
+    app = web.Application(middlewares=[boundary], client_max_size=65536, handler_args={"auto_decompress": False})
     routes = web.RouteTableDef()
 
     @routes.get("/")
@@ -233,19 +285,21 @@ def create_web_app(service) -> web.Application:
 
     @routes.post("/api/auth")
     async def authenticate(request):
-        body = await body_json(request)
+        body = await body_json(request, repository)
         user = validate_init_data(body.get("init_data", ""), service.settings.token, max_age=config.init_data_ttl)
-        key, now = str(user["id"]), time.time()
+        key, now = user["id"], time.monotonic()
         since, count = auth_attempts.get(key, (now, 0))
         if now - since >= 60:
             since, count = now, 0
         if count >= 30:
-            raise web.HTTPTooManyRequests()
-        auth_attempts[key] = (since, count + 1)
-        if len(auth_attempts) > 10000:
+            raise web.HTTPTooManyRequests(headers={"Retry-After": str(max(1, 60 - int(now - since)))})
+        if key not in auth_attempts and len(auth_attempts) >= 4096:
             for old_key, (at, _) in list(auth_attempts.items()):
-                if now - at > 60:
+                if now - at >= 60:
                     del auth_attempts[old_key]
+            if len(auth_attempts) >= 4096:
+                raise web.HTTPTooManyRequests(headers={"Retry-After": "1"})
+        auth_attempts[key] = (since, count + 1)
         owner = repository.ensure_owner(user["id"], user.get("language_code", "ru"))
         token, csrf = repository.create_session(user["id"], config.session_ttl)
         result = {
@@ -283,69 +337,74 @@ def create_web_app(service) -> web.Application:
         locked = bool(owner["pin_hash"] and session["unlocked_until"] <= time.time())
         return web.json_response(session_payload(owner, locked))
 
-    def check_unlock_limit(owner_id):
-        row = repository.db.execute(
-            "SELECT blocked_until FROM archive_unlock_limits WHERE owner_id=?", (owner_id,)
-        ).fetchone()
-        if row and row[0] > time.time():
+    # One API process. Serialize verification and resets per owner, never across body reads.
+    credential_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+
+    def credential_lock(request) -> asyncio.Lock:
+        return credential_locks.setdefault(request["owner"]["owner_id"], asyncio.Lock())
+
+    def reserve_attempt(owner_id):
+        if not repository.reserve_unlock_attempt(owner_id):
             raise web.HTTPTooManyRequests()
 
-    def unlock_result(owner_id, session_hash, valid, *, biometric=False):
-        if not valid:
-            with repository.db:
-                repository.db.execute(
-                    "INSERT INTO archive_unlock_limits(owner_id,failures) VALUES (?,1) ON CONFLICT(owner_id) DO UPDATE SET failures=failures+1",
-                    (owner_id,),
-                )
-                row = repository.db.execute(
-                    "SELECT failures FROM archive_unlock_limits WHERE owner_id=?", (owner_id,)
-                ).fetchone()
-                if row[0] >= 5:
-                    repository.db.execute(
-                        "UPDATE archive_unlock_limits SET failures=0,blocked_until=? WHERE owner_id=?",
-                        (time.time() + 300, owner_id),
-                    )
-            raise web.HTTPForbidden(reason="Invalid biometric credential" if biometric else "Invalid archive PIN")
+    def finish_unlock(request, owner):
+        now = time.time()
         with repository.db:
-            repository.db.execute("DELETE FROM archive_unlock_limits WHERE owner_id=?", (owner_id,))
-            owner = repository.owner(owner_id)
+            # Reopening a previously auto-locked session must not revive an old export.
+            if owner["pin_hash"] and request["session"]["unlocked_until"] <= now:
+                repository.db.execute(
+                    "DELETE FROM archive_export_grants WHERE owner_id=? AND session_hash=?",
+                    (owner["owner_id"], request["session"]["token_hash"]),
+                )
+            repository.db.execute("DELETE FROM archive_unlock_limits WHERE owner_id=?", (owner["owner_id"],))
             repository.db.execute(
                 "UPDATE archive_sessions SET unlocked_until=? WHERE token_hash=? AND owner_id=?",
-                (time.time() + owner["auto_lock"], session_hash, owner_id),
+                (time.time() + owner["auto_lock"], request["session"]["token_hash"], owner["owner_id"]),
             )
+
+    async def check_pin(request, pin):
+        owner = current_owner(request, repository)
+        reserve_attempt(owner["owner_id"])
+        if owner["pin_hash"]:
+            valid = await asyncio.to_thread(verify_pin, pin, owner["pin_hash"], owner["pin_salt"])
+            owner = current_owner(request, repository)
+            if not valid:
+                raise web.HTTPForbidden(reason="Invalid archive PIN")
+        finish_unlock(request, owner)
 
     @routes.post("/api/unlock")
     async def unlock(request):
-        owner, session = request["owner"], request["session"]
-        check_unlock_limit(owner["owner_id"])
-        body = await body_json(request)
-        valid = not owner["pin_hash"] or await asyncio.to_thread(
-            verify_pin, body.get("pin", ""), owner["pin_hash"], owner["pin_salt"]
-        )
-        unlock_result(owner["owner_id"], session["token_hash"], valid)
+        body = await body_json(request, repository)
+        async with credential_lock(request):
+            await check_pin(request, body.get("pin", ""))
         return web.json_response({"ok": True})
 
     @routes.post("/api/unlock-biometric")
     async def unlock_biometric(request):
-        owner, session = request["owner"], request["session"]
-        check_unlock_limit(owner["owner_id"])
-        body = await body_json(request)
+        body = await body_json(request, repository)
         credential = body.get("token", "")
         if not isinstance(credential, str) or len(credential) > 200:
             raise ValueError(T.ARCHIVE_WEB_INVALID_DEVICE_KEY)
-        valid = repository.db.execute(
-            "SELECT 1 FROM archive_biometrics WHERE owner_id=? AND device_id=? AND token_hash=?",
-            (owner["owner_id"], str(body.get("device_id", ""))[:128], token_hash(credential)),
-        ).fetchone()
-        unlock_result(owner["owner_id"], session["token_hash"], bool(valid))
+        async with credential_lock(request):
+            owner = current_owner(request, repository)
+            reserve_attempt(owner["owner_id"])
+            valid = repository.db.execute(
+                "SELECT 1 FROM archive_biometrics WHERE owner_id=? AND device_id=? AND token_hash=?",
+                (owner["owner_id"], str(body.get("device_id", ""))[:128], token_hash(credential)),
+            ).fetchone()
+            if not valid:
+                raise web.HTTPForbidden(reason="Invalid biometric credential")
+            finish_unlock(request, owner)
         return web.json_response({"ok": True})
 
     @routes.post("/api/lock")
     async def lock(request):
-        with repository.db:
-            repository.db.execute(
-                "UPDATE archive_sessions SET unlocked_until=0 WHERE token_hash=?", (request["session"]["token_hash"],)
-            )
+        async with credential_lock(request):
+            with repository.db:
+                repository.db.execute(
+                    "UPDATE archive_sessions SET unlocked_until=0 WHERE token_hash=?",
+                    (request["session"]["token_hash"],),
+                )
         return web.json_response({"ok": True})
 
     @routes.post("/api/activity")
@@ -367,46 +426,46 @@ def create_web_app(service) -> web.Application:
 
     @routes.post("/api/pin")
     async def pin(request):
-        owner, session = request["owner"], request["session"]
-        body = await body_json(request)
-        check_unlock_limit(owner["owner_id"])
-        if owner["pin_hash"]:
-            valid = await asyncio.to_thread(
-                verify_pin, body.get("current_pin", ""), owner["pin_hash"], owner["pin_salt"]
-            )
-            unlock_result(owner["owner_id"], session["token_hash"], valid, biometric=True)
-        new_pin = body.get("new_pin", "")
-        encoded, salt = await asyncio.to_thread(hash_pin, new_pin) if new_pin else (None, None)
-        with repository.db:
-            repository.db.execute(
-                "UPDATE archive_owners SET pin_hash=?,pin_salt=? WHERE owner_id=?", (encoded, salt, owner["owner_id"])
-            )
-            repository.db.execute(
-                "DELETE FROM archive_sessions WHERE owner_id=? AND token_hash<>?",
-                (owner["owner_id"], session["token_hash"]),
-            )
-            repository.db.execute("DELETE FROM archive_biometrics WHERE owner_id=?", (owner["owner_id"],))
-            repository.db.execute(
-                "UPDATE archive_sessions SET unlocked_until=? WHERE token_hash=?",
-                (time.time() + owner["auto_lock"], session["token_hash"]),
-            )
+        body = await body_json(request, repository)
+        async with credential_lock(request):
+            await check_pin(request, body.get("current_pin", ""))
+            new_pin = body.get("new_pin")
+            if not isinstance(new_pin, str):
+                raise ValueError(T.ARCHIVE_AUTH_PIN_LENGTH)
+            encoded, salt = await asyncio.to_thread(hash_pin, new_pin) if new_pin else (None, None)
+            owner, session = current_owner(request, repository), request["session"]
+            with repository.db:
+                repository.db.execute(
+                    "UPDATE archive_owners SET pin_hash=?,pin_salt=? WHERE owner_id=?",
+                    (encoded, salt, owner["owner_id"]),
+                )
+                repository.db.execute(
+                    "DELETE FROM archive_sessions WHERE owner_id=? AND token_hash<>?",
+                    (owner["owner_id"], session["token_hash"]),
+                )
+                repository.db.execute("DELETE FROM archive_biometrics WHERE owner_id=?", (owner["owner_id"],))
+                repository.db.execute(
+                    "UPDATE archive_sessions SET unlocked_until=? WHERE token_hash=?",
+                    (time.time() + owner["auto_lock"], session["token_hash"]),
+                )
         return web.json_response({"ok": True})
 
     @routes.post("/api/biometric")
     async def biometric(request):
-        owner = request["owner"]
-        if not owner["pin_hash"]:
-            raise ValueError(T.ARCHIVE_WEB_PIN_REQUIRED)
-        body = await body_json(request)
-        device = body.get("device_id", "")
-        if not isinstance(device, str) or not 1 <= len(device) <= 128:
-            raise ValueError(T.ARCHIVE_WEB_INVALID_DEVICE_ID)
-        token = new_token()
-        with repository.db:
-            repository.db.execute(
-                "INSERT OR REPLACE INTO archive_biometrics VALUES (?,?,?)",
-                (owner["owner_id"], device, token_hash(token)),
-            )
+        body = await body_json(request, repository)
+        async with credential_lock(request):
+            owner = current_owner(request, repository)
+            if not owner["pin_hash"]:
+                raise ValueError(T.ARCHIVE_WEB_PIN_REQUIRED)
+            device = body.get("device_id", "")
+            if not isinstance(device, str) or not 1 <= len(device) <= 128:
+                raise ValueError(T.ARCHIVE_WEB_INVALID_DEVICE_ID)
+            token = new_token()
+            with repository.db:
+                repository.db.execute(
+                    "INSERT OR REPLACE INTO archive_biometrics VALUES (?,?,?)",
+                    (owner["owner_id"], device, token_hash(token)),
+                )
         return web.json_response({"token": token})
 
     @routes.get("/api/chats")
@@ -462,10 +521,11 @@ def create_web_app(service) -> web.Application:
 
     @routes.post("/api/events/{id:[0-9]+}/delete")
     async def delete_event(request):
-        body = await body_json(request)
+        body = await body_json(request, repository)
         confirm_deletion(body, "delete_event")
         owner = request["owner"]["owner_id"]
         async with service.owner_lock(owner):
+            current_owner(request, repository)
             repository.purge_event(owner, int(request.match_info["id"]))
             service.cleanup_owner_blobs(owner)
         return web.json_response({"ok": True, **repository.deletion_status(owner)})
@@ -490,7 +550,7 @@ def create_web_app(service) -> web.Application:
 
     @routes.post("/api/messages/{id:[0-9]+}/favorite")
     async def favorite(request):
-        body = await body_json(request)
+        body = await body_json(request, repository)
         if type(body.get("value")) is not bool:
             raise ValueError(T.ARCHIVE_WEB_BOOLEAN_REQUIRED)
         owner, identifier = request["owner"]["owner_id"], int(request.match_info["id"])
@@ -501,17 +561,21 @@ def create_web_app(service) -> web.Application:
 
     @routes.post("/api/messages/{id:[0-9]+}/delete")
     async def delete_message(request):
-        body = await body_json(request)
+        body = await body_json(request, repository)
         confirm_deletion(body, "delete_message")
         owner = request["owner"]["owner_id"]
         async with service.owner_lock(owner):
-            repository.purge_message(owner, int(request.match_info["id"]))
+            current_owner(request, repository)
+            identifier = int(request.match_info["id"])
+            if not repository.retained(owner, identifier):
+                raise LookupError()
+            repository.purge_message(owner, identifier)
             service.cleanup_owner_blobs(owner)
         return web.json_response({"ok": True, **repository.deletion_status(owner)})
 
     @routes.patch("/api/chats/{id:[0-9]+}")
     async def chat_settings(request):
-        body = await body_json(request)
+        body = await body_json(request, repository)
         if body.get("excluded"):
             raise ValueError(T.ARCHIVE_WEB_EXCLUDE_REQUIRES_CONFIRMATION)
         return web.json_response(
@@ -520,13 +584,14 @@ def create_web_app(service) -> web.Application:
 
     @routes.post("/api/chats/{id:[0-9]+}/delete")
     async def delete_chat(request):
-        body = await body_json(request)
+        body = await body_json(request, repository)
         confirm_deletion(body, "delete_chat_history")
         days, exclude = body.get("days", 0), body.get("exclude", False)
         if type(days) is not int or days not in {0, 1, 3} or type(exclude) is not bool:
             raise ValueError(T.ARCHIVE_WEB_INVALID_QUERY)
         owner, chat_id = request["owner"]["owner_id"], int(request.match_info["id"])
         async with service.owner_lock(owner):
+            current_owner(request, repository)
             repository.purge_chat(
                 owner,
                 chat_id,
@@ -551,7 +616,7 @@ def create_web_app(service) -> web.Application:
         return media
 
     def local_media_file(media):
-        path = service.safe_path(media["local_path"], service.blobs / str(media["owner_id"]))
+        path = service.blob_store.path(media["owner_id"], media["local_path"])
         if not path.is_file():
             raise LookupError()
         return path
@@ -566,7 +631,6 @@ def create_web_app(service) -> web.Application:
                 else ("remote_media", T.ARCHIVE_WEB_REMOTE_MEDIA)
             )
             return api_problem(request, 409, key, key, fallback)
-        path = local_media_file(media)
         safe_mime = (
             media["mime_type"]
             if media["mime_type"]
@@ -584,30 +648,60 @@ def create_web_app(service) -> web.Application:
             }
             else "application/octet-stream"
         )
-        response = web.FileResponse(path)
-        response.content_type = safe_mime
+        headers = {"Content-Type": safe_mime}
         if safe_mime == "application/octet-stream":
-            response.headers["Content-Disposition"] = "attachment"
-        return response
+            headers["Content-Disposition"] = "attachment"
+        ref = BlobRef(media["owner_id"], media["id"], media["size"])
+        if media["local_path"] != ref.relative:
+            # Only known local storage may still have pre-port filenames. Never retry a stream as a file.
+            store = service.blob_store
+            if attachment_reader is not None or type(store) is not LocalBlobStore or store.root != service.root:
+                raise LookupError()
+            path = local_media_file(media)
+            if re.fullmatch(r"[a-f0-9]{32}", path.name):
+                raise LookupError()
+            # FileResponse may select precompressed siblings automatically.
+            for suffix in (".gz", ".br"):
+                sibling = path.with_name(path.name + suffix)
+                if sibling.is_symlink() or sibling.exists():
+                    raise LookupError()
+            return web.FileResponse(path, headers=headers)
+
+        def recheck():
+            current_owner(request, repository)
+            current = archive_media(request)
+            if current["local_path"] != ref.relative or current["size"] != ref.size:
+                raise LookupError()
+
+        response = web.StreamResponse(headers=headers)
+        response_headers(request, response)
+        reader = service.blob_store if attachment_reader is None else attachment_reader
+        return await stream_attachment(request, response, reader, ref, int(media["created_at"]), recheck)
 
     @routes.get("/api/media/{id:[a-f0-9]{32}}/preview", allow_head=False)
     async def media_preview(request):
         media = archive_media(request)
         if media["mime_type"] not in VIDEO_FORMATS or not media["local_path"]:
             raise LookupError()
-        path = local_media_file(media)
-        preview = await service.previews.get(path, media["mime_type"])
-        # Preview generation can yield while an owner deletes the media or locks the session.
-        session = repository.session(request.headers["Authorization"][7:])
-        if session is None:
-            raise web.HTTPUnauthorized()
-        owner = repository.owner(session["owner_id"])
-        if owner is None:
-            raise web.HTTPUnauthorized()
-        if owner["pin_hash"] and session["unlocked_until"] <= time.time():
-            return api_problem(request, 423, "locked", "locked", T.ARCHIVE_WEB_ARCHIVE_LOCKED)
-        if archive_media(request)["local_path"] != media["local_path"]:
-            raise LookupError()
+
+        def authorize():
+            current_owner(request, repository)
+            current = archive_media(request)
+            if current["local_path"] != media["local_path"] or current["size"] != media["size"]:
+                raise LookupError()
+
+        if service.protected:
+            ref = bound_ref(media)
+            path = service.protected.encrypted_path(ref)
+            if not path.is_file():
+                raise LookupError()
+            preview = await service.previews.get(
+                path, media["mime_type"], materialize=lambda: service.scratch.preview(service.protected, ref, authorize)
+            )
+        else:
+            preview = await service.previews.get(local_media_file(media), media["mime_type"])
+        # Both decryption and rendering may yield while an owner deletes or locks the session.
+        authorize()
         if preview is None:
             return web.Response(status=204)
         return web.Response(body=preview, content_type="image/webp")
@@ -618,7 +712,7 @@ def create_web_app(service) -> web.Application:
 
     @routes.post("/api/media/{id:[a-f0-9]{32}}/send/confirm")
     async def confirm_media_send(request):
-        body = await body_json(request)
+        body = await body_json(request, repository)
         previous, created_at = body.get("task_id"), body.get("created_at")
         if (
             body.get("checked_chat") is not True
@@ -680,24 +774,25 @@ def create_web_app(service) -> web.Application:
 
     @routes.post("/api/stats/delete")
     async def delete_stats(request):
-        body = await body_json(request)
+        body = await body_json(request, repository)
         confirm_deletion(body, "reset_statistics")
         repository.reset_statistics(request["owner"]["owner_id"])
         return web.json_response({"ok": True})
 
     @routes.post("/api/history/delete")
     async def clear_history(request):
-        body = await body_json(request)
+        body = await body_json(request, repository)
         confirm_deletion(body, "clear_history")
         owner = request["owner"]["owner_id"]
         async with service.owner_lock(owner):
+            current_owner(request, repository)
             repository.clear_history(owner)
             service.cleanup_owner_blobs(owner)
         return web.json_response({"ok": True, **repository.deletion_status(owner)})
 
     @routes.patch("/api/settings")
     async def settings(request):
-        body = await body_json(request)
+        body = await body_json(request, repository)
         if body.get("enabled") and not request["owner"]["enabled"]:
             if body.pop("consent", "") != "archive-permitted-chats":
                 raise ValueError(T.ARCHIVE_WEB_ARCHIVE_CONSENT_REQUIRED)
@@ -707,16 +802,22 @@ def create_web_app(service) -> web.Application:
 
     @routes.post("/api/export")
     async def export(request):
-        body = await body_json(request)
+        body = await body_json(request, repository)
         format_name, chat_id = body.get("format", "json"), body.get("chat_id", 0)
-        if format_name not in FORMATS or type(chat_id) is not int:
+        if (
+            not isinstance(format_name, str)
+            or format_name not in FORMATS
+            or type(chat_id) is not int
+            or not 0 <= chat_id < 2**63
+        ):
             raise ValueError(T.ARCHIVE_WEB_EXPORT_FORMAT_REQUIRED)
         owner = request["owner"]["owner_id"]
         if chat_id and not repository.chat(owner, chat_id):
             raise LookupError()
-        return web.json_response(
-            {"task_id": repository.enqueue(owner, "export", {"format": format_name, "chat_id": chat_id})}, status=202
+        task_id = repository.request_export(
+            owner, {"format": format_name, "chat_id": chat_id}, session_hash=request["session"]["token_hash"]
         )
+        return web.json_response({"task_id": task_id}, status=202)
 
     @routes.get("/api/tasks/{id:[0-9]+}")
     async def task(request):
@@ -727,11 +828,14 @@ def create_web_app(service) -> web.Application:
 
     @routes.post("/api/vault")
     async def vault(request):
-        body = await body_json(request)
-        if type(body.get("chat_id")) is not int or body["chat_id"] >= 0:
+        body = await body_json(request, repository)
+        if type(body.get("chat_id")) is not int or not -(2**63) <= body["chat_id"] < 0:
             raise ValueError(T.ARCHIVE_WEB_VAULT_ID_REQUIRED)
         async with service.owner_lock(request["owner"]["owner_id"]):
-            await service.bind_vault(request["owner"]["owner_id"], body["chat_id"])
+            owner = current_owner(request, repository)
+            await service.bind_vault(
+                owner["owner_id"], body["chat_id"], reauthorize=lambda: current_owner(request, repository)
+            )
         return web.json_response({"ok": True})
 
     @routes.post("/api/vault/request")
@@ -742,11 +846,12 @@ def create_web_app(service) -> web.Application:
 
     @routes.post("/api/delete-me")
     async def delete_me(request):
-        body = await body_json(request)
+        body = await body_json(request, repository)
         confirm_deletion(body, "delete_archive")
         owner = request["owner"]["owner_id"]
-        repository.update_owner(owner, {"enabled": False})
         async with service.owner_lock(owner):
+            current_owner(request, repository)
+            repository.update_owner(owner, {"enabled": False})
             repository.purge_owner(owner)
             service.cleanup_owner_blobs(owner)
             for root in (service.exports, service.uploads):

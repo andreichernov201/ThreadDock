@@ -49,7 +49,7 @@ class DeliveryCacheTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.pipeline.fetch.side_effect = lambda url, **kwargs: self.bundle()
         queue = JobQueue(self.settings, self.database, self.pipeline, self.delivery)
         await queue._process(job)
-        self.pipeline.fetch.assert_awaited_once_with(job.url, force=True)
+        self.pipeline.fetch.assert_awaited_once_with(job.url, scope=job.cache_scope, force=True)
         self.assertEqual(self.database.get_job(job.id)["status"], "done")
 
     async def test_cached_video_does_not_promise_unavailable_audio(self):
@@ -60,6 +60,34 @@ class DeliveryCacheTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def test_plain_video_has_no_redundant_source_button(self):
         markup = self.delivery.keyboard(self.job(), self.bundle())
         self.assertTrue(all(button.url is None for row in markup.inline_keyboard for button in row))
+
+    async def test_recovered_job_and_callback_ignore_unscoped_manifests_and_ids(self):
+        job, bundle = self.job(), self.bundle()
+        self.database.put_cache(job.media_key, bundle, 60)
+        self.database.save_file_id(123, job.media_key, "video.mp4", "video", "legacy")
+        self.database.close()
+        self.database = Database(self.root / "test.sqlite3", self.root)
+        self.addCleanup(self.database.close)
+        self.database.recover()
+        restored = self.database.claim()
+        self.assertEqual(restored.cache_key, job.cache_key)
+        self.assertIsNotNone(self.database.get_delivery_cache(123, job.media_key, "video"))
+        self.assertIsNone(self.database.get_cache(restored.cache_key))
+        self.assertIsNone(self.database.get_delivery_cache(123, restored.cache_key, "video"))
+        self.assertIsNone(self.database.file_id(123, restored.cache_key, "video.mp4", "video"))
+        self.database.complete_job(job.id)
+        self.assertEqual(self.database.request_media(job.id, "audio", 100), "accepted")
+        self.assertEqual(self.database.claim().cache_key, restored.cache_key)
+
+    async def test_telegram_cache_isolated_between_users_groups_and_business_routes(self):
+        await self.saved_video()
+        for chat, user, business in [(11, 21, ""), (-11, 20, ""), (10, 20, "a"), (10, 20, "b"), (11, 20, "a")]:
+            job = self.job(chat_id=chat, requester_id=user, business_id=business)
+            self.assertIsNone(self.delivery.cached(job))
+            self.assertIsNone(self.database.file_id(123, job.cache_key, "video.mp4", "video"))
+            self.database.save_file_id(123, job.cache_key, "video.mp4", "video", "scoped")
+            self.database.remember_delivery(job.cache_key, self.bundle())
+            self.database.complete_job(job.id)
 
     async def test_existing_sent_cache_is_migrated_before_disk_cleanup(self):
         job, bundle = self.job(), self.bundle()

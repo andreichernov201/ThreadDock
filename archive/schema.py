@@ -3,6 +3,7 @@
 import json
 
 from archive.reconnect import migrate_chat_identity
+from storage.v2_schema import EXPORT_GRANT_DDL
 
 LEGACY_MEDIA_TYPES = ("photo", "video", "document", "audio", "voice", "video_note", "animation", "sticker")
 DEFAULT_MEDIA_TYPES = (*LEGACY_MEDIA_TYPES, "live_photo")
@@ -93,6 +94,13 @@ CREATE TABLE IF NOT EXISTS archive_tasks (
 );
 CREATE INDEX IF NOT EXISTS archive_tasks_claim ON archive_tasks(status,available_at,id);
 CREATE INDEX IF NOT EXISTS archive_tasks_fair ON archive_tasks(owner_id,updated_at);
+-- Pending Telegram topic creations must outlive task pruning after an unknown outcome.
+CREATE TABLE IF NOT EXISTS archive_vault_topic_attempts (
+ owner_id INTEGER NOT NULL REFERENCES archive_owners(owner_id) ON DELETE CASCADE,
+ chat_id INTEGER NOT NULL REFERENCES archive_chats(id) ON DELETE CASCADE,
+ vault_id INTEGER NOT NULL, task_id INTEGER NOT NULL, task_created_at REAL NOT NULL,
+ PRIMARY KEY(owner_id,chat_id,vault_id)
+);
 CREATE TABLE IF NOT EXISTS archive_vault_copies (
  owner_id INTEGER NOT NULL, media_id TEXT NOT NULL, chat_id INTEGER NOT NULL, telegram_id INTEGER NOT NULL,
  state TEXT NOT NULL DEFAULT 'live', attempts INTEGER NOT NULL DEFAULT 0, available_at REAL NOT NULL DEFAULT 0,
@@ -115,6 +123,7 @@ CREATE TABLE IF NOT EXISTS archive_sessions (
  csrf_hash TEXT NOT NULL, expires_at REAL NOT NULL, unlocked_until REAL NOT NULL DEFAULT 0,
  failed_unlocks INTEGER NOT NULL DEFAULT 0, blocked_until REAL NOT NULL DEFAULT 0
 );
+__EXPORT_GRANTS_DDL__
 CREATE TABLE IF NOT EXISTS archive_biometrics (
  owner_id INTEGER NOT NULL REFERENCES archive_owners(owner_id) ON DELETE CASCADE,
  device_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, PRIMARY KEY(owner_id,device_id)
@@ -158,7 +167,7 @@ CREATE TABLE IF NOT EXISTS archive_stat_media (
  PRIMARY KEY(message_id,kind)
 );
 PRAGMA user_version = 2;
-"""
+""".replace("__EXPORT_GRANTS_DDL__", "\n".join(EXPORT_GRANT_DDL))
 
 
 def migrate(connection) -> None:

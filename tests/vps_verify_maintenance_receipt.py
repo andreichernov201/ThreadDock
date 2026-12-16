@@ -1,0 +1,86 @@
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from scripts import verify_maintenance_receipt as verifier
+
+
+@unittest.skipUnless(sys.platform == "linux" and shutil.which("openssl"), "Linux host OpenSSL is required")
+class ReceiptTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.openssl("genpkey", "-algorithm", "ED25519", "-out", "private.pem")
+        self.key = self.openssl("pkey", "-in", "private.pem", "-pubout", "-outform", "DER")
+        self.pins = verifier.ReceiptPins(
+            "a" * 40, "b" * 64, "c" * 64, "d" * 64, hashlib.sha256(self.key).hexdigest(), 100, "f" * 64
+        )
+        self.doc = {
+            "schema": verifier.SCHEMA,
+            "commit": self.pins.commit,
+            "manifest_sha256": self.pins.manifest_sha256,
+            "snapshot_sha256": self.pins.snapshot_sha256,
+            "restored_from_sha256": self.pins.snapshot_sha256,
+            "source_sha256": self.pins.source_sha256,
+            "maintenance_nonce": self.pins.maintenance_nonce,
+            "checks": dict.fromkeys(verifier.CHECKS, "PASS"),
+            "snapshot_created_at": 101,
+            "verified_at": 109,
+        }
+
+    def openssl(self, *args):
+        return subprocess.run(["openssl", *args], cwd=self.root, capture_output=True, check=True, timeout=15).stdout
+
+    def sign(self, receipt=None):
+        data = json.dumps(self.doc).encode() if receipt is None else receipt
+        (self.root / "receipt").write_bytes(data)
+        return data, self.openssl("pkeyutl", "-sign", "-rawin", "-inkey", "private.pem", "-in", "receipt")
+
+    def verify(self, receipt, sig, pins=None, now=110):
+        return verifier.verify_maintenance_receipt(receipt, sig, self.key, pins or self.pins, now=now)
+
+    def test_signed_current_receipt(self):
+        data, signature = self.sign()
+        self.assertEqual(self.verify(data, signature), hashlib.sha256(data).hexdigest())
+
+    def test_tampering_and_wrong_key_pin(self):
+        data, signature = self.sign()
+        with self.assertRaises(ValueError):
+            self.verify(data + b" ", signature)
+        with self.assertRaises(ValueError):
+            self.verify(data, signature, replace(self.pins, operator_key_sha256="e" * 64))
+
+    def test_valid_signature_does_not_override_trusted_pins(self):
+        data, signature = self.sign()
+        for field in ("manifest_sha256", "snapshot_sha256", "maintenance_nonce", "source_sha256"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.verify(data, signature, replace(self.pins, **{field: "e" * 64}))
+        with self.assertRaises(ValueError):
+            self.verify(data, signature, replace(self.pins, commit="e" * 40))
+
+    def test_future_stale_and_pre_fence(self):
+        data, signature = self.sign()
+        for pins, now in ((self.pins, 108), (self.pins, 4000), (replace(self.pins, fence_started_at=102), 110)):
+            with self.subTest(now=now), self.assertRaises(ValueError):
+                self.verify(data, signature, pins, now)
+
+    def test_reject_incomplete_or_different_restore(self):
+        self.doc["checks"].pop("complete_restore")
+        with self.assertRaises(ValueError):
+            self.verify(*self.sign())
+        self.doc["checks"]["complete_restore"] = "PASS"
+        self.doc["restored_from_sha256"] = "e" * 64
+        with self.assertRaises(ValueError):
+            self.verify(*self.sign())
+
+    def test_reject_duplicate_fields_even_when_signed(self):
+        data = b'{"schema":"prior",' + json.dumps(self.doc).encode()[1:]
+        with self.assertRaises(ValueError):
+            self.verify(*self.sign(data))
