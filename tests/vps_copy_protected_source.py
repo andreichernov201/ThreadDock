@@ -3,6 +3,7 @@
 import ast
 import stat
 import sys
+import tempfile
 import unittest
 from contextlib import contextmanager
 from dataclasses import replace
@@ -10,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from scripts import backup
 from scripts import copy_protected_source as copy
 from scripts.protected_cutover_fence import CutoverPins
 from scripts.protected_first_start import OffsiteProof
@@ -130,7 +132,7 @@ class CopyTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "Exercise Linux VPS host APIs")
 class ScratchPolicyTests(unittest.TestCase):
-    def preflight(self, mount, mem):
+    def preflight(self, mount, mem, size_mib=512):
         fixture = {
             "/proc/self/mountinfo": mount,
             "/proc/meminfo": f"MemAvailable: {mem} kB\n",
@@ -148,10 +150,10 @@ class ScratchPolicyTests(unittest.TestCase):
             patch.object(
                 copy.os,
                 "statvfs",
-                return_value=SimpleNamespace(f_blocks=128 * 1024, f_frsize=4096, f_bavail=128 * 1024),
+                return_value=SimpleNamespace(f_blocks=size_mib * 256, f_frsize=4096, f_bavail=size_mib * 256),
             ),
         ):
-            return copy._scratch_identity(MOUNT, 512 * copy.MIB, 64 * copy.MIB)
+            return copy._scratch_identity(MOUNT, copy.MAX_SCRATCH, copy.RESERVE)
 
     def test_existing_destination_rejects_before_backup_image_probe(self):
         names = f"old-volume\n{CUTOVER.candidate_volume}\n".encode("ascii")
@@ -165,6 +167,54 @@ class ScratchPolicyTests(unittest.TestCase):
             copy.preflight_empty_scratch(MOUNT, IMAGE, CUTOVER.candidate_volume)
         verify.assert_not_called()
         container.assert_not_called()
+
+    def test_live_probe_charges_wal_and_archive_cache_without_opening_sqlite(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work)
+            cache = source / "archive" / "cache" / "1"
+            cache.mkdir(parents=True)
+            for path, mib in ((source / backup.DATABASE, 40), (cache / ("1" * 32), 400)):
+                with path.open("xb") as stream:
+                    stream.truncate(mib * copy.MIB)
+            with patch.object(backup.sqlite3, "connect", side_effect=AssertionError):
+                small = backup.estimate_stream_bytes(source)
+                with (source / (backup.DATABASE + "-wal")).open("xb") as stream:
+                    stream.truncate(70 * copy.MIB)
+                large = backup.estimate_stream_bytes(source)
+        self.assertGreaterEqual(large, 510 * copy.MIB)
+        with (
+            patch.object(copy, "_scratch_identity"),
+            patch.object(copy, "_docker", return_value=b"local\n"),
+            patch.object(copy, "verify_backup_image", return_value=IMAGE),
+            patch.object(copy, "_container") as container,
+        ):
+            for size, estimate, fits in ((512, small, True), (512, large, False), (640, large, True)):
+                container.return_value = {"estimate": estimate, "free": size * copy.MIB}
+                if fits:
+                    copy.preflight_empty_scratch(MOUNT, IMAGE, CUTOVER.candidate_volume)
+                else:
+                    with self.assertRaisesRegex(ValueError, "live source"):
+                        copy.preflight_empty_scratch(MOUNT, IMAGE, CUTOVER.candidate_volume)
+            image, mounts, code = container.call_args.args
+            self.assertEqual(image, IMAGE)
+            self.assertEqual(
+                mounts,
+                [
+                    f"type=bind,source={MOUNT},target=/migration-scratch,readonly,bind-recursive=disabled",
+                    f"type=volume,source={CUTOVER.source_volume},target=/legacy-live,readonly,volume-nocopy",
+                ],
+            )
+            ast.parse(code)
+            self.assertIn("estimate_stream_bytes(source)", code)
+            self.assertNotIn("sqlite3.connect", code)
+
+    def test_larger_scratch_requires_current_host_margin_and_has_a_hard_ceiling(self):
+        mount = f"1 0 0:1 / {MOUNT} rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=640M,noswap\n"
+        self.assertEqual(self.preflight(mount, 896 * 1024, 640), ("1", 2, 3))
+        with self.assertRaisesRegex(ValueError, "present host RAM"):
+            self.preflight(mount, 896 * 1024 - 1, 640)
+        with self.assertRaisesRegex(ValueError, "non-swappable"):
+            self.preflight(mount.replace("640M", "769M"), 2048 * 1024, 769)
 
     def test_exact_bounded_noswap_tmpfs_with_current_ram_required(self):
         mount = f"1 0 0:1 / {MOUNT} rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=512M,noswap\n"

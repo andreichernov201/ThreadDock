@@ -7,6 +7,7 @@ import tempfile
 from dataclasses import replace
 from pathlib import Path
 
+from config import PUBLIC_PREPARE_SOURCE_MAX_BYTES
 from core import texts as T
 from core.errors import MediaError
 from core.models import RenderOptions
@@ -151,8 +152,17 @@ class Server:
         limits = wire.fields(request["limits"], *wire.LIMITS)
         params = request["params"]
         wire.check(type(params) is dict)
+        source_limit = 0
+        if "source_limit_bytes" in params:
+            wire.check(op == "prepare" and not self.settings.profile)
+            params = params.copy()
+            source_limit = min(
+                self.settings.public_prepare_source_bytes,
+                wire.integer(params.pop("source_limit_bytes"), PUBLIC_PREPARE_SOURCE_MAX_BYTES, 1),
+            )
         settings = replace(
             self.settings,
+            public_prepare_source_bytes=source_limit,
             **{
                 key: min(getattr(self.settings, key), wire.integer(limits[key], maximum, 1))
                 for key, maximum in wire.LIMITS.items()
@@ -194,7 +204,14 @@ class Server:
                         raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full")
                     await wire.send(writer, attempt, "upload", {})
                     await wire.receive_file(reader, directory / "input", size)
-                body, files = await _race(execute(settings, op, params, directory), _watch_disconnect(reader))
+                # Only public extraction can use the larger source allowance. The
+                # normal IPC upload, body and retained-bundle limits still apply.
+                extraction = settings
+                if op == "prepare" and settings.public_prepare_source_bytes > settings.max_download_bytes:
+                    extraction = replace(settings, max_download_bytes=settings.public_prepare_source_bytes)
+                body, files = await _race(execute(extraction, op, params, directory), _watch_disconnect(reader))
+                if op == "prepare" and sum(size for _, size in body["files"]) > settings.max_download_bytes * 2:
+                    raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
                 streaming.set()
                 await wire.send(writer, attempt, "result", body)
                 if op == "preview":

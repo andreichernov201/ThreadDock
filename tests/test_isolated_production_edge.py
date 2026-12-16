@@ -13,7 +13,7 @@ from unittest.mock import patch
 from scripts.isolated_production_cobalt import cobalt_sockets
 from scripts.isolated_production_edge import PRODUCTION_OVERLAY, check_production_edge
 from scripts.isolated_release import COMPOSE_DIRECTORY
-from scripts.prepare_protected_production import HostPins, prepare_model
+from scripts.prepare_protected_production import HostPins, prepare_model, public_source_budget
 
 ROOT = Path(__file__).resolve().parents[1]
 CADDY = "e" * 64
@@ -101,7 +101,15 @@ class ProtectedProductionEdgeTests(unittest.TestCase):
             for key, letter in zip(("CORE", "MEDIA", "EGRESS", "BACKUP"), "abcd", strict=True)
         }
         with patch.dict(os.environ, {"CORE_SHA256": "0" * 64, "COMPOSE_FILE": "/unexpected"}):
-            self.assertEqual(prepare_model(ROOT, digests, host), cobalt_sockets(self.production))
+            model = prepare_model(ROOT, digests, host)
+            self.assertEqual(model, public_source_budget(cobalt_sockets(self.production)))
+        services = model["services"]
+        for role in ("bot", "media"):
+            self.assertEqual(services[role]["environment"]["MAX_DOWNLOAD_MB"], "64")
+            self.assertEqual(services[role]["environment"]["MEDIA_PUBLIC_PREPARE_SOURCE_MB"], "256")
+        self.assertNotIn("MEDIA_PUBLIC_PREPARE_SOURCE_MB", services["preview"]["environment"])
+        self.assertEqual(services["media"]["tmpfs"], ["/tmp:size=384m,mode=1777,nosuid,nodev,noexec"])
+        self.assertEqual(services["media"]["mem_limit"], self.production["services"]["media"]["mem_limit"])
         with self.assertRaises(ValueError):
             prepare_model(ROOT, {**digests, "DOCKER_HOST": "tcp://unexpected"}, host)
 

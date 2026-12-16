@@ -51,6 +51,7 @@ class RemoteMedia:
         self.cursor = 0
         self.profile = profile
         self.limits = {key: getattr(settings, key) for key in wire.LIMITS}
+        self.public_prepare_source_bytes = settings.public_prepare_source_bytes
         self.timeout = settings.request_timeout
         self.admission = admission
 
@@ -154,6 +155,8 @@ class RemoteMedia:
             "live_limit": render.live_limit,
             "prefer_tiktok_page": prefer_tiktok_page,
         }
+        if not self.profile and self.public_prepare_source_bytes > self.limits["max_download_bytes"]:
+            params["source_limit_bytes"] = self.public_prepare_source_bytes
         async with self._request("prepare", params) as (reader, body):
             bundle, files = wire.decode_bundle(body, self.limits, link, directory)
             for path, size in files:

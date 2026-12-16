@@ -4,10 +4,10 @@ import asyncio
 import shutil
 import tempfile
 from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import aclosing, asynccontextmanager, contextmanager
 from pathlib import Path
 
-from aiogram.types import InputFile
+from aiogram.types import FSInputFile, InputFile
 
 from archive.blobs import BLOCK_BYTES, BlobRef, StreamingBlobStore
 
@@ -104,3 +104,18 @@ class AttachmentInput(InputFile):
         finally:
             if close := getattr(stream, "close", None):
                 close()
+
+
+class ExportInputFile(FSInputFile):
+    """Stop revealing the private bundle if its owner grant is revoked mid-upload."""
+
+    def __init__(self, path: Path, authorize: Callable[[], None]):
+        super().__init__(path)
+        self.authorize = authorize
+
+    async def read(self, bot):
+        self.authorize()
+        async with aclosing(super().read(bot)) as chunks:
+            async for chunk in chunks:
+                self.authorize()
+                yield chunk

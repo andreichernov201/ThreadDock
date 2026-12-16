@@ -1,24 +1,32 @@
 """No configured paths, secrets, Telegram, network sources or production handlers."""
 
+import asyncio
 import hashlib
+import json
 import secrets
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
+from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 from zipfile import ZipFile
 
 import sqlcipher3 as sql
 from aiohttp.test_utils import TestClient, TestServer
 from cryptography.exceptions import InvalidTag
 
+from archive.auth import token_hash
 from archive.blobs import BLOCK_BYTES, BlobRef, LocalBlobStore
 from archive.exports import bundle_export, write_export
 from archive.previews import VideoPreviews
+from archive.protected import EXPORT_BYTES, SCRATCH_BYTES
 from archive.repository import ArchiveRepository
+from archive.service import ArchiveService
 from archive.web import create_web_app
 from prototypes.crypto_lab.blobs import PREFIX, TAG, EncryptedBlobs, copy_verified
 from prototypes.crypto_lab.database import copy_stopped, encrypted_connection, verify
@@ -686,15 +694,16 @@ class ProtectedArchiveTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.verify_existing(self.repo.db), 0)
         self.check_cleanup()
 
-    async def test_export_budget_aborts_before_upload_and_cleans_workspace(self):
-        from unittest.mock import AsyncMock, patch
-
+    async def test_missing_export_scratch_aborts_before_upload_and_cleans_workspace(self):
         message = self.ingest(archived=True, media=[self.photo(size=len(self.payload))])
         identifier = self.repo.message(10, message)["media"][0]["id"]
         await self.service._save_media({"kind": "media", "payload": {"media_id": identifier}}, self.repo.owner(10))
         self.bot.send_document = AsyncMock()
         task = self.repo.request_export(10, {"format": "json"}, session_hash=None)
-        with patch("archive.service.EXPORT_BYTES", 100_000), self.assertRaises(OSError):
+        with (
+            self.service.scratch.reserve(SCRATCH_BYTES - EXPORT_BYTES + 1),
+            self.assertRaisesRegex(OSError, "Archive scratch capacity unavailable"),
+        ):
             await self.service._export({"id": task, "payload": {"format": "json"}}, self.repo.owner(10))
         self.bot.send_document.assert_not_awaited()
         self.assertEqual(self.store.verify_existing(self.repo.db), 1)
@@ -1099,3 +1108,136 @@ class EncryptedCoreTests(ArchiveFixture, unittest.TestCase):
             with self.assertRaises(ValueError):
                 storage.open_database(settings)
             self.assertEqual(self.path.read_bytes(), before)
+
+
+class ProtectedExportTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        super().setUp()
+        self.scratch = self.root / "private-scratch-fixture"
+        self.scratch.mkdir()
+        self.store = EncryptedBlobs(self.service.root, 1, secrets.token_bytes(32), self.scratch)
+        # Portable filesystem fixture. The exact runtime tmpfs check is exercised separately.
+        with patch("archive.encrypted_blobs.verify_tmpfs"):
+            self.service = ArchiveService(self.settings, self.database, self.bot, blob_store=self.store)
+        self.repo = self.service.repository
+
+    def attachment(self, telegram_id, pattern, blocks):
+        size = blocks * BLOCK_BYTES
+        message = self.ingest(telegram_id=telegram_id, media=[self.photo(str(telegram_id), size=size)], archived=True)
+        item = self.repo.message(10, message)["media"][0]
+        ref = BlobRef(10, item["id"], size)
+        output = self.store.write_stream(ref, (pattern * BLOCK_BYTES for _ in range(blocks)))
+        with self.repo.db:
+            self.repo.db.execute(
+                "UPDATE archive_media SET local_path=?, status='ready' WHERE id=? AND owner_id=?",
+                (output.relative, ref.identifier, 10),
+            )
+        return ref.identifier
+
+    def grant(self, *, session=None):
+        with self.repo.db:
+            self.repo.db.execute("UPDATE archive_tasks SET available_at=? WHERE kind!='export'", (time.time() + 600,))
+        identifier = self.repo.request_export(10, {"format": "json"}, session_hash=session)
+        task = self.repo.claim()
+        self.assertEqual(task["id"], identifier)
+        return task
+
+    def assert_no_workspace(self):
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.assertEqual(list(self.service.exports.iterdir()), [])
+        self.assertEqual(self.service.scratch.reserved, 0)
+        self.assertNotIn(10, self.service._active_exports)
+
+    async def test_large_protected_export_sends_bounded_independent_parts(self):
+        body = "🎵" * 4096
+        for number in range(1, 1345):
+            self.ingest(telegram_id=number, body=body, archived=True)
+        self.ingest(telegram_id=2000, body="ordinary, not retained")
+        self.ingest(owner=20, archived=True, body="foreign, not authorized")
+        expected = {self.attachment(3000 + index, bytes([index]), 256): index for index in range(1, 4)}
+        received = {}
+        messages, names = [], []
+        transcript_bytes = payload_bytes = 0
+
+        async def send(owner, document, **_):
+            nonlocal transcript_bytes, payload_bytes
+            self.assertEqual(owner, 10)
+            file = Path(document.path)
+            self.assertEqual(file.parent.parent, self.scratch)
+            self.assertEqual(list(file.parent.iterdir()), [file])
+            self.assertLessEqual(file.stat().st_size, EXPORT_BYTES)
+            self.assertEqual(file.name, f"threaddock-{len(names) + 1:03}.zip")
+            names.append(file.name)
+            with ZipFile(file) as part:
+                self.assertIsNone(part.testzip())
+                for name in part.namelist():
+                    if name.startswith("records/"):
+                        data = part.read(name)
+                        transcript_bytes += len(data)
+                        messages.extend(item["message_id"] for item in json.loads(data)["records"])
+                for item in json.loads(part.read("manifest.json")):
+                    name = item["entry"]
+                    original = expected[item["id"]]
+                    self.assertEqual(item["offset"], received.get(item["id"], 0))
+                    self.assertEqual(item["total_bytes"], 256 * BLOCK_BYTES)
+                    with part.open(name) as contents:
+                        for chunk in iter(lambda: contents.read(BLOCK_BYTES), b""):
+                            self.assertEqual(chunk, bytes([original]) * len(chunk))
+                            payload_bytes += len(chunk)
+                    received[item["id"]] = item["offset"] + item["bytes"]
+            if len(names) == 1:
+                self.ingest(telegram_id=4000, body="arrived after export began", archived=True)
+
+        self.bot.send_document = AsyncMock(side_effect=send)
+        task = self.grant()
+        await self.service._process(task)
+        result = self.repo.task(10, task["id"])
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(result["result"], {"parts": len(names)})
+        self.assertGreater(len(names), 2)
+        self.assertGreater(transcript_bytes, 20 * 1024**2)
+        self.assertGreater(payload_bytes, EXPORT_BYTES)
+        self.assertEqual(messages, sorted([*range(1, 1345), 3001, 3002, 3003]))
+        self.assertEqual(received, {key: 256 * BLOCK_BYTES for key in expected})
+        self.assert_no_workspace()
+
+    async def test_protected_export_cuts_off_stream_when_grant_is_revoked(self):
+        self.attachment(1, b"a", 3)
+        token, _ = self.repo.create_session(10, 3600)
+        session = token_hash(token)
+        task = self.grant(session=session)
+
+        async def send(owner, document, **_):
+            async with aclosing(document.read(self.bot)) as chunks:
+                self.assertEqual(len(await anext(chunks)), document.chunk_size)
+                with self.repo.db:
+                    self.repo.db.execute("DELETE FROM archive_sessions WHERE token_hash=?", (session,))
+                await anext(chunks)
+                self.fail("A revoked grant released another ZIP chunk")
+
+        self.bot.send_document = AsyncMock(side_effect=send)
+        await self.service._process(task)
+        self.bot.send_document.assert_awaited_once()
+        self.assertEqual(self.repo.task(10, task["id"])["error_code"], "export_invalidated")
+        self.assert_no_workspace()
+
+    async def test_interrupting_multipart_delivery_does_not_retry_delivered_parts(self):
+        self.attachment(1, b"a", 5)
+        self.service.settings = replace(self.settings, max_upload_bytes=200_000)
+        task = self.grant()
+        attempts = 0
+
+        async def send(owner, document, **_):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                raise asyncio.CancelledError
+
+        self.bot.send_document = AsyncMock(side_effect=send)
+        with self.assertRaises(asyncio.CancelledError):
+            await self.service._process(task)
+        self.repo.recover()
+        self.assertEqual(attempts, 2)
+        self.assertEqual(self.repo.task(10, task["id"])["status"], "uncertain")
+        self.assertIsNone(self.repo.claim())
+        self.assert_no_workspace()

@@ -8,6 +8,7 @@ import sys
 import time
 from pathlib import Path
 
+from scripts.host_maintenance import SOURCE
 from scripts.protected_cutover_fence import CutoverPins, locked_cutover
 from scripts.protected_first_start import OffsiteProof
 from scripts.protected_writer_readiness import verify_cutover_readiness
@@ -15,6 +16,10 @@ from scripts.run_protected_migration import RestoredSource, _container, _docker,
 from scripts.verify_maintenance_receipt import verify_maintenance_receipt
 
 MIB = 1024**2
+# The copy runs under a 768 MiB cgroup. Leave room inside it for the copier
+# even on a larger host; _scratch_identity also checks actual available RAM.
+MAX_SCRATCH = 768 * MIB
+RESERVE = 64 * MIB
 SCRATCH = "/migration-scratch"
 LEGACY = "/legacy-stopped"
 READ_COPY = "/migration-copy"
@@ -37,6 +42,46 @@ def tmpfs(path, access):
     require(set((access, "nodev", "nosuid", "noexec")).issubset(mount_options))
     require(superblock[0] == "tmpfs" and "noswap" in superblock[2].split(","))
 """
+# Probe only file metadata on read-only mounts. Charge all SQLite sidecars
+# (including the entire WAL), all archival cache, per-file padding and 1%.
+# The independent stopped-source checks in COPY remain authoritative.
+LIVE_PROBE = (
+    """
+import json
+import os
+from pathlib import Path
+
+from scripts.backup import DATABASE, DATABASE_FILES, estimate_stream_bytes
+
+"""
+    + MOUNT_CHECK
+    + """
+root, source = Path("/migration-scratch"), Path("/legacy-live")
+tmpfs(root, "ro")
+require(not list(root.iterdir()))
+require(os.geteuid() == 10001 and os.statvfs(source).f_flag & os.ST_RDONLY)
+require(os.stat(source).st_dev != os.stat(root).st_dev)
+capacity = os.statvfs(root)
+require(0 < capacity.f_frsize <= 4096)
+
+def database_state():
+    state = {}
+    for name in DATABASE_FILES:
+        try:
+            info = (source / name).lstat()
+        except FileNotFoundError:
+            continue
+        state[name] = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    require(DATABASE in state and state[DATABASE][1] >= 4096)
+    return state
+
+before = database_state()
+estimate = estimate_stream_bytes(source)
+require(before == database_state())
+print(json.dumps({"estimate": estimate, "free": capacity.f_bavail * capacity.f_frsize}))
+"""
+)
+
 COPY = (
     """
 import json
@@ -183,25 +228,30 @@ def _scratch_identity(scratch: Path, maximum: int, reserve: int, *, preflight: b
 
 
 def preflight_empty_scratch(scratch: Path, verified_backup_image: str, candidate_volume: str) -> None:
-    """Probe the exact private mount through Docker before stopping the old service."""
-    _scratch_identity(scratch, 512 * MIB, 64 * MIB)
+    """Reject an undersized private mount while the old service is still running."""
+    _scratch_identity(scratch, MAX_SCRATCH, RESERVE)
     if candidate_volume.encode("ascii") in _docker("volume", "ls", "--format", "{{.Name}}").splitlines():
         raise ValueError("Protected destination volume already exists")
+    # Docker can otherwise create a missing named volume, even for a read-only mount.
+    _require(
+        _docker("volume", "inspect", "--format", "{{.Driver}}", SOURCE).strip() == b"local", "Missing local source"
+    )
     image = verify_backup_image(verified_backup_image)
-    probe = (
-        "import os; from pathlib import Path;\n"
-        + MOUNT_CHECK
-        + '\nroot = Path("/migration-scratch")\ntmpfs(root, "ro")\nrequire(not list(root.iterdir()))'
+    result = _container(
+        image,
+        [
+            f"type=bind,source={scratch},target={SCRATCH},readonly,bind-recursive=disabled",
+            f"type=volume,source={SOURCE},target=/legacy-live,readonly,volume-nocopy",
+        ],
+        LIVE_PROBE,
+        seconds=60,
     )
     _require(
-        _container(
-            image,
-            [f"type=bind,source={scratch},target={SCRATCH},readonly,bind-recursive=disabled"],
-            probe,
-            seconds=20,
-        )
-        is None,
-        "Expected an empty private migration scratch",
+        isinstance(result, dict)
+        and result.keys() == {"estimate", "free"}
+        and all(type(value) is int and value > 0 for value in result.values())
+        and result["estimate"] + RESERVE <= result["free"] <= MAX_SCRATCH,
+        "Expected an empty private migration scratch large enough for the live source and reserve",
     )
 
 
@@ -214,8 +264,8 @@ def copy_migration_source(
     old_image_id: str,
     scratch: Path,
     verified_backup_image: str,
-    max_scratch_bytes: int = 512 * MIB,
-    reserve_bytes: int = 64 * MIB,
+    max_scratch_bytes: int = MAX_SCRATCH,
+    reserve_bytes: int = RESERVE,
 ) -> RestoredSource:
     """Return a stopped source only after comparison with the signed Mac restore."""
     _require(sys.platform == "linux", "The protected source copy requires a Linux host")
@@ -225,7 +275,7 @@ def copy_migration_source(
         and bool(re.fullmatch(r"[a-f0-9]{64}", offsite.pins.source_sha256))
         and type(max_scratch_bytes) is int
         and type(reserve_bytes) is int
-        and 64 * MIB <= reserve_bytes < max_scratch_bytes <= 1024 * MIB,
+        and RESERVE <= reserve_bytes < max_scratch_bytes <= MAX_SCRATCH,
         "Source copy does not match the fenced snapshot or private scratch policy",
     )
     with locked_cutover(base) as fence:

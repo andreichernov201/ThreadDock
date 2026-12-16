@@ -85,6 +85,45 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(MediaError, "большой"):
             await client.get("https://site.example/post", 100)
 
+    async def test_tiktok_can_skip_a_large_rendition_only_before_reading_the_file(self):
+        from core.models import Asset
+        from services.links import normalize_url
+        from services.tiktok import TikTokPhotos
+
+        page = Response(
+            body=b'<script id="SIGI_STATE">{"id":"123","video":{"playAddr":'
+            b'["https://v.tiktokcdn.com/large","https://v.tiktokcdn.com/small"]}}</script>'
+        )
+        link = normalize_url("https://www.tiktok.com/@user/video/123")
+        large = Response(content_length=5)
+        large.iter_chunked = Mock(side_effect=AssertionError("Known oversized file must not be read"))
+        for first, second, code, calls in (
+            (large, Response(body=b"fits", content_length=4), None, 3),
+            (large, large, "file_too_large", 3),
+            (large, Response(status=429), "source_rate_limited", 3),
+            (Response(body=b"large"), Response(), "file_too_large", 2),
+            (Response(status=429), Response(), "source_rate_limited", 2),
+        ):
+            with self.subTest(code=code, calls=calls), tempfile.TemporaryDirectory() as temporary:
+                client = self.client([page, first, second])
+                media = SimpleNamespace(
+                    probe=AsyncMock(return_value=SimpleNamespace(video_codec="h264")),
+                    compatible_video=AsyncMock(return_value=(Asset("video.mp4", "video"), True)),
+                )
+                settings = SimpleNamespace(max_download_bytes=4, download_timeout=30)
+                source = TikTokPhotos(settings, client, media)
+                if code:
+                    with self.assertRaises(MediaError) as caught:
+                        await source.download(link, Path(temporary))
+                    self.assertEqual(caught.exception.code, code)
+                    media.probe.assert_not_awaited()
+                    self.assertFalse(list(Path(temporary).iterdir()))
+                else:
+                    await source.download(link, Path(temporary))
+                    self.assertEqual(media.probe.await_args.args[0].read_bytes(), b"fits")
+                    media.compatible_video.assert_awaited_once()
+                self.assertEqual(client.session.get.call_count, calls)
+
     async def test_temporary_source_status_is_retryable(self):
         client = self.client([Response(status=503), Response(status=503)])
         with self.assertRaises(MediaError) as captured:

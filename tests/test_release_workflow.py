@@ -39,6 +39,7 @@ def matches(guard: str, values: dict[str, object]) -> bool:
 class ReleaseWorkflowTests(unittest.TestCase):
     def test_only_exact_owner_dispatch_can_release_or_deploy(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("default: isolated", workflow.split("\npermissions:", 1)[0])
         valid = {
             "github.event_name": "workflow_dispatch",
             "github.ref": "refs/heads/main",
@@ -162,6 +163,16 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("cosign verify-attestation", publish)
         self.assertIn('--source-digest "$GITHUB_SHA"', publish)
         self.assertNotIn("VPS_HOST", publish)
+
+    def test_push_checks_protected_images_and_never_exports_a_legacy_release_artifact(self):
+        image = WORKFLOW.read_text(encoding="utf-8").split("\n  image:\n", 1)[1].split("\n  cobalt-build:\n", 1)[0]
+        strict = image.split("Block publication on any critical or fixable high finding", 1)[1]
+        self.assertIn("github.event_name == 'push' && 'isolated'", strict)
+        self.assertIn("--severity CRITICAL --exit-code 1", strict)
+        self.assertIn("--severity HIGH --ignore-unfixed --exit-code 1", strict)
+        export = image.split("Export scanned image for publication", 1)[1]
+        self.assertIn("github.event_name == 'workflow_dispatch'", export)
+        self.assertIn("inputs.release_profile == 'legacy'", export)
 
     def test_linux_vps_suite_does_not_replace_portable_bot_checks(self):
         portable = ["python", "-m", "unittest", "discover", "-s", "tests"]

@@ -6,7 +6,7 @@ import html
 import io
 import json
 import string
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile
@@ -65,6 +65,33 @@ def _render(record: dict, format_name: str) -> str:
     return f"<article><header>{html.escape(record['chat'])} · {date} {direction}{state}</header><pre>{html.escape(record['text'])}</pre></article>\n"
 
 
+def _messages(repository, owner_id: int, chat_id: int, through: int | None):
+    select = f"SELECT m.* FROM archive_messages m WHERE owner_id=? AND {RETAINED_MESSAGE} AND (?=0 OR chat_id=?)"
+    order = " ORDER BY chat_id,sent_at,id"
+    params = (owner_id, chat_id, chat_id)
+    if through is None:
+        with closing(repository.db.execute(select + order, params)) as rows:
+            yield from rows
+        return
+
+    # A Telegram send may pause the generator for a long time. Don't hold a
+    # SQLite cursor open or chase newly ingested messages while sending a part.
+    after = (0, 0, 0)
+    while True:
+        with closing(
+            repository.db.execute(
+                select + " AND id<=? AND (chat_id,sent_at,id)>(?,?,?)" + order + " LIMIT 128",
+                (*params, through, *after),
+            )
+        ) as records:
+            rows = records.fetchall()
+        if not rows:
+            return
+        yield from rows
+        last = rows[-1]
+        after = (last["chat_id"], last["sent_at"], last["id"])
+
+
 async def write_export(
     repository,
     owner_id: int,
@@ -74,23 +101,26 @@ async def write_export(
     chat_id: int = 0,
     max_part_bytes: int = 10_000_000,
     max_total_bytes: int | None = None,
+    through: int | None = None,
+    on_part=None,
+    authorize=None,
 ) -> list[Path]:
+    """Write transcripts; optionally consume finished parts except the last."""
     if format_name not in FORMATS:
         raise ValueError(T.ARCHIVE_EXPORTS_UNKNOWN_FORMAT)
     chat_id = repository.chat_id_for(owner_id, chat_id)
     if chat_id and not repository.chat(owner_id, chat_id):
         raise LookupError("Chat not found")
     directory.mkdir(parents=True, exist_ok=True)
-    messages = repository.db.execute(
-        f"SELECT m.* FROM archive_messages m WHERE owner_id=? AND {RETAINED_MESSAGE} AND (?=0 OR chat_id=?) ORDER BY chat_id,sent_at,id",
-        (owner_id, chat_id, chat_id),
-    )
+    messages = _messages(repository, owner_id, chat_id, through)
     files, file, size, first, part = [], None, 0, True, 0
 
     def close():
-        if file:
-            file.write("]}" if format_name == "json" else "</main>" if format_name == "html" else "")
-            file.close()
+        nonlocal file
+        if file is not None:
+            current, file = file, None
+            with current:
+                current.write("]}" if format_name == "json" else "</main>" if format_name == "html" else "")
 
     try:
         for index, message in enumerate(messages):
@@ -110,14 +140,21 @@ async def write_export(
             for version in versions:
                 record = _record(message, version, chat, media)
                 rendered = _render(record, format_name)
+                rendered_size = len(rendered.encode())
+                if on_part is not None and rendered_size + 4096 > max_part_bytes:
+                    raise OSError("Archive record exceeds bounded export part")
                 if max_total_bytes is not None:
                     # Include separators, headers, BOM and closing markup before writing.
-                    opening = file is None or size + len(rendered.encode()) > max_part_bytes
-                    max_total_bytes -= len(rendered.encode()) + (4096 if opening else 1)
+                    opening = file is None or size + rendered_size > max_part_bytes
+                    max_total_bytes -= rendered_size + (4096 if opening else 1)
                     if max_total_bytes < 0:
                         raise OSError("Archive export scratch limit")
-                if file is None or size + len(rendered.encode()) > max_part_bytes:
+                if file is None or size + rendered_size > max_part_bytes:
                     close()
+                    if on_part is not None and files:
+                        await on_part(files.pop())
+                        if authorize is not None:
+                            authorize()
                     part += 1
                     path = directory / f"threaddock-archive-{part:03}.{format_name}"
                     files.append(path)
@@ -140,9 +177,11 @@ async def write_export(
                 if format_name == "json" and not first:
                     file.write(",")
                 file.write(rendered)
-                first, size = False, size + len(rendered.encode()) + 1
+                first, size = False, size + rendered_size + 1
             if index % 100 == 0:
                 await asyncio.sleep(0)
+                if authorize is not None:
+                    authorize()
         if file is None:
             path = directory / f"threaddock-archive-001.{format_name}"
             path.write_text(
@@ -150,6 +189,7 @@ async def write_export(
             )
             files.append(path)
     finally:
+        messages.close()
         close()
     return files
 
@@ -157,8 +197,20 @@ async def write_export(
 def bundle_export(
     records: list[Path], attachments: list[dict], limit: int, stopped, *, max_total_bytes: int | None = None
 ) -> list[Path]:
-    """Write independent ZIP parts, each with its own manifest."""
-    files = []
+    return list(iter_bundle_parts(records, attachments, limit, stopped, max_total_bytes=max_total_bytes))
+
+
+def iter_bundle_parts(
+    records: list[Path],
+    attachments: list[dict],
+    limit: int,
+    stopped,
+    *,
+    max_total_bytes: int | None = None,
+    part_number: int = 0,
+    reclaim_records: bool = False,
+):
+    """Yield each closed independent ZIP before opening the next one."""
     overhead = 65_536
     capacity = limit - overhead
     if capacity <= 0:
@@ -168,21 +220,19 @@ def bundle_export(
 
     used = sum(record.stat().st_size for record in records)
     with ExitStack() as stack:
-        archive = None
+        archive, target = None, None
 
-        def next_part():
-            nonlocal archive, content_size
-            if archive:
-                archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-                stack.close()
-            manifest.clear()
-            content_size = 0
-            target = records[0].parent / f"threaddock-{len(files) + 1:03}.zip"
-            files.append(target)
-            archive = stack.enter_context(ZipFile(target, "w", compression=ZIP_STORED))
+        def finish_part():
+            nonlocal archive
+            archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+            stack.close()
+            archive = None
+            if target.stat().st_size > limit:
+                raise OSError("Archive ZIP part exceeds delivery limit")
+            return target
 
         def ensure_space(size):
-            nonlocal used
+            nonlocal archive, content_size, part_number, target, used
             if stopped.is_set():
                 raise InterruptedError("Export stopped")
             new_part = archive is None or content_size + size > capacity or len(manifest) >= 15
@@ -190,12 +240,24 @@ def bundle_export(
             if max_total_bytes is not None and used > max_total_bytes:
                 raise OSError("Archive export scratch limit")
             if new_part:
-                next_part()
+                if archive is not None:
+                    yield finish_part()
+                    if stopped.is_set():
+                        raise InterruptedError("Export stopped")
+                if size > capacity:
+                    raise OSError("Archive member exceeds delivery limit")
+                manifest.clear()
+                content_size = 0
+                part_number += 1
+                target = records[0].parent / f"threaddock-{part_number:03}.zip"
+                archive = stack.enter_context(ZipFile(target, "x", compression=ZIP_STORED))
 
         for record in records:
             size = record.stat().st_size
-            ensure_space(size)
+            yield from ensure_space(size)
             archive.write(record, f"records/{record.name}")
+            if reclaim_records:
+                record.unlink()
             content_size += size
         for item in attachments:
             item = dict(item)
@@ -203,7 +265,7 @@ def bundle_export(
             stream = item.pop("stream", None)
             name = f"attachments/{item['id']}/{clean_filename(item['filename'], 'attachment')}"
             if path is None and not stream:
-                ensure_space(0)
+                yield from ensure_space(0)
                 manifest.append(item)
                 continue
             try:
@@ -215,14 +277,14 @@ def bundle_export(
                     remaining = path.stat().st_size
                     source = path.open("rb")
             except OSError:
-                ensure_space(0)
+                yield from ensure_space(0)
                 manifest.append(item | {"status": "missing_local_file"})
                 continue
             total = remaining
             with source:
                 while remaining or total == 0:
                     size = min(remaining, capacity)
-                    ensure_space(size)
+                    yield from ensure_space(size)
                     offset = total - remaining
                     entry = name if size == total else f"{name}.part-{offset:012}"
                     with archive.open(entry, "w", force_zip64=True) as destination:
@@ -246,5 +308,4 @@ def bundle_export(
                     remaining -= size
                     if total == 0:
                         break
-        archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-    return files
+        yield finish_part()

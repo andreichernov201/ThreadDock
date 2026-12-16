@@ -22,8 +22,13 @@ LIVE_MARKER = "THREDDOCK_LIVE:"
 TITLE_MARKER = "THREDDOCK_TITLE:"
 
 
-def preferred_format(settings: Settings, link: VideoLink) -> str:
-    transport = min(settings.max_download_bytes, settings.max_upload_bytes)
+def preferred_format(
+    settings: Settings, link: VideoLink, *, public: bool = True, split_limit: int | None = None
+) -> str:
+    raw = settings.max_download_bytes
+    pair = min(raw, split_limit) if public and split_limit is not None else raw
+    transport = min(raw, settings.max_upload_bytes)
+    split_transport = min(transport, pair)
 
     def size_limit(maximum: int) -> str:
         return f"[filesize<=?{maximum}][filesize_approx<=?{maximum}]"
@@ -35,10 +40,21 @@ def preferred_format(settings: Settings, link: VideoLink) -> str:
         # Instagram can omit codec labels on its ready MP4 renditions.
         ready_video, ready_audio = AVC.replace("~=", "~=?"), AAC.replace("~=", "~=?")
     direct = f"b{SAFE_PROTOCOL}{HD}[ext=mp4]{ready_video}{ready_audio}{fit}"
-    avc_video = f"bv{SAFE_PROTOCOL}{HD}{AVC}{size_limit(transport * 9 // 10)}"
-    aac_audio = f"ba{SAFE_PROTOCOL}{AAC}{size_limit(transport // 10)}"
+    avc_video = f"bv{SAFE_PROTOCOL}{HD}{AVC}{size_limit(split_transport * 9 // 10)}"
+    aac_audio = f"ba{SAFE_PROTOCOL}{AAC}{size_limit(split_transport // 10)}"
     split = f"{avc_video}+{aac_audio}"
     generic = f"bv{SAFE_PROTOCOL}{source}+ba{SAFE_PROTOCOL}{source}/b{SAFE_PROTOCOL}{source}/bv{SAFE_PROTOCOL}{source}"
+    if public:
+        # yt-dlp filters tracks before merging. Share the source budget, allowing
+        # more room for audio on long clips. When merge space is tight, never
+        # fall back to an unrestricted pair or drop the audio to make it fit.
+        if pair < raw:
+            generic = f"b{SAFE_PROTOCOL}{source}"
+        pairs = "/".join(
+            f"bv{SAFE_PROTOCOL}{size_limit(pair - audio)}+ba{SAFE_PROTOCOL}{size_limit(audio)}"
+            for audio in (pair // 20, pair // 10, pair // 5)
+        )
+        generic = f"{pairs}/b{SAFE_PROTOCOL}{size_limit(raw)}/{generic}"
     # Prefer one compatible download for Reels, but keep YouTube's separate
     # HD video when its progressive rendition is of lower quality.
     preferred = f"{split}/{direct}" if link.platform == "YouTube" else f"{direct}/{split}"
@@ -46,7 +62,13 @@ def preferred_format(settings: Settings, link: VideoLink) -> str:
 
 
 def build_command(
-    settings: Settings, link: VideoLink, directory: Path, proxy: str, *, scope: CacheScope | None = None
+    settings: Settings,
+    link: VideoLink,
+    directory: Path,
+    proxy: str,
+    *,
+    scope: CacheScope | None = None,
+    split_limit: int | None = None,
 ) -> list[str]:
     command = [
         settings.ytdlp,
@@ -92,7 +114,7 @@ def build_command(
         f"after_move:{TITLE_MARKER}%(title)j",
         "--no-simulate",
         "--format",
-        preferred_format(settings, link),
+        preferred_format(settings, link, public=not (scope and scope.cookie_profile), split_limit=split_limit),
         "--downloader",
         "native",
         "--merge-output-format",
@@ -177,14 +199,24 @@ class YtDlpAdapter:
         self.settings = settings
 
     async def download(self, link: VideoLink, directory: Path) -> tuple[Path | list[Path], str]:
+        disk_limit = self.settings.max_download_bytes * 3
+        split_limit = None
+        if self.settings.public_prepare_source_bytes and not (self.scope and self.scope.cookie_profile):
+            usable = shutil.disk_usage(directory).free - 16 * 1024**2
+            if usable <= 0:
+                raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full")
+            # Both inputs coexist with the remux. Leave 5% for container overhead.
+            # Missing or inaccurate metadata still goes through the live disk guard.
+            split_limit = (usable * 95 // 100) // 2
+            disk_limit = min(disk_limit, usable)
         async with SafeProxy() as proxy:
             result = await run_process(
-                build_command(self.settings, link, directory, proxy.url, scope=self.scope),
+                build_command(self.settings, link, directory, proxy.url, scope=self.scope, split_limit=split_limit),
                 timeout=self.settings.download_timeout,
                 progress_timeout=self.settings.extractor_timeout,
                 resource="network",
                 watch_directory=directory,
-                max_disk_bytes=self.settings.max_download_bytes * 3,
+                max_disk_bytes=disk_limit,
             )
         # Read only our structured status marker, never a title or an upstream
         # diagnostic that might happen to contain the word "live".
