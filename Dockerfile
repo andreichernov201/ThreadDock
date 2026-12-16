@@ -4,6 +4,15 @@ FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b10886893
 FROM denoland/deno:bin-2.9.8@sha256:b507583d3c68ba69f3ed2ce5969ae5b8b70f43421c781279c7aea06435263543 AS deno
 FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS runtime
 
+# Debian DSA-6714-1: upgrade shadow binaries once for all runtime targets.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends --only-upgrade login.defs passwd \
+    && for package in login.defs passwd; do \
+        version="$(dpkg-query -W -f='${Version}' "$package")" \
+            && dpkg --compare-versions "$version" ge '1:4.17.5-0+deb13u1' || exit 1; \
+    done \
+    && rm -rf /var/lib/apt/lists/*
+
 # Runtime targets use only the interpreter and locked dependencies.
 # Strip the bundled installer too, including its vendored package metadata.
 RUN python -m pip --disable-pip-version-check uninstall -y pip \
