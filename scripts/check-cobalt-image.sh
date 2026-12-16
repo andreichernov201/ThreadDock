@@ -59,6 +59,11 @@ for _ in {1..15}; do
         process.exitCode = 1; })
       .catch(() => { process.exitCode = 1; });
   '; then
+    docker exec -i \
+      -e HTTP_PROXY=http://127.0.0.1:9001 -e HTTPS_PROXY=http://127.0.0.1:9001 \
+      -e http_proxy=http://127.0.0.1:9001 -e https_proxy=http://127.0.0.1:9001 \
+      -e NO_PROXY=127.0.0.1 -e no_proxy=127.0.0.1 \
+      "$container" node --input-type=module - < "$root/ops/cobalt/check-loopback.mjs"
     if [[ -n $export_dir ]]; then
       mkdir -m 700 -- "$export_dir"
       transfer_tag=threaddock:cobalt-verified

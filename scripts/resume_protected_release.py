@@ -11,10 +11,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from scripts.abort_protected_release import _require_no_candidate
 from scripts.activate_protected_production import ActivationRefused, _image_ref, _paths
 from scripts.begin_protected_release import BASE, COMMIT, HEX, Policy, _directory, _file, _unique, load_session
 from scripts.copy_protected_source import copy_migration_source, preflight_empty_scratch
-from scripts.finish_protected_release import ActivationPlan, LegacyCaddy, _caddy_state, _check_legacy_session
+from scripts.finish_protected_release import (
+    ActivationPlan,
+    LegacyCaddy,
+    _caddy_state,
+    _check_legacy_session,
+    _require_caddy_certificate_holders,
+)
 from scripts.finish_protected_release import finish_protected_release as activate
 from scripts.host_maintenance import SOURCE, _docker
 from scripts.prepare_protected_production import Authorized, HostPins, prepare_model
@@ -124,6 +131,8 @@ def preflight(base: Path, commit: str, manifest_hash: str) -> None:
     if (policy.commit, policy.manifest_sha256) != (commit, manifest_hash):
         raise ValueError("Runtime preflight does not match local maintenance policy")
     host = _runtime(base, policy)
+    _require_no_candidate()
+    _require_caddy_certificate_holders(host.caddy)
     preflight_empty_scratch(host.scratch, host.backup_image, host.host.volume)
 
 

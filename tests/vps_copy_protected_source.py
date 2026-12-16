@@ -153,6 +153,19 @@ class ScratchPolicyTests(unittest.TestCase):
         ):
             return copy._scratch_identity(MOUNT, 512 * copy.MIB, 64 * copy.MIB)
 
+    def test_existing_destination_rejects_before_backup_image_probe(self):
+        names = f"old-volume\n{CUTOVER.candidate_volume}\n".encode("ascii")
+        with (
+            patch.object(copy, "_scratch_identity"),
+            patch.object(copy, "_docker", return_value=names),
+            patch.object(copy, "verify_backup_image") as verify,
+            patch.object(copy, "_container") as container,
+            self.assertRaisesRegex(ValueError, "destination volume already exists"),
+        ):
+            copy.preflight_empty_scratch(MOUNT, IMAGE, CUTOVER.candidate_volume)
+        verify.assert_not_called()
+        container.assert_not_called()
+
     def test_exact_bounded_noswap_tmpfs_with_current_ram_required(self):
         mount = f"1 0 0:1 / {MOUNT} rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=512M,noswap\n"
         self.assertEqual(self.preflight(mount, 1024**2), ("1", 2, 3))

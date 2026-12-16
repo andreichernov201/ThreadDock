@@ -94,6 +94,32 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(plan.expected_source_sha256, plan.offsite.source_sha256)
         return "running"
 
+    def test_preflight_checks_existing_project_and_caddy_holders_before_scratch(self):
+        for refusal in ("_require_no_candidate", "_require_caddy_certificate_holders", None):
+            with (
+                self.subTest(refusal=refusal),
+                patch.object(resume, "_directory"),
+                patch.object(resume, "_file", return_value=b"{}"),
+                patch.object(resume, "Policy", return_value=self.policy),
+                patch.object(resume.subprocess, "run") as process,
+                patch.object(resume, "_require_no_candidate") as no_candidate,
+                patch.object(resume, "_require_caddy_certificate_holders") as holders,
+                patch.object(resume, "preflight_empty_scratch") as scratch,
+            ):
+                process.return_value.stdout = b"-rawin"
+                process.return_value.stderr = b""
+                if refusal:
+                    blockers = {"_require_no_candidate": no_candidate, "_require_caddy_certificate_holders": holders}
+                    blockers[refusal].side_effect = ValueError("unexpected existing Docker holder")
+                    with self.assertRaisesRegex(ValueError, "existing Docker holder"):
+                        resume.preflight(self.base, self.policy.commit, self.policy.manifest_sha256)
+                    scratch.assert_not_called()
+                else:
+                    resume.preflight(self.base, self.policy.commit, self.policy.manifest_sha256)
+                    no_candidate.assert_called_once_with()
+                    holders.assert_called_once_with(self.runtime.caddy)
+                    scratch.assert_called_once_with(self.scratch, self.runtime.backup_image, self.host.volume)
+
     def test_signed_copy_migration_and_activation_follow_in_order(self):
         self.assertEqual(resume.resume(self.base, self.policy.commit, self.policy.manifest_sha256), "running")
         self.assertEqual(

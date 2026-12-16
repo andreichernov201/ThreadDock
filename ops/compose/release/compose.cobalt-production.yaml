@@ -36,8 +36,9 @@ services:
       HTTPS_PROXY: http://127.0.0.1:9001
       http_proxy: http://127.0.0.1:9001
       https_proxy: http://127.0.0.1:9001
-      NO_PROXY: ""
-      no_proxy: ""
+      # Cobalt hands streams through its own loopback /itunnel.
+      NO_PROXY: "127.0.0.1"
+      no_proxy: "127.0.0.1"
       ALL_PROXY: ""
       all_proxy: ""
     user: "1000:1000"

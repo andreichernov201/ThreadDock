@@ -161,6 +161,10 @@ class ProtectedProductionEdgeTests(unittest.TestCase):
         relay = companion["services"]["cobalt-relay"]
         self.assertEqual(cobalt["network_mode"], "service:cobalt-relay")
         self.assertEqual(relay["network_mode"], "none")
+        for proxy in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            self.assertEqual(cobalt["environment"][proxy], "http://127.0.0.1:9001")
+        for exception in ("NO_PROXY", "no_proxy"):
+            self.assertEqual(cobalt["environment"][exception], "127.0.0.1")
         self.assertFalse(cobalt.get("volumes"))
         self.assertFalse(cobalt.get("ports"))
         self.assertFalse(relay.get("ports"))
@@ -215,6 +219,10 @@ class ProtectedProductionEdgeTests(unittest.TestCase):
         relay = services["cobalt-relay"]
         cobalt = services["cobalt"]
         self.assertEqual(relay["network_mode"], "none")
+        for proxy in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            self.assertEqual(cobalt["environment"][proxy], "http://127.0.0.1:9001")
+        for exception in ("NO_PROXY", "no_proxy"):
+            self.assertEqual(cobalt["environment"][exception], "127.0.0.1")
         self.assertEqual(cobalt["network_mode"], "service:cobalt-relay")
         self.assertFalse(any(cobalt.get(key) for key in ("ports", "volumes", "secrets", "networks")))
         self.assertEqual(cobalt["image"], repository + "@sha256:" + digest)

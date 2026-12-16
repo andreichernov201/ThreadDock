@@ -185,7 +185,7 @@ def _scratch_identity(scratch: Path, maximum: int, reserve: int, *, preflight: b
 def preflight_empty_scratch(scratch: Path, verified_backup_image: str, candidate_volume: str) -> None:
     """Probe the exact private mount through Docker before stopping the old service."""
     _scratch_identity(scratch, 512 * MIB, 64 * MIB)
-    if candidate_volume in _docker("volume", "ls", "--format", "{{.Name}}").splitlines():
+    if candidate_volume.encode("ascii") in _docker("volume", "ls", "--format", "{{.Name}}").splitlines():
         raise ValueError("Protected destination volume already exists")
     image = verify_backup_image(verified_backup_image)
     probe = (

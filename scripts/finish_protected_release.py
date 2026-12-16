@@ -168,11 +168,14 @@ def _caddy_state(legacy: LegacyCaddy, previous: Path) -> tuple[bool, dict]:
     return running, policy
 
 
-def _stop_legacy_caddy(legacy: LegacyCaddy, previous: Path) -> None:
-    # Confirm these certificate holders before mutating even the pinned container.
+def _require_caddy_certificate_holders(legacy: LegacyCaddy) -> None:
     for volume in CERTIFICATES.values():
         holders = _docker("container", "ls", "--all", "--quiet", "--no-trunc", "--filter", f"volume={volume}")
         _require(holders.splitlines() == [legacy.container_id.encode()], "Unexpected HTTPS certificate volume holders")
+
+
+def _stop_legacy_caddy(legacy: LegacyCaddy, previous: Path) -> None:
+    _require_caddy_certificate_holders(legacy)
     running, policy = _caddy_state(legacy, previous)
     if not running:
         return
