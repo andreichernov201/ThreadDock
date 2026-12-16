@@ -57,6 +57,27 @@ class Authorized:
     owners: frozenset[int]
 
 
+def public_source_budget(model: dict) -> dict:
+    """Set a larger source budget only on the unsplit public worker.
+
+    Core retains its output and archive limits. A 384 MiB tmpfs fits one
+    256 MiB progressive input, a Telegram-sized output and working headroom;
+    split inputs and concurrent intermediate files still need capacity checks.
+    """
+    services = model["services"]
+    require("media-auth" not in services)
+    for role in ("bot", "media"):
+        env = services[role]["environment"]
+        require(env["MAX_DOWNLOAD_MB"] == "64" and "MEDIA_PUBLIC_PREPARE_SOURCE_MB" not in env)
+        env["MEDIA_PUBLIC_PREPARE_SOURCE_MB"] = "256"
+    public = services["media"]
+    require(public["environment"]["MEDIA_SLOTS"] == "1")
+    require(str(public["mem_limit"]) == str(public["memswap_limit"]) == str(832 * 1024**2))
+    require(public["tmpfs"] == ["/tmp:size=320m,mode=1777,nosuid,nodev,noexec"])
+    public["tmpfs"] = ["/tmp:size=384m,mode=1777,nosuid,nodev,noexec"]
+    return model
+
+
 def prepare_model(
     release_dir: Path,
     verified_digests: Mapping[str, str],
@@ -124,7 +145,7 @@ def prepare_model(
     edge = {"domain": host.domain, "caddy_sha256": host.caddy_sha256, "caddyfile": release_dir / "Caddyfile"}
     if authorized is None:
         check_production_edge(final, base, **edge)
-        final = cobalt_sockets(final)
+        final = public_source_budget(cobalt_sockets(final))
         check_authorized_roundtrip(render(("-",), json.dumps(final).encode()), final)
         return final
     final = authorized_model(

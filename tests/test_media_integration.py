@@ -857,6 +857,63 @@ class ExtractorOptionsTests(DatabaseFixture, unittest.TestCase):
             selected = json.loads(result.stdout.splitlines()[-1])
             self.assertEqual([f["format_id"] for f in selected["requested_formats"]], [expected, "audio"])
 
+    def test_generic_extractor_reserves_space_for_audio_and_treats_estimates_as_hints(self):
+        mib = 1024**2
+        settings = replace(self.settings, max_download_bytes=256 * mib)
+        link = normalize_url("https://youtu.be/example")
+        metadata = self.root / "source-budget.json"
+        video = {"url": "https://cdn.example/video.mp4", "vcodec": "vp9", "acodec": "none"}
+        audio = {
+            "format_id": "audio",
+            "url": "https://cdn.example/audio.m4a",
+            "vcodec": "none",
+            "acodec": "mp4a",
+            "filesize": 12 * mib,
+        }
+        for sizes, smaller, split_limit, expected in (
+            ({"filesize": 240 * mib}, True, None, "full+audio"),
+            ({"filesize": 250 * mib}, True, None, "hd+audio"),
+            ({"filesize_approx": 300 * mib}, True, None, "hd+audio"),
+            ({"filesize_approx": 300 * mib}, False, None, "full+audio"),
+            ({"filesize": 240 * mib}, True, 174 * mib, "hd+audio"),
+            ({"filesize": 240 * mib}, False, 174 * mib, "single"),
+            ({"filesize": 240 * mib}, False, 174 * mib, None),
+            ({}, False, 174 * mib, "full+audio"),
+        ):
+            with self.subTest(sizes=sizes, smaller=smaller, split=split_limit, expected=expected):
+                command = build_command(settings, link, self.root, "http://127.0.0.1:1", split_limit=split_limit)
+                command = command[: command.index("--")] + [
+                    "--simulate",
+                    "--dump-single-json",
+                    "--load-info-json",
+                    str(metadata),
+                ]
+                formats = [audio, dict(video, format_id="full", height=1080, **sizes)]
+                if expected == "single":
+                    formats.append(dict(video, format_id="single", height=720, acodec="aac", filesize=255 * mib))
+                if smaller:
+                    formats.append(dict(video, format_id="hd", height=720, filesize=120 * mib))
+                    formats.append(dict(video, format_id="low", height=480, acodec="aac", filesize=20 * mib))
+                metadata.write_text(
+                    json.dumps(
+                        {
+                            "id": "test",
+                            "title": "Fixture",
+                            "extractor": "test",
+                            "extractor_key": "Test",
+                            "formats": formats,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                result = subprocess.run(command, capture_output=True, timeout=30)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b"requested format", result.stderr.lower())
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+                self.assertEqual(json.loads(result.stdout.splitlines()[-1])["format_id"], expected)
+
     def test_real_cli_selects_separate_https_streams_without_network(self):
         metadata = self.root / "fixture.json"
         metadata.write_text(

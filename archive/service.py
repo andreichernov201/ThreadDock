@@ -36,10 +36,18 @@ from archive.blobs import (
 )
 from archive.config import PREFETCH_TTL, ArchiveSettings
 from archive.content import message_payload
-from archive.exports import bundle_export, write_export
+from archive.exports import bundle_export, iter_bundle_parts, write_export
 from archive.outbox import VaultTopicBusy, VaultTopicUncertain
 from archive.previews import VideoPreviews
-from archive.protected import EXPORT_BYTES, SCRATCH_BYTES, AttachmentInput, Scratch, bound_ref, finish_io
+from archive.protected import (
+    EXPORT_BYTES,
+    SCRATCH_BYTES,
+    AttachmentInput,
+    ExportInputFile,
+    Scratch,
+    bound_ref,
+    finish_io,
+)
 from archive.repository import RETAINED_MESSAGE, ArchiveRepository
 from archive.timezones import zone_info, zoned_quiet_delay
 from core import texts as T
@@ -1047,8 +1055,61 @@ class ArchiveService:
         format_name = task["payload"].get("format", "json")
         chat_id = self.repository.chat_id_for(owner_id, task["payload"].get("chat_id", 0))
         limit = self.settings.max_upload_bytes
+        protected = self.scratch is not None
         stopped = self._active_exports[owner_id] = Event()
+        sent = 0
+
+        def authorize():
+            if stopped.is_set() or not self.repository.export_authorized(owner_id, task["id"]):
+                stopped.set()
+                raise MediaError(T.text("ARCHIVE_SERVICE_EXPORT_INVALIDATED"), code="export_invalidated")
+
+        async def send_part(path: Path, total: int | None = None):
+            nonlocal sent
+            authorize()
+            self.repository.task_status(task["id"], "sending")
+            document = ExportInputFile(path, authorize) if protected else FSInputFile(path)
+            counter = str(sent + 1) if total is None else f"{sent + 1}/{total}"
+            try:
+                await self.bot.send_document(owner_id, document, caption=f"ThreadDock · ZIP · {counter}")
+            except TelegramRetryAfter:
+                if sent:
+                    raise MediaError(T.text("ARCHIVE_SERVICE_EXPORT_INCOMPLETE"), code="export_incomplete") from None
+                raise
+            sent += 1
+            with self.repository.db:
+                self.repository.db.execute("UPDATE archive_tasks SET progress=? WHERE id=?", (sent, task["id"]))
+
+        async def stream_parts(records: list[Path], attachments: list[dict]):
+            parts = iter_bundle_parts(
+                records, attachments, min(limit, EXPORT_BYTES), stopped, part_number=sent, reclaim_records=True
+            )
+            try:
+                authorize()
+                while True:
+                    path = await finish_io(next, parts, None, on_cancel=stopped.set)
+                    if path is None:
+                        return
+                    await send_part(path)
+                    path.unlink()
+            except InterruptedError:
+                authorize()
+                raise
+            finally:
+                # finish_io first waits for the packing thread, even on cancellation.
+                parts.close()
+
+        async def transcript_ready(part: Path):
+            await stream_parts([part], [])
+
         try:
+            through = (
+                self.repository.db.execute(
+                    "SELECT coalesce(max(id),0) FROM archive_messages WHERE owner_id=?", (owner_id,)
+                ).fetchone()[0]
+                if protected
+                else None
+            )
             files = await write_export(
                 self.repository,
                 owner_id,
@@ -1056,14 +1117,17 @@ class ArchiveService:
                 format_name=format_name,
                 chat_id=chat_id,
                 max_part_bytes=min(10_000_000, limit - 131_072),
-                max_total_bytes=EXPORT_BYTES // 2 if self.scratch else None,
+                through=through,
+                on_part=transcript_ready if protected else None,
+                authorize=authorize if protected else None,
             )
             rows = self.repository.db.execute(
                 f"""SELECT a.id,a.filename,a.kind,a.status,a.local_path,a.size,a.owner_id,c.telegram_id AS chat_id,
                 m.telegram_id AS message_id FROM archive_media a JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id
                 JOIN archive_chats c ON m.chat_id=c.id AND c.owner_id=m.owner_id
-                WHERE a.owner_id=? AND {RETAINED_MESSAGE} AND (?=0 OR m.chat_id=?) ORDER BY m.id,a.rowid""",
-                (owner_id, chat_id, chat_id),
+                WHERE a.owner_id=? AND {RETAINED_MESSAGE} AND (?=0 OR m.chat_id=?) AND (? IS NULL OR m.id<=?)
+                ORDER BY m.id,a.rowid""",
+                (owner_id, chat_id, chat_id, through, through),
             ).fetchall()
             attachments = []
             for row in rows:
@@ -1083,36 +1147,13 @@ class ArchiveService:
                 if relative:
                     item["status"] = "included" if item["path"] or item.get("stream") else "missing_local_file"
                 attachments.append(item)
-            files = await finish_io(
-                bundle_export,
-                files,
-                attachments,
-                limit,
-                stopped,
-                on_cancel=stopped.set,
-                **({"max_total_bytes": EXPORT_BYTES} if self.scratch else {}),
-            )
-            for index, path in enumerate(files):
-                if stopped.is_set() or not self.repository.export_authorized(owner_id, task["id"]):
-                    raise MediaError(T.text("ARCHIVE_SERVICE_EXPORT_INVALIDATED"), code="export_invalidated")
-                self.repository.task_status(task["id"], "sending")
-                try:
-                    await self.bot.send_document(
-                        owner_id,
-                        FSInputFile(path),
-                        caption=f"ThreadDock · ZIP · {index + 1}/{len(files)}",
-                    )
-                except TelegramRetryAfter:
-                    if index:
-                        raise MediaError(
-                            T.text("ARCHIVE_SERVICE_EXPORT_INCOMPLETE"), code="export_incomplete"
-                        ) from None
-                    raise
-                with self.repository.db:
-                    self.repository.db.execute(
-                        "UPDATE archive_tasks SET progress=? WHERE id=?", (index + 1, task["id"])
-                    )
-            return {"parts": len(files)}
+            if protected:
+                await stream_parts(files, attachments)
+            else:
+                files = await finish_io(bundle_export, files, attachments, limit, stopped, on_cancel=stopped.set)
+                for path in files:
+                    await send_part(path, len(files))
+            return {"parts": sent}
         finally:
             self._active_exports.pop(owner_id)
             if not self.scratch and folder.exists():

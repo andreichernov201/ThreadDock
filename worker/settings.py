@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from config import _boolean, _integer
+from config import _boolean, _integer, _public_prepare_source_bytes
 from core.scheduling import DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT
 from services.cobalt_wire import COBALT_RELAY_SOCKET, COBALT_SOCKET
 from services.cookies import remote_profile
@@ -38,6 +38,7 @@ class WorkerSettings:
     live_photo_limit: int = 0
     slideshow_seconds: int = 3
     media_mode: str = "local"
+    public_prepare_source_bytes: int = 0
 
 
 def load_worker(authorized: bool) -> WorkerSettings:
@@ -67,6 +68,7 @@ def load_worker(authorized: bool) -> WorkerSettings:
         extractor_timeout=_integer("EXTRACTOR_TIMEOUT_SECONDS", 45, maximum=300),
         process_timeout=_integer("PROCESS_TIMEOUT_SECONDS", 300, maximum=7200),
         max_download_bytes=_integer("MAX_DOWNLOAD_MB", 64) * 1024**2,
+        public_prepare_source_bytes=0 if authorized else _public_prepare_source_bytes(),
         max_upload_bytes=_integer("MAX_UPLOAD_MB", 49, maximum=2000) * 1_000_000,
         max_duration=_integer("MAX_DURATION_SECONDS", 1800),
         max_photos=_integer("MAX_PHOTOS", 100, maximum=1000),

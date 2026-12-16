@@ -13,6 +13,7 @@ from core import texts as T
 from core.scheduling import DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+PUBLIC_PREPARE_SOURCE_MAX_BYTES = 256 * 1024**2
 
 
 def _integer(name: str, default: int, minimum: int = 1, maximum: int = 10**9) -> int:
@@ -23,6 +24,13 @@ def _integer(name: str, default: int, minimum: int = 1, maximum: int = 10**9) ->
     if not minimum <= value <= maximum:
         raise ValueError(T.CONFIG_INTEGER_RANGE.format(name=name, minimum=minimum, maximum=maximum))
     return value
+
+
+def _public_prepare_source_bytes() -> int:
+    unit = 1024**2
+    return (
+        _integer("MEDIA_PUBLIC_PREPARE_SOURCE_MB", 0, minimum=0, maximum=PUBLIC_PREPARE_SOURCE_MAX_BYTES // unit) * unit
+    )
 
 
 def _storage_pin(name: str) -> int | None:
@@ -101,8 +109,15 @@ class Settings:
     media_scratch_min_free_bytes: int | None = None
     database_key_version: int | None = None
     attachment_key_version: int | None = None
+    public_prepare_source_bytes: int = 0
 
     def __post_init__(self) -> None:
+        if (
+            type(self.public_prepare_source_bytes) is not int
+            or not 0 <= self.public_prepare_source_bytes <= PUBLIC_PREPARE_SOURCE_MAX_BYTES
+            or (self.public_prepare_source_bytes and self.media_mode != "isolated")
+        ):
+            raise ValueError("Invalid MEDIA_PUBLIC_PREPARE_SOURCE_MB")
         if self.media_scratch_min_free_bytes is not None and (
             self.storage_mode != "sqlcipher"
             or type(self.media_scratch_min_free_bytes) is not int
@@ -238,6 +253,7 @@ def load_settings(*, require_token: bool = True) -> Settings:
         request_timeout=_integer("REQUEST_TIMEOUT_SECONDS", DEFAULT_REQUEST_TIMEOUT, maximum=MAX_REQUEST_TIMEOUT),
         process_timeout=_integer("PROCESS_TIMEOUT_SECONDS", 300, maximum=7200),
         max_download_bytes=_integer("MAX_DOWNLOAD_MB", 500) * 1024**2,
+        public_prepare_source_bytes=_public_prepare_source_bytes(),
         max_upload_bytes=_integer("MAX_UPLOAD_MB", 49, maximum=2000) * 1_000_000,
         max_duration=_integer("MAX_DURATION_SECONDS", 1800),
         max_photos=_integer("MAX_PHOTOS", 100, maximum=1000),

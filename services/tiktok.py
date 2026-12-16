@@ -13,7 +13,7 @@ from config import Settings
 from core import texts as T
 from core.errors import MediaError
 from core.models import Asset, MediaBundle
-from services.http import PublicHttp
+from services.http import DeclaredSizeExceeded, PublicHttp
 from services.links import VideoLink
 from services.media import MediaTools
 from services.processes import directory_size
@@ -236,6 +236,11 @@ class TikTokPhotos:
                             if not info.video_codec:
                                 raise MediaError(T.SERVICES_MEDIA_INVALID_FILE, code="invalid_media")
                             break
+                        except DeclaredSizeExceeded as error:
+                            # No body read: try another rendition of this same public post.
+                            # A streamed overflow still stops the entire request below.
+                            last_error = error
+                            logger.info("tiktok_video_candidate_skipped reason=content_length")
                         except MediaError as error:
                             if error.retry_after is not None or error.code in {
                                 "file_too_large",
@@ -243,7 +248,8 @@ class TikTokPhotos:
                                 "source_rate_limited",
                             }:
                                 raise
-                            last_error = error
+                            if not isinstance(last_error, DeclaredSizeExceeded):
+                                last_error = error
                             logger.info("tiktok_video_candidate_failed code=%s", error.code)
                     else:
                         raise last_error or MediaError(T.SERVICES_YTDLP_DOWNLOAD_FAILED, code="no_video")

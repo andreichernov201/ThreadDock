@@ -7,7 +7,7 @@ from core.errors import MediaError
 from services.cookies import local_scope
 from services.links import normalize_url
 from services.processes import ProcessResult
-from services.ytdlp import YtDlpAdapter, build_command, source_error
+from services.ytdlp import YtDlpAdapter, build_command, preferred_format, source_error
 from tests.support import DatabaseFixture
 
 
@@ -68,6 +68,32 @@ class SessionPreservationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase
         self.assertEqual((options["timeout"], options["progress_timeout"]), (215, 30))
         self.assertEqual(options["watch_directory"], self.root)
         self.assertEqual(options["max_disk_bytes"], settings.max_download_bytes * 3)
+
+    async def test_public_worker_reserves_real_merge_space_without_shrinking_single_downloads(self):
+        from worker.settings import WorkerSettings
+
+        mib = 1024**2
+        settings = WorkerSettings(max_download_bytes=256 * mib, public_prepare_source_bytes=256 * mib)
+        link = normalize_url("https://youtu.be/abc")
+        with (
+            patch("services.ytdlp.SafeProxy") as proxy,
+            patch("services.ytdlp.shutil.disk_usage", return_value=SimpleNamespace(free=384 * mib)) as usage,
+            patch("services.ytdlp.run_process", return_value=ProcessResult(0, b"", b"")) as process,
+        ):
+            proxy.return_value.__aenter__.return_value = SimpleNamespace(url="http://guard")
+            (self.root / "source-001.mp4").write_bytes(b"fixture")
+            await YtDlpAdapter(settings).download(link, self.root)
+            usage.assert_called_once_with(self.root)
+            command = process.await_args.args[0]
+            self.assertEqual(command[command.index("--max-filesize") + 1], str(256 * mib))
+            expected = preferred_format(settings, link, split_limit=368 * mib * 95 // 200)
+            self.assertEqual(command[command.index("--format") + 1], expected)
+            self.assertEqual(process.await_args.kwargs["max_disk_bytes"], 368 * mib)
+            usage.return_value.free = 16 * mib
+            with self.assertRaises(MediaError) as caught:
+                await YtDlpAdapter(settings).download(link, self.root)
+            self.assertEqual(caught.exception.code, "disk_full")
+            process.assert_awaited_once()
 
     async def test_filtered_live_status_has_a_specific_nonretryable_error(self):
         for marker in (b'true:false:"is_live"', b'false:true:"is_upcoming"', b'false:false:"post_live"'):

@@ -26,6 +26,13 @@ TRANSIENT_STATUS = {500, 502, 503, 504}
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
 
 
+class DeclaredSizeExceeded(MediaError):
+    """The response was rejected from its headers, before reading any file data."""
+
+    def __init__(self):
+        super().__init__(T.SERVICES_HTTP_SOURCE_TOO_LARGE, code="file_too_large")
+
+
 @dataclass(frozen=True)
 class HttpResult:
     body: bytes
@@ -212,7 +219,7 @@ class PublicHttp:
                     if response.status >= 400:
                         raise response_error(response.status, response.headers)
                     if response.content_length is not None and response.content_length > limit:
-                        raise MediaError(T.SERVICES_HTTP_SOURCE_TOO_LARGE, code="file_too_large")
+                        raise DeclaredSizeExceeded()
                     return await self._read(response, url, limit, destination, budget)
             raise MediaError(T.SERVICES_HTTP_TOO_MANY_REDIRECTS, code="redirect_limit")
         except (aiohttp.ClientError, TimeoutError) as error:
