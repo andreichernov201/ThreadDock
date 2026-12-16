@@ -20,4 +20,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Build and verify the source-patched Cobalt candidate
-        run: bash scripts/check-cobalt-image.sh
+        run: |
+          set -euo pipefail
+          bash scripts/check-cobalt-image.sh --export "$RUNNER_TEMP/cobalt"
+          cd "$RUNNER_TEMP/cobalt"
+          sha256sum cobalt.tar cobalt.cdx.json image-id > SHA256SUMS
+          sha256sum --strict --check SHA256SUMS
+          docker load -i cobalt.tar
+          test "$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' threaddock:cobalt-verified)" = "$(cat image-id) linux/amd64"
+          jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' cobalt.cdx.json >/dev/null

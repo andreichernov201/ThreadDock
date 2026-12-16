@@ -420,6 +420,38 @@ jobs:
           path: ${{ runner.temp }}/runtime.tar
           retention-days: 1
           if-no-files-found: error
+  cobalt-build:
+    name: Build and scan the isolated release Cobalt
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'andreichernov201/ThreadDock' &&
+      github.event.sender.id == 109844848 && github.actor == 'andreichernov201' && github.triggering_actor == 'andreichernov201' &&
+      github.run_attempt == '1' && inputs.production_sha == github.sha && vars.RELEASE_IMAGES_ENABLED == 'true' &&
+      inputs.release_profile == 'isolated'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      transfer_sha256: ${{ steps.seal.outputs.transfer_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Seal the scanned Cobalt image and SBOM
+        id: seal
+        run: |
+          set -euo pipefail
+          bash scripts/check-cobalt-image.sh --export "$RUNNER_TEMP/cobalt"
+          cd "$RUNNER_TEMP/cobalt"
+          sha256sum cobalt.tar cobalt.cdx.json image-id > SHA256SUMS
+          printf 'transfer_sha256=%s\n' "$(sha256sum SHA256SUMS | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: scanned-cobalt
+          path: ${{ runner.temp }}/cobalt/
+          retention-days: 1
+          if-no-files-found: error
   release:
     needs: [security, codeql, compatibility, test, development, image]
     if: >-
@@ -533,6 +565,95 @@ jobs:
           path: |
             ${{ runner.temp }}/release-images.json
             ${{ runner.temp }}/release-images.sigstore.json
+          if-no-files-found: error
+  cobalt-publish:
+    name: Sign and publish the isolated release Cobalt
+    needs: [release, cobalt-build]
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'andreichernov201/ThreadDock' &&
+      github.event.sender.id == 109844848 && github.actor == 'andreichernov201' && github.triggering_actor == 'andreichernov201' &&
+      github.run_attempt == '1' && inputs.production_sha == github.sha && vars.RELEASE_IMAGES_ENABLED == 'true' &&
+      inputs.release_profile == 'isolated'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: scanned-cobalt
+          path: ${{ runner.temp }}/cobalt
+      - name: Verify the transfer before registry login
+        env:
+          EXPECTED_TRANSFER: ${{ needs.cobalt-build.outputs.transfer_sha256 }}
+          ACCEPTED_SHA: ${{ inputs.production_sha }}
+          GH_TOKEN: ${{ github.token }}
+        working-directory: ${{ runner.temp }}/cobalt
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$ACCEPTED_SHA" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          [[ "$EXPECTED_TRANSFER" =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  SHA256SUMS\n' "$EXPECTED_TRANSFER" | sha256sum --strict --check -
+          sha256sum --strict --check SHA256SUMS
+          image=$(cat image-id)
+          [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]]
+          jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' cobalt.cdx.json >/dev/null
+          docker load -i cobalt.tar
+          test "$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' threaddock:cobalt-verified)" = "$image linux/amd64"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: v3.1.6
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish and sign the verified Cobalt image
+        id: publish
+        working-directory: ${{ runner.temp }}/cobalt
+        run: |
+          set -euo pipefail
+          readonly repository=ghcr.io/andreichernov201/threaddock/cobalt
+          tag="$repository:$GITHUB_SHA"
+          docker tag "$(cat image-id)" "$tag"
+          docker push "$tag"
+          reference=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" | awk -v prefix="$repository@sha256:" 'index($0,prefix)==1 {print;exit}')
+          [[ "${reference#"$repository"@sha256:}" =~ ^[a-f0-9]{64}$ ]]
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/pipeline.yml@refs/heads/main"
+          verify=(--certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com)
+          cosign sign --yes "$reference"
+          cosign attest --yes --type cyclonedx --predicate cobalt.cdx.json "$reference"
+          cosign verify "${verify[@]}" "$reference" >/dev/null
+          cosign verify-attestation "${verify[@]}" --type cyclonedx "$reference" >/dev/null
+          echo "digest=${reference##*@}" >> "$GITHUB_OUTPUT"
+          echo "reference=$reference" >> "$GITHUB_OUTPUT"
+      - name: Attest Cobalt to the release commit
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ghcr.io/andreichernov201/threaddock/cobalt
+          subject-digest: ${{ steps.publish.outputs.digest }}
+      - name: Verify Cobalt provenance before handoff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REFERENCE: ${{ steps.publish.outputs.reference }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://$REFERENCE" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/pipeline.yml" \
+            --source-ref refs/heads/main --source-digest "$GITHUB_SHA" \
+            --signer-digest "$GITHUB_SHA" --deny-self-hosted-runners >/dev/null
+          printf 'Cobalt: `%s`\n' "$REFERENCE" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$REFERENCE" > "$RUNNER_TEMP/cobalt-reference.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cobalt-release-reference
+          path: ${{ runner.temp }}/cobalt-reference.txt
           if-no-files-found: error
   development:
     name: Development container

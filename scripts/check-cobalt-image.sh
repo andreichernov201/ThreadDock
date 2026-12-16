@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
-# Builds one local rehearsal image. Never pushes, deploys or uses credentials.
+# Build and verify Cobalt locally; optionally export the verified bytes for CI.
 set -euo pipefail
+
+export_dir=
+if (( $# )); then
+  [[ $# == 2 && $1 == --export && $2 == /* && ! -e $2 ]]
+  export_dir=$2
+fi
 
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 source_rev=a636575b09de1fc55d9b8cd98cac88f5f2f16b42
@@ -9,9 +15,11 @@ trivy_release=https://github.com/aquasecurity/trivy/releases/download/v0.77.0/tr
 work=$(mktemp -d)
 container=
 tag=
+transfer_tag=
 cleanup() {
   if [[ -n $container ]]; then docker rm -f "$container" >/dev/null 2>&1 || true; fi
   if [[ -n $tag ]]; then docker image rm "$tag" >/dev/null 2>&1 || true; fi
+  if [[ -n $transfer_tag ]]; then docker image rm "$transfer_tag" >/dev/null 2>&1 || true; fi
   rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -51,6 +59,14 @@ for _ in {1..15}; do
         process.exitCode = 1; })
       .catch(() => { process.exitCode = 1; });
   '; then
+    if [[ -n $export_dir ]]; then
+      mkdir -m 700 -- "$export_dir"
+      transfer_tag=threaddock:cobalt-verified
+      docker tag "$image" "$transfer_tag"
+      "$scanner/trivy" image --image-src docker --format cyclonedx --output "$export_dir/cobalt.cdx.json" "$image"
+      docker save "$transfer_tag" -o "$export_dir/cobalt.tar"
+      printf '%s\n' "$image" > "$export_dir/image-id"
+    fi
     echo 'cobalt-rehearsal-ok: local image scan and isolated startup'
     exit 0
   fi

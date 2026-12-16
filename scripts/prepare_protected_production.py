@@ -10,6 +10,7 @@ from pathlib import Path
 
 from scripts import isolated_preflight, isolated_release
 from scripts.isolated_production_auth import authorized_model, check_authorized_roundtrip
+from scripts.isolated_production_cobalt import cobalt_sockets
 from scripts.isolated_production_edge import PRODUCTION_OVERLAY, check_production_edge
 from scripts.isolated_release import require
 from scripts.release_images import COMPOSE_ENV, PLANS, REGISTRY
@@ -123,9 +124,13 @@ def prepare_model(
     edge = {"domain": host.domain, "caddy_sha256": host.caddy_sha256, "caddyfile": release_dir / "Caddyfile"}
     if authorized is None:
         check_production_edge(final, base, **edge)
+        final = cobalt_sockets(final)
+        check_authorized_roundtrip(render(("-",), json.dumps(final).encode()), final)
         return final
     final = authorized_model(
         final, base, **edge, cookies=authorized.cookies, epoch=authorized.epoch, owners=authorized.owners
     )
+    check_authorized_roundtrip(render(("-",), json.dumps(final).encode()), final)
+    final = cobalt_sockets(final)
     check_authorized_roundtrip(render(("-",), json.dumps(final).encode()), final)
     return final

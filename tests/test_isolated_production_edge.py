@@ -10,6 +10,7 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.isolated_production_cobalt import cobalt_sockets
 from scripts.isolated_production_edge import PRODUCTION_OVERLAY, check_production_edge
 from scripts.isolated_release import COMPOSE_DIRECTORY
 from scripts.prepare_protected_production import HostPins, prepare_model
@@ -100,7 +101,7 @@ class ProtectedProductionEdgeTests(unittest.TestCase):
             for key, letter in zip(("CORE", "MEDIA", "EGRESS", "BACKUP"), "abcd", strict=True)
         }
         with patch.dict(os.environ, {"CORE_SHA256": "0" * 64, "COMPOSE_FILE": "/unexpected"}):
-            self.assertEqual(prepare_model(ROOT, digests, host), self.production)
+            self.assertEqual(prepare_model(ROOT, digests, host), cobalt_sockets(self.production))
         with self.assertRaises(ValueError):
             prepare_model(ROOT, {**digests, "DOCKER_HOST": "tcp://unexpected"}, host)
 
@@ -119,6 +120,51 @@ class ProtectedProductionEdgeTests(unittest.TestCase):
         self.assertEqual(
             {name for name, service in self.production["services"].items() if service.get("ports")}, {"caddy"}
         )
+
+    def test_public_cobalt_is_a_separate_project_with_only_two_socket_volumes(self):
+        consumer = cobalt_sockets(self.production)
+        self.assertEqual(consumer["services"].keys(), self.production["services"].keys())
+        for role in ("bot", "preview", "backup", "caddy"):
+            self.assertEqual(consumer["services"][role], self.production["services"][role])
+        for role, socket, ro in [("media", "/run/cobalt", True), ("egress", "/run/egress-cobalt", False)]:
+            service = consumer["services"][role]
+            self.assertEqual(service.get("depends_on"), self.production["services"][role].get("depends_on"))
+            mount = service["volumes"][-1]
+            self.assertEqual(mount["target"], socket)
+            self.assertEqual(mount.get("read_only", False), ro)
+            self.assertEqual(consumer["volumes"][mount["source"]]["driver_opts"]["type"], "tmpfs")
+        companion = json.loads(
+            subprocess.check_output(
+                [
+                    "docker",
+                    "compose",
+                    "--env-file",
+                    os.devnull,
+                    "-f",
+                    str(COMPOSE_DIRECTORY / "compose.cobalt-production.yaml"),
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                cwd=ROOT,
+                env={"PATH": os.environ["PATH"], "EGRESS_SHA256": "c" * 64, "COBALT_SHA256": "f" * 64},
+                timeout=15,
+            )
+        )
+        self.assertEqual(companion["name"], "threaddock-cobalt")
+        self.assertEqual(companion["services"].keys(), {"cobalt", "cobalt-relay"})
+        self.assertFalse(companion.get("networks"))
+        for name, volume in companion["volumes"].items():
+            self.assertTrue(volume["external"])
+            self.assertEqual(volume["name"], consumer["volumes"][name]["name"])
+        cobalt = companion["services"]["cobalt"]
+        relay = companion["services"]["cobalt-relay"]
+        self.assertEqual(cobalt["network_mode"], "service:cobalt-relay")
+        self.assertEqual(relay["network_mode"], "none")
+        self.assertFalse(cobalt.get("volumes"))
+        self.assertFalse(cobalt.get("ports"))
+        self.assertFalse(relay.get("ports"))
+        self.assertTrue(all(mount["type"] == "volume" for mount in relay["volumes"]))
 
     def test_missing_domain_or_caddy_pin_fails_before_deploy(self):
         for pin in ("ARCHIVE_DOMAIN", "CADDY_SHA256"):

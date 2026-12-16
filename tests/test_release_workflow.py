@@ -144,6 +144,25 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("scripts/dispatch_protected_host.sh finish", finish)
         self.assertNotIn("scripts/deploy.sh", finish)
 
+    def test_optional_cobalt_uses_the_verified_transfer_and_never_deploys_with_the_legacy_job(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        cobalt = workflow.split("\n  cobalt-build:\n", 1)[1].split("\n  release:\n", 1)[0]
+        publish = workflow.split("\n  cobalt-publish:\n", 1)[1].split("\n  development:\n", 1)[0]
+        release_guard = condition(workflow, "release")
+        for job in ("cobalt-build", "cobalt-publish"):
+            self.assertEqual(
+                [part.strip() for part in condition(workflow, job).split("&&")],
+                [part.strip() for part in release_guard.split("&&")] + ["inputs.release_profile == 'isolated'"],
+            )
+        self.assertIn("bash scripts/check-cobalt-image.sh --export", cobalt)
+        self.assertNotRegex(cobalt, r"id-token:|packages: write|secrets\.")
+        self.assertIn("needs: [release, cobalt-build]", publish)
+        self.assertLess(publish.index("sha256sum --strict --check SHA256SUMS"), publish.index("docker/login-action"))
+        self.assertLess(publish.index("docker load -i cobalt.tar"), publish.index("docker push"))
+        self.assertIn("cosign verify-attestation", publish)
+        self.assertIn('--source-digest "$GITHUB_SHA"', publish)
+        self.assertNotIn("VPS_HOST", publish)
+
     def test_linux_vps_suite_does_not_replace_portable_bot_checks(self):
         portable = ["python", "-m", "unittest", "discover", "-s", "tests"]
         vps = [*portable, "-p", "vps_*.py"]

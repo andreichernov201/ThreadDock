@@ -76,6 +76,29 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_RUN: ${{ inputs.release_run }}
         run: python3 -B -m scripts.verify_protected_handoff "$GITHUB_SHA" "$RELEASE_RUN" "$RUNNER_TEMP/production-handoff"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release_run }}
+          name: cobalt-release-reference
+          path: ${{ runner.temp }}/production-cobalt
+      - name: Verify the optional Cobalt image for the VPS operator
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          reference=$(cat "$RUNNER_TEMP/production-cobalt/cobalt-reference.txt")
+          [[ "$reference" =~ ^ghcr\.io/andreichernov201/threaddock/cobalt@sha256:[0-9a-f]{64}$ ]]
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/pipeline.yml@refs/heads/main"
+          verify=(--certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com)
+          cosign verify "${verify[@]}" "$reference" >/dev/null
+          cosign verify-attestation "${verify[@]}" --type cyclonedx "$reference" >/dev/null
+          gh attestation verify "oci://$reference" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/pipeline.yml" \
+            --source-ref refs/heads/main --source-digest "$GITHUB_SHA" \
+            --signer-digest "$GITHUB_SHA" --deny-self-hosted-runners >/dev/null
+          printf 'Verified public Cobalt: `%s`\n' "$reference" >> "$GITHUB_STEP_SUMMARY"
 
   stage:
     needs: verify
