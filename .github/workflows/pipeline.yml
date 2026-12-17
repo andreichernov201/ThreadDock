@@ -85,7 +85,7 @@ jobs:
           - os: macos-26-intel
             python: "3.14"
     concurrency:
-      group: compatibility-${{ matrix.os }}-${{ matrix.python }}-${{ github.ref }}
+      group: compatibility-${{ matrix.os }}-${{ matrix.python }}-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -103,7 +103,7 @@ jobs:
   test:
     name: Media and web integration
     concurrency:
-      group: test-${{ github.ref }}
+      group: test-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -159,7 +159,7 @@ jobs:
     # Produce image evidence even if a separate compatibility job fails.
     # Publication still depends on this job and all independent checks.
     concurrency:
-      group: image-${{ github.ref }}
+      group: image-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: true
     permissions:
       contents: read
@@ -658,7 +658,7 @@ jobs:
   development:
     name: Development container
     concurrency:
-      group: development-${{ github.ref }}
+      group: development-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 20

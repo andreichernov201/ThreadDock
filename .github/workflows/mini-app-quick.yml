@@ -1,0 +1,53 @@
+name: Mini App quick feedback
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mini-app-quick-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quick:
+    name: Optional Mini App feedback
+    if: github.ref_type == 'branch' && github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Confirm current-main base and a Mini App or docs diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          classifier=$(mktemp "$RUNNER_TEMP/td-ci-scope.XXXXXX.py")
+          trap 'rm -f -- "$classifier"' EXIT
+          if ! base=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}') ||
+             ! git show "$base:scripts/ci_scope.py" > "$classifier" ||
+             ! profile=$(python3 -IB "$classifier") ||
+             [[ "$profile" != "profile=mini-app" ]]; then
+            echo '::error::Changes are not limited to the supported Mini App or docs paths on current main. Run full CI instead.'
+            exit 1
+          fi
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+          version: "0.13.10"
+          enable-cache: true
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
+        with:
+          deno-version: "v2.9.8"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+      - run: uv sync --locked
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npm ci --ignore-scripts
+      - run: npx playwright install --with-deps chromium
+      - run: uv run --locked python scripts/check.py --mini-app
