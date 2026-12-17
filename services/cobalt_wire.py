@@ -12,7 +12,10 @@ COBALT_RELAY_SOCKET = Path("/run/cobalt/api.sock")
 COBALT_EGRESS_SOCKET = Path("/run/egress-cobalt/connect.sock")
 COBALT_PROXY_PORT = 9001
 POST_BYTES = 512
-CANONICAL = re.compile(r"https://www\.instagram\.com/(?:p|reel)/[A-Za-z0-9_-]{1,64}/")
+SHARE_PATH = re.compile(r"/share/(?:p/|reel/)?[A-Za-z0-9_-]{1,16}/?")
+PUBLIC_POST = re.compile(
+    r"https://www\.instagram\.com/(?:(?:p|reel)/[A-Za-z0-9_-]{1,64}|share/(?:p/|reel/)?[A-Za-z0-9_-]{1,16})/"
+)
 TUNNEL = re.compile(
     r"/tunnel\?id=[A-Za-z0-9_-]{21}&exp=[0-9]{13}"
     r"&sig=[A-Za-z0-9_-]{43}&sec=[A-Za-z0-9_-]{43}&iv=[A-Za-z0-9_-]{22}"
@@ -20,7 +23,7 @@ TUNNEL = re.compile(
 
 
 def post_body(url: str) -> dict:
-    if not isinstance(url, str) or not CANONICAL.fullmatch(url):
+    if not isinstance(url, str) or not PUBLIC_POST.fullmatch(url):
         raise ValueError("Invalid public Instagram post")
     return {"url": url, "alwaysProxy": True, "localProcessing": "disabled"}
 

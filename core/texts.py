@@ -281,6 +281,7 @@ HANDLERS_CALLBACKS_ALREADY_RUNNING = "Файл уже загружается и�
 HANDLERS_CALLBACKS_ALREADY_DONE = "Этот файл уже отправлен в переписку."
 
 DOWNLOAD_TRY_LATER = "Не удалось скачать публикацию. Попробуй позже."
+DOWNLOAD_SOURCE_RATE_LIMITED = "Платформа временно ограничила скачивание. Попробуй позже."
 DOWNLOAD_TIME_LIMIT = "Время загрузки истекло."
 DOWNLOAD_LIVE_UNSUPPORTED = "Бот не скачивает прямые эфиры."
 DOWNLOAD_COMMENT_CAPTION = "💬 {text}"
@@ -433,6 +434,7 @@ TELEGRAM_EN = {
     "DOWNLOAD_TIME_LIMIT": "The download timed out.",
     "DOWNLOAD_TOO_LARGE": "The video is too large.",
     "DOWNLOAD_TRY_LATER": "Could not download the post. Try again later.",
+    "DOWNLOAD_SOURCE_RATE_LIMITED": "The platform temporarily limited downloads. Try again later.",
     "DOWNLOAD_UNAVAILABLE": "This post is unavailable.",
     "GROUP_MODE_COMMAND_PHOTOS": "Use photo albums in this group",
     "GROUP_MODE_COMMAND_SLIDESHOW": "Use slideshows with music in this group",

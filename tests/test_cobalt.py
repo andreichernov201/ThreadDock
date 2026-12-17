@@ -17,7 +17,7 @@ from core.errors import MediaError
 from core.models import Asset, CacheScope, MediaBundle, RenderOptions
 from handlers.links import handle_links
 from services.application import Application
-from services.cobalt import JSON_BYTES, Cobalt, parse_entries, public_post
+from services.cobalt import JSON_BYTES, Cobalt, CobaltConnectionUnavailable, parse_entries, public_post
 from services.cobalt_wire import (
     COBALT_EGRESS_SOCKET,
     COBALT_ORIGIN,
@@ -38,6 +38,7 @@ from worker.server import Server
 from worker.settings import WorkerSettings, load_worker
 
 POST = "https://www.instagram.com/reel/FixtureReel/"
+SHARE = "https://www.instagram.com/share/FixtureReel/"
 URL = POST + "?share_secret=discard-me"
 
 
@@ -46,15 +47,21 @@ def tunnel(marker="a"):
 
 
 class CobaltPolicyTests(unittest.TestCase):
-    def test_only_canonical_post_or_reel_without_sharing_tokens(self):
+    def test_only_public_post_or_supported_share_without_tracking(self):
         self.assertEqual(public_post(normalize_url(URL)), POST)
         self.assertEqual(
             public_post(normalize_url("https://m.instagram.com/p/Test_photo?sig=discard-me#fragment")),
             "https://www.instagram.com/p/Test_photo/",
         )
+        for path in ("share/FixtureReel", "share/p/FixtureReel", "share/reel/FixtureReel"):
+            expected = "https://www.instagram.com/" + path + "/"
+            candidate = normalize_url("https://m.instagram.com/" + path + "?token=discard")
+            self.assertEqual(public_post(candidate), expected)
+            self.assertEqual(post_body(expected)["url"], expected)
         for url in (
             "https://www.instagram.com/stories/reel/123/",
-            "https://www.instagram.com/share/reel/FixtureReel/",
+            "https://www.instagram.com/share/reels/FixtureReel/",
+            "https://www.instagram.com/share/FixtureReelTooLong/",
             "https://www.instagram.com/tv/FixtureReel/",
             "https://www.tiktok.com/@fixture/video/123",
         ):
@@ -279,6 +286,55 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIn("instagram_cobalt", recorded)
         for private in (POST, "discard-me", tunnel()):
             self.assertNotIn(private, recorded)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is not installed")
+    async def test_share_delivers_through_gateway_without_a_separate_redirect_or_alias(self):
+        self.items["a"] = (self.reel(), "video/mp4", 0)
+        with patch("services.http.PublicHttp.resolve", new_callable=AsyncMock) as resolve:
+            bot, row = await self.telegram(SHARE + "?tracking=discard")
+        resolve.assert_not_awaited()
+        bot.send_video.assert_awaited_once()
+        self.assertEqual(row["status"], "done")
+        self.assertEqual([body for body, _ in self.posts], [post_body(SHARE)])
+        self.assertEqual(self.downloads, ["a"])
+        self.assertEqual(self.database.connection.execute("SELECT COUNT(*) FROM cache_aliases").fetchone()[0], 0)
+
+    async def test_share_rate_limit_is_not_retried_through_a_different_extractor(self):
+        self.metadata = web.json_response(
+            {"status": "error", "error": {"code": "error.api.fetch.rate", "context": {"retryAfter": "75"}}},
+            status=400,
+        )
+        with (
+            patch("services.http.PublicHttp.resolve", new_callable=AsyncMock) as resolve,
+            patch("services.instagram.InstagramEmbed.entries", new_callable=AsyncMock) as extract,
+        ):
+            bot, row = await self.telegram(SHARE)
+        resolve.assert_not_awaited()
+        extract.assert_not_awaited()
+        bot.send_video.assert_not_awaited()
+        self.assertEqual((row["status"], row["error_code"]), ("queued", "source_rate_limited"))
+        self.assertGreaterEqual(row["available_at"] - row["updated_at"], 74)
+        self.assertEqual(len(self.posts), 1)
+        self.assertFalse(self.downloads)
+
+    async def test_disconnected_relay_may_use_the_old_resolver_before_any_cobalt_request(self):
+        http = PublicHttp()
+        http.resolve = AsyncMock(return_value=POST)
+        media = LocalMedia(self.settings, http, cobalt=self.cobalt)
+        self.cobalt.entries = AsyncMock(side_effect=CobaltConnectionUnavailable)
+        media.instagram.entries = AsyncMock(return_value=[("https://direct.example/fixture.mp4", {})])
+        backup = MediaBundle(self.root, POST, "Instagram", "fixture", Asset("fixture.mp4", "video"))
+        media.gallery.render_entries = AsyncMock(return_value=backup)
+        short = normalize_url(SHARE)
+        self.assertEqual(await media._resolve_short(short), short)
+        http.resolve.assert_not_awaited()
+        self.assertEqual(
+            await media._prepare_local(short, self.root, RenderOptions(), False, CacheScope("public")),
+            backup,
+        )
+        http.resolve.assert_awaited_once()
+        media.instagram.entries.assert_awaited_once()
+        self.assertEqual(self.posts, [])
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is not installed")
     async def test_mixed_picker_delivers_every_item_in_original_order(self):

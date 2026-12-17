@@ -9,11 +9,18 @@ import aiohttp
 
 from core import texts as T
 from core.errors import MediaError
-from services.cobalt_wire import COBALT_ORIGIN, TUNNEL, post_body
+from services.cobalt_wire import COBALT_ORIGIN, SHARE_PATH, TUNNEL, post_body
 from services.http import DownloadBudget, PublicHttp, response_error
 from services.links import PLATFORM_HOSTS, VideoLink
 
 JSON_BYTES = 128 * 1024
+
+
+class CobaltConnectionUnavailable(MediaError):
+    """No connection to the local Cobalt relay was established."""
+
+    def __init__(self):
+        super().__init__(T.SERVICES_HTTP_SOURCE_UNAVAILABLE, code="source_temporary", retryable=True)
 
 
 class IncompletePicker(MediaError):
@@ -31,6 +38,8 @@ def public_post(link: VideoLink) -> str | None:
     parts = urlsplit(link.url)
     if parts.scheme != "https" or parts.netloc not in PLATFORM_HOSTS["Instagram"]:
         return None
+    if SHARE_PATH.fullmatch(parts.path):
+        return "https://www.instagram.com" + parts.path.rstrip("/") + "/"
     match = re.fullmatch(r"/(p|reels?)/([A-Za-z0-9_-]{1,64})/?", parts.path)
     if not match:
         return None
@@ -88,6 +97,11 @@ def parse_entries(data: object, max_items: int, headers) -> list[tuple[str, dict
         code = item.get("code") if isinstance(item, dict) else None
         if not isinstance(code, str):
             raise invalid_response()
+        context = item.get("context")
+        if code == "error.api.fetch.rate" and "Retry-After" not in headers and isinstance(context, dict):
+            value = context.get("retryAfter")
+            if isinstance(value, str) and re.fullmatch(r"[ -~]{1,128}", value):
+                headers = {"Retry-After": value}
         raise error_response(code, headers)
     if status == "tunnel":
         filename = data.get("filename")
@@ -172,6 +186,8 @@ class Cobalt:
                 if response.status == 400 and (not isinstance(data, dict) or data.get("status") != "error"):
                     raise invalid_response()
                 return parse_entries(data, max_items, response.headers)
+        except aiohttp.ClientConnectorError:
+            raise CobaltConnectionUnavailable() from None
         except (aiohttp.ClientError, TimeoutError):
             raise temporary() from None
 

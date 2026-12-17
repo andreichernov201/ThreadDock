@@ -1,7 +1,9 @@
 import asyncio
 import errno
+import time
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from core.errors import MediaError
@@ -156,6 +158,63 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.retry_after, 10)
         self.pipeline.video.download.assert_not_awaited()
         self.pipeline.gallery.download.assert_not_awaited()
+
+    async def test_instagram_short_429_delays_new_short_and_direct_requests_but_not_other_platforms(self):
+        short = "https://www.instagram.com/share/First/"
+        self.pipeline.http = SimpleNamespace(
+            resolve=AsyncMock(side_effect=MediaError("rate", code="source_rate_limited", retryable=True))
+        )
+        with self.assertRaises(MediaError) as original:
+            await self.pipeline.fetch(short)
+        self.assertEqual(original.exception.retry_after, 60)
+        for url in ("https://www.instagram.com/share/Second/", "https://www.instagram.com/reel/Direct/"):
+            with self.assertRaises(MediaError) as declined:
+                await self.pipeline.fetch(url)
+            self.assertEqual(declined.exception.code, "source_rate_limited")
+            self.assertGreater(declined.exception.retry_after, 59)
+            key = CacheScope("local").key(normalize_url(url).cache_key)
+            self.assertIsNone(self.database.get_cache_alias(key))
+        self.pipeline.http.resolve.assert_awaited_once()
+        self.pipeline.instagram.entries.assert_not_awaited()
+        self.assertIsNotNone((await self.pipeline.fetch("https://www.tiktok.com/@one/video/123")).video)
+
+    async def test_instagram_direct_429_honors_source_delay_without_discarding_cached_results(self):
+        cached_url = "https://www.instagram.com/reel/Cached/"
+        cached = await self.pipeline.fetch(cached_url)
+        self.pipeline.instagram.entries.reset_mock()
+        self.pipeline.instagram.entries.side_effect = MediaError(
+            "rate", code="source_rate_limited", retryable=True, retry_after=180
+        )
+        with self.assertRaises(MediaError) as original:
+            await self.pipeline.fetch("https://www.instagram.com/reel/Throttled/")
+        self.assertEqual(original.exception.retry_after, 180)
+        self.assertEqual(await self.pipeline.fetch(cached_url), cached)
+        self.pipeline.instagram.entries.assert_awaited_once()
+
+    async def test_instagram_cooldown_allows_only_one_probe_before_new_source_requests(self):
+        self.pipeline._instagram_retry_at = time.monotonic() - 0.1
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def rate_limited(*args):
+            started.set()
+            await release.wait()
+            raise MediaError("rate", code="source_rate_limited", retryable=True, retry_after=90)
+
+        self.pipeline._resolve_short = AsyncMock(side_effect=lambda link: link)
+        self.pipeline._prepare_local = AsyncMock(side_effect=rate_limited)
+        first = asyncio.create_task(self.pipeline.fetch("https://www.instagram.com/share/First/"))
+        await started.wait()
+        second = asyncio.create_task(self.pipeline.fetch("https://www.instagram.com/share/Second/"))
+        await asyncio.sleep(0)
+        self.pipeline._prepare_local.assert_awaited_once()
+        release.set()
+        for result in await asyncio.gather(first, second, return_exceptions=True):
+            self.assertIsInstance(result, MediaError)
+            self.assertEqual(result.code, "source_rate_limited")
+            self.assertGreater(result.retry_after, 89)
+        self.pipeline._prepare_local.assert_awaited_once()
+        self.pipeline._resolve_short.assert_awaited_once()
 
     async def test_failed_video_cancels_optional_comment_work(self):
         ended = asyncio.Event()
