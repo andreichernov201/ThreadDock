@@ -268,6 +268,8 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
         name = request.match_info["name"]
         if name not in {
             "app.js",
+            "playback.js",
+            "videojs-10.9.0.js",
             "style.css",
             "texts.js",
             "statistics.js",

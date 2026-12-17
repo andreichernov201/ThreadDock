@@ -1,15 +1,16 @@
 diff --git a/Dockerfile b/Dockerfile
-index d9a55b6..8a7241d 100644
+index d9a55b6..30c2656 100644
 --- a/Dockerfile
 +++ b/Dockerfile
 @@ -1 +1 @@
 -FROM node:24-alpine AS base
 +FROM docker.io/library/node:24-alpine3.24@sha256:87993125b8cd7eb49d7e75b257f0070f652111199a624f561e199f742eb21e6d AS base
-@@ -18,0 +19,5 @@ WORKDIR /app
+@@ -18,0 +19,6 @@ WORKDIR /app
++# Keep a security floor as Alpine replaces package revisions in its stable index.
 +# No package manager is used by the running API.
 +RUN apk add --no-cache --upgrade \
-+    busybox=1.37.0-r34 busybox-binsh=1.37.0-r34 ssl_client=1.37.0-r34 \
-+    libcrypto3=3.5.10-r0 libssl3=3.5.10-r0 \
++    'busybox>=1.37.0-r35' 'busybox-binsh>=1.37.0-r35' 'ssl_client>=1.37.0-r35' \
++    'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0' \
 +    && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 diff --git a/api/src/stream/proxy.js b/api/src/stream/proxy.js
 index d51927a..239910e 100644

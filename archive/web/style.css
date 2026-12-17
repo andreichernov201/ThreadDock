@@ -2266,12 +2266,98 @@ dialog[open] {
 .media-attachment.unavailable {
   color: var(--muted);
 }
-.archive-video-preview img {
+/* Images and players occupy their own stage, so the file actions stay in view. */
+.archive-media-stage {
+  display: grid;
+  place-items: center;
+  min-block-size: 110px;
+  max-inline-size: 100%;
+  border-radius: 14px;
+  background: var(--soft);
+  --media-accent-color: var(--accent);
+  --media-accent-text-color: var(--bg);
+}
+.archive-media-stage > .icon {
+  inline-size: 36px;
+  block-size: 36px;
+  color: var(--accent);
+  margin: 24px;
+}
+.archive-media-stage img {
   display: block;
   max-inline-size: 100%;
-  max-block-size: 360px;
+  max-block-size: 55dvh;
+  object-fit: contain;
+  border-radius: 14px;
+}
+.archive-media-stage > media-i18n {
+  display: block;
+  inline-size: 100%;
+  min-inline-size: 0;
+}
+.archive-media-video,
+.archive-media-circle {
+  background: #101113;
+}
+.archive-media-video .archive-av,
+.archive-media-circle .archive-av {
+  display: block;
+  inline-size: 100%;
+  max-block-size: 55dvh;
+  object-fit: contain;
+}
+.archive-media-circle {
+  inline-size: min(100%, 340px);
   margin-inline: auto;
-  border-radius: 12px;
+}
+.archive-media-circle[data-playback="videojs"] .archive-av {
+  aspect-ratio: 1;
+  clip-path: circle(closest-side);
+  object-fit: contain;
+}
+.archive-media-audio {
+  min-block-size: 0;
+}
+.archive-media-audio .archive-av {
+  inline-size: 100%;
+  min-block-size: 44px;
+}
+.archive-media-status:not(:empty) {
+  padding-block-start: 10px;
+}
+.archive-media-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  align-items: center;
+  margin-block-start: 10px;
+}
+.media-tag {
+  background: var(--accent-soft);
+  color: var(--accent);
+  margin-inline-end: 4px;
+  max-inline-size: 100%;
+  white-space: normal;
+}
+.media-preview .media-preview-play {
+  display: none;
+  position: absolute;
+  inset-inline-end: 8px;
+  inset-block-end: 7px;
+  place-items: center;
+  border-radius: 999px;
+  inline-size: 34px;
+  block-size: 34px;
+  background: #15191ddd;
+  color: #fff;
+}
+.media-preview:has(img) .media-preview-play {
+  display: grid;
+}
+.media-preview .media-preview-play > .icon {
+  inline-size: 18px;
+  block-size: 18px;
+  fill: currentColor;
 }
 .feed-day,
 .media-card,
