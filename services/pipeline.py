@@ -18,7 +18,7 @@ from core import texts as T
 from core.errors import MediaError
 from core.models import Asset, CacheScope, MediaBundle, RenderOptions
 from core.paths import local_path
-from services.cobalt import Cobalt, IncompletePicker, public_post
+from services.cobalt import Cobalt, CobaltConnectionUnavailable, IncompletePicker, public_post
 from services.comments import TikTokComments
 from services.cookies import cookie_path
 from services.gallery import GalleryAdapter
@@ -108,7 +108,10 @@ class LocalMedia:
         self.comments = TikTokComments(http)
         self.youtube_posts = YouTubePosts(http, settings.max_photos)
 
-    async def _resolve_short(self, link: VideoLink) -> VideoLink:
+    async def _resolve_short(self, link: VideoLink, *, prefer_cobalt: bool = True) -> VideoLink:
+        if prefer_cobalt and self.cobalt is not None and link.is_short and public_post(link):
+            # Leave native Instagram share links to Cobalt; do not make a second upstream request.
+            return link
         if link.is_short_tiktok:
             return await self.comments.resolve(link)
         try:
@@ -162,10 +165,18 @@ class LocalMedia:
                         result = await gallery.render_entries(link, trial, entries, fetch=cobalt.download)
                 published = True
                 return result
+            except CobaltConnectionUnavailable:
+                if link.is_short:
+                    link = await self._resolve_short(link, prefer_cobalt=False)
+                    if link.is_live:
+                        raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
+                    instagram_video = video_post_id(link.url) is not None
+                logger.info("media_stage stage=instagram_cobalt_fallback code=source_temporary")
             except MediaError as error:
                 # A concurrent album tunnel may have reported 429 before another failed.
                 preserve_limits(self.cobalt.cooldown or error)
-                if error.code in {"authentication", "private", "restricted"}:
+                if link.is_short or error.code in {"authentication", "private", "restricted"}:
+                    # For a share URL Cobalt already tried the redirect. Don't repeat it elsewhere.
                     raise
                 if isinstance(error, IncompletePicker):
                     cobalt_count = error.count
@@ -296,12 +307,48 @@ class MediaPipeline(LocalMedia):
             super().__init__(settings, http)
             self.executor = executor
         self.locks = KeyedLocks()
+        self._instagram_retry_at = 0.0
+        self._instagram_probe = asyncio.Lock()
         self.media_root = media_root if media_root is not None else settings.data_dir
         self.leases: dict[Path, int] = {}
         self.work = local_path(self.media_root, "work")
         self.cache = local_path(self.media_root, "cache")
         self.work.mkdir(parents=True, exist_ok=True)
         self.cache.mkdir(parents=True, exist_ok=True)
+
+    @asynccontextmanager
+    async def _source_request(self, link: VideoLink, *, confirm_probe: bool = True):
+        if link.platform != "Instagram":
+            yield
+            return
+        async with AsyncExitStack() as probe:
+            deadline = self._instagram_retry_at
+            remaining = deadline - time.monotonic()
+            if deadline and remaining <= 0:
+                # After the pause, let one request check the source before opening the queue.
+                await probe.enter_async_context(self._instagram_probe)
+                deadline = self._instagram_retry_at
+                remaining = deadline - time.monotonic()
+                if not deadline:
+                    await probe.aclose()
+            if remaining > 0:
+                raise MediaError(
+                    T.SERVICES_HTTP_SOURCE_DENIED,
+                    code="source_rate_limited",
+                    retryable=True,
+                    retry_after=remaining,
+                )
+            try:
+                yield
+            except MediaError as error:
+                if error.code == "source_rate_limited":
+                    if error.retry_after is None:
+                        error.retry_after = 60.0
+                    self._instagram_retry_at = max(self._instagram_retry_at, time.monotonic() + error.retry_after)
+                raise
+            else:
+                if confirm_probe and self._instagram_retry_at == deadline:
+                    self._instagram_retry_at = 0.0
 
     def _check_roots(self) -> None:
         local_path(self.media_root, "work")
@@ -352,16 +399,18 @@ class MediaPipeline(LocalMedia):
                         link = normalize_url(canonical_url)
                     elif force or not self._usable_cache(self.database.get_cache(cache_key), audio):
                         with media_stage("resolve_share", link.platform):
-                            if self.settings.media_mode == "isolated":
-                                link = await self._remote(scope).resolve(link)
-                            else:
-                                link = await self._resolve_short(link)
+                            async with self._source_request(link, confirm_probe=False):
+                                if self.settings.media_mode == "isolated":
+                                    link = await self._remote(scope).resolve(link)
+                                else:
+                                    link = await self._resolve_short(link)
                         if link.is_live:
                             raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
                         resolved_key = scope.key(render.cache_key(link.cache_key))
-                        self.database.remember_cache_alias(cache_key, resolved_key, link.url)
-                        if alias := self.database.get_cache_alias(cache_key):
-                            cache_key = alias[0]
+                        if resolved_key != cache_key and not link.is_short:
+                            self.database.remember_cache_alias(cache_key, resolved_key, link.url)
+                            if alias := self.database.get_cache_alias(cache_key):
+                                cache_key = alias[0]
                 await locks.enter_async_context(self.locks.hold(cache_key))
                 cookie_path(self.settings, scope)
                 result = await self._fetch(
@@ -429,12 +478,13 @@ class MediaPipeline(LocalMedia):
         comment_task = asyncio.create_task(self.comments.text(comment_link)) if comment_link else None
         try:
             async with asyncio.timeout(self.settings.download_timeout + self.settings.process_timeout * 2):
-                if executor is None:
-                    bundle = await self._prepare_local(link, directory, render, prefer_tiktok_page, scope)
-                else:
-                    bundle = await executor.prepare(
-                        link, directory, render=render, prefer_tiktok_page=prefer_tiktok_page
-                    )
+                async with self._source_request(link):
+                    if executor is None:
+                        bundle = await self._prepare_local(link, directory, render, prefer_tiktok_page, scope)
+                    else:
+                        bundle = await executor.prepare(
+                            link, directory, render=render, prefer_tiktok_page=prefer_tiktok_page
+                        )
                 if comment_task:
                     bundle = replace(bundle, source_url=comment_link.url, comment=await comment_task)
                 cookie_path(self.settings, scope)

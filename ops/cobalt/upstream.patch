@@ -158,3 +158,110 @@ index 405d37f..70d4bc7 100644
 @@ -4076 +4115 @@ snapshots:
 -  undici@6.24.1: {}
 +  undici@6.29.1: {}
+diff --git a/api/src/processing/match.js b/api/src/processing/match.js
+index e97f760..b5e73a6 100644
+--- a/api/src/processing/match.js
++++ b/api/src/processing/match.js
+@@ -305,0 +306,3 @@ export default async function({ host, patternMatch, params, authType }) {
++            if (host === "instagram" && r.error === "fetch.rate" && r.retryAfter) {
++                context.retryAfter = r.retryAfter;
++            }
+diff --git a/api/src/processing/services/instagram-share.js b/api/src/processing/services/instagram-share.js
+new file mode 100644
+index 0000000..97824ad
+--- /dev/null
++++ b/api/src/processing/services/instagram-share.js
+@@ -0,0 +1,59 @@
++const redirects = new Set([301, 302, 303, 307, 308]);
++const instagram = new Set(["instagram.com", "www.instagram.com", "m.instagram.com"]);
++const publication = /^\/(?:p|reels?|tv)\/([\w-]{1,48})\/?$/;
++
++function rateLimitResponse(response) {
++    const retryAfter = response.headers.get("retry-after");
++    return {
++        error: "fetch.rate",
++        retryAfter: /^[\x20-\x7e]{1,128}$/.test(retryAfter ?? "") ? retryAfter : undefined,
++    };
++}
++
++export function guardInstagramFetch(fetch) {
++    let rateLimit;
++    return {
++        get rateLimit() { return rateLimit; },
++        async fetch(...args) {
++            if (rateLimit) throw new Error("Instagram rate limit");
++            const response = await fetch(...args);
++            if (response.status !== 429) return response;
++            rateLimit = rateLimitResponse(response);
++            response.body?.cancel().catch(() => {});
++            throw new Error("Instagram rate limit");
++        },
++    };
++}
++
++export async function resolveInstagramShare(id, dispatcher, fetch) {
++    if (!/^[\w-]{1,16}$/.test(id)) return { error: "link.unsupported" };
++    const source = `https://www.instagram.com/share/${id}/`;
++    let response;
++    try {
++        response = await fetch(source, {
++            dispatcher,
++            method: "GET",
++            redirect: "manual",
++            headers: { "User-Agent": "curl/7.88.1" },
++            signal: AbortSignal.timeout(4000),
++        });
++    } catch {
++        return { error: "fetch.fail" };
++    }
++    try {
++        if (response.status === 429) return rateLimitResponse(response);
++        const location = response.headers.get("location");
++        if (!redirects.has(response.status) || !location) return { error: "link.unsupported" };
++        const target = new URL(location, source);
++        const postId = publication.exec(target.pathname)?.[1];
++        if (target.protocol !== "https:" || !instagram.has(target.hostname)
++            || target.username || target.password || target.port || !postId) {
++            return { error: "link.unsupported" };
++        }
++        return { postId };
++    } catch {
++        return { error: "link.unsupported" };
++    } finally {
++        response.body?.cancel().catch(() => {});
++    }
++}
+diff --git a/api/src/processing/services/instagram.js b/api/src/processing/services/instagram.js
+index 0fa2552..7dab523 100644
+--- a/api/src/processing/services/instagram.js
++++ b/api/src/processing/services/instagram.js
+@@ -2 +2,2 @@ import { randomBytes } from "node:crypto";
+-import { resolveRedirectingURL } from "../url.js";
++import { fetch as shareFetch } from "undici";
++import { guardInstagramFetch, resolveInstagramShare } from "./instagram-share.js";
+@@ -58 +59,3 @@ const getObjectFromEntries = (name, data) => {
+-export default function instagram(obj) {
++export default async function instagram(obj) {
++    const guarded = guardInstagramFetch(shareFetch);
++    const fetch = guarded.fetch;
+@@ -449 +452,3 @@ export default function instagram(obj) {
+-            return getErrorContext(id);
++            if (guarded.rateLimit) return guarded.rateLimit;
++            const error = await getErrorContext(id);
++            return guarded.rateLimit ?? error;
+@@ -524,11 +529,2 @@ export default function instagram(obj) {
+-        return resolveRedirectingURL(
+-            `https://www.instagram.com/share/${shareId}/`,
+-            dispatcher,
+-            // for some reason instagram decides to return HTML
+-            // instead of a redirect when requesting with a normal
+-            // browser user-agent
+-            {'User-Agent': 'curl/7.88.1'}
+-        ).then(match => instagram({
+-            ...obj, ...match,
+-            shareId: undefined
+-        }));
++        const resolved = await resolveInstagramShare(shareId, dispatcher, shareFetch);
++        return resolved.error ? resolved : getPost(resolved.postId, alwaysProxy);
+@@ -536 +531,0 @@ export default function instagram(obj) {
+-

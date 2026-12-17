@@ -118,11 +118,13 @@ class RemoteMedia:
                             code = wire.string(body["code"], 32)
                             wire.check(code in wire.ERRORS)
                             delay = body["retry_after"]
+                            # A legitimate rate limit can exceed a day. Do not retry sooner.
+                            maximum = float("inf") if code == "source_rate_limited" else 86400
                             raise MediaError(
                                 T.DOWNLOAD_UNAVAILABLE,
                                 code=code,
                                 retryable=wire.flag(body["retryable"]),
-                                retry_after=wire.number(delay, 86400) if delay is not None else None,
+                                retry_after=wire.number(delay, maximum) if delay is not None else None,
                             )
                         wire.check(kind == "result" and pending is None)
                         yield reader, body
