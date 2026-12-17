@@ -3,6 +3,8 @@
 import asyncio
 import logging
 import time
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 
 from aiogram.exceptions import (
@@ -35,9 +37,16 @@ logger = logging.getLogger(__name__)
 
 class JobQueue:
     def __init__(
-        self, settings: Settings, database: JobQueueStore, pipeline: MediaPipeline, delivery: TelegramDelivery
+        self,
+        settings: Settings,
+        database: JobQueueStore,
+        pipeline: MediaPipeline,
+        delivery: TelegramDelivery,
+        *,
+        prepare_activity: Callable[[Job], AbstractContextManager[None]] | None = None,
     ):
         self.settings, self.database, self.pipeline, self.delivery = settings, database, pipeline, delivery
+        self.prepare_activity = prepare_activity or (lambda _: nullcontext())
         self.metrics = PhaseMetrics()
         self.stopping = asyncio.Event()
         self.changed = asyncio.Event()
@@ -378,7 +387,8 @@ class JobQueue:
         started = time.monotonic()
         outcome = "error"
         try:
-            bundle = await self.pipeline.fetch(job.url, scope=job.cache_scope, **options)
+            with self.prepare_activity(job):
+                bundle = await self.pipeline.fetch(job.url, scope=job.cache_scope, **options)
             outcome = "ok"
             return bundle
         except asyncio.CancelledError:
