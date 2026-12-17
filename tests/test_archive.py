@@ -916,6 +916,12 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 200)
             self.assertNotIn("demo.js", await response.text())
             self.assertEqual((await client.get("/assets/demo.js")).status, 404)
+            for name in ("playback.js", "videojs-10.9.0.js"):
+                player = await client.get(f"/assets/{name}")
+                self.assertEqual(player.status, 200)
+                self.assertIn("javascript", player.content_type)
+                self.assertIn("style-src 'self';", player.headers["Content-Security-Policy"])
+                self.assertTrue(await player.read())
             self.assertEqual((await client.get("/api/session")).status, 401)
 
 
