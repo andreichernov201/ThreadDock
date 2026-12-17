@@ -168,10 +168,10 @@ index e97f760..b5e73a6 100644
 +            }
 diff --git a/api/src/processing/services/instagram-share.js b/api/src/processing/services/instagram-share.js
 new file mode 100644
-index 0000000..97824ad
+index 0000000..0ff181d
 --- /dev/null
 +++ b/api/src/processing/services/instagram-share.js
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,63 @@
 +const redirects = new Set([301, 302, 303, 307, 308]);
 +const instagram = new Set(["instagram.com", "www.instagram.com", "m.instagram.com"]);
 +const publication = /^\/(?:p|reels?|tv)\/([\w-]{1,48})\/?$/;
@@ -219,12 +219,16 @@ index 0000000..97824ad
 +        const location = response.headers.get("location");
 +        if (!redirects.has(response.status) || !location) return { error: "link.unsupported" };
 +        const target = new URL(location, source);
-+        const postId = publication.exec(target.pathname)?.[1];
 +        if (target.protocol !== "https:" || !instagram.has(target.hostname)
-+            || target.username || target.password || target.port || !postId) {
++            || target.username || target.password || target.port) {
 +            return { error: "link.unsupported" };
 +        }
-+        return { postId };
++        // Never follow the login redirect or use its query as a publication URL.
++        if (target.pathname === "/accounts/login/" || target.pathname === "/accounts/login") {
++            return { error: "link.login_required" };
++        }
++        const postId = publication.exec(target.pathname)?.[1];
++        return postId ? { postId } : { error: "link.unsupported" };
 +    } catch {
 +        return { error: "link.unsupported" };
 +    } finally {

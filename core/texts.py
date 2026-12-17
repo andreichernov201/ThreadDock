@@ -282,6 +282,7 @@ HANDLERS_CALLBACKS_ALREADY_DONE = "Этот файл уже отправлен �
 
 DOWNLOAD_TRY_LATER = "Не удалось скачать публикацию. Попробуй позже."
 DOWNLOAD_SOURCE_RATE_LIMITED = "Платформа временно ограничила скачивание. Попробуй позже."
+DOWNLOAD_INSTAGRAM_DIRECT_LINK = "Не удалось открыть короткую ссылку. Пришлите прямую ссылку на ролик или публикацию."
 DOWNLOAD_TIME_LIMIT = "Время загрузки истекло."
 DOWNLOAD_LIVE_UNSUPPORTED = "Бот не скачивает прямые эфиры."
 DOWNLOAD_COMMENT_CAPTION = "💬 {text}"
@@ -435,6 +436,7 @@ TELEGRAM_EN = {
     "DOWNLOAD_TOO_LARGE": "The video is too large.",
     "DOWNLOAD_TRY_LATER": "Could not download the post. Try again later.",
     "DOWNLOAD_SOURCE_RATE_LIMITED": "The platform temporarily limited downloads. Try again later.",
+    "DOWNLOAD_INSTAGRAM_DIRECT_LINK": "Couldn’t open the short link. Send a direct link to the reel or post.",
     "DOWNLOAD_UNAVAILABLE": "This post is unavailable.",
     "GROUP_MODE_COMMAND_PHOTOS": "Use photo albums in this group",
     "GROUP_MODE_COMMAND_SLIDESHOW": "Use slideshows with music in this group",

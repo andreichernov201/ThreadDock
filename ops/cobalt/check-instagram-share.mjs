@@ -11,6 +11,11 @@ const fixtures = [
     [302, {Location: "/share/SecondAlias/"}, {error: "link.unsupported"}],
     [302, {Location: "/share/reel/SecondAlias/"}, {error: "link.unsupported"}],
     [302, {Location: "/stories/example/123/"}, {error: "link.unsupported"}],
+    [302, {Location: "/accounts/login/?next=/reel/Abc_123/"}, {error: "link.login_required"}],
+    [302, {Location: "https://www.instagram.com/accounts/login"}, {error: "link.login_required"}],
+    [302, {Location: "https://example.test/accounts/login/"}, {error: "link.unsupported"}],
+    [302, {Location: "/accounts/signup/"}, {error: "link.unsupported"}],
+    [429, {Location: "/accounts/login/", "Retry-After": "75"}, {error: "fetch.rate", retryAfter: "75"}],
     [302, {Location: "https://login@www.instagram.com/p/Abc_123/"}, {error: "link.unsupported"}],
     [403, {}, {error: "link.unsupported"}],
 ];

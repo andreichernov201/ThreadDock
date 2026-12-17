@@ -206,6 +206,8 @@ class JobQueue:
             return T.text("DOWNLOAD_TOO_LARGE")
         if code == "source_rate_limited":
             return T.text("DOWNLOAD_SOURCE_RATE_LIMITED")
+        if code == "instagram_share_login_required":
+            return T.text("DOWNLOAD_INSTAGRAM_DIRECT_LINK")
         if retryable:
             return T.text("DOWNLOAD_TRY_LATER")
         if code in {"unavailable", "authentication", "source_blocked", "source_http", "photo_metadata_missing"}:
