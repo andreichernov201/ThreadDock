@@ -505,14 +505,15 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             self.repo.db.execute("SELECT count(*) FROM archive_tasks WHERE kind='send_media'").fetchone()[0], 2
         )
 
-    async def test_ephemeral_send_requires_local_copy_and_respects_protection(self):
+    async def test_attachment_flags_do_not_block_owner_send_requests(self):
         identifier = self.ingest(media=[self.photo("ephemeral")], ephemeral=True)
         protected = self.ingest(telegram_id=2, media=[self.photo("both")], ephemeral=True, protected=True)
-        for message, expected_code in ((identifier, "ephemeral_copy_missing"), (protected, "protected_media")):
+        for message in (identifier, protected):
             media = self.repo.message(10, message)["media"][0]["id"]
             response = await self.request("POST", f"/api/media/{media}/send", {})
-            self.assertEqual(response.status, 400)
-            self.assertEqual(json.loads(response.body)["code"], expected_code)
+            self.assertEqual(response.status, 202)
+            task = self.repo.task(10, json.loads(response.body)["task_id"])
+            self.assertEqual(task["status"], "pending")
 
     async def test_clear_history_and_statistics_reset_are_independent(self):
         cleared = self.ingest(media=[self.photo("cleared")], archived=True)
@@ -1038,16 +1039,22 @@ class ServiceTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         self.repo.delete_messages(10, "connection-10", 30, [6], "Test", "")
         self.assertEqual({media["kind"] for media in self.repo.gallery(10)["items"]}, {"photo", "live_photo"})
 
-    async def test_saved_ephemeral_attachment_is_sent_from_local_file_only_on_request(self):
-        identifier = self.ingest(media=[self.photo("view-once")], ephemeral=True)
+    async def test_saved_protected_view_once_attachment_can_be_sent_to_vault_and_owner(self):
+        identifier = self.ingest(media=[self.photo("view-once")], ephemeral=True, protected=True)
         self.bot.download.side_effect = lambda *_, destination, **__: destination.write(b"jpeg")
-        self.bot.send_photo = AsyncMock()
+        self.bot.get_chat = AsyncMock(return_value=SimpleNamespace(username=None))
+        self.bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="creator"))
+        self.bot.get_chat_member_count = AsyncMock(return_value=2)
+        self.bot.create_forum_topic = AsyncMock(return_value=SimpleNamespace(message_thread_id=7))
+        self.bot.send_photo = AsyncMock(return_value=SimpleNamespace(message_id=100))
         with self.repo.db:
             self.repo.db.execute("UPDATE archive_owners SET vault_chat_id=-100 WHERE owner_id=10")
         await self.service._process(self.repo.claim(lane="urgent"))
-        self.bot.send_photo.assert_not_awaited()
         media = self.repo.message(10, identifier)["media"][0]
-        self.assertEqual((media["status"], media["ephemeral"], media["protected"]), ("ready", 1, 0))
+        self.assertEqual((media["status"], media["ephemeral"], media["protected"]), ("ready", 1, 1))
+        self.assertEqual(media["vault_message_id"], 100)
+        self.assertEqual(self.bot.send_photo.call_args.kwargs["chat_id"], -100)
+        self.assertEqual(Path(self.bot.send_photo.call_args.kwargs["photo"].path).read_bytes(), b"jpeg")
         job = self.repo.request_media(10, media["id"], retry=False)
         await self.service._send_media({"id": job, "payload": {"media_id": media["id"]}}, self.repo.owner(10))
         call = self.bot.send_photo.call_args.kwargs

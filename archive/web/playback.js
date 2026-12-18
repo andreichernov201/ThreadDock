@@ -11,7 +11,7 @@ const mediaTypes = {
 };
 
 // Standard Bot API archive copies default to 20 MB. Larger files need a separate streaming path.
-export const VIEWER_BYTES = 32 * 1024 * 1024;
+export const VIEWER_BYTES = 128 * 1024 * 1024;
 export const THUMBNAIL_BYTES = 1024 * 1024;
 
 export class MediaTooLarge extends Error {}

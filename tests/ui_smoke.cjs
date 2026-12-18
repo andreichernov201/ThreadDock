@@ -622,7 +622,7 @@ const os = require("node:os");
             protected: kind === "video_note" ? 1 : 0, ephemeral: kind === "voice" ? 1 : 0,
         }));
         const expired = { ...testMedia[0], id: "f".repeat(32), filename: "expired-fixture.jpg", status: "remote", ephemeral: 1 };
-        const large = { ...testMedia[1], id: "b".repeat(32), filename: "large-fixture.mp4", size: 40 * 1024 * 1024 };
+        const large = { ...testMedia[1], id: "b".repeat(32), filename: "large-fixture.mp4", size: 129 * 1024 * 1024 };
         const broken = { ...testMedia[1], id: "c".repeat(32), filename: "broken-fixture.mp4" };
         const layoutRequests = [];
         const webp = Buffer.from("UklGRjYAAABXRUJQVlA4ICoAAACwAQCdASoQABAAAgA0JaACdLoABDAAAP7eEn/wQW1Hphx4f9x2Buu8QAA=", "base64");
@@ -730,7 +730,7 @@ const os = require("node:os");
         assert.deepEqual(await layout.locator(".media-attachment[data-kind]").evaluateAll((nodes) => nodes.map((node) => node.dataset.kind)), [...kinds, "photo"]);
         await screenshot("layout-typed-attachments-320", layout);
         await layout.locator(`[data-id="${expired.id}"]`).click();
-        await layout.getByText("Сохранённой копии исчезающего вложения нет.", { exact: true }).waitFor();
+        await layout.locator('dialog [data-action="send-media"]').waitFor();
         assert(!layoutRequests.includes(`/api/media/${expired.id}/file`));
         await layout.locator('dialog button[data-action="close-modal"]').click();
         const firstVideo = testMedia[1];
@@ -756,11 +756,10 @@ const os = require("node:os");
             await layout.locator(`[data-id="${file.id}"]`).click();
             const preview = layout.locator("dialog " + previewSelectors[i]);
             await preview.waitFor({ state: i === 2 ? "attached" : "visible" });
+            assert(await layout.locator('dialog [data-action="send-media"]').isVisible());
+            await layout.locator("dialog [download]:visible").waitFor();
             if (file.protected || file.ephemeral) {
-                assert.equal(await layout.locator('dialog [data-action="send-media"], dialog [download]').count(), 0);
                 assert(await layout.getByText(file.protected ? "Защищённое вложение" : "Исчезающее вложение", { exact: true }).isVisible());
-            } else {
-                assert(await layout.locator('dialog [data-action="send-media"]').isVisible());
             }
             if (file.mime_type.startsWith("video/") || file.mime_type.startsWith("audio/")) {
                 await layout.waitForFunction(() => document.querySelector("dialog .archive-av")?.readyState >= 1);
