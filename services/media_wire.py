@@ -32,7 +32,8 @@ ERRORS = frozenset(
     """
 media_error file_too_large duration_limit photo_count disk_full processing_timeout worker_unavailable
 conversion_failed invalid_output live_unsupported permission_revoked source_rate_limited no_audio timeout
-encoder_unavailable format_unavailable gallery_metadata instagram_embed_missing invalid_media invalid_image no_video
+encoder_unavailable format_unavailable gallery_metadata instagram_embed_missing instagram_share_login_required
+invalid_media invalid_image no_video
 photo_metadata photo_metadata_missing source_blocked source_temporary source_http extractor_failed authentication download_failed unavailable private restricted unsupported unsupported_url
 """.split()
 )

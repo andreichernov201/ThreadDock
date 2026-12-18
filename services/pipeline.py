@@ -175,7 +175,12 @@ class LocalMedia:
             except MediaError as error:
                 # A concurrent album tunnel may have reported 429 before another failed.
                 preserve_limits(self.cobalt.cooldown or error)
-                if link.is_short or error.code in {"authentication", "private", "restricted"}:
+                if link.is_short or error.code in {
+                    "authentication",
+                    "instagram_share_login_required",
+                    "private",
+                    "restricted",
+                }:
                     # For a share URL Cobalt already tried the redirect. Don't repeat it elsewhere.
                     raise
                 if isinstance(error, IncompletePicker):
