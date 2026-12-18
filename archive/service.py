@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from threading import Event
 
+from aiogram.enums import ContentType
 from aiogram.exceptions import (
     TelegramAPIError,
     TelegramBadRequest,
@@ -181,6 +182,10 @@ class ArchiveService:
             return
         if message.sender_business_bot:
             return
+        # Telegram sends live-location movement and stopping as edits. A stopped
+        # update can omit live_period; a static pin has no editable coordinates.
+        if edited and message.content_type == ContentType.LOCATION:
+            return
         info = await self.ensure_connection(message.business_connection_id)
         if not info:
             return
@@ -211,6 +216,8 @@ class ArchiveService:
             if isinstance(edited_at, datetime):
                 edited_at = edited_at.timestamp()
             from_reply = item is message.reply_to_message
+            if from_reply and edited_at is not None and item.content_type == ContentType.LOCATION:
+                continue
             payload = message_payload(item)
             message_id = self.repository.ingest(
                 owner_id=owner_id,

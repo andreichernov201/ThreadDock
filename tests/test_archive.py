@@ -25,7 +25,7 @@ from archive.schema import LEGACY_MEDIA_TYPES, migrate
 from archive.service import ArchiveService, LimitedWriter, quiet_delay
 from archive.web import create_web_app
 from core.errors import MediaError
-from handlers.archive import archive_edit, archive_message
+from handlers.archive import archive_deleted, archive_edit, archive_message
 from storage.database import Database
 from tests.support import DatabaseFixture
 
@@ -1010,6 +1010,75 @@ class ServiceTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIn("<b>Before</b> edit", notice)
         self.assertIn("<b>After</b> edit", notice)
         self.assertNotIn("Предыдущая версия сохранена", notice)
+
+    async def test_live_location_updates_do_not_create_versions_or_notify(self):
+        for owner in (10, 20):
+            self.database.save_connection(f"connection-{owner}", owner, True, True)
+        dispatcher = Dispatcher(app=SimpleNamespace(archive=self.service))
+        dispatcher.business_message.register(archive_message)
+        dispatcher.edited_business_message.register(archive_edit)
+        dispatcher.deleted_business_messages.register(archive_deleted)
+        bot = Bot(self.settings.token)
+        self.addAsyncCleanup(bot.session.close)
+        sent_at = int(time.time()) - 10
+        location = {"latitude": 1.0, "longitude": 2.0}
+        message = {
+            "message_id": 5,
+            "business_connection_id": "connection-10",
+            "date": sent_at,
+            "chat": {"id": 30, "type": "private", "first_name": "Fixture"},
+            "from": {"id": 30, "first_name": "Fixture", "is_bot": False},
+        }
+
+        async def feed(update_id, kind, body):
+            await dispatcher.feed_update(bot, Update.model_validate({"update_id": update_id, kind: body}))
+
+        live = message | {"location": location | {"live_period": 900}}
+        await feed(1, "business_message", live)
+        moving = {"latitude": 3.0, "longitude": 4.0, "live_period": 900, "heading": 180, "horizontal_accuracy": 3.0}
+        await feed(2, "edited_business_message", live | {"edit_date": sent_at + 1, "location": moving})
+        dispatcher.workflow_data["app"].archive = ArchiveService(
+            self.settings, self.database, self.bot, ArchiveSettings()
+        )
+        stopped = live | {"edit_date": sent_at + 2, "location": {"latitude": 5.0, "longitude": 6.0}}
+        await feed(3, "edited_business_message", stopped)
+        pin = message | {"message_id": 6, "location": location}
+        await feed(4, "business_message", pin)
+        await feed(5, "edited_business_message", pin | {"edit_date": sent_at + 3})
+        await feed(
+            6,
+            "business_message",
+            message | {"message_id": 7, "text": "Reply", "reply_to_message": stopped | {"message_id": 8}},
+        )
+
+        original, static, reply = self.repo.db.execute(
+            "SELECT id,telegram_id,edited_at,reply_to FROM archive_messages WHERE owner_id=10 ORDER BY telegram_id"
+        ).fetchall()
+        self.assertEqual((original["telegram_id"], static["telegram_id"], reply["telegram_id"]), (5, 6, 7))
+        self.assertEqual(reply["reply_to"], 8)
+        self.assertIsNone(original["edited_at"])
+        self.assertIsNone(static["edited_at"])
+        record = self.repo.message(10, original["id"])
+        self.assertEqual([version["body"] for version in record["versions"]], ["📍 1.0, 2.0"])
+        self.assertEqual(self.repo.db.execute("SELECT count(*) FROM archive_search").fetchone()[0], 3)
+        self.assertEqual(self.repo.events(10, kind="edited")["items"], [])
+        self.assertIsNone(self.repo.claim())
+        self.bot.send_message.assert_not_awaited()
+        self.assertIsNone(self.repo.message(20, original["id"]))
+
+        # Coordinate-like text is still a normal edit, even in a mirrored chat.
+        text = message | {"business_connection_id": "connection-20", "text": "📍 1.0, 2.0"}
+        await feed(7, "business_message", text)
+        await feed(8, "edited_business_message", text | {"edit_date": sent_at + 4, "text": "📍 3.0, 4.0"})
+        self.assertEqual([event["body"] for event in self.repo.events(20, kind="edited")["items"]], ["📍 3.0, 4.0"])
+        self.assertEqual(self.repo.events(10, kind="edited")["items"], [])
+        await self.service._process(self.repo.claim())
+        self.bot.send_message.assert_awaited_once()
+
+        delete = {"business_connection_id": "connection-10", "chat": message["chat"], "message_ids": [5]}
+        await feed(9, "deleted_business_messages", delete)
+        event = self.repo.events(10, kind="deleted")["items"][0]
+        self.assertEqual((event["message_id"], event["body"]), (original["id"], "📍 1.0, 2.0"))
 
     async def test_live_photo_captures_and_prefetches_both_components_with_defaults(self):
         self.database.save_connection("connection-10", 10, True, True)
