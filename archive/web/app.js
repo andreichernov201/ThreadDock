@@ -865,7 +865,7 @@ function galleryCard(media) {
   }<span>${e(media.chat_title)}</span></small><span class="badge ${
     media.status === "ready" ? "green" : ""
   }">${e(attachmentStatus(media))}</span>${mediaLabels(media)}${
-    media.protected || (media.ephemeral && media.status !== "ready")
+    media.status !== "ready"
       ? ""
       : `<button class="text-button" data-action="send-media" data-id="${media.id}">${
         e(COPY.SEND_TO_TELEGRAM)
@@ -1762,28 +1762,30 @@ function mediaImage(target, resource) {
   else target.replaceChildren(image);
 }
 function showUnavailableMedia(media, message) {
-  const actions = media.protected || media.status === "protected" ||
-      media.status === "pending"
-    ? ""
-    : media.ephemeral
-    ? fill(COPY.RETRY_MEDIA_SAVE, media.id, e(COPY.RETRY_SAVING))
-    : fill(
-      COPY.PREVIEWMEDIA_TEMPLATE,
-      media.id,
-      e(COPY.SEND_TO_TELEGRAM),
-      media.id,
-    );
+  const actions = media.status === "pending" ? "" : fill(
+    COPY.PREVIEWMEDIA_TEMPLATE,
+    media.id,
+    e(COPY.SEND_TO_TELEGRAM),
+    media.id,
+  );
+
   const title = media.status === "pending"
     ? COPY.SAVING_FILE
-    : media.status === "remote" && !media.ephemeral
+    : media.status === "remote"
     ? COPY.IN_TELEGRAM
     : COPY.MEDIA_COPY_TITLE;
+
   openModal(
     media.filename,
-    statePanel("media-unavailable", title, title === message ? "" : message),
+    statePanel(
+      "media-unavailable",
+      title,
+      title === message ? "" : message,
+    ),
     actions,
   );
 }
+
 function closeMediaViewer() {
   const viewer = mediaViewer;
   if (!viewer) return;
@@ -1794,43 +1796,48 @@ function closeMediaViewer() {
   viewer.download?.removeAttribute("href");
   if (viewer.url) URL.revokeObjectURL(viewer.url);
 }
+
 async function previewMedia(id) {
   if (S.locked) return;
+
   const media = S.items.find((item) => item.id === id) ||
     S.openMessage?.media?.find((item) => item.id === id);
+
   if (!media || !/^[a-f0-9]{32}$/.test(id)) {
     toast(COPY.MEDIA_UNAVAILABLE);
     return;
   }
+
   detailRequest?.abort();
+
   if (media.status !== "ready") {
     showUnavailableMedia(
       media,
-      media.ephemeral && media.status !== "pending"
-        ? COPY.MEDIA_EPHEMERAL_NO_COPY
-        : attachmentStatus(media),
+      attachmentStatus(media),
     );
     return;
   }
-  const viewOnly = Boolean(media.protected || media.ephemeral);
-  const send = viewOnly
-    ? ""
-    : `<button class="button primary" data-action="send-media" data-id="${id}">${
+
+  const send =
+    `<button class="button primary" data-action="send-media" data-id="${id}">${
       e(COPY.SEND_TO_TELEGRAM)
     }</button>`;
-  const download = viewOnly || isVideo(media)
-    ? ""
-    : `<a class="button" data-media-download download="${
-      e(media.filename)
-    }" hidden>${e(COPY.DOWNLOAD_ATTACHMENT)}</a>`;
+
+  const download = `<a class="button" data-media-download download="${
+    e(media.filename)
+  }" hidden>${e(COPY.DOWNLOAD_ATTACHMENT)}</a>`;
+
   const tentativeVideo = isVideo(media),
     tentativeType = playbackKind(media.mime_type);
+
   const round = media.kind === "video_note";
+
   const stageClass = round
     ? " archive-media-circle"
     : tentativeVideo
     ? " archive-media-video"
     : "";
+
   openModal(
     media.filename,
     `<div class="archive-media-stage${stageClass}">${
@@ -1842,94 +1849,140 @@ async function previewMedia(id) {
     }</p>${mediaLabels(media)}</div>`,
     download + send,
   );
+
   modal.dataset.view = "media";
   modal.dataset.media = id;
+
   const controller = new AbortController();
+
   const viewer = {
     controller,
     stage: modal.querySelector(".archive-media-stage"),
     download: modal.querySelector("[data-media-download]"),
   };
+
   detailRequest = controller;
   mediaViewer = viewer;
+
   const { signal } = controller;
+
   const status = modal.querySelector(".archive-media-status");
-  const alive = () => mediaViewer === viewer && modal.open && !signal.aborted;
+
+  const alive = () =>
+    mediaViewer === viewer &&
+    modal.open &&
+    !signal.aborted;
+
   const report = (message) => {
     status.textContent = message;
     viewer.stage.removeAttribute("aria-busy");
   };
+
   viewer.stage.setAttribute("aria-busy", "true");
+
   if (Number(media.size) > VIEWER_BYTES) {
     report(COPY.MEDIA_TOO_LARGE_TO_VIEW);
     return;
   }
-  if (
-    viewOnly && !tentativeVideo && tentativeType === "file" && media.mime_type
-  ) {
-    report(COPY.MEDIA_FORMAT_UNSUPPORTED);
-    return;
-  }
+
   if (tentativeVideo && S.urls.has(id)) {
     mediaImage(viewer.stage, S.urls.get(id));
   }
+
   const controls = tentativeVideo || tentativeType === "audio"
     ? loadPlaybackControls()
     : null;
+
   try {
     const blob = await api.media(id, { signal });
+
     if (!alive()) return;
+
     if (!blob) {
       report(COPY.MEDIA_COPY_UNAVAILABLE);
       return;
     }
+
     const kind = playbackKind(blob.type);
+
     if (kind === "file" && !viewer.download) {
       report(COPY.MEDIA_FORMAT_UNSUPPORTED);
       return;
     }
+
     viewer.url = URL.createObjectURL(blob);
+
     if (viewer.download) {
       viewer.download.href = viewer.url;
       viewer.download.hidden = false;
     }
+
     if (kind === "image") {
       const image = new Image();
+
       viewer.element = image;
       image.className = "full-media";
       image.alt = media.filename;
       image.decoding = "async";
+
       image.addEventListener("error", () => {
         image.remove();
         report(COPY.MEDIA_FORMAT_UNSUPPORTED);
       }, { once: true, signal });
+
       image.src = viewer.url;
+
       viewer.stage.replaceChildren(image);
+
       report("");
     } else if (kind === "video" || kind === "audio") {
-      const enhanced = await controlsWithin(controls ?? loadPlaybackControls());
+      const enhanced = await controlsWithin(
+        controls ?? loadPlaybackControls(),
+      );
+
       if (!alive()) return;
-      const element = preparePlayback(media, kind, viewer.url, {
-        signal,
-        onError: () => {
-          stopPlayback(element);
-          viewer.stage.replaceChildren();
-          report(COPY.MEDIA_FORMAT_UNSUPPORTED);
+
+      const element = preparePlayback(
+        media,
+        kind,
+        viewer.url,
+        {
+          signal,
+          onError: () => {
+            stopPlayback(element);
+            viewer.stage.replaceChildren();
+            report(COPY.MEDIA_FORMAT_UNSUPPORTED);
+          },
         },
-      });
+      );
+
       viewer.element = element;
+
       viewer.stage.classList.toggle(
         "archive-media-video",
         kind === "video" && !round,
       );
-      viewer.stage.classList.toggle("archive-media-audio", kind === "audio");
-      showPlayback(viewer.stage, element, kind, S.lang, enhanced);
+
+      viewer.stage.classList.toggle(
+        "archive-media-audio",
+        kind === "audio",
+      );
+
+      showPlayback(
+        viewer.stage,
+        element,
+        kind,
+        S.lang,
+        enhanced,
+      );
+
       report("");
     } else {
       report(COPY.MEDIA_DOCUMENT_VIEW);
     }
   } catch (error) {
     if (!alive()) return;
+
     report(
       error instanceof MediaTooLarge
         ? COPY.MEDIA_TOO_LARGE_TO_VIEW
@@ -1939,6 +1992,7 @@ async function previewMedia(id) {
     );
   }
 }
+
 function stopThumbnailReads() {
   thumbnailReads?.observer.disconnect();
   thumbnailReads?.controller.abort();
