@@ -1,5 +1,31 @@
 # Working on ThreadDock
 
+## Git identity for automated work
+
+- The repository owner has authorized agents (including dot, Codex and any
+  delegated agents) to make project changes under the owner's Git identity.
+  Every new agent-created commit must use the following author and committer:
+
+  ```sh
+  git config --local user.name andreichernov201
+  git config --local user.email 109844848+andreichernov201@users.noreply.github.com
+  ```
+
+- Before committing, verify both `git var GIT_AUTHOR_IDENT` and
+  `git var GIT_COMMITTER_IDENT`; correct any environment overrides. Before
+  pushing, verify the author and committer of each new agent-created commit.
+  If the required identity cannot be used, stop and ask the owner instead of
+  publishing under another identity.
+- Never use agent or model names, invented email addresses, or bot accounts as
+  Git authors or committers for agent-created changes. Do not insert agent
+  `Co-authored-by` trailers or self-attribution in commit messages, pull requests,
+  or project files. Use the owner's authorized GitHub connection for repository
+  changes; do not forge third-party identities or bypass access controls.
+- Preserve existing historical authors and genuine third-party attribution,
+  licensing notices, and required provenance. GitHub's own merge/signature
+  metadata is not an agent identity. Do not rewrite published history without
+  the owner's explicit approval.
+
 ## Where changes belong
 
 - `main.py` wires the application. `handlers/` handles Telegram updates, commands,
