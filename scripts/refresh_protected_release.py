@@ -31,6 +31,10 @@ CONTAINER = (
 )
 
 
+class PointerRecoveryError(RuntimeError):
+    """The runtime and release pointer need an operator check before a retry."""
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -166,11 +170,41 @@ def wait_for_public_app(origin, release):
             time.sleep(2)
 
 
+def restore_current(current, previous_link, previous_target, candidate_target):
+    """Restore the known pointer before replacing the verified candidate runtime."""
+    try:
+        actual = os.readlink(current)
+        if actual == previous_target:
+            return None
+        if actual != candidate_target:
+            raise PointerRecoveryError("Unexpected current link; left the candidate runtime in place")
+        try:
+            os.replace(previous_link, current)
+        except OSError:
+            # Reconcile the observed state even if the rename reported failure.
+            if os.readlink(current) != previous_target:
+                raise
+        if os.readlink(current) != previous_target:
+            raise PointerRecoveryError("Current link was not restored; left the candidate runtime in place")
+    except OSError as error:
+        raise PointerRecoveryError(
+            "Could not restore or verify current; left the candidate runtime in place"
+        ) from error
+    try:
+        _sync(current.parent)
+    except OSError as error:
+        # The pointer is visibly back on the previous release. Run the matching
+        # images, but do not claim a durable rollback when we cannot sync it.
+        return error
+    return None
+
+
 def refresh(before, after, packet_hash, *, apply):
     releases = BASE / "releases"
     previous, candidate = releases / before, releases / after
+    current = BASE / "current"
     with locked_cutover(BASE) as fence:
-        require((BASE / "current").resolve(strict=True) == previous, "Active release changed")
+        require(current.resolve(strict=True) == previous, "Active release changed")
         record = fence._read()
         require(record is not None and record[0] == WRITES_ALLOWED, "Protected cutover is not complete")
         volume = record[1].candidate_volume
@@ -241,45 +275,62 @@ def refresh(before, after, packet_hash, *, apply):
             )
 
         backup = BASE / "backups/protected" / f"refresh-{before[:7]}-to-{after[:7]}-{time.time_ns()}.tar.age"
-        phase = "stop old Core"
-        try:
-            docker("container", "update", "--restart", "no", bot)
-            docker("container", "stop", "--time", "45", bot, timeout=65)
-            phase = "snapshot protected volume"
-            digest = maintenance_snapshot.snapshot(
-                volume=volume,
-                verified_backup_image=new_packet["images"]["backup"],
-                recipients=public_recipients,
-                recipient_sha256=maintenance["recipient_sha256"],
-                destination=backup,
-                prove_quiescence=quiescent,
-            )
-            print(f"protected-snapshot-saved {backup.name} {digest}", flush=True)
-            phase = "start candidate and verify public Mini App"
-            start(candidate, new, "no")
-            verified = running(candidate, new, images, volume, "no")
-            require(inspect("caddy")[0] == caddy[0], "Caddy unexpectedly changed")
-            wait_for_public_app(origin, candidate)
-            require(running(candidate, new, images, volume, "no") == verified, "Candidate changed during acceptance")
-            docker("container", "update", "--restart", "unless-stopped", *verified)
-            require(running(candidate, new, images, volume) == verified, "Candidate restart policy did not persist")
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            print(f"protected-refresh-failed during {phase} ({type(error).__name__})", flush=True)
-            writers = docker("ps", "--no-trunc", "--quiet", "--filter", f"volume={volume}").decode().splitlines()
-            if writers:
-                require(writers == [inspect("bot")[0]], "Unexpected writer during rollback")
-                docker("container", "update", "--restart", "no", *writers)
-                docker("container", "stop", "--time", "45", *writers, timeout=65)
-            start(previous, old, "unless-stopped")
-            running(previous, old, images, volume)
-            wait_for_public_app(origin, previous)
-            print("protected-refresh-reverted-to-prior-images", flush=True)
-            raise
-        with tempfile.TemporaryDirectory(dir=BASE) as scratch:
-            link = Path(scratch) / "current"
-            link.symlink_to(candidate.relative_to(BASE))
-            os.replace(link, BASE / "current")
-            _sync(BASE)
+        # Prepare both links on the same filesystem before stopping the writer.
+        previous_target = os.readlink(current)
+        candidate_target = str(candidate.relative_to(BASE))
+        with tempfile.TemporaryDirectory(dir=BASE, ignore_cleanup_errors=True) as scratch:
+            previous_link = Path(scratch) / "previous"
+            candidate_link = Path(scratch) / "candidate"
+            previous_link.symlink_to(previous_target)
+            candidate_link.symlink_to(candidate_target)
+            phase = "stop old Core"
+            try:
+                docker("container", "update", "--restart", "no", bot)
+                docker("container", "stop", "--time", "45", bot, timeout=65)
+                phase = "snapshot protected volume"
+                digest = maintenance_snapshot.snapshot(
+                    volume=volume,
+                    verified_backup_image=new_packet["images"]["backup"],
+                    recipients=public_recipients,
+                    recipient_sha256=maintenance["recipient_sha256"],
+                    destination=backup,
+                    prove_quiescence=quiescent,
+                )
+                print(f"protected-snapshot-saved {backup.name} {digest}", flush=True)
+                phase = "start candidate and verify public Mini App"
+                start(candidate, new, "no")
+                verified = running(candidate, new, images, volume, "no")
+                require(inspect("caddy")[0] == caddy[0], "Caddy unexpectedly changed")
+                wait_for_public_app(origin, candidate)
+                require(
+                    running(candidate, new, images, volume, "no") == verified, "Candidate changed during acceptance"
+                )
+                docker("container", "update", "--restart", "unless-stopped", *verified)
+                require(running(candidate, new, images, volume) == verified, "Candidate restart policy did not persist")
+                phase = "publish current"
+                os.replace(candidate_link, current)
+                _sync(BASE)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                print(f"protected-refresh-failed during {phase} ({type(error).__name__})", flush=True)
+                pointer_sync_error = (
+                    restore_current(current, previous_link, previous_target, candidate_target)
+                    if phase == "publish current"
+                    else None
+                )
+                writers = docker("ps", "--no-trunc", "--quiet", "--filter", f"volume={volume}").decode().splitlines()
+                if writers:
+                    require(writers == [inspect("bot")[0]], "Unexpected writer during rollback")
+                    docker("container", "update", "--restart", "no", *writers)
+                    docker("container", "stop", "--time", "45", *writers, timeout=65)
+                start(previous, old, "unless-stopped")
+                running(previous, old, images, volume)
+                wait_for_public_app(origin, previous)
+                if pointer_sync_error is not None:
+                    raise PointerRecoveryError(
+                        "Previous runtime and current link restored, but the link could not be synced"
+                    ) from pointer_sync_error
+                print("protected-refresh-reverted-to-prior-images", flush=True)
+                raise
         print(f"protected-refresh-active {candidate.name}", flush=True)
 
 
@@ -301,6 +352,8 @@ def main():
         refresh(args.previous, args.candidate, args.verified_manifest_sha256, apply=args.apply)
     except ValueError as error:
         parser.exit(1, f"Protected refresh refused: {error}\n")
+    except PointerRecoveryError as error:
+        parser.exit(1, f"Protected refresh needs manual recovery: {error}. Verify host state before retrying.\n")
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Protected refresh could not complete ({type(error).__name__}). Check host state.\n")
 
