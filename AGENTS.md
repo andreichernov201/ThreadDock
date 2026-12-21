@@ -23,6 +23,10 @@ Update the relevant documentation when a change alters a documented contract.
   Telegram session and scope reads, writes, media, exports and deletions to that
   owner. Keep server-side authorization and CSRF checks on state-changing Mini App
   requests. Downloader access and archive access are checked independently.
+- Keep protected, disappearing and view-once attachment flags as status
+  metadata. Preserve the owner's access to available copies for viewing,
+  downloading, delivery in Telegram and copying to the configured private vault.
+  Availability depends on the saved copy or the file Telegram makes available.
 - Preserve ordering within each conversation and deduplication across mirrored
   Business updates. Recheck permissions before delivery. A restart can resume
   pending work, but an uncertain Telegram send must not trigger an automatic resend.

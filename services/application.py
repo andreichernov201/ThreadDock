@@ -51,9 +51,7 @@ class Application:
         self.pipeline = MediaPipeline(settings, database, http, executor=executor, media_root=media_root)
         self.delivery = TelegramDelivery(bot, database, settings)
         self.inline_videos = InlineVideos(settings, database, bot, self.pipeline)
-        self.queue = JobQueue(
-            settings, database, self.pipeline, self.delivery, prepare_activity=self.delivery.preparing
-        )
+        self.queue = JobQueue(settings, database, self.pipeline, self.delivery)
         self.archive = ArchiveService(
             settings, database, bot, blob_store=blob_store, media_admission=self.pipeline.admission
         )

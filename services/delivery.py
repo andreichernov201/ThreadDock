@@ -23,7 +23,6 @@ from core.errors import MediaError, MissingAsset
 from core.models import Asset, Destination, Job, MediaBundle
 from core.scheduling import upload_timeout
 from services.access import sender_permitted
-from services.chat_activity import ChatActivity, prepare_action, upload_action
 from services.comments import comment_caption
 from services.cookies import job_permitted
 from storage.database import Database
@@ -101,12 +100,6 @@ def sent_file_id(message, asset: Asset) -> str | None:
 class TelegramDelivery:
     def __init__(self, bot: Bot, database: Database, settings: Settings):
         self.bot, self.database, self.settings = bot, database, settings
-        self.activity = ChatActivity(bot, self.permitted)
-
-    def preparing(self, job: Job):
-        # Mirrored Business jobs can be prepared on both routes; only the chosen
-        # and permitted route should show an action when it actually uploads.
-        return self.activity.hold(job.destination, prepare_action(job.mode), enabled=not job.destination.business_id)
 
     def permitted(self, destination: Destination) -> bool:
         if destination.business_id:
@@ -172,14 +165,13 @@ class TelegramDelivery:
         options["request_timeout"] = upload_timeout(size, self._check_send(job))
         self.database.status(job.id, "sending")
         caption_options = {"caption": comment_caption(caption), "parse_mode": None} if caption else {}
-        with self.activity.hold(job.destination, upload_action(assets), uploading=True, enabled=bool(size)):
-            if len(assets) > 1:
-                return await send_group(self.bot, assets, inputs, options, caption_options)
-            options.update(caption_options)
-            result = await send_single(
-                self.bot, assets[0], inputs[0], options, title=bundle.title, markup=self.keyboard(job, bundle)
-            )
-            return [result]
+        if len(assets) > 1:
+            return await send_group(self.bot, assets, inputs, options, caption_options)
+        options.update(caption_options)
+        result = await send_single(
+            self.bot, assets[0], inputs[0], options, title=bundle.title, markup=self.keyboard(job, bundle)
+        )
+        return [result]
 
     async def deliver(self, job: Job, bundle: MediaBundle) -> None:
         if not self.database.business_delivery_allowed(job.id):

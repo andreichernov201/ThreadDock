@@ -117,6 +117,12 @@ const RU = {
   "TASK_STATUS_UNKNOWN":
     "Не удалось узнать результат. Проверьте чат с ботом или обновите экран.",
   "MEDIA_COPY_UNAVAILABLE": "Сохранённая копия файла недоступна.",
+  "MEDIA_LOADING": "Открываем сохранённую копию…",
+  "MEDIA_TOO_LARGE_TO_VIEW": "Файл слишком большой для просмотра здесь.",
+  "MEDIA_FORMAT_UNSUPPORTED": "Этот формат не открывается в Mini App.",
+  "MEDIA_DOCUMENT_VIEW": "Для этого файла нет предпросмотра.",
+  "MEDIA_EPHEMERAL": "Исчезающее вложение",
+  "MEDIA_EPHEMERAL_NO_COPY": "Сохранённой копии исчезающего вложения нет.",
 
   "INSIGHT_WEEKDAYS": ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"],
   "INSIGHT_MEDIA_NAMES": {
@@ -538,6 +544,13 @@ const EN = {
   "TASK_STATUS_UNKNOWN":
     "Could not check the result. Check the bot chat or refresh the screen.",
   "MEDIA_COPY_UNAVAILABLE": "The saved copy is unavailable.",
+  "MEDIA_LOADING": "Opening the saved copy…",
+  "MEDIA_TOO_LARGE_TO_VIEW": "This file is too large to open here.",
+  "MEDIA_FORMAT_UNSUPPORTED": "The Mini App can’t open this format.",
+  "MEDIA_DOCUMENT_VIEW": "There’s no preview for this file.",
+  "MEDIA_EPHEMERAL": "Disappearing attachment",
+  "MEDIA_EPHEMERAL_NO_COPY":
+    "There’s no saved copy of this disappearing attachment.",
   "INSIGHT_WEEKDAYS": [
     "Mon",
     "Tue",

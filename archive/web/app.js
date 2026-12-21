@@ -1,4 +1,16 @@
 import { catalogs, fill, normalizeLanguage } from "./texts.js";
+import {
+  boundedMediaBlob,
+  controlsWithin,
+  loadPlaybackControls,
+  MediaTooLarge,
+  playbackKind,
+  preparePlayback,
+  showPlayback,
+  stopPlayback,
+  THUMBNAIL_BYTES,
+  VIEWER_BYTES,
+} from "./playback.js";
 
 const tg = window.Telegram?.WebApp;
 
@@ -35,6 +47,7 @@ const icons = {
     '<rect x="3" y="5" width="14" height="14" rx="3"/><path d="m17 10 5-3v10l-5-3"/>',
   voice: '<path d="M3 11v2m4-5v8m5-12v16m5-12v8m4-5v2"/>',
   video_note: '<circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4z"/>',
+  play: '<path d="m9 6 10 6-10 6z"/>',
   sticker:
     '<path d="M20 14V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8z"/><path d="M14 20v-4a2 2 0 0 1 2-2h4M8 9h.01M14 9h.01M8 13c1 1 2 1.5 3 1.5"/>',
   document:
@@ -176,7 +189,7 @@ const startupMarkup = root.innerHTML;
 const modal = document.querySelector("#modal");
 let toastTimer, searchTimer;
 let viewRequest, pollRequest, chatsRequest, timezoneRequest, statisticsView;
-let pageObserver, thumbnailReads, detailRequest;
+let pageObserver, thumbnailReads, detailRequest, mediaViewer;
 
 class UserError extends Error {
   constructor(message, supportCode = "") {
@@ -270,7 +283,12 @@ class Client {
     if (!data) throw new UserError(COPY.ACTION_FAILED);
     return data;
   }
-  async media(id, { preview, head, signal = S.reads.signal } = {}) {
+  async media(id, {
+    preview,
+    head,
+    maxBytes = VIEWER_BYTES,
+    signal = S.reads.signal,
+  } = {}) {
     const epoch = S.epoch;
     const response = await fetch(
       `/api/media/${id}/${preview ? "preview" : "file"}`,
@@ -296,8 +314,12 @@ class Client {
       }
       throw apiError(response, result);
     }
+    if (epoch !== S.epoch || signal.aborted) {
+      await response.body?.cancel().catch(() => {});
+      throw new DOMException("Stale response", "AbortError");
+    }
     if (head || response.status === 204) return null;
-    const blob = await response.blob();
+    const blob = await boundedMediaBlob(response, maxBytes);
     if (epoch !== S.epoch || signal.aborted) {
       throw new DOMException("Stale response", "AbortError");
     }
@@ -367,6 +389,7 @@ function stopViewReads() {
 }
 function resetReads() {
   S.epoch++;
+  closeMediaViewer();
   clearTimeout(searchTimer);
   stopViewReads();
   detailRequest?.abort();
@@ -830,14 +853,19 @@ function galleryCard(media) {
     e(media.filename)
   }" id="preview-${media.id}" data-kind="${e(media.kind)}">${
     icon(attachmentGlyph(media.kind))
+  }${
+    media.status === "ready" && isVideo(media)
+      ? '<span aria-hidden="true" class="media-preview-play">' + icon("play") +
+        "</span>"
+      : ""
   }</button><div class="media-info"><strong>${
     e(media.filename)
   }</strong><small>${e(attachmentName(media.kind))} · ${
     size(media.size)
   }<span>${e(media.chat_title)}</span></small><span class="badge ${
     media.status === "ready" ? "green" : ""
-  }">${e(attachmentStatus(media))}</span>${
-    media.protected || (media.ephemeral && media.status !== "ready")
+  }">${e(attachmentStatus(media))}</span>${mediaLabels(media)}${
+    media.status !== "ready"
       ? ""
       : `<button class="text-button" data-action="send-media" data-id="${media.id}">${
         e(COPY.SEND_TO_TELEGRAM)
@@ -1305,6 +1333,8 @@ async function load(append = false, filters) {
 }
 async function navigate(view) {
   if (view === S.view && viewRequest) return;
+  if (mediaViewer && modal.open) modal.close();
+  closeMediaViewer();
   detailRequest?.abort();
   clearTimeout(searchTimer);
   S.view = view;
@@ -1357,6 +1387,7 @@ function statsPath({
 }
 function openModal(title, body, actions = "") {
   if (S.locked) return;
+  closeMediaViewer();
   modal.dataset.view = "";
   delete modal.dataset.media;
   modal.setAttribute("aria-label", title);
@@ -1466,6 +1497,7 @@ function versionText(version) {
   return `<div class="version-diff">${rows.join("")}</div>`;
 }
 async function openMessage(id, category, event) {
+  closeMediaViewer();
   detailRequest?.abort();
   const controller = new AbortController();
   detailRequest = controller;
@@ -1670,16 +1702,20 @@ function dropMedia(id) {
   if (cached) URL.revokeObjectURL(cached.url);
   S.urls.delete(id);
 }
-async function getMedia(media, { preview, signal } = {}) {
+async function getThumbnail(media, signal) {
   const cached = S.urls.get(media.id);
   if (cached) {
     S.urls.delete(media.id);
     S.urls.set(media.id, cached);
     return cached;
   }
-  const blob = await api.media(media.id, { preview, signal });
+  const blob = await api.media(media.id, {
+    preview: isVideo(media),
+    signal,
+    maxBytes: THUMBNAIL_BYTES,
+  });
   if (!blob) return null;
-  // The gallery and an open attachment can finish reading the same preview.
+  // Thumbnails never store bytes requested for the full-media viewer.
   if (S.urls.has(media.id)) return S.urls.get(media.id);
   const resource = {
     url: URL.createObjectURL(blob),
@@ -1705,102 +1741,258 @@ function isVideo(media) {
   return media.mime_type?.startsWith("video/") ||
     ["video", "live_photo", "video_note"].includes(media.kind);
 }
+function mediaLabels(media) {
+  return [
+    media.protected && media.status === "ready"
+      ? COPY.PROTECTED_ATTACHMENT
+      : "",
+    media.ephemeral ? COPY.MEDIA_EPHEMERAL : "",
+  ].filter(Boolean).map((text) =>
+    `<span class="badge media-tag">${e(text)}</span>`
+  ).join("");
+}
 function mediaImage(target, resource) {
   if (!target?.isConnected || !resource?.type.startsWith("image/")) return;
   const image = new Image();
   image.src = resource.url;
   image.alt = "";
   image.decoding = "async";
-  target.replaceChildren(image);
+  const play = target.querySelector(".media-preview-play");
+  if (play) target.replaceChildren(image, play);
+  else target.replaceChildren(image);
 }
 function showUnavailableMedia(media, message) {
-  const actions = media.protected || media.status === "protected" ||
-      media.status === "pending"
-    ? ""
-    : media.ephemeral
-    ? fill(COPY.RETRY_MEDIA_SAVE, media.id, e(COPY.RETRY_SAVING))
-    : fill(
-      COPY.PREVIEWMEDIA_TEMPLATE,
-      media.id,
-      e(COPY.SEND_TO_TELEGRAM),
-      media.id,
-    );
+  const actions = media.status === "pending" ? "" : fill(
+    COPY.PREVIEWMEDIA_TEMPLATE,
+    media.id,
+    e(COPY.SEND_TO_TELEGRAM),
+    media.id,
+  );
+
   const title = media.status === "pending"
     ? COPY.SAVING_FILE
-    : media.status === "remote" && !media.ephemeral
+    : media.status === "remote"
     ? COPY.IN_TELEGRAM
     : COPY.MEDIA_COPY_TITLE;
+
   openModal(
     media.filename,
-    statePanel("media-unavailable", title, title === message ? "" : message),
+    statePanel(
+      "media-unavailable",
+      title,
+      title === message ? "" : message,
+    ),
     actions,
   );
 }
+
+function closeMediaViewer() {
+  const viewer = mediaViewer;
+  if (!viewer) return;
+  mediaViewer = null;
+  viewer.controller.abort();
+  stopPlayback(viewer.element);
+  viewer.stage.replaceChildren();
+  viewer.download?.removeAttribute("href");
+  if (viewer.url) URL.revokeObjectURL(viewer.url);
+}
+
 async function previewMedia(id) {
+  if (S.locked) return;
+
   const media = S.items.find((item) => item.id === id) ||
     S.openMessage?.media?.find((item) => item.id === id);
-  if (!media) {
+
+  if (!media || !/^[a-f0-9]{32}$/.test(id)) {
     toast(COPY.MEDIA_UNAVAILABLE);
     return;
   }
+
   detailRequest?.abort();
-  if (media.status !== "ready" && !S.urls.has(id)) {
+
+  if (media.status !== "ready") {
     showUnavailableMedia(
       media,
-      media.ephemeral && !media.protected && media.status !== "pending"
-        ? COPY.EPHEMERAL_COPY_MISSING
-        : attachmentStatus(media),
+      attachmentStatus(media),
     );
     return;
   }
-  const controller = new AbortController();
-  detailRequest = controller;
-  const send = media.protected
-    ? ""
-    : `<button class="button primary" data-action="send-media" data-id="${id}">${
+
+  const send =
+    `<button class="button primary" data-action="send-media" data-id="${id}">${
       e(COPY.SEND_TO_TELEGRAM)
     }</button>`;
-  const info = `<p>${e(attachmentName(media.kind))} · ${
-    e(size(media.size))
-  }</p>`;
-  if (isVideo(media)) {
-    openModal(
-      media.filename,
-      '<div class="archive-video-preview"></div>' + info,
-      send,
-    );
-    modal.dataset.media = id;
-    const placeholder = modal.querySelector(".archive-video-preview");
-    getMedia(media, { preview: true, signal: controller.signal })
-      .then((image) => {
-        if (!controller.signal.aborted && modal.open) {
-          mediaImage(placeholder, image);
-        }
-      }).catch(() => {});
+
+  const download = `<a class="button" data-media-download download="${
+    e(media.filename)
+  }" hidden>${e(COPY.DOWNLOAD_ATTACHMENT)}</a>`;
+
+  const tentativeVideo = isVideo(media),
+    tentativeType = playbackKind(media.mime_type);
+
+  const round = media.kind === "video_note";
+
+  const stageClass = round
+    ? " archive-media-circle"
+    : tentativeVideo
+    ? " archive-media-video"
+    : "";
+
+  openModal(
+    media.filename,
+    `<div class="archive-media-stage${stageClass}">${
+      icon(attachmentGlyph(media.kind))
+    }</div>
+    <p class="archive-media-status" role="status">${e(COPY.MEDIA_LOADING)}</p>
+    <div class="archive-media-meta"><p>${e(attachmentName(media.kind))} · ${
+      e(size(media.size))
+    }</p>${mediaLabels(media)}</div>`,
+    download + send,
+  );
+
+  modal.dataset.view = "media";
+  modal.dataset.media = id;
+
+  const controller = new AbortController();
+
+  const viewer = {
+    controller,
+    stage: modal.querySelector(".archive-media-stage"),
+    download: modal.querySelector("[data-media-download]"),
+  };
+
+  detailRequest = controller;
+  mediaViewer = viewer;
+
+  const { signal } = controller;
+
+  const status = modal.querySelector(".archive-media-status");
+
+  const alive = () =>
+    mediaViewer === viewer &&
+    modal.open &&
+    !signal.aborted;
+
+  const report = (message) => {
+    status.textContent = message;
+    viewer.stage.removeAttribute("aria-busy");
+  };
+
+  viewer.stage.setAttribute("aria-busy", "true");
+
+  if (Number(media.size) > VIEWER_BYTES) {
+    report(COPY.MEDIA_TOO_LARGE_TO_VIEW);
     return;
   }
+
+  if (tentativeVideo && S.urls.has(id)) {
+    mediaImage(viewer.stage, S.urls.get(id));
+  }
+
+  const controls = tentativeVideo || tentativeType === "audio"
+    ? loadPlaybackControls()
+    : null;
+
   try {
-    const { url, type } = await getMedia(media, { signal: controller.signal });
-    if (controller.signal.aborted) return;
-    const element = media.kind === "document"
-      ? info
-      : type.startsWith("image/")
-      ? `<img class="full-media" src="${url}" alt="${e(media.filename)}">`
-      : type.startsWith("audio/")
-      ? `<audio class="full-media" src="${url}" controls preload="metadata"></audio>`
-      : info;
-    const download = `<a class="button" href="${url}" download="${
-      e(media.filename)
-    }">${e(COPY.DOWNLOAD_ATTACHMENT)}</a>`;
-    openModal(media.filename, element, download + send);
-    modal.dataset.media = id;
-  } catch (error) {
-    if (controller.signal.aborted || S.locked || error.name === "AbortError") {
+    const blob = await api.media(id, { signal });
+
+    if (!alive()) return;
+
+    if (!blob) {
+      report(COPY.MEDIA_COPY_UNAVAILABLE);
       return;
     }
-    showUnavailableMedia(media, error.message);
+
+    const kind = playbackKind(blob.type);
+
+    if (kind === "file" && !viewer.download) {
+      report(COPY.MEDIA_FORMAT_UNSUPPORTED);
+      return;
+    }
+
+    viewer.url = URL.createObjectURL(blob);
+
+    if (viewer.download) {
+      viewer.download.href = viewer.url;
+      viewer.download.hidden = false;
+    }
+
+    if (kind === "image") {
+      const image = new Image();
+
+      viewer.element = image;
+      image.className = "full-media";
+      image.alt = media.filename;
+      image.decoding = "async";
+
+      image.addEventListener("error", () => {
+        image.remove();
+        report(COPY.MEDIA_FORMAT_UNSUPPORTED);
+      }, { once: true, signal });
+
+      image.src = viewer.url;
+
+      viewer.stage.replaceChildren(image);
+
+      report("");
+    } else if (kind === "video" || kind === "audio") {
+      const enhanced = await controlsWithin(
+        controls ?? loadPlaybackControls(),
+      );
+
+      if (!alive()) return;
+
+      const element = preparePlayback(
+        media,
+        kind,
+        viewer.url,
+        {
+          signal,
+          onError: () => {
+            stopPlayback(element);
+            viewer.stage.replaceChildren();
+            report(COPY.MEDIA_FORMAT_UNSUPPORTED);
+          },
+        },
+      );
+
+      viewer.element = element;
+
+      viewer.stage.classList.toggle(
+        "archive-media-video",
+        kind === "video" && !round,
+      );
+
+      viewer.stage.classList.toggle(
+        "archive-media-audio",
+        kind === "audio",
+      );
+
+      showPlayback(
+        viewer.stage,
+        element,
+        kind,
+        S.lang,
+        enhanced,
+      );
+
+      report("");
+    } else {
+      report(COPY.MEDIA_DOCUMENT_VIEW);
+    }
+  } catch (error) {
+    if (!alive()) return;
+
+    report(
+      error instanceof MediaTooLarge
+        ? COPY.MEDIA_TOO_LARGE_TO_VIEW
+        : error instanceof UserError
+        ? error.message
+        : COPY.MEDIA_COPY_UNAVAILABLE,
+    );
   }
 }
+
 function stopThumbnailReads() {
   thumbnailReads?.observer.disconnect();
   thumbnailReads?.controller.abort();
@@ -1823,7 +2015,7 @@ function loadThumbnails(append = false) {
         const media = candidates.get(target.dataset.id);
         if (!media || !target.isConnected) continue;
         active++;
-        getMedia(media, { preview: isVideo(media), signal: controller.signal })
+        getThumbnail(media, controller.signal)
           .then((resource) => {
             if (!controller.signal.aborted) mediaImage(target, resource);
           }).catch(() => {}).finally(() => {
@@ -1845,7 +2037,8 @@ function loadThumbnails(append = false) {
   for (const media of S.items) {
     if (
       media.status === "ready" &&
-      ((media.kind === "photo" && media.size <= 1024 * 1024) || isVideo(media))
+      ((media.kind === "photo" && media.size <= THUMBNAIL_BYTES) ||
+        isVideo(media))
     ) {
       candidates.set(media.id, media);
     }
@@ -2099,6 +2292,7 @@ document.addEventListener("click", async (event) => {
       if (modal.open) modal.close();
       await load();
     } else if (action === "close-modal") {
+      closeMediaViewer();
       detailRequest?.abort();
       modal.close();
     } else if (action === "export") exportModal();
@@ -2710,9 +2904,15 @@ setInterval(async () => {
     if (pollRequest === controller) pollRequest = null;
   }
 }, 10000);
-modal.addEventListener("cancel", () => detailRequest?.abort());
+modal.addEventListener("cancel", () => {
+  closeMediaViewer();
+  detailRequest?.abort();
+});
 modal.addEventListener("close", () => {
-  if (!modal.open) detailRequest?.abort();
+  if (!modal.open) {
+    closeMediaViewer();
+    detailRequest?.abort();
+  }
   showTaskProgress();
 });
 window.visualViewport?.addEventListener("resize", fitViewport);
@@ -2720,6 +2920,7 @@ window.visualViewport?.addEventListener("scroll", fitViewport);
 document.addEventListener("focusin", fitViewport);
 document.addEventListener("focusout", () => requestAnimationFrame(fitViewport));
 window.addEventListener("pagehide", (event) => {
+  closeMediaViewer();
   if (!event.persisted) return;
   S.token = S.csrf = "";
   clearPrivate();

@@ -3,10 +3,20 @@ const http = require("node:http");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const os = require("node:os");
 
 (async () => {
     const { createArchiveFixture } = await import("./archive_fixture.mjs");
     const root = path.resolve("archive/web");
+    const webSource = await fs.readFile("archive/web.py", "utf8");
+    const csp = webSource.match(/"Content-Security-Policy": "([^"]+)"/)[1];
+    const sampleDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "td-playback-"));
+    async function mediaSample(name, ...args) {
+        const output = path.join(sampleDirectory, name);
+        execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", ...args, output], { timeout: 10000 });
+        return fs.readFile(output);
+    }
     const types = {
         ".html": "text/html",
         ".js": "text/javascript",
@@ -24,6 +34,8 @@ const assert = require("node:assert/strict");
             ![
                 "index.html",
                 "app.js",
+                "playback.js",
+                "videojs-10.9.0.js",
                 "style.css",
                 "texts.js",
                 "statistics.js",
@@ -36,7 +48,10 @@ const assert = require("node:assert/strict");
             return;
         }
         try {
-            res.writeHead(200, { "Content-Type": types[path.extname(file)] });
+            res.writeHead(200, {
+                "Content-Type": types[path.extname(file)],
+                "Content-Security-Policy": csp,
+            });
             res.end(await fs.readFile(path.join(root, file)));
         } catch {
             res.writeHead(500).end();
@@ -46,7 +61,9 @@ const assert = require("node:assert/strict");
     let browser;
     try {
         browser = await chromium.launch({
-            channel: "chromium",
+            ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+                ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE }
+                : { channel: "chromium" }),
             args: ["--disable-gpu"],
         });
         const page = await browser.newPage({
@@ -561,6 +578,8 @@ const assert = require("node:assert/strict");
         await sendPage.close();
 
         const layout = await browser.newPage({ viewport: { width: 320, height: 750 } });
+        const playerRequests = [];
+        layout.on("request", (req) => playerRequests.push(req.url()));
         layout.on("pageerror", (error) => errors.push(error.message));
         await layout.route("https://telegram.org/**", (route) => route.abort());
         await layout.addInitScript(() => {
@@ -569,6 +588,10 @@ const assert = require("node:assert/strict");
             const createURL = URL.createObjectURL.bind(URL);
             window.createdURLs = [];
             window.revoked = [];
+            window.cspViolations = [];
+            document.addEventListener("securitypolicyviolation", (event) => {
+                window.cspViolations.push([event.violatedDirective, event.blockedURI]);
+            });
             URL.createObjectURL = (blob) => {
                 const url = createURL(blob);
                 window.createdURLs.push(url);
@@ -581,13 +604,26 @@ const assert = require("node:assert/strict");
         });
         const layoutApi = createArchiveFixture();
         const longName = "VeryLongSyntheticConversationName".repeat(4);
-        const kinds = ["photo", "video", "voice", "video_note", "document"];
-        const types = ["image/jpeg", "video/mp4", "audio/ogg", "video/mp4", "application/pdf"];
+        const samples = await Promise.all([
+            mediaSample("image.jpg", "-f", "lavfi", "-i", "testsrc2=size=128x72", "-frames:v", "1", "-threads", "1"),
+            mediaSample("video.mp4", "-f", "lavfi", "-i", "testsrc2=size=192x108:rate=15",
+                "-t", "4", "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart"),
+            mediaSample("voice.ogg", "-f", "lavfi", "-i", "sine=frequency=482", "-t", "4", "-c:a", "libopus"),
+            mediaSample("circle.mp4", "-f", "lavfi", "-i", "testsrc2=size=128x128:rate=15",
+                "-t", "4", "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", "-movflags", "+faststart"),
+            Buffer.from("%PDF-1.4\n% synthetic non-playable document\n"),
+        ]);
+        const kinds = ["photo", "video", "voice", "video_note", "document", "animation"];
+        const types = ["image/jpeg", "video/mp4", "audio/ogg", "video/mp4", "application/pdf", "video/mp4"];
+        samples.push(samples[1]);
         const testMedia = kinds.map((kind, i) => ({
-            id: String(i).repeat(32), kind, mime_type: types[i], filename: kind + "-fixture." + ["jpg", "mp4", "ogg", "mp4", "pdf"][i],
-            size: 128, chat_title: longName, status: "ready",
+            id: String(i).repeat(32), kind, mime_type: types[i], filename: kind + "-fixture." + ["jpg", "mp4", "ogg", "mp4", "pdf", "mp4"][i],
+            size: samples[i].length, chat_title: longName, status: "ready",
+            protected: kind === "video_note" ? 1 : 0, ephemeral: kind === "voice" ? 1 : 0,
         }));
         const expired = { ...testMedia[0], id: "f".repeat(32), filename: "expired-fixture.jpg", status: "remote", ephemeral: 1 };
+        const large = { ...testMedia[1], id: "b".repeat(32), filename: "large-fixture.mp4", size: 129 * 1024 * 1024 };
+        const broken = { ...testMedia[1], id: "c".repeat(32), filename: "broken-fixture.mp4" };
         const layoutRequests = [];
         const webp = Buffer.from("UklGRjYAAABXRUJQVlA4ICoAAACwAQCdASoQABAAAgA0JaACdLoABDAAAP7eEn/wQW1Hphx4f9x2Buu8QAA=", "base64");
         const farVideo = { ...testMedia[1], id: "9".repeat(32), filename: "offscreen.mp4" };
@@ -600,9 +636,9 @@ const assert = require("node:assert/strict");
             ...Array.from({ length: 24 }, (_, i) => ({
                 ...testMedia[4], id: (100 + i).toString(16).padStart(32, "0"), filename: `fixture-${i}.pdf`,
             })),
-            farVideo,
+            farVideo, large, broken,
         ];
-        let holdStats, holdDetail, holdPreview, statsStarted, detailStarted, previewStarted;
+        let holdStats, holdDetail, holdMedia, statsStarted, detailStarted, mediaStarted;
         const typedRecord = {
             id: 501, chat_id: 1, chat_title: longName, body: "Synthetic alpha record",
             sent_at: Math.floor(Date.now() / 1000), kind: "view_once", category: "view_once",
@@ -650,10 +686,6 @@ const assert = require("node:assert/strict");
             }
             if (endpoint.endsWith("/preview")) {
                 assert.match(request.headers().authorization, /^Bearer owner-[ab]$/);
-                if (holdPreview) {
-                    previewStarted();
-                    await holdPreview;
-                }
                 return route.fulfill({ contentType: "image/webp", body: webp }).catch(() => {});
             }
             if (endpoint.endsWith("/file")) {
@@ -667,8 +699,18 @@ const assert = require("node:assert/strict");
                             <circle cx="50%" cy="50%" r="23" fill="#8fc7a5"/></svg>`,
                     });
                 }
-                const file = testMedia.find(({ id }) => endpoint.includes(id));
-                return route.fulfill({ contentType: file?.mime_type || "application/octet-stream", body: "synthetic media" });
+                const index = testMedia.findIndex(({ id }) => endpoint === `/api/media/${id}/file`);
+                assert.match(request.headers().authorization, /^Bearer owner-[ab]$/);
+                assert.equal(target.search, "");
+                if (holdMedia && index === 1) {
+                    mediaStarted();
+                    await holdMedia;
+                }
+                const body = samples[index] || Buffer.from("synthetic unsupported codec");
+                return route.fulfill({
+                    contentType: index >= 0 ? testMedia[index].mime_type : broken.mime_type,
+                    body,
+                }).catch(() => {});
             }
             if (endpoint === "/api/stats" && holdStats) {
                 statsStarted();
@@ -688,37 +730,64 @@ const assert = require("node:assert/strict");
         assert.deepEqual(await layout.locator(".media-attachment[data-kind]").evaluateAll((nodes) => nodes.map((node) => node.dataset.kind)), [...kinds, "photo"]);
         await screenshot("layout-typed-attachments-320", layout);
         await layout.locator(`[data-id="${expired.id}"]`).click();
-        await layout.getByText("Для отправки нужна сохранённая копия.", { exact: true }).waitFor();
+        await layout.locator('dialog [data-action="send-media"]').waitFor();
         assert(!layoutRequests.includes(`/api/media/${expired.id}/file`));
         await layout.locator('dialog button[data-action="close-modal"]').click();
         const firstVideo = testMedia[1];
-        const videoPreviewPath = `/api/media/${firstVideo.id}/preview`;
-        let releasePreview;
-        holdPreview = new Promise((resolve) => { releasePreview = resolve; });
-        const startingPreview = new Promise((resolve) => { previewStarted = resolve; });
+        const videoFilePath = `/api/media/${firstVideo.id}/file`;
+        let releaseMedia;
+        holdMedia = new Promise((resolve) => { releaseMedia = resolve; });
+        const startingMedia = new Promise((resolve) => { mediaStarted = resolve; });
         await layout.locator(".event-row").first().click();
         await layout.locator(`[data-id="${firstVideo.id}"]`).click();
-        await startingPreview;
-        const cancelledPreview = layout.waitForEvent("requestfailed", {
-            predicate: (request) => new URL(request.url()).pathname === videoPreviewPath,
+        await startingMedia;
+        const cancelledMedia = layout.waitForEvent("requestfailed", {
+            predicate: (request) => new URL(request.url()).pathname === videoFilePath,
         });
         await layout.locator('dialog button[data-action="close-modal"]').click();
-        await cancelledPreview;
-        releasePreview();
-        holdPreview = null;
+        await cancelledMedia;
+        releaseMedia();
+        holdMedia = null;
+        assert.equal(await layout.locator("dialog video").count(), 0);
 
-        const previewSelectors = ["img.full-media", ".archive-video-preview img", "audio.full-media", ".archive-video-preview img", "a[download]"];
+        const previewSelectors = ["img.full-media", "video.archive-av", "audio.archive-av", "video.archive-av", "a[download]", "video.archive-av"];
         for (const [i, file] of testMedia.entries()) {
             await layout.locator(".event-row").first().click();
             await layout.locator(`[data-id="${file.id}"]`).click();
-            await layout.locator("dialog " + previewSelectors[i]).waitFor();
-            if (file.mime_type === "video/mp4") {
-                assert.equal(await layout.locator("dialog video, dialog a[download]").count(), 0);
-                assert(await layout.locator('dialog [data-action="send-media"]').isVisible());
-                assert(!layoutRequests.includes(`/api/media/${file.id}/file`));
+            const preview = layout.locator("dialog " + previewSelectors[i]);
+            await preview.waitFor({ state: i === 2 ? "attached" : "visible" });
+            assert(await layout.locator('dialog [data-action="send-media"]').isVisible());
+            await layout.locator("dialog [download]:visible").waitFor();
+            if (file.protected || file.ephemeral) {
+                assert(await layout.getByText(file.protected ? "Защищённое вложение" : "Исчезающее вложение", { exact: true }).isVisible());
             }
-            await layout.locator('dialog button[data-action="close-modal"]').click();
+            if (file.mime_type.startsWith("video/") || file.mime_type.startsWith("audio/")) {
+                await layout.waitForFunction(() => document.querySelector("dialog .archive-av")?.readyState >= 1);
+                const stage = layout.locator('dialog [data-playback="videojs"]');
+                await stage.waitFor();
+                const button = stage.locator("media-play-button:visible").first();
+                await button.waitFor();
+                const localURL = await preview.getAttribute("src");
+                assert(localURL.startsWith(`blob:${new URL(url).origin}/`));
+                if (file.kind === "video_note") {
+                    assert(await preview.evaluate((element) => element.playsInline &&
+                        getComputedStyle(element).clipPath.startsWith("circle(")));
+                    await screenshot("layout-circle-player-320", layout);
+                }
+                await button.click();
+                await layout.waitForFunction(() => document.querySelector("dialog .archive-av")?.currentTime > 0.1);
+                assert(!(await preview.evaluate((element) => element.paused)));
+                const instance = await preview.elementHandle();
+                await layout.locator('dialog button[data-action="close-modal"]').click();
+                assert(await instance.evaluate((element) => element.paused && !element.hasAttribute("src")));
+                assert(await layout.evaluate((resource) => window.revoked.includes(resource), localURL));
+            } else {
+                await layout.locator('dialog button[data-action="close-modal"]').click();
+            }
         }
+        assert.equal(playerRequests.filter((u) => u.endsWith("/assets/videojs-10.9.0.js")).length, 1);
+        assert(playerRequests.every((u) => u.startsWith(url) || u.startsWith("blob:") || u.startsWith("https://telegram.org/")));
+        assert.deepEqual(await layout.evaluate(() => window.cspViolations), []);
 
         async function checkGalleryPreviews() {
             for (const photo of photos) {
@@ -765,6 +834,15 @@ const assert = require("node:assert/strict");
         await layout.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
         await checkGalleryPreviews();
         await screenshot("layout-gallery-video-preview-1200", layout);
+        for (const [file, text] of [
+            [broken, "Этот формат не открывается в Mini App."],
+            [large, "Файл слишком большой для просмотра здесь."],
+        ]) {
+            await layout.locator(`#preview-${file.id}`).click();
+            await layout.getByText(text, { exact: true }).waitFor();
+            await layout.locator('dialog button[data-action="close-modal"]').click();
+        }
+        assert(!layoutRequests.includes(`/api/media/${large.id}/file`));
         await layout.locator('.bottom-nav [data-view="feed"]').click();
         await layout.getByText("Synthetic alpha record", { exact: true }).waitFor();
         await layout.setViewportSize({ width: 320, height: 750 });
@@ -864,6 +942,57 @@ const assert = require("node:assert/strict");
         assert(await layout.evaluate((minimum) =>
             window.createdURLs.length >= minimum && window.createdURLs.every((url) => window.revoked.includes(url)), kinds.length));
         await layout.close();
+
+        // Simulate an older browser or a missing optional bundle. The archive stays playable.
+        const native = await browser.newPage({ viewport: { width: 390, height: 844 } });
+        native.on("pageerror", (error) => errors.push(error.message));
+        await native.route("https://telegram.org/**", (route) => route.abort());
+        await native.route("**/assets/videojs-10.9.0.js", (route) => route.abort());
+        await native.addInitScript(() => {
+            window.Telegram = { WebApp: { initData: "fixture", ready() {}, expand() {}, onEvent() {} } };
+            const revoke = URL.revokeObjectURL.bind(URL);
+            window.lockRevoked = [];
+            URL.revokeObjectURL = (url) => {
+                window.lockRevoked.push(url);
+                revoke(url);
+            };
+        });
+        await native.route("**/api/**", async (route) => {
+            const request = route.request();
+            const target = new URL(request.url());
+            if (target.pathname === "/api/gallery") return route.fulfill({ json: { items: [testMedia[1]] } });
+            if (target.pathname.endsWith("/preview")) return route.fulfill({ contentType: "image/webp", body: webp });
+            if (target.pathname.endsWith("/file")) {
+                assert.match(request.headers().authorization, /^Bearer /);
+                return route.fulfill({ contentType: "video/mp4", body: samples[1] });
+            }
+            const json = await layoutApi.request(target, { method: request.method(), body: request.postDataJSON() });
+            if (target.pathname === "/api/auth") {
+                json.session.owner = { ...json.session.owner, has_pin: true, auto_lock: 300 };
+            }
+            return route.fulfill({ json });
+        });
+        await native.goto(url);
+        await native.locator('.bottom-nav [data-view="gallery"]').click();
+        await native.locator(`#preview-${firstVideo.id}`).click();
+        const nativeVideo = native.locator('dialog [data-playback="native"] video[controls]');
+        await nativeVideo.waitFor();
+        await native.waitForFunction(() => document.querySelector("dialog video")?.readyState >= 1);
+        const active = await nativeVideo.elementHandle();
+        const activeURL = await nativeVideo.getAttribute("src");
+        await active.evaluate(async (element) => {
+            element.muted = true;
+            await element.play();
+        });
+        await native.evaluate(() => {
+            Object.defineProperty(document, "hidden", { value: true, configurable: true });
+            document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await native.locator("#unlock-form").waitFor();
+        assert(await active.evaluate((element) => element.paused && !element.hasAttribute("src") && !element.isConnected));
+        assert(await native.evaluate((resource) => window.lockRevoked.includes(resource), activeURL));
+        assert.equal(await native.locator("dialog[open]").count(), 0);
+        await native.close();
 
         const states = await browser.newPage({ viewport: { width: 390, height: 844 }, reducedMotion: "reduce" });
         states.on("pageerror", (error) => errors.push(error.message));
@@ -982,12 +1111,13 @@ const assert = require("node:assert/strict");
         await screenshot("mobile-calendar-keyboard", states);
         await states.close();
         assert.deepEqual(errors, []);
-        console.log("UI_CHECK_PASSED 320–1200px, keyboard and contrast, event details and deletion, recovery states, session isolation");
+        console.log("UI_CHECK_PASSED 320–1200px, keyboard and contrast, event details, media playback, recovery states, session isolation");
     } finally {
         try {
             await browser?.close();
         } finally {
             server.close();
+        await fs.rm(sampleDirectory, { recursive: true, force: true });
         }
     }
 })().catch((error) => {

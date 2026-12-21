@@ -1,5 +1,10 @@
 import { catalogs, fill, messageCount } from "../archive/web/texts.js";
 import { createArchiveFixture } from "./archive_fixture.mjs";
+import {
+  boundedMediaBlob,
+  MediaTooLarge,
+  playbackKind,
+} from "../archive/web/playback.js";
 
 const COPY = catalogs.ru;
 
@@ -107,4 +112,39 @@ Deno.test("Message counts use the selected locale’s plural forms", () => {
     assert(messageCount("ru", Number(amount)) === `${amount} ${word}`, amount);
   }
   assert(messageCount("en", 21) === "21 messages");
+});
+
+Deno.test("Modal media is size-bounded even without Content-Length", async () => {
+  let cancelled = false;
+  const bytes = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(8));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const response = new Response(bytes);
+  try {
+    await boundedMediaBlob(response, 4);
+    throw new Error("Oversized body was accepted");
+  } catch (error) {
+    assert(error instanceof MediaTooLarge, "Oversized body had wrong error");
+  }
+  assert(cancelled, "Oversized stream continued");
+  const file = await boundedMediaBlob(
+    new Response(new Uint8Array(4), {
+      headers: { "Content-Type": "video/mp4" },
+    }),
+    4,
+  );
+  assert(
+    file.size === 4 && file.type === "video/mp4",
+    "Valid media was changed",
+  );
+  assert(playbackKind(file.type) === "video", "Video was not recognized");
+  assert(
+    playbackKind("image/svg+xml") === "file",
+    "Untrusted SVG was treated as previewable",
+  );
 });

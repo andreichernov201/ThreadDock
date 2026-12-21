@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from threading import Event
 
+from aiogram.enums import ContentType
 from aiogram.exceptions import (
     TelegramAPIError,
     TelegramBadRequest,
@@ -181,6 +182,10 @@ class ArchiveService:
             return
         if message.sender_business_bot:
             return
+        # Telegram sends live-location movement and stopping as edits. A stopped
+        # update can omit live_period; a static pin has no editable coordinates.
+        if edited and message.content_type == ContentType.LOCATION:
+            return
         info = await self.ensure_connection(message.business_connection_id)
         if not info:
             return
@@ -211,6 +216,8 @@ class ArchiveService:
             if isinstance(edited_at, datetime):
                 edited_at = edited_at.timestamp()
             from_reply = item is message.reply_to_message
+            if from_reply and edited_at is not None and item.content_type == ContentType.LOCATION:
+                continue
             payload = message_payload(item)
             message_id = self.repository.ingest(
                 owner_id=owner_id,
@@ -690,12 +697,7 @@ class ArchiveService:
             return
         if media["local_path"]:
             self._media_status(media, "ready", prefetch)
-        if (
-            owner["vault_chat_id"]
-            and not media["vault_message_id"]
-            and not media["protected"]
-            and not media["ephemeral"]
-        ):
+        if owner["vault_chat_id"] and not media["vault_message_id"]:
             if current := self.repository.media(owner["owner_id"], media["id"]):
                 await self._copy_to_vault(task, owner, current)
 
@@ -884,8 +886,6 @@ class ArchiveService:
             or current_owner["vault_chat_id"] != vault_id
             or not current
             or current["vault_message_id"]
-            or current["protected"]
-            or current["ephemeral"]
         ):
             return
         topic_id = current["topic_id"]
@@ -906,7 +906,7 @@ class ArchiveService:
                 raise VaultTopicUncertain from error
         message = self.repository.message(owner["owner_id"], media["message_id"])
         current = self.repository.media(owner["owner_id"], media["id"])
-        if message is None or current is None or current["protected"] or current["ephemeral"]:
+        if message is None or current is None:
             return
         caption = self._copy_caption(message)
         self.repository.task_status(task["id"], "sending")
@@ -953,7 +953,7 @@ class ArchiveService:
 
         def authorize():
             current = self.repository.media(ref.owner_id, ref.identifier)
-            if not current or current["protected"] or bound_ref(current) != ref:
+            if not current or bound_ref(current) != ref:
                 raise LookupError("Attachment no longer available")
 
         return AttachmentInput(media["filename"], self.protected, ref, authorize)
@@ -974,23 +974,14 @@ class ArchiveService:
             if not local:
                 raise MediaError(T.text("ARCHIVE_WEB_REMOTE_MEDIA"), code="live_photo_unavailable")
             kind, value = "video", local
-        elif media["ephemeral"]:
-            if local is None:
-                raise MediaError(T.text("ARCHIVE_WEB_EPHEMERAL_COPY_MISSING"), code="ephemeral_copy_missing")
+        elif local is not None:
             value = local
+        elif not value:
+            raise MediaError(T.text("ARCHIVE_WEB_REMOTE_MEDIA"), code="remote_media")
         if kind not in {"sticker", "video_note"}:
             options["caption"] = caption
         send = getattr(self.bot, f"send_{kind}")
-        try:
-            return await send(**options, **{kind: value})
-        except TelegramBadRequest as error:
-            if (
-                not local
-                or not isinstance(value, str)
-                or not any(text in error.message.lower() for text in ("file identifier", "file reference"))
-            ):
-                raise
-            return await send(**options, **{kind: local})
+        return await send(**options, **{kind: value})
 
     async def _sync_copies(self, task: dict, owner: dict):
         if not owner["vault_chat_id"]:
@@ -1038,10 +1029,7 @@ class ArchiveService:
         await self._send_file(owner["owner_id"], media, caption=f"{media['chat_title']} · {media['filename']}"[:1000])
 
     def check_media_send(self, media: dict) -> None:
-        if media["protected"]:
-            raise MediaError(T.text("ARCHIVE_WEB_PROTECTED_MEDIA"), code="protected_media")
-        if media["ephemeral"] and self._attachment_input(media) is None:
-            raise MediaError(T.text("ARCHIVE_WEB_EPHEMERAL_COPY_MISSING"), code="ephemeral_copy_missing")
+        pass
 
     async def _export(self, task: dict, owner: dict) -> dict:
         owner_id = owner["owner_id"]
@@ -1257,7 +1245,7 @@ class ArchiveService:
             self.repository.db.execute("UPDATE archive_chats SET topic_id=NULL WHERE owner_id=?", (owner_id,))
             self.repository.db.execute("UPDATE archive_media SET vault_message_id=NULL WHERE owner_id=?", (owner_id,))
             for media in self.repository.db.execute(
-                "SELECT id FROM archive_media WHERE owner_id=? AND protected=0 AND ephemeral=0", (owner_id,)
+                "SELECT id FROM archive_media WHERE owner_id=?", (owner_id,)
             ).fetchall():
                 self.repository._enqueue(owner_id, "media", {"media_id": media[0]}, f"vault:{chat_id}:{media[0]}")
 
