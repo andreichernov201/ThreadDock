@@ -103,7 +103,8 @@ test("actual candidate page to Dispatcher, scoped browser audio, erasure and pau
     await audible.evaluate((audio) => audio.play());
     await owner.waitForFunction(() => document.querySelector("#vault-media-body audio")?.currentTime > 0);
     await owner.locator("#vault-media button[type='submit']").click();
-    assert.equal(await owner.locator("#vault-media-body audio").count(), 0);
+    await audible.waitFor({ state: "detached", timeout: 5000 });
+    assert.equal(await audible.count(), 0);
 
     await fixture.send({ step: "erase-author" });
     await loadTimeline(owner, [KEPT], [EDIT]);

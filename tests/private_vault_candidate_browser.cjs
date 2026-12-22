@@ -89,6 +89,8 @@ async function openMedia(page) {
   assert.equal(metadata.noDownload, true);
   await page.locator("#vault-media button").click();
   await page.locator("#vault-media").waitFor({ state: "hidden" });
+  // The dialog hides before its queued close event removes the player.
+  await media.waitFor({ state: "detached", timeout: 5000 });
   assert.equal(await media.count(), 0);
   assert.ok(await page.evaluate((href) => globalThis.revokedURLs.includes(href), metadata.url));
 }
