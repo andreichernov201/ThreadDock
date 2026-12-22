@@ -36,7 +36,14 @@ from archive.blobs import (
 )
 from archive.config import PREFETCH_TTL, ArchiveSettings
 from archive.exports import bundle_export, iter_bundle_parts, write_export
-from archive.intake import captured_messages
+from archive.intake import (
+    ArchiveIngressRoute,
+    ArchiveIngressRouting,
+    ArchiveWriteMode,
+    VaultCaptureDenied,
+    VaultCaptureResult,
+    captured_messages,
+)
 from archive.outbox import VaultTopicBusy, VaultTopicUncertain
 from archive.previews import VideoPreviews
 from archive.protected import (
@@ -95,10 +102,12 @@ class ArchiveService:
         *,
         blob_store: ArchiveBlobStore | ProtectedBlobStore | None = None,
         media_admission: asyncio.BoundedSemaphore | None = None,
+        ingress: ArchiveIngressRouting | None = None,
     ):
         self.settings, self.database, self.bot = settings, database, bot
         self.config = config or ArchiveSettings.from_environment()
         self.repository = ArchiveRepository(database)
+        self._ingress = ingress
         self.previews = VideoPreviews(
             settings.ffmpeg,
             RemoteMedia.offline_preview(settings, admission=media_admission)
@@ -148,52 +157,157 @@ class ArchiveService:
     def owner_lock(self, owner_id: int) -> asyncio.Lock:
         return self._locks.setdefault(owner_id, asyncio.Lock())
 
-    def connection_changed(self, connection) -> None:
+    def _ingress_mode(self, owner_id: int) -> ArchiveWriteMode | None:
+        if self._ingress is None:
+            return ArchiveWriteMode.LEGACY
+        try:
+            mode = self._ingress.mode_for(owner_id)
+        except Exception:
+            return None
+        return mode if isinstance(mode, ArchiveWriteMode) else None
+
+    def _save_legacy_connection(self, connection) -> None:
         rights = connection.rights.model_dump(exclude_none=True) if connection.rights else {}
         self.repository.save_connection(
             connection.id, connection.user.id, connection.is_enabled, rights, connected_at=connection.date.timestamp()
         )
 
-    async def ensure_connection(self, identifier: str) -> dict | None:
+    def connection_changed(self, connection) -> None:
+        if self._ingress_mode(connection.user.id) is ArchiveWriteMode.LEGACY:
+            self._save_legacy_connection(connection)
+
+    async def ensure_connection(self, identifier: str) -> ArchiveIngressRoute | None:
         info = self.database.connection_info(identifier)
+        connection = None
         if info is None:
             connection = await self.bot.get_business_connection(identifier)
+            if connection.id != identifier:
+                return None
             self.database.save_connection(
                 connection.id,
                 connection.user.id,
                 connection.is_enabled,
                 bool(connection.rights and connection.rights.can_reply),
             )
-            self.connection_changed(connection)
             info = self.database.connection_info(identifier)
-        elif self.repository.connection(info["owner_id"], identifier) is None:
-            connection = await self.bot.get_business_connection(identifier)
-            self.connection_changed(connection)
-        return dict(info) if info and info["enabled"] else None
+        if info is None:
+            return None
+        owner_id = info["owner_id"]
+        mode = self._ingress_mode(owner_id)
+        if mode is ArchiveWriteMode.LEGACY:
+            if connection is None and self.repository.connection(owner_id, identifier) is None:
+                connection = await self.bot.get_business_connection(identifier)
+                if (connection.id, connection.user.id) != (identifier, owner_id):
+                    return None
+                info = self.database.connection_info(identifier)
+                if info is None or info["owner_id"] != owner_id:
+                    return None
+                mode = self._ingress_mode(owner_id)
+            if connection is not None and mode is ArchiveWriteMode.LEGACY:
+                self._save_legacy_connection(connection)
+        return ArchiveIngressRoute(owner_id, mode) if info["enabled"] else None
 
-    async def capture(self, message: Message, *, edited: bool = False, update_id: int | None = None) -> None:
+    @staticmethod
+    def _report_vault_capture(result: VaultCaptureResult, operation: str) -> VaultCaptureResult:
+        if result in {
+            VaultCaptureResult.UNSUPPORTED,
+            VaultCaptureResult.DENIED,
+            VaultCaptureResult.TIMEOUT,
+            VaultCaptureResult.FAILED,
+        }:
+            logger.warning("private_archive_ingress result=%s operation=%s", result.value, operation)
+        return result
+
+    async def _capture_vault_text(
+        self, message: Message, *, owner_id: int, edited: bool, update_id: int | None
+    ) -> VaultCaptureResult:
+        routing = self._ingress
+        if routing is None or routing.write_vault is None:
+            return VaultCaptureResult.DENIED
+        if (
+            message.content_type != ContentType.TEXT
+            or message.reply_to_message is not None
+            or message.from_user is None
+            or (edited and message.edit_date is None)
+            or type(update_id) is not int
+            or update_id <= 0
+        ):
+            return VaultCaptureResult.UNSUPPORTED
+        try:
+            item = next(
+                captured_messages(
+                    message,
+                    owner_id=owner_id,
+                    edited=edited,
+                    update_id=update_id,
+                    author_excluded=self.repository.author_excluded,
+                ),
+                None,
+            )
+            if item is None:
+                return VaultCaptureResult.EXCLUDED
+            payload = item["payload"]
+            if payload["media"] or payload["ephemeral"] or payload["protected"]:
+                return VaultCaptureResult.UNSUPPORTED
+
+            connection_id, sender_id = item["connection_id"], item["sender_id"]
+
+            def authorize() -> None:
+                info = self.database.connection_info(connection_id)
+                if (
+                    self._ingress_mode(owner_id) is not ArchiveWriteMode.VAULT
+                    or info is None
+                    or not info["enabled"]
+                    or info["owner_id"] != owner_id
+                    or self.database.has_other_enabled_connection(owner_id, connection_id)
+                    or self.repository.author_excluded(sender_id)
+                ):
+                    raise VaultCaptureDenied("Private archive authorization changed")
+
+            authorize()
+            async with asyncio.timeout(routing.text_timeout_seconds):
+                result = await routing.write_vault(item, authorize)
+            return result if isinstance(result, VaultCaptureResult) else VaultCaptureResult.FAILED
+        except VaultCaptureDenied:
+            return VaultCaptureResult.DENIED
+        except TimeoutError:
+            return VaultCaptureResult.TIMEOUT
+        except Exception:
+            # Do not log exceptions that may contain the incoming update or media reference.
+            return VaultCaptureResult.FAILED
+
+    async def capture(
+        self, message: Message, *, edited: bool = False, update_id: int | None = None
+    ) -> VaultCaptureResult | None:
         if (
             not message.business_connection_id
             or message.chat.type != "private"
             or not self.settings.business_enabled
             or (self.settings.business_chats and message.chat.id not in self.settings.business_chats)
         ):
-            return
+            return None
         if message.sender_business_bot:
-            return
+            return None
         # Telegram sends live-location movement and stopping as edits. A stopped
         # update can omit live_period; a static pin has no editable coordinates.
         if edited and message.content_type == ContentType.LOCATION:
-            return
-        info = await self.ensure_connection(message.business_connection_id)
-        if not info:
-            return
-        owner_id = info["owner_id"]
+            return None
+        route = await self.ensure_connection(message.business_connection_id)
+        if route is None:
+            return None
+        owner_id = route.owner_id
+        operation = "edit" if edited else "message"
+        if route.mode is ArchiveWriteMode.VAULT:
+            result = await self._capture_vault_text(message, owner_id=owner_id, edited=edited, update_id=update_id)
+            return self._report_vault_capture(result, operation)
+        if route.mode is not ArchiveWriteMode.LEGACY:
+            return self._report_vault_capture(VaultCaptureResult.DENIED, operation)
+
         if message.from_user and message.from_user.id != owner_id and not message.from_user.is_bot:
             self.database.touch_business_chat(message.business_connection_id, message.chat.id, message.date.timestamp())
         owner = self.repository.owner(owner_id)
         if not owner or not owner["enabled"] or owner["paused"]:
-            return
+            return None
         for item in captured_messages(
             message,
             owner_id=owner_id,
@@ -205,27 +319,33 @@ class ArchiveService:
             payload = item["payload"]
             if message_id and payload["media"] and (payload["ephemeral"] or item["captured_from_reply"]):
                 self._urgent_ready.set()
+        return None
 
-    async def deleted(self, event) -> None:
+    async def deleted(self, event) -> VaultCaptureResult | None:
         if (
             event.chat.type != "private"
             or not self.settings.business_enabled
             or (self.settings.business_chats and event.chat.id not in self.settings.business_chats)
         ):
-            return
-        info = await self.ensure_connection(event.business_connection_id)
-        if info:
-            title = " ".join(part for part in (event.chat.first_name, event.chat.last_name) if part) or str(
-                event.chat.id
+            return None
+        route = await self.ensure_connection(event.business_connection_id)
+        if route is None:
+            return None
+        if route.mode is not ArchiveWriteMode.LEGACY:
+            result = (
+                VaultCaptureResult.UNSUPPORTED if route.mode is ArchiveWriteMode.VAULT else VaultCaptureResult.DENIED
             )
-            self.repository.delete_messages(
-                info["owner_id"],
-                event.business_connection_id,
-                event.chat.id,
-                event.message_ids,
-                title,
-                event.chat.username or "",
-            )
+            return self._report_vault_capture(result, "delete")
+        title = " ".join(part for part in (event.chat.first_name, event.chat.last_name) if part) or str(event.chat.id)
+        self.repository.delete_messages(
+            route.owner_id,
+            event.business_connection_id,
+            event.chat.id,
+            event.message_ids,
+            title,
+            event.chat.username or "",
+        )
+        return None
 
     def web_button(self, text: str | None = None, *, chat_id: int = 0, message_id: int = 0):
         if not self.config.public_url:

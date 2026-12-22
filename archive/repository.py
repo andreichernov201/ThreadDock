@@ -7,11 +7,20 @@ import time
 import uuid
 
 from archive.auth import new_token, token_hash
-from archive.categories import FEED_KINDS, RECORD_KINDS, RETAINED_MESSAGE, event_category
+from archive.categories import FEED_KINDS, RECORD_KINDS, RETAINED_MESSAGE
 from archive.config import PREFETCH_TTL
-from archive.content import keyword_matches, visible_content, word_diff
+from archive.content import keyword_matches, visible_content
+from archive.detail import (
+    GALLERY_PAGE_SIZE,
+    HISTORY_PAGE_SIZE,
+    DetailQueries,
+    GalleryPage,
+    MessageAttachment,
+    MessageDetail,
+    MessagePage,
+)
 from archive.outbox import ArchiveOutbox
-from archive.reconnect import LATEST_VERSION, resolve_chat_id, version_order, version_position
+from archive.reconnect import LATEST_VERSION, resolve_chat_id, resolve_message_id, version_order, version_position
 from archive.schema import DEFAULT_MEDIA_TYPES, DEFAULT_MEDIA_TYPES_JSON, migrate
 from archive.statistics_queries import StatisticsQueries
 from archive.timeline import (
@@ -55,6 +64,7 @@ class ArchiveRepository(ArchiveOutbox):
         self.db.create_function("archive_local_time", 2, local_timestamp, deterministic=True)
         self.reports = StatisticsQueries(self.db)
         self.timeline = TimelineQueries(self.db)
+        self.detail = DetailQueries(self.db)
         if repaired := self.repair_legacy_edits():
             logger.info("archive_migration metadata_only_edits=%s", repaired)
 
@@ -278,12 +288,6 @@ class ArchiveRepository(ArchiveOutbox):
 
     def chat_id_for(self, owner_id: int, identifier: int) -> int:
         return resolve_chat_id(self.db, owner_id, identifier)
-
-    def _message_id_for(self, owner_id: int, identifier: int) -> int:
-        row = self.db.execute(
-            "SELECT message_id FROM archive_message_aliases WHERE owner_id=? AND old_id=?", (owner_id, identifier)
-        ).fetchone()
-        return row[0] if row and row[0] is not None else identifier
 
     def chat(self, owner_id: int, identifier: int) -> dict | None:
         return _dict(
@@ -793,14 +797,7 @@ class ArchiveRepository(ArchiveOutbox):
         return count
 
     def retained(self, owner_id: int, message_id: int) -> bool:
-        message_id = self._message_id_for(owner_id, message_id)
-        return (
-            self.db.execute(
-                f"SELECT 1 FROM archive_messages m WHERE m.owner_id=? AND m.id=? AND {RETAINED_MESSAGE}",
-                (owner_id, message_id),
-            ).fetchone()
-            is not None
-        )
+        return self.detail.is_retained(owner_id, message_id)
 
     def _activate_media(self, owner_id: int, message_id: int, media_types: list[str], *, urgent: bool = False) -> None:
         if not self.retained(owner_id, message_id):
@@ -900,81 +897,13 @@ class ArchiveRepository(ArchiveOutbox):
                   AND m.telegram_id=jobs.message_id)"""
             ).rowcount
 
-    def message(self, owner_id: int, identifier: int) -> dict | None:
-        identifier = self._message_id_for(owner_id, identifier)
-        row = _dict(
-            self.db.execute(
-                """SELECT m.*,c.title AS chat_title,c.username AS chat_username,c.connection_id,
-                c.telegram_id AS source_chat_id FROM archive_messages m
-                JOIN archive_chats c ON c.id=m.chat_id AND c.owner_id=m.owner_id WHERE m.owner_id=? AND m.id=?""",
-                (owner_id, identifier),
-            ).fetchone()
-        )
-        if row:
-            row["kind"] = self.db.execute(
-                f"""SELECT kind FROM archive_events WHERE owner_id=? AND message_id=? AND kind IN {RECORD_KINDS}
-                ORDER BY CASE kind WHEN 'deleted' THEN 0 WHEN 'unknown_deleted' THEN 0 WHEN 'edited' THEN 1 ELSE 2 END,
-                occurred_at DESC,id DESC LIMIT 1""",
-                (owner_id, identifier),
-            ).fetchone()
-            row["kind"] = row["kind"][0] if row["kind"] else None
-            row["category"] = event_category(row["kind"]) if row["kind"] else None
-            row["media"] = self.media_for_message(owner_id, identifier)
-            row["unavailable_media"] = [
-                dict(item)
-                for item in self.db.execute(
-                    f"""SELECT a.kind,a.filename FROM archive_media a JOIN archive_messages m
-                    ON m.id=a.message_id AND m.owner_id=a.owner_id
-                    WHERE a.owner_id=? AND a.message_id=? AND a.status='staged' AND {RETAINED_MESSAGE}
-                    ORDER BY a.created_at,a.id""",
-                    (owner_id, identifier),
-                )
-            ]
-            versions = self.db.execute(
-                f"""SELECT v.*, e.kind AS event_kind FROM archive_versions v LEFT JOIN archive_events e
-                ON e.version_id=v.id AND e.owner_id=v.owner_id AND e.message_id=v.message_id AND e.kind IN ('new','edited')
-                WHERE v.owner_id=? AND v.message_id=?
-                ORDER BY {version_order("v")}""",
-                (owner_id, identifier),
-            ).fetchall()
-            before = None
-            row["versions"] = []
-            for version in versions:
-                media = json.loads(version["payload"])["media"]
-                row["versions"].append(
-                    {
-                        "id": version["id"],
-                        "changed_at": version["changed_at"],
-                        "body": version["body"],
-                        "edited": version["event_kind"] == "edited",
-                        "has_previous": before is not None,
-                        "diff": word_diff(before or "", version["body"]),
-                        "attachments": [item["filename"] for item in media],
-                    }
-                )
-                before = version["body"]
-        return row
+    def message(self, owner_id: int, identifier: int) -> MessageDetail | None:
+        return self.detail.message(owner_id, identifier)
 
-    def messages(self, owner_id: int, chat_id: int, *, cursor: int = 0, mode: str = "all", limit: int = 50) -> dict:
-        chat_id = self.chat_id_for(owner_id, chat_id)
-        if not self.chat(owner_id, chat_id):
-            raise LookupError("Chat not found")
-        conditions = {
-            "all": RETAINED_MESSAGE,
-            "deleted": f"deleted_at IS NOT NULL AND {RETAINED_MESSAGE}",
-            "edited": f"edited_at IS NOT NULL AND {RETAINED_MESSAGE}",
-            "favorites": f"favorite=1 AND {RETAINED_MESSAGE}",
-        }
-        if mode not in conditions:
-            raise ValueError(T.ARCHIVE_REPOSITORY_UNKNOWN_MESSAGE_FILTER)
-        rows = self.db.execute(
-            f"SELECT m.* FROM archive_messages m WHERE owner_id=? AND chat_id=? AND {conditions[mode]} AND (?=0 OR id<?) ORDER BY id DESC LIMIT ?",
-            (owner_id, chat_id, cursor, cursor, limit + 1),
-        ).fetchall()
-        selected = [dict(row) for row in rows[:limit]]
-        for item in selected:
-            item["media"] = self.media_for_message(owner_id, item["id"])
-        return {"items": selected, "next_cursor": selected[-1]["id"] if len(rows) > limit else None}
+    def messages(
+        self, owner_id: int, chat_id: int, *, cursor: int = 0, mode: str = "all", limit: int = HISTORY_PAGE_SIZE
+    ) -> MessagePage:
+        return self.detail.messages(owner_id, chat_id, cursor=cursor, mode=mode, limit=limit)
 
     def events(
         self,
@@ -1022,7 +951,7 @@ class ArchiveRepository(ArchiveOutbox):
         )
 
     def favorite(self, owner_id: int, identifier: int, value: bool) -> None:
-        identifier = self._message_id_for(owner_id, identifier)
+        identifier = resolve_message_id(self.db, owner_id, identifier)
         with self.db:
             result = self.db.execute(
                 "UPDATE archive_messages SET favorite=? WHERE owner_id=? AND id=?", (int(value), owner_id, identifier)
@@ -1031,7 +960,7 @@ class ArchiveRepository(ArchiveOutbox):
             raise LookupError("Message not found")
 
     def purge_message(self, owner_id: int, identifier: int) -> None:
-        identifier = self._message_id_for(owner_id, identifier)
+        identifier = resolve_message_id(self.db, owner_id, identifier)
         with self.db:
             count = self._clear_messages(owner_id, "m.id=?", (identifier,))
         if not count:
@@ -1083,25 +1012,13 @@ class ArchiveRepository(ArchiveOutbox):
             )
         return deleted.rowcount == 1
 
-    def media_for_message(self, owner_id: int, identifier: int) -> list[dict]:
-        # file_id and physical paths are deliberately excluded from API responses.
-        return [
-            dict(row)
-            for row in self.db.execute(
-                f"SELECT a.id,a.kind,a.filename,a.mime_type,a.size,a.status,a.protected,a.ephemeral,a.vault_message_id FROM archive_media a JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id WHERE a.owner_id=? AND a.message_id=? AND a.status!='staged' AND {RETAINED_MESSAGE} ORDER BY a.created_at,a.id",
-                (owner_id, identifier),
-            )
-        ]
+    def media_for_message(self, owner_id: int, identifier: int) -> list[MessageAttachment]:
+        return self.detail.media_for_message(owner_id, identifier)
 
-    def gallery(self, owner_id: int, *, chat_id: int = 0, cursor: int = 0, limit: int = 40) -> dict:
-        chat_id = self.chat_id_for(owner_id, chat_id)
-        # A timestamp alone loses media when an album has identical creation times.
-        rows = self.db.execute(
-            f"SELECT a.rowid AS position,a.id,a.kind,a.filename,a.mime_type,a.size,a.status,a.protected,a.ephemeral,a.created_at,a.message_id,m.chat_id,c.title AS chat_title FROM archive_media a JOIN archive_messages m ON m.id=a.message_id AND m.owner_id=a.owner_id JOIN archive_chats c ON c.id=m.chat_id AND c.owner_id=m.owner_id WHERE a.owner_id=? AND a.status!='staged' AND {RETAINED_MESSAGE} AND (?=0 OR m.chat_id=?) AND (?=0 OR a.rowid<?) ORDER BY a.rowid DESC LIMIT ?",
-            (owner_id, chat_id, chat_id, cursor, cursor, limit + 1),
-        ).fetchall()
-        items = [dict(row) for row in rows[:limit]]
-        return {"items": items, "next_cursor": items[-1]["position"] if len(rows) > limit else None}
+    def gallery(
+        self, owner_id: int, *, chat_id: int = 0, cursor: int = 0, limit: int = GALLERY_PAGE_SIZE
+    ) -> GalleryPage:
+        return self.detail.gallery(owner_id, chat_id=chat_id, cursor=cursor, limit=limit)
 
     def _enqueue(self, owner_id: int, kind: str, payload: dict, dedupe: str | None = None, delay: float = 0) -> int:
         now = time.time()

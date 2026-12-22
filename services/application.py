@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from aiogram import Bot
 from aiogram.types import BusinessConnection, Message
 
+from archive.intake import ArchiveIngressRouting
 from archive.service import ArchiveService
 from config import Settings
 from core import texts as T
@@ -41,6 +42,7 @@ class Application:
         executor: MediaExecutor | None = None,
         media_root: Path | None = None,
         blob_store: "ProtectedBlobStore | None" = None,
+        archive_ingress: ArchiveIngressRouting | None = None,
     ):
         if settings.storage_mode == "sqlcipher":
             from archive.encrypted_blobs import EncryptedBlobs
@@ -53,7 +55,12 @@ class Application:
         self.inline_videos = InlineVideos(settings, database, bot, self.pipeline)
         self.queue = JobQueue(settings, database, self.pipeline, self.delivery)
         self.archive = ArchiveService(
-            settings, database, bot, blob_store=blob_store, media_admission=self.pipeline.admission
+            settings,
+            database,
+            bot,
+            blob_store=blob_store,
+            media_admission=self.pipeline.admission,
+            ingress=archive_ingress,
         )
         self.accepting = True
 

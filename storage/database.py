@@ -840,6 +840,15 @@ class Database(BusinessDedup, ReplyStore):
                 "INSERT OR REPLACE INTO connections VALUES (?,?,?,?)", (identifier, owner_id, enabled, can_reply)
             )
 
+    def has_other_enabled_connection(self, owner_id: int, identifier: str) -> bool:
+        return (
+            self.connection.execute(
+                "SELECT 1 FROM connections WHERE owner_id=? AND id!=? AND enabled=1 LIMIT 1",
+                (owner_id, identifier),
+            ).fetchone()
+            is not None
+        )
+
     def connection_info(self, identifier: str):
         return self.connection.execute("SELECT * FROM connections WHERE id=?", (identifier,)).fetchone()
 

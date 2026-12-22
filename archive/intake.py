@@ -1,7 +1,10 @@
 """Normalize Telegram Business messages before selecting an archive writer."""
 
-from collections.abc import Callable, Iterator
+import math
+from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from typing import TypedDict
 
 from aiogram.enums import ContentType
@@ -26,6 +29,44 @@ class CapturedMessage(TypedDict):
     captured_from_reply: bool
     edited_update: bool
     update_id: int | None
+
+
+class ArchiveWriteMode(Enum):
+    LEGACY = "legacy"
+    VAULT = "vault"
+
+
+class VaultCaptureResult(Enum):
+    STORED = "stored"
+    REPEATED = "repeated"
+    EXCLUDED = "excluded"
+    UNSUPPORTED = "unsupported"
+    DENIED = "denied"
+    TIMEOUT = "timeout"
+    FAILED = "failed"
+
+
+class VaultCaptureDenied(RuntimeError):
+    """The selected vault write must not go ahead."""
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveIngressRouting:
+    """Trusted application wiring, not a setting clients can submit."""
+
+    mode_for: Callable[[int], ArchiveWriteMode | None]
+    write_vault: Callable[[CapturedMessage, Callable[[], None]], Awaitable[VaultCaptureResult]] | None = None
+    text_timeout_seconds: float = 5.0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.text_timeout_seconds) or self.text_timeout_seconds <= 0:
+            raise ValueError("Invalid private text capture deadline")
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveIngressRoute:
+    owner_id: int
+    mode: ArchiveWriteMode | None
 
 
 def captured_messages(

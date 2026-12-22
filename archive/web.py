@@ -17,6 +17,7 @@ from archive.attachment_http import stream_attachment
 from archive.auth import AuthenticationError, hash_pin, new_token, token_hash, validate_init_data, verify_pin
 from archive.blobs import BlobRef, LocalBlobStore, StreamingBlobStore
 from archive.dashboard import dashboard_for
+from archive.detail_http import detail_routes
 from archive.exports import FORMATS
 from archive.http_params import number
 from archive.previews import VIDEO_FORMATS
@@ -484,24 +485,6 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
             service.cleanup_owner_blobs(owner)
         return web.json_response({"ok": True, **repository.deletion_status(owner)})
 
-    @routes.get("/api/chats/{id:[0-9]+}/messages")
-    async def messages(request):
-        return web.json_response(
-            repository.messages(
-                request["owner"]["owner_id"],
-                int(request.match_info["id"]),
-                cursor=number(request, "cursor"),
-                mode=request.query.get("mode", "all"),
-            )
-        )
-
-    @routes.get("/api/messages/{id:[0-9]+}")
-    async def message(request):
-        owner, identifier = request["owner"]["owner_id"], int(request.match_info["id"])
-        if not repository.retained(owner, identifier):
-            raise LookupError()
-        return web.json_response(repository.message(owner, identifier))
-
     @routes.post("/api/messages/{id:[0-9]+}/favorite")
     async def favorite(request):
         body = await body_json(request, repository)
@@ -554,14 +537,6 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
             )
             service.cleanup_owner_blobs(owner)
         return web.json_response({"ok": True, **repository.deletion_status(owner)})
-
-    @routes.get("/api/gallery")
-    async def gallery(request):
-        return web.json_response(
-            repository.gallery(
-                request["owner"]["owner_id"], chat_id=number(request, "chat"), cursor=number(request, "cursor")
-            )
-        )
 
     def archive_media(request):
         media = repository.media(request["owner"]["owner_id"], request.match_info["id"])
@@ -856,6 +831,7 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
 
     app.add_routes(routes)
     app.add_routes(timeline_routes(repository.timeline))
+    app.add_routes(detail_routes(repository.detail))
     return app
 
 

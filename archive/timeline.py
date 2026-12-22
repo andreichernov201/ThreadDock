@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import NotRequired, Protocol, TypedDict, cast
 
 from archive.categories import FEED_CATEGORIES, FEED_KINDS, RECORD_KINDS, RETAINED_MESSAGE, event_category
+from archive.message_fields import MESSAGE_COLUMNS, MessageFields
 from archive.reconnect import resolve_chat_id, version_order
 from core import texts as T
 
@@ -70,21 +71,7 @@ class CompactTimelinePage(TypedDict):
     items: list[EventId]
 
 
-class SearchHit(TypedDict):
-    id: int
-    owner_id: int
-    chat_id: int
-    telegram_id: int
-    sent_at: float
-    edited_at: float | None
-    deleted_at: float | None
-    outgoing: int
-    sender_id: int | None
-    body: str
-    media_group_id: str | None
-    reply_to: int | None
-    favorite: int
-    current_hash: str
+class SearchHit(MessageFields):
     chat_title: str
     username: str
     match_text: str
@@ -244,8 +231,7 @@ class TimelineQueries:
         if query.events_only:
             where += f" AND {RETAINED_MESSAGE}"
         rows = self._db.execute(
-            f"""SELECT m.id,m.owner_id,m.chat_id,m.telegram_id,m.sent_at,m.edited_at,m.deleted_at,m.outgoing,
-            m.sender_id,m.body,m.media_group_id,m.reply_to,m.favorite,m.current_hash,
+            f"""SELECT {MESSAGE_COLUMNS},
             c.title AS chat_title,c.username,v.body AS match_text,
               (SELECT group_concat(json_extract(a.value,'$.filename'),', ')
                FROM json_each(v.payload,'$.media') a) AS match_filenames FROM archive_messages m

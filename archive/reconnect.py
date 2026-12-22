@@ -36,6 +36,13 @@ def resolve_chat_id(db, owner_id: int, identifier: int) -> int:
     return row[0] if row else identifier
 
 
+def resolve_message_id(db, owner_id: int, identifier: int) -> int:
+    row = db.execute(
+        "SELECT message_id FROM archive_message_aliases WHERE owner_id=? AND old_id=?", (owner_id, identifier)
+    ).fetchone()
+    return row[0] if row and row[0] is not None else identifier
+
+
 def migrate_chat_identity(db):
     with db:
         db.execute("BEGIN IMMEDIATE")
