@@ -156,7 +156,9 @@ Telegram ограничивает удаление, в том числе по в
 | --- | --- |
 | `handlers/archive.py` | Telegram-события и команды |
 | `archive/repository.py` | SQLite, изоляция владельцев, история и поиск |
-| `archive/service.py` | Долговечная очередь, уведомления, медиа, экспорт, очистка |
+| `archive/service.py` | Запуск задач архива, медиа, экспорт, очистка |
+| `archive/outbox.py` | Захват задач, статусы отправки и восстановление после остановки |
+| `archive/notifications.py` | Текст уведомлений, пачки удалений и отправка в Telegram |
 | `archive/auth.py` | Проверка Telegram и PIN |
 | `archive/web.py` | HTTP API и проверка доступа |
 | `archive/web/app.js` | Состояние и поведение Mini App |

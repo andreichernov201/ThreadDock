@@ -3,7 +3,9 @@ import { generateRecordKey, readHpkeMessage } from "../hpke_vault.mjs";
 import { readAttachment } from "../read_attachment.mjs";
 import { exportRecoveryBundle, importRecoveryBundle, recoveryRecipients } from "../recovery_bundle.mjs";
 import { MAX_RECOVERY_FILE_BYTES } from "../recovery_file.mjs";
+import { openPrivateTimeline } from "../timeline.mjs";
 import { ciphertextBytes } from "../vault_wire.mjs";
+import { timelinePanel } from "./timeline.mjs";
 
 const create = document.querySelector("#create");
 const save = document.querySelector("#save");
@@ -14,6 +16,10 @@ const backup = document.querySelector("#backup");
 const code = document.querySelector("#code");
 const status = document.querySelector("#status");
 let account, keys, download, activeOperation;
+const timeline = timelinePanel(document.querySelector("#timeline"), () => {
+  clearDevice();
+  updateActions();
+});
 
 function report(result, text) {
   status.dataset.result = result;
@@ -26,6 +32,7 @@ function hideRecoveryCode() {
 }
 
 function clearDevice() {
+  timeline.hide();
   keys = activeOperation = undefined;
   code.value = backup.value = "";
   hideRecoveryCode();
@@ -137,6 +144,24 @@ globalThis.recoveryFixture = Object.freeze({
   },
   publicRecipients() {
     return onDevice(recoveryRecipients);
+  },
+  async showTimeline(readPage, now) {
+    const activeAccount = account;
+    const activeKeys = keys;
+    if (!activeKeys || !activeAccount?.recipients) return false;
+    const viewer = await openPrivateTimeline({
+      context: activeAccount.context,
+      recordRecipient: activeAccount.recipients.record,
+      keyPair: activeKeys.recordKeyPair,
+      readPage,
+      now,
+    });
+    if (account !== activeAccount || keys !== activeKeys) {
+      viewer.lock();
+      return false;
+    }
+    timeline.show(viewer);
+    return true;
   },
   readRecord(wire, expected) {
     return onDevice(({ recordKeyPair }, context) => {

@@ -4,19 +4,15 @@ import asyncio
 import hashlib
 import math
 import os
-import re
 import subprocess
 from collections.abc import AsyncIterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
-from archive.private_vault import MAX_ENVELOPE_BYTES, MAX_RECORD_BYTES
+from archive.private_vault import AGE_MAGIC, MAX_ENVELOPE_BYTES, MAX_RECORD_BYTES, PQ_RECIPIENT
 from archive.private_vault_media import CHUNK_BYTES, CiphertextFile
 from services.processes import reap_process
-
-AGE_MAGIC = b"age-encryption.org/v1\n"
-PQ_RECIPIENT = re.compile(r"age1pq1[023456789acdefghjklmnpqrstuvwxyz]{1952}")
 
 
 class SealFailed(RuntimeError):

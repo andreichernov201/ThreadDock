@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -14,7 +15,13 @@ if TYPE_CHECKING:
 RECORD_FORMAT = "threaddock.private-record.v2"
 MAX_RECORD_BYTES = 64 * 1024
 MAX_ENVELOPE_BYTES = MAX_RECORD_BYTES + 4096
+AGE_MAGIC = b"age-encryption.org/v1\n"
+HPKE_MAGIC = b"TDHPKE\x01"
+HPKE_OVERHEAD = len(HPKE_MAGIC) + 32 + 16  # X25519 encapsulation and the AES-GCM tag.
 HPKE_INFO = b"ThreadDock vault HPKE v1\0"
+HPKE_KEY_PREFIX = "hpke-x25519-v1:"
+HPKE_RECIPIENT = re.compile(re.escape(HPKE_KEY_PREFIX) + r"([a-zA-Z0-9_-]{43})")
+PQ_RECIPIENT = re.compile(r"age1pq1[023456789acdefghjklmnpqrstuvwxyz]{1952}")
 KEY_FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 OPAQUE_ID = re.compile(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}")
 
@@ -25,6 +32,29 @@ def positive_integer(value: int) -> bool:
 
 def valid_public_key(value: str) -> bool:
     return isinstance(value, str) and 1 <= len(value) <= 4096 and value.isascii()
+
+
+def hpke_public_bytes(value: str) -> bytes:
+    match = HPKE_RECIPIENT.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ValueError("Invalid private vault HPKE recipient")
+    encoded = match.group(1).encode("ascii")
+    raw = base64.urlsafe_b64decode(encoded + b"=")
+    # Pin a canonical wire identity, not an alias accepted by X25519's decoding.
+    if base64.urlsafe_b64encode(raw).rstrip(b"=") != encoded or int.from_bytes(raw, "little") >= 2**255 - 19:
+        raise ValueError("Invalid private vault HPKE recipient")
+    return raw
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class VaultKeyPair:
+    record_key: str
+    attachment_key: str
+
+    def __post_init__(self) -> None:
+        hpke_public_bytes(self.record_key)
+        if not isinstance(self.attachment_key, str) or not PQ_RECIPIENT.fullmatch(self.attachment_key):
+            raise ValueError("Invalid private vault attachment recipient")
 
 
 def key_fingerprint(public_key: str) -> str:
@@ -94,6 +124,23 @@ class VaultRecipient:
         return RecordRef(
             self.vault_id, record_id, self.key_epoch, self.consent_epoch, key_fingerprint(self.public_key), expires_at
         )
+
+
+@dataclass(frozen=True, slots=True)
+class PairedVaultRecipients:
+    record: VaultRecipient
+    attachment: VaultRecipient
+
+    def __post_init__(self) -> None:
+        a, b = self.record, self.attachment
+        if (a.owner_id, a.vault_id, a.key_epoch, a.consent_epoch) != (
+            b.owner_id,
+            b.vault_id,
+            b.key_epoch,
+            b.consent_epoch,
+        ):
+            raise ValueError("Private vault recipient scopes differ")
+        VaultKeyPair(a.public_key, b.public_key)
 
 
 @dataclass(frozen=True, slots=True)

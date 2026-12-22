@@ -16,16 +16,19 @@ from typing import BinaryIO, Literal
 
 from archive.blobs import sync_directory
 from archive.private_vault import (
+    AGE_MAGIC,
+    HPKE_MAGIC,
+    HPKE_OVERHEAD,
     KEY_FINGERPRINT,
     MAX_ENVELOPE_BYTES,
     OPAQUE_ID,
     RecordRef,
+    VaultKeyPair,
     key_fingerprint,
     positive_integer,
     valid_public_key,
 )
 from archive.private_vault_media import CHUNK_BYTES, CiphertextFile
-from prototypes.private_vault.age_sealer import AGE_MAGIC
 from prototypes.private_vault.attachment_store import CiphertextFiles, StoredAttachment
 from prototypes.private_vault.author_policy import AuthorCheckpoint, AuthorLedger
 from prototypes.private_vault.sqlite_store import EXPERIMENT_SCHEMA
@@ -112,6 +115,16 @@ def _require_prototype(db: sqlite3.Connection) -> None:
         raise VaultBackupError("Only the experimental private-vault SQLite schema can be copied")
 
 
+@dataclass(frozen=True, slots=True)
+class _VaultScope:
+    key_epoch: int
+    consent_epoch: int
+    record_fingerprint: str | None
+    attachment_fingerprint: str | None
+    record_prefix: bytes
+    record_overhead: int
+
+
 def _inventory(db: sqlite3.Connection) -> VaultInventory:
     _require_prototype(db)
     if [row[0] for row in db.execute("PRAGMA integrity_check")] != ["ok"] or db.execute(
@@ -120,8 +133,10 @@ def _inventory(db: sqlite3.Connection) -> VaultInventory:
         raise VaultBackupError("Private vault SQLite checks failed")
 
     scopes = {}
-    for owner, vault, key, public, consent in db.execute(
-        "SELECT owner_id,vault_id,key_epoch,public_key,consent_epoch FROM private_vaults ORDER BY vault_id"
+    seen_keys = set()
+    for owner, vault, key, public, attachment, consent in db.execute(
+        """SELECT owner_id,vault_id,key_epoch,public_key,attachment_public_key,consent_epoch
+           FROM private_vaults ORDER BY vault_id"""
     ):
         if (
             not positive_integer(owner)
@@ -130,22 +145,40 @@ def _inventory(db: sqlite3.Connection) -> VaultInventory:
             or (public is not None and (not valid_public_key(public) or not positive_integer(key)))
         ):
             raise VaultBackupError("Invalid private vault scope")
-        scopes[vault] = (key, key_fingerprint(public) if public is not None else None, consent)
+        if attachment is not None:
+            try:
+                VaultKeyPair(public, attachment)
+            except ValueError:
+                raise VaultBackupError("Invalid private vault key pair") from None
+        for recipient in (public, attachment):
+            if recipient is not None:
+                if recipient in seen_keys:
+                    raise VaultBackupError("Private vault recipient is bound more than once")
+                seen_keys.add(recipient)
+        record_fingerprint = key_fingerprint(public) if public is not None else None
+        scopes[vault] = _VaultScope(
+            key,
+            consent,
+            record_fingerprint,
+            key_fingerprint(attachment) if attachment is not None else record_fingerprint,
+            HPKE_MAGIC if attachment is not None else AGE_MAGIC,
+            HPKE_OVERHEAD if attachment is not None else len(AGE_MAGIC),
+        )
     counts = {vault_id: [0, 0] for vault_id in scopes}
     for vault_id, record_id, key_epoch, consent, fingerprint, expiry, size, magic in db.execute(
         """SELECT vault_id, record_id, key_epoch, consent_epoch, recipient_fingerprint, expires_at,
                   length(ciphertext), substr(ciphertext,1,?)
            FROM private_vault_records_v2""",
-        (len(AGE_MAGIC),),
+        (max(len(AGE_MAGIC), len(HPKE_MAGIC)),),
     ):
         ref = RecordRef(vault_id, record_id, key_epoch, consent, fingerprint, expiry)
-        key, expected, latest_consent = scopes[ref.vault_id]
+        scope = scopes[ref.vault_id]
         if (
-            key_epoch != key
-            or fingerprint != expected
-            or consent > latest_consent
-            or magic != AGE_MAGIC
-            or not len(AGE_MAGIC) < size <= MAX_ENVELOPE_BYTES
+            key_epoch != scope.key_epoch
+            or fingerprint != scope.record_fingerprint
+            or consent > scope.consent_epoch
+            or not magic.startswith(scope.record_prefix)
+            or not scope.record_overhead < size <= MAX_ENVELOPE_BYTES
         ):
             raise VaultBackupError("Record is outside the expected sealed vault")
         counts[vault_id][0] += 1
@@ -159,11 +192,14 @@ def _inventory(db: sqlite3.Connection) -> VaultInventory:
            ON (a.vault_id,a.parent_id)=(r.vault_id,r.record_id) ORDER BY a.vault_id,a.record_id"""
     ):
         ref = RecordRef(*row[:6])
-        parent, size, digest = row[6:9]
+        parent, size, digest, parent_key, parent_consent, parent_fingerprint, parent_expiry = row[6:]
+        scope = scopes[ref.vault_id]
         if (
             ref.record_id == parent
-            or tuple(row[2:5]) != tuple(row[9:12])
-            or (row[12] is not None and (ref.expires_at is None or ref.expires_at > row[12]))
+            or (ref.key_epoch, ref.consent_epoch) != (parent_key, parent_consent)
+            or parent_fingerprint != scope.record_fingerprint
+            or ref.recipient_fingerprint != scope.attachment_fingerprint
+            or (parent_expiry is not None and (ref.expires_at is None or ref.expires_at > parent_expiry))
         ):
             raise VaultBackupError("Attachment is outside the expected sealed parent")
         attachments.append(StoredAttachment(ref, parent, CiphertextFile(size, digest)))

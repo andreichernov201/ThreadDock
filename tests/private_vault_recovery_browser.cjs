@@ -20,6 +20,10 @@ const vendor = {
 };
 const localModules = new Set([
   "/browser/recovery.mjs",
+  "/browser/timeline.mjs",
+  "/timeline.mjs",
+  "/timeline_entry.mjs",
+  "/timeline_page.mjs",
   "/recovery.mjs",
   "/recovery_file.mjs",
   "/recovery_bundle.mjs",
@@ -98,7 +102,7 @@ async function startFixture() {
   };
 }
 
-async function device(browser, fixture, recipients) {
+async function device(browser, fixture, recipients, accountScope = scope) {
   const context = await browser.newContext({
     acceptDownloads: true,
     viewport: { width: 390, height: 844 },
@@ -118,7 +122,7 @@ async function device(browser, fixture, recipients) {
   await page.waitForFunction(() => globalThis.recoveryFixture);
   const secure = await page.evaluate(() => isSecureContext && Boolean(crypto.subtle));
   assert.ok(secure, "Chromium did not provide a secure Web Crypto context");
-  await setAccount(page, scope, recipients);
+  await setAccount(page, accountScope, recipients);
   return { context, page };
 }
 
@@ -129,26 +133,28 @@ function setAccount(page, context, recipients) {
   );
 }
 
-function serverCiphertexts(recipients) {
+function pythonFixture(module, input, ...args) {
   // The sealer receives only public recipients and the synthetic account.
-  const sealed = spawnSync(process.env.VAULT_PYTHON || "python3", [
-    "-B",
-    "-m",
-    "prototypes.private_vault.recovery_rehearsal",
-    "--age",
-    process.env.VAULT_AGE || "age",
-  ], {
+  const sealed = spawnSync(process.env.VAULT_PYTHON || "python3", ["-B", "-m", module, ...args], {
     cwd: path.resolve(__dirname, ".."),
-    input: JSON.stringify({ scope, recipients }) + "\n",
+    input: JSON.stringify(input) + "\n",
     timeout: 35000,
   });
   assert.equal(
     sealed.status,
     0,
-    sealed.stderr?.toString() || sealed.error?.message ||
-      "Could not seal the synthetic vault fixtures",
+    sealed.stderr?.toString() || sealed.error?.message || "Could not seal the synthetic vault fixtures",
   );
-  const { kind, payload } = JSON.parse(sealed.stdout);
+  return JSON.parse(sealed.stdout);
+}
+
+function serverCiphertexts(recipients) {
+  const { kind, payload } = pythonFixture(
+    "prototypes.private_vault.recovery_rehearsal",
+    { scope, recipients },
+    "--age",
+    process.env.VAULT_AGE || "age",
+  );
   assert.equal(kind, "ciphertexts");
   assert.equal(
     payload.record.ref.recipient_fingerprint,
@@ -194,7 +200,10 @@ async function invalidBundles(page, backup, code, recipients) {
       "missing record slot": { ...valid, keys: { attachment } },
       "swapped families": {
         ...valid,
-        keys: { attachment: record, record: attachment },
+        keys: {
+          attachment: { ...attachment, family: record.family },
+          record: { ...record, family: attachment.family },
+        },
       },
       "changed key epoch": {
         ...valid,
@@ -269,17 +278,27 @@ function hasNoPersistentSecrets(page) {
   );
 }
 
+async function withFixture(run) {
+  const fixture = await startFixture();
+  let browser;
+  try {
+    const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
+    browser = await chromium.launch(executablePath ? { executablePath } : { channel: "chromium" });
+    await run(browser, fixture);
+  } finally {
+    try {
+      await browser?.close();
+    } finally {
+      await new Promise((resolve) => fixture.server.close(resolve));
+    }
+  }
+}
+
 test(
   "Chromium restores both private vault keys from one copy on a separate device",
   { timeout: 90_000 },
-  async (t) => {
-    const fixture = await startFixture();
-    let browser;
-    try {
-      const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
-      browser = await chromium.launch(
-        executablePath ? { executablePath } : { channel: "chromium" },
-      );
+  (t) =>
+    withFixture(async (browser, fixture) => {
       const first = await device(browser, fixture);
       await first.page.locator("#create").click();
       await first.page.locator("#status[data-result=created]").waitFor();
@@ -438,12 +457,217 @@ test(
         await second.context.close();
         assert.deepEqual(fixture.unexpected, []);
       });
-    } finally {
-      try {
-        await browser?.close();
-      } finally {
-        await new Promise((resolve) => fixture.server.close(resolve));
-      }
+    }),
+);
+
+const secondScope = { ...scope, owner_id: 2, vault_id: otherVault };
+const fixtureNow = 1760000000;
+const pageFormat = "threaddock.private-vault.timeline-page.v1";
+
+function timelinePage(account, records, cursor = null, next_cursor = null) {
+  return { format: pageFormat, ...account, cursor, next_cursor, records };
+}
+
+async function createFixtureKeys(page) {
+  await page.locator("#create").click();
+  await page.locator("#status[data-result=created]").waitFor();
+  await page.locator("#hide-code").click();
+  return page.evaluate(() => recoveryFixture.publicRecipients());
+}
+
+function prepareTimeline(page, pages) {
+  return page.evaluate(({ pages, initialTime }) => {
+    const records = new Map(pages.map((page) => [page.cursor, page]));
+    const calls = [];
+    let held, waiting, now = initialTime, aborted = 0;
+    async function readPage(request, signal) {
+      calls.push(request);
+      const value = records.get(request.cursor);
+      if (request.cursor !== held) return value;
+      held = undefined;
+      // The response can arrive even if the transport has seen cancellation.
+      return await new Promise((resolve) => {
+        signal.addEventListener("abort", () => {
+          aborted++;
+        }, { once: true });
+        waiting = () => resolve(value);
+      });
     }
-  },
+    globalThis.timelineTransport = {
+      hold(cursor) {
+        held = cursor;
+      },
+      waiting() {
+        return Boolean(waiting);
+      },
+      release() {
+        waiting?.();
+        waiting = undefined;
+      },
+      abortCount() {
+        return aborted;
+      },
+      calls() {
+        return calls;
+      },
+      clock(value) {
+        now = value;
+      },
+    };
+    return recoveryFixture.showTimeline(readPage, () => now);
+  }, { pages, initialTime: fixtureNow });
+}
+
+async function loadTimelinePage(page, status = "loaded") {
+  await page.locator("#timeline-next").click();
+  await page.locator("#timeline-status[data-result=" + status + "]").waitFor({ state: "attached" });
+}
+
+function timelineRows(page) {
+  return page.locator("#timeline-list > li");
+}
+
+test(
+  "Chromium opens and searches bounded timelines locally in two independent accounts",
+  { timeout: 90_000 },
+  (t) =>
+    withFixture(async (browser, fixture) => {
+      const first = await device(browser, fixture);
+      const second = await device(browser, fixture, undefined, secondScope);
+      const [firstKeys, secondKeys] = await Promise.all([
+        createFixtureKeys(first.page),
+        createFixtureKeys(second.page),
+      ]);
+      const { kind, payload } = pythonFixture("prototypes.private_vault.timeline_rehearsal", [
+        { scope, recipient: firstKeys.record },
+        { scope: secondScope, recipient: secondKeys.record },
+      ]);
+      assert.equal(kind, "timeline");
+      const { original, earlier, latest, route, chat, edit_only, other, wrong_key, unsupported, tampered } = payload;
+      const damaged = Buffer.from(tampered.ciphertext, "base64");
+      damaged[damaged.length - 1] ^= 1;
+      const firstPages = [
+        timelinePage(scope, [latest, wrong_key, other], null, "older"),
+        timelinePage(scope, [
+          earlier,
+          original,
+          route,
+          chat,
+          edit_only,
+          {
+            ...tampered,
+            ciphertext: damaged.toString("base64"),
+          },
+          latest,
+          unsupported,
+          null,
+        ], "older"),
+      ];
+      const secondPage = timelinePage(secondScope, [other, latest]);
+      const search = first.page.locator("#timeline-search");
+      const details = first.page.locator("#timeline-details");
+      const message = () => first.page.getByRole("button", { name: /Правка бета/ });
+
+      await t.test("newer edit survives older pages, search stays local, and metadata grants no actions", async () => {
+        assert.ok(await prepareTimeline(first.page, firstPages));
+        await loadTimelinePage(first.page);
+        assert.equal(await timelineRows(first.page).count(), 1);
+        await loadTimelinePage(first.page);
+        assert.equal(await timelineRows(first.page).count(), 4);
+        await message().click();
+        assert.equal(await details.locator("article").count(), 3);
+        assert.deepEqual(await details.locator("article > p:first-of-type").allTextContents(), [
+          "Правка бета <img src=https://fixture.invalid/no>",
+          "Прежняя правка гамма",
+          "Исходный текст альфа",
+        ]);
+        assert.ok(await details.getByText("Защищённое, Исчезающее").isVisible());
+        assert.ok(await details.getByText("synthetic-1.txt", { exact: true }).first().isVisible());
+        assert.equal(await details.locator("a, img, [download]").count(), 0);
+        assert.equal(await first.page.getByText("Эта строка не должна появиться").count(), 0);
+        assert.ok(!(await details.textContent()).includes("fixture-file-token-"));
+        await first.page.getByRole("button", { name: "Правка без исходного сообщения" }).click();
+        assert.equal(await details.locator("article").count(), 1);
+        await search.fill("ГАММА");
+        assert.equal(await timelineRows(first.page).count(), 1);
+        await search.fill("Запись второго");
+        assert.equal(await timelineRows(first.page).count(), 0);
+        assert.deepEqual(await first.page.evaluate(() => timelineTransport.calls()), [
+          { cursor: null, limit: 32 },
+          { cursor: "older", limit: 32 },
+        ]);
+        await first.page.evaluate((value) => timelineTransport.clock(value), fixtureNow + 60);
+        await search.fill("");
+        assert.equal(await timelineRows(first.page).count(), 0, "Expired versions remained in the local index");
+        assert.equal(await details.locator("article").count(), 0);
+      });
+
+      await t.test("owner scope, page size and cursor limits refuse invalid input", async () => {
+        for (
+          const invalid of [
+            timelinePage(scope, [latest]),
+            timelinePage(secondScope, Array(33).fill(other)),
+            timelinePage(secondScope, [{ ...other, ciphertext: "A".repeat(512 * 1024 + 4) }]),
+            timelinePage(secondScope, [], null, "bad/path"),
+          ]
+        ) {
+          assert.ok(await prepareTimeline(second.page, [invalid]));
+          await loadTimelinePage(second.page, "unavailable");
+          assert.equal(await timelineRows(second.page).count(), 0);
+        }
+        assert.ok(await prepareTimeline(second.page, [secondPage]));
+        await loadTimelinePage(second.page);
+        assert.equal(await timelineRows(second.page).count(), 1);
+        assert.ok(await second.page.getByRole("button", { name: "Запись второго владельца" }).isVisible());
+        assert.equal(await second.page.getByRole("button", { name: /Правка бета/ }).count(), 0);
+      });
+
+      await t.test("a new browsing window releases old plaintext before advancing", async () => {
+        const cursor = (index) => index ? "page-" + index : null;
+        const pages = Array.from(
+          { length: 9 },
+          (_, i) => timelinePage(secondScope, i === 0 ? [other] : [], cursor(i), i === 8 ? null : cursor(i + 1)),
+        );
+        assert.ok(await prepareTimeline(second.page, pages));
+        for (let i = 0; i < 8; i++) await loadTimelinePage(second.page);
+        assert.equal(await timelineRows(second.page).count(), 1);
+        await second.page.getByRole("button", { name: "Загрузить следующую часть" }).click();
+        await second.page.locator("#timeline-status[data-result=loaded]").waitFor({ state: "attached" });
+        assert.equal(await timelineRows(second.page).count(), 0);
+      });
+
+      await t.test("cancel and lock discard views even if the old response arrives", async () => {
+        assert.ok(await prepareTimeline(first.page, firstPages));
+        const loadHeld = async () => {
+          await loadTimelinePage(first.page);
+          await search.fill("бета");
+          await message().click();
+          assert.equal(await details.locator("article").count(), 1);
+          await first.page.evaluate(() => timelineTransport.hold("older"));
+          await first.page.locator("#timeline-next").click();
+          await first.page.waitForFunction(() => timelineTransport.waiting());
+        };
+        await loadHeld();
+        await first.page.locator("#timeline-clear").click();
+        assert.equal(await first.page.evaluate(() => timelineTransport.abortCount()), 1);
+        await first.page.evaluate(() => timelineTransport.release());
+        await first.page.locator("#timeline-status[data-result=cleared]").waitFor();
+        assert.equal(await timelineRows(first.page).count(), 0);
+        assert.equal(await details.locator("article").count(), 0);
+        assert.equal(await search.inputValue(), "");
+        await loadHeld();
+        await first.page.locator("#timeline-lock").click();
+        assert.equal(await first.page.evaluate(() => timelineTransport.abortCount()), 2);
+        await first.page.evaluate(() => timelineTransport.release());
+        assert.ok(await first.page.locator("#timeline").isHidden());
+        assert.equal(await timelineRows(first.page).count(), 0);
+        assert.equal(await details.locator("article").count(), 0);
+        assert.equal(await first.page.evaluate(() => recoveryFixture.publicRecipients()), null);
+        assert.ok(await hasNoPersistentSecrets(first.page));
+        assert.ok(await hasNoPersistentSecrets(second.page));
+        assert.deepEqual(fixture.unexpected, []);
+      });
+      await first.context.close();
+      await second.context.close();
+    }),
 );

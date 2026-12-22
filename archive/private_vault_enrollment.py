@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Literal, Protocol
 from uuid import uuid4
 
-from archive.private_vault import OPAQUE_ID, RecordSealer, positive_integer, seal_info, valid_public_key
+from archive.private_vault import OPAQUE_ID, RecordSealer, VaultKeyPair, positive_integer, seal_info, valid_public_key
 
 CHALLENGE_FORMAT = "threaddock.private-vault.key-proof.v1"
 CHALLENGE_TTL = 120
@@ -52,6 +52,7 @@ class VaultState:
     capture_enabled: bool
     retention_seconds: int | None
     capture_after: int
+    key_pair: VaultKeyPair | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,10 +123,30 @@ def answer_digest(answer: str) -> bytes:
     return hashlib.sha256(b"ThreadDock private vault proof v1\0" + answer.encode("ascii")).digest()
 
 
+def validate_capture_request(
+    expected_epoch: int, enabled: bool, retention_seconds: int | None, proof_id: str | None
+) -> None:
+    if (
+        type(expected_epoch) is not int
+        or not 0 <= expected_epoch < 2**53
+        or type(enabled) is not bool
+        or (proof_id is not None and (not isinstance(proof_id, str) or not OPAQUE_ID.fullmatch(proof_id)))
+        or (
+            retention_seconds is not None
+            and (type(retention_seconds) is not int or not 0 < retention_seconds <= MAX_RETENTION_SECONDS)
+        )
+    ):
+        raise VaultAccessDenied("Invalid private vault consent")
+
+
 class VaultEnrollment:
     def __init__(self, store: EnrollmentStore, sealer: RecordSealer):
         self._store = store
         self._sealer = sealer
+
+    def status(self, actor: VerifiedVaultSession, *, now: int) -> VaultState | None:
+        actor.require_current(now)
+        return self._store.status(actor.owner_id)
 
     def begin_enrollment(self, actor: VerifiedVaultSession, public_key: str, *, now: int) -> KeyChallenge:
         actor.require_current(now)
@@ -188,17 +209,7 @@ class VaultEnrollment:
         now: int,
     ) -> VaultState:
         actor.require_current(now)
-        if (
-            type(expected_epoch) is not int
-            or not 0 <= expected_epoch < 2**53
-            or type(enabled) is not bool
-            or (proof_id is not None and (not isinstance(proof_id, str) or not OPAQUE_ID.fullmatch(proof_id)))
-            or (
-                retention_seconds is not None
-                and (type(retention_seconds) is not int or not 0 < retention_seconds <= MAX_RETENTION_SECONDS)
-            )
-        ):
-            raise VaultAccessDenied("Invalid private vault consent")
+        validate_capture_request(expected_epoch, enabled, retention_seconds, proof_id)
         return self._store.set_capture(
             actor,
             expected_epoch=expected_epoch,

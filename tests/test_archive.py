@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 from zipfile import ZipFile
 
 from aiogram import Bot, Dispatcher
-from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.methods import SendMessage
 from aiogram.types import Message, Update
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
@@ -1427,7 +1427,7 @@ class ServiceTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         self.ingest(body="meeting at six")
         task = self.repo.claim()
         self.assertEqual(task["kind"], "notify")
-        await self.service._notify(task, self.repo.owner(10))
+        await self.service._process(task)
         call = self.bot.send_message.call_args
         self.assertIn("meeting", call.args[1])
         self.assertNotIn("meeting at six", call.args[1])  # hide_content remains enforced
@@ -1490,6 +1490,130 @@ class ServiceTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
 
 
 class ArchiveNoticeTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
+    def _queue_deletions(self) -> tuple[int, int]:
+        self.ingest(body="First <message>", title="Chat <title>")
+        self.ingest(telegram_id=2, body="Second message", title="Chat <title>")
+        self.repo.delete_messages(10, "connection-10", 30, [1, 2], "Chat <title>")
+        first, second = self.repo.db.execute(
+            "SELECT id FROM archive_tasks WHERE owner_id=10 AND kind='notify' ORDER BY id"
+        ).fetchall()
+        return first[0], second[0]
+
+    async def test_deletion_batch_scopes_owner_and_chat_and_commits_before_send(self):
+        self.repo.update_owner(10, {"hide_content": False})
+        self.service.config = ArchiveSettings(public_url="https://archive.example.org")
+        first, second = self._queue_deletions()
+        chat_id = self.repo.events(10)["items"][0]["chat_id"]
+        self.ingest(owner=20, archived=True, body="Another owner")
+        self.repo.delete_messages(10, "connection-10", 40, [9], "Another chat")
+        unrelated = self.repo.db.execute(
+            "SELECT owner_id,id FROM archive_tasks WHERE kind='notify' AND id NOT IN (?,?)", (first, second)
+        ).fetchall()
+        self.assertEqual(len(unrelated), 2)
+        at_send = []
+
+        async def send(*args, **kwargs):
+            at_send.append(
+                (
+                    self.repo.db.in_transaction,
+                    [self.repo.task(10, job)["status"] for job in (first, second)],
+                    [self.repo.task(owner, job)["status"] for owner, job in unrelated],
+                )
+            )
+
+        self.bot.send_message.side_effect = send
+        await self.service._process(self.repo.claim())
+        self.bot.send_message.assert_awaited_once()
+        (owner_id, text), kwargs = self.bot.send_message.await_args
+        self.assertEqual((owner_id, kwargs["parse_mode"]), (10, "HTML"))
+        self.assertIn("Удалено сообщений: 2", text)
+        self.assertIn("Chat &lt;title&gt;", text)
+        self.assertIn("First &lt;message&gt;", text)
+        self.assertLess(text.index("First"), text.index("Second"))
+        self.assertNotIn("Another", text)
+        button = kwargs["reply_markup"].inline_keyboard[0][0]
+        self.assertEqual(button.web_app.url, f"https://archive.example.org/?chat={chat_id}")
+        self.assertEqual(at_send, [(False, ["sending", "sending"], ["pending", "pending"])])
+        self.assertEqual([self.repo.task(10, job)["status"] for job in (first, second)], ["done", "done"])
+
+    async def test_explicit_rate_limit_retries_the_batch_after_the_delay(self):
+        first, second = self._queue_deletions()
+        self.bot.send_message.side_effect = TelegramRetryAfter(
+            method=SendMessage(chat_id=10, text="fixture"), message="limited", retry_after=3
+        )
+        task = self.repo.claim()
+        clock = time.time()
+        with patch("archive.service.time.time", return_value=clock):
+            await self.service._process(task)
+        for job in (first, second):
+            row = self.repo.db.execute("SELECT status,error_code,available_at FROM archive_tasks WHERE id=?", (job,))
+            self.assertEqual(tuple(row.fetchone()), ("pending", "rate_limit", clock + 4))
+
+        self.bot.send_message.side_effect = None
+        with patch("archive.service.time.time", return_value=clock + 4):
+            await self.service._process(self.repo.claim())
+        self.assertEqual(self.bot.send_message.await_count, 2)
+        self.assertEqual([self.repo.task(10, job)["status"] for job in (first, second)], ["done", "done"])
+
+    async def test_cancellation_keeps_entire_batch_uncertain_after_recovery(self):
+        first, second = self._queue_deletions()
+        sending = asyncio.Event()
+
+        async def send(*args, **kwargs):
+            sending.set()
+            await asyncio.Event().wait()
+
+        self.bot.send_message.side_effect = send
+        worker = asyncio.create_task(self.service._process(self.repo.claim()))
+        try:
+            await asyncio.wait_for(sending.wait(), 2)
+        finally:
+            worker.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await worker
+
+        self.repo.recover()
+        for job, error in ((first, "shutdown"), (second, "notification_uncertain")):
+            row = self.repo.task(10, job)
+            self.assertEqual((row["status"], row["error_code"]), ("uncertain", error))
+
+        self.bot.send_message.side_effect = None
+        while task := self.repo.claim():
+            self.assertNotEqual(task["kind"], "notify")
+            await self.service._process(task)
+        self.bot.send_message.assert_awaited_once()
+
+    async def test_queued_notice_obeys_quiet_hours_and_mute(self):
+        self.ingest(archived=True)
+        self.repo.update_owner(10, {"quiet_start": 23 * 60, "quiet_end": 7 * 60, "utc_offset": 0})
+        task = self.repo.claim()
+        clock = 86400 * 21_000
+        with patch("archive.service.time.time", return_value=clock):
+            await self.service._process(task)
+        row = self.repo.db.execute("SELECT status,available_at FROM archive_tasks WHERE id=?", (task["id"],))
+        self.assertEqual(tuple(row.fetchone()), ("pending", clock + 7 * 3600 + 1))
+
+        event = self.repo.events(10)["items"][0]
+        self.repo.update_chat(10, event["chat_id"], {"muted": True})
+        with patch("archive.service.time.time", return_value=clock + 7 * 3600 + 1):
+            await self.service._process(self.repo.claim())
+        self.assertEqual(self.repo.task(10, task["id"])["status"], "done")
+        self.bot.send_message.assert_not_awaited()
+
+    async def test_notice_ignores_removed_and_foreign_events(self):
+        removed = self.ingest(owner=10, archived=True)
+        self.ingest(owner=20, archived=True)
+        removed_event = self.repo.events(10)["items"][0]["id"]
+        foreign_event = self.repo.events(20)["items"][0]["id"]
+        self.repo.purge_message(10, removed)
+        identifier = self.repo.enqueue(10, "notify", {"event_ids": [removed_event, foreign_event]})
+
+        task = self.repo.claim(busy_owners={20})
+        self.assertEqual(task["id"], identifier)
+        await self.service._process(task)
+        self.assertEqual(self.repo.task(10, identifier)["status"], "done")
+        self.bot.send_message.assert_not_awaited()
+
     async def test_notice_shows_edit_near_end_of_long_message(self):
         self.repo.update_owner(10, {"hide_content": False})
         at = time.time() - 100

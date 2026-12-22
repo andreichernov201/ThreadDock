@@ -6,7 +6,18 @@ from contextlib import contextmanager
 from dataclasses import replace
 from uuid import uuid4
 
-from archive.private_vault import AuthorWritePermit, RecordRef, SealedRecord, VaultRecipient, key_fingerprint
+from archive.private_vault import (
+    AGE_MAGIC,
+    HPKE_MAGIC,
+    HPKE_OVERHEAD,
+    AuthorWritePermit,
+    PairedVaultRecipients,
+    RecordRef,
+    SealedRecord,
+    VaultKeyPair,
+    VaultRecipient,
+    key_fingerprint,
+)
 from archive.private_vault_enrollment import (
     ChallengeRef,
     KeyProof,
@@ -16,6 +27,7 @@ from archive.private_vault_enrollment import (
     VerifiedVaultSession,
 )
 from archive.private_vault_media import CiphertextFile
+from archive.private_vault_pairs import PairChallengeRef, PairDigests, Role
 from prototypes.private_vault.attachment_store import CiphertextFiles, StagedAttachment, StoredAttachment
 from prototypes.private_vault.author_policy import (
     AUTHOR_POLICY_SCHEMA,
@@ -31,13 +43,15 @@ CREATE TABLE private_vaults (
  owner_id INTEGER PRIMARY KEY,
  vault_id TEXT NOT NULL UNIQUE,
  public_key TEXT UNIQUE,
+ attachment_public_key TEXT UNIQUE,
  key_epoch INTEGER NOT NULL DEFAULT 0,
  consent_epoch INTEGER NOT NULL DEFAULT 0,
  capture_enabled INTEGER NOT NULL DEFAULT 0 CHECK(capture_enabled IN (0,1)),
  retention_seconds INTEGER,
  capture_after INTEGER NOT NULL DEFAULT 0,
  CHECK((public_key IS NULL AND key_epoch=0 AND capture_enabled=0)
-       OR (public_key IS NOT NULL AND key_epoch>0))
+       OR (public_key IS NOT NULL AND key_epoch>0)),
+ CHECK(attachment_public_key IS NULL OR public_key IS NOT NULL)
 ) STRICT;
 CREATE TABLE private_vault_challenges (
  challenge_id TEXT PRIMARY KEY,
@@ -51,8 +65,14 @@ CREATE TABLE private_vault_challenges (
  expires_at INTEGER NOT NULL,
  proof_digest BLOB NOT NULL CHECK(length(proof_digest)=32),
  confirmed_key_epoch INTEGER,
- UNIQUE(owner_id,session_hash,purpose)
+ attachment_public_key TEXT,
+ attachment_proof BLOB CHECK(attachment_proof IS NULL OR length(attachment_proof)=32),
+ CHECK((attachment_public_key IS NULL)=(attachment_proof IS NULL))
 ) STRICT;
+CREATE UNIQUE INDEX private_vault_single_pending ON private_vault_challenges(owner_id,session_hash,purpose)
+ WHERE attachment_public_key IS NULL;
+CREATE UNIQUE INDEX private_vault_pair_pending ON private_vault_challenges(owner_id,session_hash,purpose)
+ WHERE attachment_public_key IS NOT NULL;
 CREATE INDEX private_vault_challenges_expiry ON private_vault_challenges(expires_at);
 CREATE TABLE private_vault_records_v2 (
  vault_id TEXT NOT NULL REFERENCES private_vaults(vault_id),
@@ -135,47 +155,119 @@ class SQLiteVaultStore:
         row = self._db.execute(query, (identifier,)).fetchone()
         if row is None:
             return None
-        return VaultState(**(dict(row) | {"capture_enabled": bool(row["capture_enabled"])}))
+        fields = dict(row)
+        attachment_key = fields.pop("attachment_public_key")
+        if attachment_key is not None:
+            fields["key_pair"] = VaultKeyPair(row["public_key"], attachment_key)
+        fields["capture_enabled"] = bool(row["capture_enabled"])
+        return VaultState(**fields)
+
+    def _owner_state(self, owner_id: int, *, paired: bool) -> VaultState | None:
+        state = self._state("owner_id", owner_id)
+        if state is not None and state.public_key is not None and (state.key_pair is not None) != paired:
+            raise VaultAccessDenied("Private vault uses a different recipient protocol")
+        return state
 
     def status(self, owner_id: int) -> VaultState | None:
-        return self._state("owner_id", owner_id)
+        return self._owner_state(owner_id, paired=False)
 
-    def ensure(self, owner_id: int) -> VaultState:
+    def paired_status(self, owner_id: int) -> VaultState | None:
+        return self._owner_state(owner_id, paired=True)
+
+    def _ensure(self, owner_id: int, *, paired: bool) -> VaultState:
         with self._write():
             self._db.execute(
                 "INSERT INTO private_vaults(owner_id,vault_id) VALUES (?,?) ON CONFLICT(owner_id) DO NOTHING",
                 (owner_id, uuid4().hex),
             )
-            state = self.status(owner_id)
+            state = self._owner_state(owner_id, paired=paired)
             if state is None:
                 raise VaultAccessDenied("Private vault unavailable")
             return state
 
+    def ensure(self, owner_id: int) -> VaultState:
+        return self._ensure(owner_id, paired=False)
+
+    def ensure_pair(self, owner_id: int) -> VaultState:
+        return self._ensure(owner_id, paired=True)
+
+    @staticmethod
+    def _keys(state: VaultState) -> tuple[str | None, str | None]:
+        return state.public_key, state.key_pair.attachment_key if state.key_pair else None
+
+    def _bind(self, state: VaultState, public_key: str, attachment_key: str | None) -> int:
+        # Even a native age key used in the old protocol cannot be reused as a paired attachment key.
+        if self._db.execute(
+            """SELECT 1 FROM private_vaults WHERE public_key IN (?,?) OR attachment_public_key IN (?,?)""",
+            (public_key, attachment_key, public_key, attachment_key),
+        ).fetchone():
+            raise VaultAccessDenied("Invalid private vault key proof")
+        if not self._db.execute(
+            """UPDATE private_vaults SET public_key=?, attachment_public_key=?, key_epoch=1
+               WHERE owner_id=? AND key_epoch=0 AND public_key IS NULL AND attachment_public_key IS NULL""",
+            (public_key, attachment_key, state.owner_id),
+        ).rowcount:
+            raise VaultAccessDenied("Private vault already has a key")
+        return 1
+
+    def _purge_challenges(self, now: int) -> None:
+        self._db.execute("DELETE FROM private_vault_challenges WHERE expires_at<=?", (now,))
+
     def issue(
         self, actor: VerifiedVaultSession, ref: ChallengeRef, public_key: str, digest: bytes, *, now: int
     ) -> None:
+        self._issue(actor, ref, public_key, digest, now=now)
+
+    def issue_pair(
+        self, actor: VerifiedVaultSession, ref: PairChallengeRef, keys: VaultKeyPair, digests: PairDigests, *, now: int
+    ) -> None:
+        if ref != PairChallengeRef.for_keys(ref.scope, keys):
+            raise VaultAccessDenied("Private vault paired challenge has a different key pair")
+        self._issue(
+            actor,
+            ref.scope,
+            keys.record_key,
+            digests.record,
+            now=now,
+            attachment_key=keys.attachment_key,
+            attachment_digest=digests.attachment,
+        )
+
+    def _issue(
+        self,
+        actor: VerifiedVaultSession,
+        ref: ChallengeRef,
+        public_key: str,
+        digest: bytes,
+        *,
+        now: int,
+        attachment_key: str | None = None,
+        attachment_digest: bytes | None = None,
+    ) -> None:
         actor.require_current(now)
+        paired = attachment_key is not None
         with self._write():
-            state = self.status(actor.owner_id)
+            state = self._owner_state(actor.owner_id, paired=paired)
             if (
                 state is None
                 or (state.owner_id, state.vault_id, state.key_epoch, state.consent_epoch)
                 != (ref.owner_id, ref.vault_id, ref.key_epoch, ref.consent_epoch)
                 or not now < ref.expires_at <= actor.expires_at
                 or (ref.purpose == "enroll" and state.public_key is not None)
-                or (ref.purpose == "recover" and state.public_key != public_key)
+                or (ref.purpose == "recover" and self._keys(state) != (public_key, attachment_key))
             ):
                 raise VaultAccessDenied("Private vault key challenge is stale")
-            self._db.execute("DELETE FROM private_vault_challenges WHERE expires_at<=?", (now,))
+            self._purge_challenges(now)
             self._db.execute(
-                "DELETE FROM private_vault_challenges WHERE owner_id=? AND session_hash=? AND purpose=?",
-                (actor.owner_id, actor.session_hash, ref.purpose),
+                """DELETE FROM private_vault_challenges WHERE owner_id=? AND session_hash=? AND purpose=?
+                   AND (attachment_public_key IS NOT NULL)=?""",
+                (actor.owner_id, actor.session_hash, ref.purpose, paired),
             )
             self._db.execute(
                 """INSERT INTO private_vault_challenges(
-                    challenge_id,owner_id,session_hash,vault_id,purpose,key_epoch,consent_epoch,public_key,
-                    expires_at,proof_digest
-                ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                   challenge_id,owner_id,session_hash,vault_id,purpose,key_epoch,consent_epoch,public_key,
+                   expires_at,proof_digest,attachment_public_key,attachment_proof
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     ref.challenge_id,
                     ref.owner_id,
@@ -187,14 +279,19 @@ class SQLiteVaultStore:
                     public_key,
                     ref.expires_at,
                     digest,
+                    attachment_key,
+                    attachment_digest,
                 ),
             )
 
-    def _challenge(self, actor: VerifiedVaultSession, challenge_id: str | None, now: int) -> sqlite3.Row | None:
+    def _challenge(
+        self, actor: VerifiedVaultSession, challenge_id: str | None, now: int, *, paired: bool
+    ) -> sqlite3.Row | None:
         return self._db.execute(
             """SELECT * FROM private_vault_challenges
-            WHERE owner_id=? AND session_hash=? AND challenge_id=? AND expires_at>?""",
-            (actor.owner_id, actor.session_hash, challenge_id, now),
+            WHERE owner_id=? AND session_hash=? AND challenge_id=? AND expires_at>?
+            AND (attachment_public_key IS NOT NULL)=?""",
+            (actor.owner_id, actor.session_hash, challenge_id, now, paired),
         ).fetchone()
 
     @staticmethod
@@ -204,39 +301,49 @@ class SQLiteVaultStore:
     def confirm(
         self, actor: VerifiedVaultSession, challenge_id: str, purpose: Purpose, digest: bytes, *, now: int
     ) -> KeyProof:
+        return self._confirm(actor, challenge_id, purpose, digest, now=now)
+
+    def confirm_pair(
+        self, actor: VerifiedVaultSession, challenge_id: str, purpose: Purpose, digests: PairDigests, *, now: int
+    ) -> KeyProof:
+        return self._confirm(
+            actor, challenge_id, purpose, digests.record, now=now, attachment_digest=digests.attachment
+        )
+
+    def _confirm(
+        self,
+        actor: VerifiedVaultSession,
+        challenge_id: str,
+        purpose: Purpose,
+        digest: bytes,
+        *,
+        now: int,
+        attachment_digest: bytes | None = None,
+    ) -> KeyProof:
         actor.require_current(now)
+        paired = attachment_digest is not None
         denied = "Invalid private vault key proof"
         with self._write():
-            state = self.status(actor.owner_id)
-            row = self._challenge(actor, challenge_id, now)
-            if (
-                state is None
-                or row is None
-                or not self._current_scope(state, row)
-                or row["purpose"] != purpose
-                or not hmac.compare_digest(row["proof_digest"], digest)
-            ):
+            state = self._owner_state(actor.owner_id, paired=paired)
+            row = self._challenge(actor, challenge_id, now, paired=paired)
+            if state is None or row is None or not self._current_scope(state, row) or row["purpose"] != purpose:
                 raise VaultAccessDenied(denied)
+            record_ok = hmac.compare_digest(row["proof_digest"], digest)
+            attachment_ok = attachment_digest is None or hmac.compare_digest(row["attachment_proof"], attachment_digest)
+            if not (record_ok and attachment_ok):
+                raise VaultAccessDenied(denied)
+            keys = (row["public_key"], row["attachment_public_key"])
             confirmed = row["confirmed_key_epoch"]
             if confirmed is not None:
-                if (state.key_epoch, state.public_key) != (confirmed, row["public_key"]):
+                if state.key_epoch != confirmed or self._keys(state) != keys:
                     raise VaultAccessDenied(denied)
                 return KeyProof(challenge_id, state.owner_id, state.vault_id, confirmed)
             if state.key_epoch != row["key_epoch"]:
                 raise VaultAccessDenied(denied)
             if purpose == "enroll":
-                if state.public_key is not None:
-                    raise VaultAccessDenied(denied)
-                try:
-                    self._db.execute(
-                        "UPDATE private_vaults SET public_key=?,key_epoch=1 WHERE owner_id=?",
-                        (row["public_key"], state.owner_id),
-                    )
-                except sqlite3.IntegrityError:
-                    raise VaultAccessDenied(denied) from None
-                confirmed = 1
+                confirmed = self._bind(state, *keys)
             else:
-                if state.public_key is None or state.public_key != row["public_key"]:
+                if state.public_key is None or self._keys(state) != keys:
                     raise VaultAccessDenied(denied)
                 confirmed = state.key_epoch
             self._db.execute(
@@ -255,29 +362,73 @@ class SQLiteVaultStore:
         proof_id: str | None,
         now: int,
     ) -> VaultState:
+        return self._set_capture(
+            actor,
+            expected_epoch=expected_epoch,
+            enabled=enabled,
+            retention_seconds=retention_seconds,
+            proof_id=proof_id,
+            now=now,
+            paired=False,
+        )
+
+    def set_paired_capture(
+        self,
+        actor: VerifiedVaultSession,
+        *,
+        expected_epoch: int,
+        enabled: bool,
+        retention_seconds: int | None,
+        proof_id: str | None,
+        now: int,
+    ) -> VaultState:
+        return self._set_capture(
+            actor,
+            expected_epoch=expected_epoch,
+            enabled=enabled,
+            retention_seconds=retention_seconds,
+            proof_id=proof_id,
+            now=now,
+            paired=True,
+        )
+
+    def _set_capture(
+        self,
+        actor: VerifiedVaultSession,
+        *,
+        expected_epoch: int,
+        enabled: bool,
+        retention_seconds: int | None,
+        proof_id: str | None,
+        now: int,
+        paired: bool,
+    ) -> VaultState:
         actor.require_current(now)
         with self._write():
-            state = self.status(actor.owner_id)
+            state = self._owner_state(actor.owner_id, paired=paired)
             if state is None or state.consent_epoch != expected_epoch:
                 raise VaultAccessDenied("Private vault consent has changed")
             if enabled:
-                row = self._challenge(actor, proof_id, now)
+                row = self._challenge(actor, proof_id, now, paired=paired)
                 if (
                     row is None
                     or state.public_key is None
                     or not self._current_scope(state, row)
-                    or (row["confirmed_key_epoch"], row["public_key"]) != (state.key_epoch, state.public_key)
+                    or row["confirmed_key_epoch"] != state.key_epoch
+                    or (row["public_key"], row["attachment_public_key"]) != self._keys(state)
                 ):
-                    raise VaultAccessDenied("Confirm the private vault key before enabling capture")
+                    raise VaultAccessDenied("Confirm the private vault keys before enabling capture")
             else:
                 retention_seconds = state.retention_seconds
             if enabled and (state.capture_enabled, state.retention_seconds) == (enabled, retention_seconds):
                 return state
+            if state.consent_epoch >= 2**53 - 1:
+                raise VaultAccessDenied("Private vault consent generation cannot advance")
             capture_after = max(state.capture_after, now)
             self._db.execute(
                 """UPDATE private_vaults SET capture_enabled=?,retention_seconds=?,capture_after=?,
                    consent_epoch=consent_epoch+1 WHERE owner_id=?""",
-                (enabled, retention_seconds, capture_after, actor.owner_id),
+                (enabled, retention_seconds, capture_after, state.owner_id),
             )
             return replace(
                 state,
@@ -287,22 +438,40 @@ class SQLiteVaultStore:
                 consent_epoch=state.consent_epoch + 1,
             )
 
-    def recipient_for_capture(self, owner_id: int) -> VaultRecipient | None:
-        state = self.status(owner_id)
-        if state is None or state.public_key is None or not state.capture_enabled:
-            return None
-        return VaultRecipient(state.owner_id, state.vault_id, state.key_epoch, state.consent_epoch, state.public_key)
+    @staticmethod
+    def _recipient(state: VaultState, public_key: str) -> VaultRecipient:
+        return VaultRecipient(state.owner_id, state.vault_id, state.key_epoch, state.consent_epoch, public_key)
 
-    def _authorize_write(self, ref: RecordRef, now: int) -> VaultState:
+    def recipient_for_capture(self, owner_id: int) -> VaultRecipient | None:
+        state = self._state("owner_id", owner_id)
+        if state is None or state.key_pair is not None or state.public_key is None or not state.capture_enabled:
+            return None
+        return self._recipient(state, state.public_key)
+
+    def paired_recipients_for_capture(self, owner_id: int) -> PairedVaultRecipients | None:
+        state = self.paired_status(owner_id)
+        if state is None or state.key_pair is None or not state.capture_enabled:
+            return None
+        return PairedVaultRecipients(
+            self._recipient(state, state.key_pair.record_key), self._recipient(state, state.key_pair.attachment_key)
+        )
+
+    def paired_writes(self) -> "PairedVaultWrites":
+        return PairedVaultWrites(self)
+
+    def _authorize_write(self, ref: RecordRef, now: int, *, paired: bool, role: Role) -> VaultState:
         state = self._state("vault_id", ref.vault_id)
         if (
             state is None
             or not state.capture_enabled
             or state.public_key is None
-            or key_fingerprint(state.public_key) != ref.recipient_fingerprint
+            or (state.key_pair is not None) != paired
             or (state.key_epoch, state.consent_epoch) != (ref.key_epoch, ref.consent_epoch)
         ):
             raise VaultAccessDenied("Private vault write no longer authorized")
+        key = state.key_pair.attachment_key if state.key_pair is not None and role == "attachment" else state.public_key
+        if key_fingerprint(key) != ref.recipient_fingerprint:
+            raise VaultAccessDenied("Private vault recipient role does not match")
         if ref.expires_at is not None and ref.expires_at <= now:
             raise VaultAccessDenied("Private record already expired")
         if state.retention_seconds is not None and (
@@ -312,10 +481,15 @@ class SQLiteVaultStore:
         return state
 
     def append(self, record: SealedRecord, *, now: int, author: AuthorWritePermit | None = None) -> bool:
+        return self._append(record, now=now, author=author, paired=False)
+
+    def _append(self, record: SealedRecord, *, now: int, author: AuthorWritePermit | None, paired: bool) -> bool:
         """Check current consent, key and author policy at the commit boundary."""
         ref = record.ref
         with self._write():
-            state = self._authorize_write(ref, now)
+            state = self._authorize_write(ref, now, paired=paired, role="record")
+            if paired and (not record.ciphertext.startswith(HPKE_MAGIC) or len(record.ciphertext) <= HPKE_OVERHEAD):
+                raise VaultAccessDenied("Paired vault record requires the HPKE format")
             author_tag = self._authors.authorize_record(ref, author)
             if author is not None:
                 if not state.capture_after < author.sent_at <= now:
@@ -386,15 +560,24 @@ class SQLiteVaultStore:
         return self._attachment(row) if row is not None else None
 
     def append_attachment(self, staged: StagedAttachment, files: CiphertextFiles, *, now: int) -> bool:
+        return self._append_attachment(staged, files, now=now, paired=False)
+
+    def _append_attachment(self, staged: StagedAttachment, files: CiphertextFiles, *, now: int, paired: bool) -> bool:
         attachment = staged.attachment
         ref = attachment.ref
         with self._write():
             self._authors.authorize_writer()
-            state = self._authorize_write(ref, now)
+            state = self._authorize_write(ref, now, paired=paired, role="attachment")
             parent = self.get(state.owner_id, attachment.parent_id, now=now)
             if (
                 parent is None
-                or parent.ref != replace(ref, record_id=attachment.parent_id, expires_at=parent.ref.expires_at)
+                or parent.ref
+                != replace(
+                    ref,
+                    record_id=attachment.parent_id,
+                    recipient_fingerprint=key_fingerprint(state.public_key),
+                    expires_at=parent.ref.expires_at,
+                )
                 or (
                     parent.ref.expires_at is not None
                     and (ref.expires_at is None or ref.expires_at > parent.ref.expires_at)
@@ -405,7 +588,10 @@ class SQLiteVaultStore:
             if old is None:
                 # The directory entry becomes durable before committing the index.
                 # A crash in between can leave unindexed ciphertext, never plaintext.
-                files.install(staged)
+                if paired:
+                    files.install(staged, required_prefix=AGE_MAGIC)
+                else:
+                    files.install(staged)
                 self._db.execute(
                     """INSERT INTO private_vault_attachments(vault_id,record_id,parent_id,key_epoch,consent_epoch,
                        recipient_fingerprint,expires_at,ciphertext_size,ciphertext_sha256) VALUES (?,?,?,?,?,?,?,?,?)""",
@@ -429,7 +615,7 @@ class SQLiteVaultStore:
         files.verify(attachment)
         with self._write():
             self._authors.authorize_writer()
-            state = self._authorize_write(ref, now)
+            state = self._authorize_write(ref, now, paired=paired, role="attachment")
             if self.get_attachment(state.owner_id, ref.record_id, now=now) != attachment:
                 raise VaultAccessDenied("Private attachment changed during verification")
         return False
@@ -441,6 +627,19 @@ class SQLiteVaultStore:
 
     def purge_expired(self, *, now: int) -> int:
         with self._write():
-            self._db.execute("DELETE FROM private_vault_challenges WHERE expires_at<=?", (now,))
+            self._purge_challenges(now)
             self._db.execute("DELETE FROM private_vault_attachments WHERE expires_at<=?", (now,))
             return self._db.execute("DELETE FROM private_vault_records_v2 WHERE expires_at<=?", (now,)).rowcount
+
+
+class PairedVaultWrites:
+    """An explicit write port; a single-key caller cannot select it by supplying a reference."""
+
+    def __init__(self, store: SQLiteVaultStore):
+        self._store = store
+
+    def append(self, record: SealedRecord, *, now: int, author: AuthorWritePermit | None = None) -> bool:
+        return self._store._append(record, now=now, author=author, paired=True)
+
+    def append_attachment(self, staged: StagedAttachment, files: CiphertextFiles, *, now: int) -> bool:
+        return self._store._append_attachment(staged, files, now=now, paired=True)

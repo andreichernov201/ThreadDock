@@ -11,7 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
-from archive.intake import captured_messages
+from archive.intake import CapturedMessage, captured_messages
 from archive.private_vault import PrivateVaultWriter, VaultRecipient
 from archive.private_vault_media import Attachment, attachment_header, attachment_plaintext
 from prototypes.private_vault.age_sealer import AgeSealer
@@ -40,15 +40,8 @@ async def seal_attachment(recipient: VaultRecipient, parent_id: str, age: Path) 
         return {"ref": asdict(ref), "ciphertext": base64.b64encode(output.getvalue()).decode("ascii")}
 
 
-def seal_record(recipient: VaultRecipient) -> dict:
-    (capture,) = captured_messages(
-        fixture(recipient.owner_id),
-        owner_id=recipient.owner_id,
-        edited=False,
-        update_id=51,
-        author_excluded=lambda _: False,
-    )
-    ref = recipient.record_ref(uuid4().hex, NOW + RETAIN_SECONDS)
+def seal_records(recipient: VaultRecipient, captures: list[CapturedMessage]) -> list[dict]:
+    records = []
     with closing(sqlite3.connect(":memory:")) as db:
         db.executescript(EXPERIMENT_SCHEMA)
         # As in a verified account, this temporary slot already has a record recipient.
@@ -66,9 +59,12 @@ def seal_record(recipient: VaultRecipient) -> dict:
         )
         db.commit()
         writer = PrivateVaultWriter(HpkeSealer(), SQLiteVaultStore(db))
-        record = writer.prepare(recipient, ref, capture, now=NOW)
-        require(writer.publish(record, now=NOW), "Cannot publish synthetic HPKE record")
-    return {"ref": asdict(ref), "ciphertext": base64.b64encode(record.ciphertext).decode("ascii")}
+        for capture in captures:
+            ref = recipient.record_ref(uuid4().hex, NOW + RETAIN_SECONDS)
+            record = writer.prepare(recipient, ref, capture, now=NOW)
+            require(writer.publish(record, now=NOW), "Cannot publish synthetic HPKE record")
+            records.append({"ref": asdict(ref), "ciphertext": base64.b64encode(record.ciphertext).decode("ascii")})
+    return records
 
 
 def main() -> None:
@@ -80,7 +76,17 @@ def main() -> None:
     request = receive()
     scope = request["scope"]
     recipients = request["recipients"]
-    record = seal_record(VaultRecipient(**scope, consent_epoch=1, public_key=recipients["record"]))
+    record_key = VaultRecipient(**scope, consent_epoch=1, public_key=recipients["record"])
+    capture = list(
+        captured_messages(
+            fixture(record_key.owner_id),
+            owner_id=record_key.owner_id,
+            edited=False,
+            update_id=51,
+            author_excluded=lambda _: False,
+        )
+    )
+    (record,) = seal_records(record_key, capture)
     attachment_key = VaultRecipient(**scope, consent_epoch=1, public_key=recipients["attachment"])
     # The browser checks the attachment independently; no dual-key store is active.
     attachment = asyncio.run(seal_attachment(attachment_key, record["ref"]["record_id"], Path(executable).resolve()))

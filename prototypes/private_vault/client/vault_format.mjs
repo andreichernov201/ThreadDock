@@ -10,14 +10,14 @@ export function isOpaqueId(value) {
 const digest = (value) => typeof value === "string" && value.length === 64 && /^[0-9a-f]{64}$/.test(value);
 const whole = (value, min) => Number.isSafeInteger(value) && value >= min;
 
+export function validRecordRef(ref) {
+  return hasFields(ref, recordFields) &&
+    isOpaqueId(ref.vault_id) && isOpaqueId(ref.record_id) && whole(ref.key_epoch, 1) && whole(ref.consent_epoch, 1) &&
+    digest(ref.recipient_fingerprint) && (ref.expires_at === null || whole(ref.expires_at, 1));
+}
+
 export function recordSealInfo(ref, ownerId) {
-  if (
-    !hasFields(ref, recordFields) || !whole(ownerId, 1) ||
-    !isOpaqueId(ref.vault_id) || !isOpaqueId(ref.record_id) || !whole(ref.key_epoch, 1) || !whole(ref.consent_epoch, 1) ||
-    !digest(ref.recipient_fingerprint) || (ref.expires_at !== null && !whole(ref.expires_at, 1))
-  ) {
-    throw new Error();
-  }
+  if (!whole(ownerId, 1) || !validRecordRef(ref)) throw new Error();
   return sealInfo(recordFormat, [ownerId, ...recordFields.map((name) => ref[name])]);
 }
 

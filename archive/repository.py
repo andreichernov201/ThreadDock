@@ -5,6 +5,7 @@ import json
 import logging
 import time
 import uuid
+from typing import NamedTuple
 
 from archive.auth import new_token, token_hash
 from archive.categories import FEED_KINDS, RECORD_KINDS, RETAINED_MESSAGE
@@ -50,6 +51,18 @@ BOOLEAN_SETTINGS = {
     "auto_delete_disconnected",
 }
 MEDIA_TYPES = set(DEFAULT_MEDIA_TYPES)
+
+
+class NotificationEvent(NamedTuple):
+    kind: str
+    chat_id: int
+    message_id: int | None
+    version_id: int | None
+    payload: str
+    title: str
+    muted: int
+    body: str | None
+    version_payload: str | None
 
 
 def _dict(row):
@@ -871,7 +884,31 @@ class ArchiveRepository(ArchiveOutbox):
             if row["local_path"] and row["local_path"].startswith(f"blobs/{row['owner_id']}/")
         ]
 
-    def previous_version(self, owner_id: int, message_id: int, version_id: int) -> dict | None:
+    def notification_events(self, owner_id: int, event_ids: list[int]) -> list[NotificationEvent | None]:
+        """Keep the caller's order, with None for missing or foreign events."""
+        rows = (
+            self.db.execute(
+                """SELECT e.kind,e.chat_id,e.message_id,e.version_id,e.payload,c.title,c.muted,
+                   coalesce(v.body,m.body),v.payload FROM archive_events e
+                   JOIN archive_chats c ON c.id=e.chat_id
+                   LEFT JOIN archive_messages m ON m.id=e.message_id
+                   LEFT JOIN archive_versions v ON v.id=e.version_id AND v.owner_id=e.owner_id
+                   WHERE e.owner_id=? AND e.id=?""",
+                (owner_id, event_id),
+            ).fetchone()
+            for event_id in event_ids
+        )
+        return [NotificationEvent(*row) if row is not None else None for row in rows]
+
+    def has_ephemeral_attachment(self, owner_id: int, message_id: int | None) -> bool:
+        return (
+            self.db.execute(
+                "SELECT 1 FROM archive_media WHERE owner_id=? AND message_id=? AND ephemeral=1", (owner_id, message_id)
+            ).fetchone()
+            is not None
+        )
+
+    def previous_version(self, owner_id: int, message_id: int | None, version_id: int | None) -> dict | None:
         return _dict(
             self.db.execute(
                 f"""SELECT before.* FROM archive_versions before JOIN archive_versions current

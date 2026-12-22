@@ -1,8 +1,6 @@
 """Archive ingestion and a durable outbox, independent of downloader jobs."""
 
 import asyncio
-import html
-import json
 import logging
 import os
 import secrets
@@ -24,7 +22,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
+from aiogram.types import FSInputFile, InlineKeyboardMarkup, Message
 
 from archive.blobs import (
     ArchiveBlobStore,
@@ -44,6 +42,7 @@ from archive.intake import (
     VaultCaptureResult,
     captured_messages,
 )
+from archive.notifications import ArchiveNotifications, archive_button
 from archive.outbox import VaultTopicBusy, VaultTopicUncertain
 from archive.previews import VideoPreviews
 from archive.protected import (
@@ -107,6 +106,7 @@ class ArchiveService:
         self.settings, self.database, self.bot = settings, database, bot
         self.config = config or ArchiveSettings.from_environment()
         self.repository = ArchiveRepository(database)
+        self._notifications = ArchiveNotifications(self.repository, bot)
         self._ingress = ingress
         self.previews = VideoPreviews(
             settings.ffmpeg,
@@ -347,27 +347,11 @@ class ArchiveService:
         )
         return None
 
-    def web_button(self, text: str | None = None, *, chat_id: int = 0, message_id: int = 0):
-        if not self.config.public_url:
-            return None
-        return InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text=text or T.text("ARCHIVE_SERVICE_OPEN_ARCHIVE"),
-                        web_app=WebAppInfo(
-                            url=self.config.public_url
-                            + (
-                                f"/?chat={chat_id}&message={message_id}"
-                                if message_id
-                                else f"/?chat={chat_id}"
-                                if chat_id
-                                else "/"
-                            )
-                        ),
-                    )
-                ]
-            ]
+    def web_button(
+        self, text: str | None = None, *, chat_id: int = 0, message_id: int = 0
+    ) -> InlineKeyboardMarkup | None:
+        return archive_button(
+            self.config.public_url, text, chat_id=chat_id if chat_id or message_id else None, message_id=message_id
         )
 
     def start(self) -> None:
@@ -499,7 +483,7 @@ class ArchiveService:
                         if delay:
                             self.repository.task_status(identifier, "pending", delay=delay)
                             return
-                        await self._notify(task, owner)
+                        await self._notifications.send(task, owner, public_url=self.config.public_url)
                     elif task["kind"] in {"media", "prefetch"}:
                         media_id = task["payload"]["media_id"]
                         if media_id in self._media_in_flight:
@@ -567,162 +551,6 @@ class ArchiveService:
             self.repository.task_status(identifier, "failed", code=code)
             self.repository.record_error(code)
             logger.error("archive_task=%s kind=%s code=%s", identifier, task["kind"], code)
-
-    async def _notify(self, task: dict, owner: dict):
-        if not owner["notify_enabled"] or owner["paused"]:
-            return
-        event_ids = task["payload"]["event_ids"]
-        rows = [
-            self.repository.db.execute(
-                "SELECT e.*,c.title,c.muted,COALESCE(v.body,m.body) AS body,v.payload AS version_payload FROM archive_events e JOIN archive_chats c ON c.id=e.chat_id LEFT JOIN archive_messages m ON m.id=e.message_id LEFT JOIN archive_versions v ON v.id=e.version_id AND v.owner_id=e.owner_id WHERE e.owner_id=? AND e.id=?",
-                (owner["owner_id"], event),
-            ).fetchone()
-            for event in event_ids
-        ]
-        notices = {
-            "edited": ("notify_edits", T.text("ARCHIVE_SERVICE_MESSAGE_EDITED")),
-            "deleted": ("notify_deletes", T.text("ARCHIVE_SERVICE_MESSAGE_DELETED")),
-            "unknown_deleted": ("notify_deletes", T.text("ARCHIVE_SERVICE_UNKNOWN_DELETION")),
-            "keyword": ("notify_keywords", T.text("ARCHIVE_SERVICE_KEYWORD_MATCH")),
-            "reply_media": ("notify_enabled", T.text("ARCHIVE_SERVICE_EPHEMERAL")),
-            "view_once": ("notify_enabled", T.text("ARCHIVE_SERVICE_VIEW_ONCE")),
-            "protected_media": ("notify_enabled", T.text("ARCHIVE_SERVICE_PROTECTED_ATTACHMENT")),
-        }
-        rows = [
-            row
-            for row in rows
-            if row and not row["muted"] and row["kind"] in notices and owner[notices[row["kind"]][0]]
-        ]
-        if not rows:
-            return
-        # Coalesce pending deletion notices from this chat into the current request.
-        batch_ids = [task["id"]]
-        if rows[0]["kind"] in {"deleted", "unknown_deleted"}:
-            more = self.repository.db.execute(
-                "SELECT * FROM archive_tasks WHERE owner_id=? AND kind='notify' AND status='pending' AND available_at<=? ORDER BY id LIMIT 100",
-                (owner["owner_id"], time.time() + 1),
-            ).fetchall()
-            for pending in more:
-                events = json.loads(pending["payload"])["event_ids"]
-                candidates = [
-                    self.repository.db.execute(
-                        "SELECT e.*,c.title,c.muted,COALESCE(v.body,m.body) AS body FROM archive_events e JOIN archive_chats c ON c.id=e.chat_id LEFT JOIN archive_messages m ON m.id=e.message_id LEFT JOIN archive_versions v ON v.id=e.version_id AND v.owner_id=e.owner_id WHERE e.owner_id=? AND e.id=?",
-                        (owner["owner_id"], event),
-                    ).fetchone()
-                    for event in events
-                ]
-                if candidates and all(
-                    row and row["chat_id"] == rows[0]["chat_id"] and row["kind"] in {"deleted", "unknown_deleted"}
-                    for row in candidates
-                ):
-                    rows.extend(candidates)
-                    batch_ids.append(pending["id"])
-        kind = rows[0]["kind"]
-        title = notices[kind][1]
-        if len(rows) > 1:
-            title = T.text("ARCHIVE_SERVICE_DELETED_COUNT").format(value1=len(rows))
-        elif (
-            kind in {"reply_media", "view_once"}
-            and not self.repository.db.execute(
-                "SELECT 1 FROM archive_media WHERE owner_id=? AND message_id=? AND ephemeral=1",
-                (owner["owner_id"], rows[0]["message_id"]),
-            ).fetchone()
-        ):
-            title = T.text(
-                "ARCHIVE_SERVICE_VIEW_ONCE_UNAVAILABLE"
-                if kind == "view_once"
-                else "ARCHIVE_SERVICE_EPHEMERAL_UNAVAILABLE"
-            )
-        text = T.text("ARCHIVE_SERVICE_NOTIFICATION_HEADER").format(
-            title=html.escape(title), chat=html.escape(rows[0]["title"])
-        )
-        if not owner["hide_content"]:
-            if kind == "edited":
-                text += self._edit_notice(rows[0], owner["owner_id"])
-            else:
-                previews = [html.escape(row["body"].strip()[:500]) for row in rows[:4] if (row["body"] or "").strip()]
-                if previews:
-                    text += "\n\n" + "\n\n".join(previews)
-        if kind == "keyword":
-            text += "\n" + html.escape(
-                T.text("ARCHIVE_REASON_MATCHES").format(words=", ".join(json.loads(rows[0]["payload"])["matches"]))
-            )
-        buttons = []
-        if self.config.public_url and kind != "keyword":
-            buttons.append(
-                [
-                    InlineKeyboardButton(
-                        text=T.text("ARCHIVE_SERVICE_OPEN_ARCHIVE"),
-                        web_app=WebAppInfo(
-                            url=f"{self.config.public_url}/?chat={rows[0]['chat_id']}"
-                            + (f"&message={rows[0]['message_id']}" if len(rows) == 1 and rows[0]["message_id"] else "")
-                        ),
-                    )
-                ]
-            )
-        for job_id in batch_ids:
-            self.repository.task_status(job_id, "sending")
-        try:
-            await self.bot.send_message(
-                owner["owner_id"],
-                text,
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None,
-            )
-        except TelegramRetryAfter as error:
-            for job_id in batch_ids:
-                self.repository.task_status(job_id, "pending", code="rate_limit", delay=error.retry_after + 1)
-            raise
-        except (TelegramNetworkError, TelegramServerError, TimeoutError, asyncio.CancelledError):
-            for job_id in batch_ids:
-                self.repository.task_status(job_id, "uncertain", code="notification_uncertain")
-            raise
-        except TelegramAPIError:
-            for job_id in batch_ids:
-                self.repository.task_status(job_id, "failed", code="notification_rejected")
-            raise
-        for job_id in batch_ids[1:]:
-            self.repository.task_status(job_id, "done")
-
-    def _edit_notice(self, row, owner_id: int) -> str:
-        previous = self.repository.previous_version(owner_id, row["message_id"], row["version_id"])
-        current_payload = json.loads(row["version_payload"] or "{}")
-        previous_payload = json.loads(previous["payload"]) if previous else {}
-        before = previous["body"] if previous else ""
-        after = row["body"] or ""
-        prefix = tail = 0
-        if previous and before != after:
-            prefix = len(os.path.commonprefix((before, after)))
-            tail = len(os.path.commonprefix((before[prefix:][::-1], after[prefix:][::-1])))
-        start = max(0, prefix - 80)
-        before_span = (prefix, len(before) - tail) if previous and before != after else (0, 0)
-        after_span = (prefix, len(after) - tail) if previous and before != after else (0, 0)
-        return T.text("ARCHIVE_SERVICE_EDIT_COMPARISON").format(
-            before=self._edit_preview(before, previous_payload, start, before_span)
-            if previous
-            else html.escape(T.text("ARCHIVE_SERVICE_PREVIOUS_MISSING")),
-            after=self._edit_preview(after, current_payload, start, after_span),
-        )
-
-    @staticmethod
-    def _edit_preview(body: str, payload: dict, start: int, changed: tuple[int, int]) -> str:
-        end = min(len(body), start + 320)
-        left, right = max(start, changed[0]), min(end, changed[1])
-        excerpt = html.escape(body[start:end])
-        if left < right:
-            excerpt = (
-                html.escape(body[start:left])
-                + "<b>"
-                + html.escape(body[left:right])
-                + "</b>"
-                + html.escape(body[right:end])
-            )
-        if start:
-            excerpt = "…" + excerpt
-        if end < len(body):
-            excerpt += "…"
-        names = ", ".join(item["filename"] for item in payload.get("media", []))
-        return "\n".join(filter(None, (excerpt, html.escape(names[:120])))) or T.text("ARCHIVE_SERVICE_EMPTY_PREVIEW")
 
     async def _save_media(self, task: dict, owner: dict):
         prefetch = task["kind"] == "prefetch"

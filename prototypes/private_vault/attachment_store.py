@@ -98,13 +98,17 @@ class CiphertextFiles:
     def path(self, attachment: StoredAttachment) -> Path:
         return local_path(self.root, attachment.object_name, allow_hardlink=True)
 
-    def install(self, staged: StagedAttachment) -> None:
+    def install(self, staged: StagedAttachment, *, required_prefix: bytes | None = None) -> None:
         """Link an already-fsynced file without overwriting an existing object."""
         if staged.path.parent != self.root or not PART_NAME.fullmatch(staged.path.name):
             raise ValueError("Invalid staged private attachment path")
         temporary = local_path(self.root, staged.path.name)
         if temporary.stat().st_size != staged.attachment.receipt.size:
             raise ValueError("Invalid staged private attachment length")
+        if required_prefix is not None:
+            with temporary.open("rb") as stream:
+                if stream.read(len(required_prefix)) != required_prefix or not stream.read(1):
+                    raise ValueError("Invalid staged private attachment format")
         os.link(temporary, self.path(staged.attachment), follow_symlinks=False)
         sync_directory(self.root)
 

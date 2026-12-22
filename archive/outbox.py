@@ -3,7 +3,7 @@
 import json
 import sqlite3
 import time
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 
 
 class OutboxTask(TypedDict):
@@ -12,6 +12,11 @@ class OutboxTask(TypedDict):
     attempts: int
     kind: str
     payload: dict
+
+
+class PendingNotification(NamedTuple):
+    id: int
+    event_ids: list[int]
 
 
 def _dict(row):
@@ -63,6 +68,14 @@ class ArchiveOutbox:
             if not claimed.rowcount:
                 return None
         return {**dict(row), "payload": json.loads(row["payload"]), "attempts": row["attempts"] + 1}
+
+    def pending_notifications(self, owner_id: int, *, through: float) -> list[PendingNotification]:
+        rows = self.db.execute(
+            """SELECT id,payload FROM archive_tasks WHERE owner_id=? AND kind='notify'
+               AND status='pending' AND available_at<=? ORDER BY id LIMIT 100""",
+            (owner_id, through),
+        ).fetchall()
+        return [PendingNotification(row["id"], json.loads(row["payload"])["event_ids"]) for row in rows]
 
     def begin_vault_topic(self, task: dict, chat_id: int, vault_id: int) -> None:
         # The urgent and standard lanes may process different files for the same chat.
