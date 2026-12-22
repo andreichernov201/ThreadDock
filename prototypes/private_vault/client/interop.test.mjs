@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { Readable } from "node:stream";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
@@ -7,12 +10,14 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { generateIdentity, identityToRecipient } from "age-encryption";
 import { ciphertextBytes } from "./envelope.mjs";
+import { readAttachment } from "./read_attachment.mjs";
 import { readMessage } from "./read_record.mjs";
 import { exportRecovery, importRecovery, openKeyChallenge } from "./recovery.mjs";
 
 const root = fileURLToPath(new URL("../../..", import.meta.url));
 const now = 1760000000;
-let identities, records, recovered;
+let identities, records, recovered, attachment, fixture, fixtureExit;
+let fixtureStderr = "";
 
 async function readStage(lines, kind) {
   const next = await lines.next();
@@ -27,19 +32,21 @@ before(async () => {
   // Python subprocess receives only public recipients and fresh proof answers.
   identities = await Promise.all([generateIdentity(), generateIdentity()]);
   const recipients = await Promise.all(identities.map(identityToRecipient));
-  const child = spawn(
+  fixture = spawn(
     process.env.VAULT_PYTHON || "python3",
-    ["-B", "-m", "prototypes.private_vault.rehearsal", "--age", process.env.VAULT_AGE || "/usr/bin/age"],
+    [
+      "-B", "-m", "prototypes.private_vault.rehearsal", "--age", process.env.VAULT_AGE || "/usr/bin/age",
+      "--attachment-size", process.env.VAULT_ATTACHMENT_SIZE || "18000000",
+    ],
     { cwd: root, timeout: 45_000, stdio: ["pipe", "pipe", "pipe"] },
   );
-  const exit = once(child, "close");
-  let stderr = "";
-  child.stderr.setEncoding("utf8").on("data", (chunk) => {
-    stderr = (stderr + chunk).slice(-4096);
+  fixtureExit = once(fixture, "close");
+  fixture.stderr.setEncoding("utf8").on("data", (chunk) => {
+    fixtureStderr = (fixtureStderr + chunk).slice(-4096);
   });
-  const reader = createInterface({ input: child.stdout });
+  const reader = createInterface({ input: fixture.stdout });
   const lines = reader[Symbol.asyncIterator]();
-  const send = (payload) => child.stdin.write(JSON.stringify(payload) + "\n");
+  const send = (payload) => fixture.stdin.write(JSON.stringify(payload) + "\n");
   try {
     send(recipients);
     const challenges = await readStage(lines, "enroll");
@@ -66,19 +73,27 @@ before(async () => {
     });
     const [proof] = await once(recovered, "message");
     send(proof.answer);
-    child.stdin.end();
-
     records = await readStage(lines, "records");
-    const [status] = await exit;
-    assert.equal(status, 0, stderr);
+    attachment = await readStage(lines, "attachment");
+    if (process.env.VAULT_ATTACHMENT_REPORT === "1") {
+      console.info(JSON.stringify({ plaintext_bytes: attachment.size, ...attachment.stats }));
+    }
+  } catch (error) {
+    fixture.kill();
+    await fixtureExit;
+    throw new Error(fixtureStderr || error.message);
   } finally {
     reader.close();
-    if (child.exitCode === null) child.kill();
   }
 });
 
 after(async () => {
   if (recovered) await recovered.terminate();
+  if (attachment && fixture.exitCode === null) {
+    fixture.stdin.end("true\n");
+    const [status] = await fixtureExit;
+    assert.equal(status, 0, fixtureStderr);
+  }
 });
 
 function input(index) {
@@ -133,4 +148,125 @@ test("modified and truncated ciphertext never returns a message", async () => {
   valid.ciphertext[valid.ciphertext.length - 1] ^= 1;
   await assert.rejects(readMessage(valid), /Cannot open/);
   await assert.rejects(readMessage({ ...valid, ciphertext: shortened }), /Cannot open/);
+});
+
+function ciphertextSource(options = {}) {
+  return Readable.toWeb(createReadStream(attachment.path, { highWaterMark: 65536, ...options }));
+}
+
+function stagedSink() {
+  const digest = createHash("sha256");
+  let size = 0, largest = 0, complete = false, aborted = false;
+  const stream = new WritableStream({
+    write(chunk) {
+      size += chunk.length;
+      largest = Math.max(chunk.length, largest);
+      digest.update(chunk);
+    },
+    close() {
+      complete = true;
+    },
+    abort() {
+      aborted = true;
+    },
+  });
+  return { stream, stats: () => ({ size, largest, complete, aborted, sha256: digest.digest("hex") }) };
+}
+
+function attachmentInput(staging, options = {}) {
+  return {
+    identity: identities[0],
+    ciphertext: ciphertextSource(),
+    ciphertextSize: attachment.stats.ciphertext_bytes,
+    expected: attachment.ref,
+    ownerId: 1,
+    parentId: attachment.parent_id,
+    maxBytes: attachment.size,
+    staging,
+    ...options,
+  };
+}
+
+test("streamed attachment is released only after age verifies final block and size", async () => {
+  const sink = stagedSink();
+  const metadata = await readAttachment(attachmentInput(sink.stream));
+  const result = sink.stats();
+  assert.equal(metadata.filename, "fixture-private-video.mp4");
+  assert.equal(metadata.protected, true);
+  assert.equal(metadata.size, attachment.size);
+  assert.equal(result.size, attachment.size);
+  assert.equal(result.sha256, attachment.sha256);
+  assert.equal(result.complete, true);
+  assert.ok(result.largest <= 65536);
+  assert.ok(attachment.stats.python_peak_allocated < 8 * 1024 * 1024);
+});
+
+test("wrong attachment owner, recipient or parent cannot commit a staged result", async () => {
+  for (const fields of [
+    { ownerId: 2 },
+    { identity: identities[1] },
+    { parentId: records[1].ref.record_id },
+  ]) {
+    const sink = stagedSink();
+    await assert.rejects(readAttachment(attachmentInput(sink.stream, fields)), /Cannot verify/);
+    const result = sink.stats();
+    assert.equal(result.complete, false);
+    assert.equal(result.aborted, true);
+    assert.equal(result.size, 0);
+  }
+});
+
+test("truncated age completion cannot commit even when the supplied length matches", async () => {
+  const sink = stagedSink();
+  const size = attachment.stats.ciphertext_bytes - 1;
+  await assert.rejects(readAttachment(attachmentInput(sink.stream, {
+    ciphertext: ciphertextSource({ end: size - 1 }),
+    ciphertextSize: size,
+  })), /Cannot verify/);
+  const result = sink.stats();
+  assert.equal(result.complete, false);
+  assert.equal(result.aborted, true);
+  assert.ok(result.size > 0);
+});
+
+test("ciphertext tampering and reordered blocks abort and never complete", async () => {
+  const size = attachment.stats.ciphertext_bytes;
+  let seen = 0;
+  const altered = ciphertextSource().pipeThrough(new TransformStream({
+    transform(part, controller) {
+      seen += part.length;
+      if (seen === size) {
+        part = part.slice();
+        part[part.length - 1] ^= 1;
+      }
+      controller.enqueue(part);
+    },
+  }));
+  async function* reordered() {
+    const block = 65536;
+    for (const [start, end] of [[0, 2 * block], [3 * block, 4 * block], [2 * block, 3 * block], [4 * block, size]]) {
+      for await (const chunk of createReadStream(attachment.path, { start, end: end - 1, highWaterMark: block })) {
+        yield chunk;
+      }
+    }
+  }
+  for (const ciphertext of [altered, Readable.toWeb(Readable.from(reordered()))]) {
+    const sink = stagedSink();
+    await assert.rejects(readAttachment(attachmentInput(sink.stream, { ciphertext })), /Cannot verify/);
+    const result = sink.stats();
+    assert.equal(result.complete, false);
+    assert.equal(result.aborted, true);
+  }
+});
+
+test("refusal before decryption cancels even an unused ciphertext input", async () => {
+  let cancelled = false;
+  const unopened = new ReadableStream({ cancel() { cancelled = true; } });
+  const sink = stagedSink();
+  await assert.rejects(readAttachment(attachmentInput(sink.stream, {
+    ciphertext: unopened,
+    identity: identities[1],
+  })), /Cannot verify/);
+  assert.equal(cancelled, true);
+  assert.equal(sink.stats().complete, false);
 });

@@ -15,6 +15,8 @@ from archive.private_vault_enrollment import (
     VaultState,
     VerifiedVaultSession,
 )
+from archive.private_vault_media import CiphertextFile
+from prototypes.private_vault.attachment_store import CiphertextFiles, StagedAttachment, StoredAttachment
 
 EXPERIMENT_SCHEMA = """
 CREATE TABLE private_vaults (
@@ -54,6 +56,20 @@ CREATE TABLE private_vault_records_v2 (
  PRIMARY KEY (vault_id, record_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX private_vault_expiry_v2 ON private_vault_records_v2(expires_at) WHERE expires_at IS NOT NULL;
+CREATE TABLE private_vault_attachments (
+ vault_id TEXT NOT NULL,
+ record_id TEXT NOT NULL,
+ parent_id TEXT NOT NULL,
+ key_epoch INTEGER NOT NULL,
+ consent_epoch INTEGER NOT NULL,
+ recipient_fingerprint TEXT NOT NULL,
+ expires_at INTEGER,
+ ciphertext_size INTEGER NOT NULL,
+ ciphertext_sha256 TEXT NOT NULL,
+ PRIMARY KEY (vault_id,record_id),
+ FOREIGN KEY (vault_id,parent_id) REFERENCES private_vault_records_v2(vault_id,record_id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE INDEX private_vault_attachment_parent ON private_vault_attachments(vault_id,parent_id);
 """
 
 
@@ -238,25 +254,29 @@ class SQLiteVaultStore:
             return None
         return VaultRecipient(state.owner_id, state.vault_id, state.key_epoch, state.consent_epoch, state.public_key)
 
+    def _authorize_write(self, ref: RecordRef, now: int) -> VaultState:
+        state = self._state("vault_id", ref.vault_id)
+        if (
+            state is None
+            or not state.capture_enabled
+            or state.public_key is None
+            or key_fingerprint(state.public_key) != ref.recipient_fingerprint
+            or (state.key_epoch, state.consent_epoch) != (ref.key_epoch, ref.consent_epoch)
+        ):
+            raise VaultAccessDenied("Private vault write no longer authorized")
+        if ref.expires_at is not None and ref.expires_at <= now:
+            raise ValueError("Private record already expired")
+        if state.retention_seconds is not None and (
+            ref.expires_at is None or ref.expires_at > now + state.retention_seconds
+        ):
+            raise VaultAccessDenied("Private record exceeds the authorized retention")
+        return state
+
     def append(self, record: SealedRecord, *, now: int) -> bool:
         """Check consent and key generation before any write, even on retry."""
         ref = record.ref
         with self._write():
-            state = self._state("vault_id", ref.vault_id)
-            if (
-                state is None
-                or not state.capture_enabled
-                or state.public_key is None
-                or key_fingerprint(state.public_key) != ref.recipient_fingerprint
-                or (state.key_epoch, state.consent_epoch) != (ref.key_epoch, ref.consent_epoch)
-            ):
-                raise VaultAccessDenied("Private vault write no longer authorized")
-            if ref.expires_at is not None and ref.expires_at <= now:
-                raise ValueError("Private record already expired")
-            if state.retention_seconds is not None and (
-                ref.expires_at is None or ref.expires_at > now + state.retention_seconds
-            ):
-                raise VaultAccessDenied("Private record exceeds the authorized retention")
+            state = self._authorize_write(ref, now)
             inserted = self._db.execute(
                 """INSERT INTO private_vault_records_v2(
                      vault_id,record_id,key_epoch,consent_epoch,recipient_fingerprint,expires_at,ciphertext
@@ -290,7 +310,83 @@ class SQLiteVaultStore:
             RecordRef(vault_id, record_id, key_epoch, consent_epoch, fingerprint, expires_at), ciphertext
         )
 
+    @staticmethod
+    def _attachment(row: sqlite3.Row) -> StoredAttachment:
+        ref = RecordRef(
+            row["vault_id"],
+            row["record_id"],
+            row["key_epoch"],
+            row["consent_epoch"],
+            row["recipient_fingerprint"],
+            row["expires_at"],
+        )
+        return StoredAttachment(ref, row["parent_id"], CiphertextFile(row["ciphertext_size"], row["ciphertext_sha256"]))
+
+    def get_attachment(self, owner_id: int, record_id: str, *, now: int) -> StoredAttachment | None:
+        row = self._db.execute(
+            """SELECT a.* FROM private_vault_attachments a
+            JOIN private_vaults v ON v.vault_id=a.vault_id
+            JOIN private_vault_records_v2 r ON (r.vault_id,r.record_id)=(a.vault_id,a.parent_id)
+            WHERE v.owner_id=? AND a.record_id=?
+            AND (a.expires_at IS NULL OR a.expires_at>?) AND (r.expires_at IS NULL OR r.expires_at>?)""",
+            (owner_id, record_id, now, now),
+        ).fetchone()
+        return self._attachment(row) if row is not None else None
+
+    def append_attachment(self, staged: StagedAttachment, files: CiphertextFiles, *, now: int) -> bool:
+        attachment = staged.attachment
+        ref = attachment.ref
+        with self._write():
+            state = self._authorize_write(ref, now)
+            parent = self.get(state.owner_id, attachment.parent_id, now=now)
+            if (
+                parent is None
+                or parent.ref != replace(ref, record_id=attachment.parent_id, expires_at=parent.ref.expires_at)
+                or (
+                    parent.ref.expires_at is not None
+                    and (ref.expires_at is None or ref.expires_at > parent.ref.expires_at)
+                )
+            ):
+                raise VaultAccessDenied("Private attachment parent no longer authorized")
+            old = self.get_attachment(state.owner_id, ref.record_id, now=now)
+            if old is None:
+                # The directory entry becomes durable before committing the index.
+                # A crash in between can leave unindexed ciphertext, never plaintext.
+                files.install(staged)
+                self._db.execute(
+                    """INSERT INTO private_vault_attachments(vault_id,record_id,parent_id,key_epoch,consent_epoch,
+                       recipient_fingerprint,expires_at,ciphertext_size,ciphertext_sha256) VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (
+                        ref.vault_id,
+                        ref.record_id,
+                        attachment.parent_id,
+                        ref.key_epoch,
+                        ref.consent_epoch,
+                        ref.recipient_fingerprint,
+                        ref.expires_at,
+                        attachment.receipt.size,
+                        attachment.receipt.sha256,
+                    ),
+                )
+                return True
+            if old != attachment:
+                raise RecordConflict("Private attachment identity is already in use")
+        # A retry checks the durable bytes without holding a SQLite write lock
+        # while reading a potentially large object.
+        files.verify(attachment)
+        with self._write():
+            state = self._authorize_write(ref, now)
+            if self.get_attachment(state.owner_id, ref.record_id, now=now) != attachment:
+                raise VaultAccessDenied("Private attachment changed during verification")
+        return False
+
+    def reconcile_attachments_stopped(self, files: CiphertextFiles) -> int:
+        with self._write():
+            rows = self._db.execute("SELECT * FROM private_vault_attachments")
+            return files.reconcile_stopped(self._attachment(row) for row in rows)
+
     def purge_expired(self, *, now: int) -> int:
         with self._write():
             self._db.execute("DELETE FROM private_vault_challenges WHERE expires_at<=?", (now,))
+            self._db.execute("DELETE FROM private_vault_attachments WHERE expires_at<=?", (now,))
             return self._db.execute("DELETE FROM private_vault_records_v2 WHERE expires_at<=?", (now,)).rowcount

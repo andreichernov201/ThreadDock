@@ -98,6 +98,18 @@ class MissingVaultRecipient(RuntimeError):
     pass
 
 
+def require_write_recipient(
+    recipient: VaultRecipient | None, ref: RecordRef, owner_id: int, *, now: int
+) -> VaultRecipient:
+    if recipient is None:
+        raise MissingVaultRecipient("No confirmed private vault recipient")
+    if ref != recipient.record_ref(ref.record_id, ref.expires_at) or owner_id != recipient.owner_id:
+        raise ValueError("Private record recipient mismatch")
+    if ref.expires_at is not None and ref.expires_at <= now:
+        raise ValueError("Private record already expired")
+    return recipient
+
+
 class PrivateVaultWriter:
     def __init__(self, sealer: RecordSealer, store: CiphertextWriter):
         self._sealer = sealer
@@ -112,12 +124,7 @@ class PrivateVaultWriter:
         now: int,
     ) -> SealedRecord:
         """Seal before persistence. Errors never select a different writer."""
-        if recipient is None:
-            raise MissingVaultRecipient("No confirmed private vault recipient")
-        if ref != recipient.record_ref(ref.record_id, ref.expires_at) or capture["owner_id"] != recipient.owner_id:
-            raise ValueError("Private record recipient mismatch")
-        if ref.expires_at is not None and ref.expires_at <= now:
-            raise ValueError("Private record already expired")
+        recipient = require_write_recipient(recipient, ref, capture["owner_id"], now=now)
         plaintext = json.dumps(
             {"format": RECORD_FORMAT, "kind": "message", "ref": asdict(ref), "capture": capture},
             ensure_ascii=False,

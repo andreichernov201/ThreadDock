@@ -29,6 +29,13 @@ def version_position(alias):
 LATEST_VERSION = version_order(descending=True)
 
 
+def resolve_chat_id(db, owner_id: int, identifier: int) -> int:
+    row = db.execute(
+        "SELECT chat_id FROM archive_chat_aliases WHERE owner_id=? AND old_id=?", (owner_id, identifier)
+    ).fetchone()
+    return row[0] if row else identifier
+
+
 def migrate_chat_identity(db):
     with db:
         db.execute("BEGIN IMMEDIATE")

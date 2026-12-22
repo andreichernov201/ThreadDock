@@ -18,10 +18,12 @@ from archive.auth import AuthenticationError, hash_pin, new_token, token_hash, v
 from archive.blobs import BlobRef, LocalBlobStore, StreamingBlobStore
 from archive.dashboard import dashboard_for
 from archive.exports import FORMATS
+from archive.http_params import number
 from archive.previews import VIDEO_FORMATS
 from archive.protected import bound_ref
 from archive.request_limits import RequestLimits
 from archive.sessions import ArchiveLocked, current_owner
+from archive.timeline_http import timeline_routes
 from archive.timezones import date_bounds
 from core import texts as T
 from core.errors import MediaError
@@ -35,16 +37,6 @@ OPERATION = web.RequestKey("operation_id", str)
 def confirm_deletion(body: dict, action: str) -> None:
     if body.get("confirmation") not in (action, T.ARCHIVE_WEB_DELETE_CONFIRMATION):
         raise ValueError(T.ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED)
-
-
-def number(request, key, default=0, maximum=10**16):
-    try:
-        value = int(request.query.get(key, default))
-        if not 0 <= value <= maximum:
-            raise ValueError
-        return value
-    except (TypeError, ValueError) as error:
-        raise ValueError(T.ARCHIVE_WEB_INVALID_QUERY) from error
 
 
 def strict_object(pairs):
@@ -481,47 +473,6 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
             response["selected_chat"] = selected["id"] if selected else 0
         return web.json_response(response)
 
-    @routes.get("/api/events")
-    async def events(request):
-        owner = request["owner"]
-        period = None
-        try:
-            before = float(request.query["before"]) if "before" in request.query else None
-            if before is not None and not 0 <= before <= 10**11:
-                raise ValueError
-            if "date_start" in request.query or "date_end" in request.query:
-                period = date_bounds(owner, request.query["date_start"], request.query["date_end"])
-                if period[0] >= period[1]:
-                    raise ValueError
-        except (KeyError, ValueError, OverflowError) as error:
-            raise ValueError(T.ARCHIVE_WEB_INVALID_QUERY) from error
-        return web.json_response(
-            repository.events(
-                owner["owner_id"],
-                cursor=number(request, "cursor"),
-                before=before,
-                kind=request.query.get("kind", "all"),
-                chat_id=number(request, "chat"),
-                compact=request.query.get("compact") == "1",
-                include_counts=request.query.get("counts") != "0",
-                period=period,
-                query=request.query.get("q", ""),
-            )
-        )
-
-    @routes.get("/api/search")
-    async def search(request):
-        return web.json_response(
-            repository.search(
-                request["owner"]["owner_id"],
-                request.query.get("q", ""),
-                chat_id=number(request, "chat"),
-                cursor=number(request, "cursor"),
-                mode=request.query.get("kind", "all"),
-                events_only=True,
-            )
-        )
-
     @routes.post("/api/events/{id:[0-9]+}/delete")
     async def delete_event(request):
         body = await body_json(request, repository)
@@ -904,6 +855,7 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
         )
 
     app.add_routes(routes)
+    app.add_routes(timeline_routes(repository.timeline))
     return app
 
 

@@ -3,18 +3,26 @@
 import hashlib
 import json
 import logging
-import re
 import time
 import uuid
 
 from archive.auth import new_token, token_hash
-from archive.categories import FEED_CATEGORIES, RECORD_KINDS, RETAINED_MESSAGE, event_category
+from archive.categories import FEED_KINDS, RECORD_KINDS, RETAINED_MESSAGE, event_category
 from archive.config import PREFETCH_TTL
 from archive.content import keyword_matches, visible_content, word_diff
 from archive.outbox import ArchiveOutbox
-from archive.reconnect import LATEST_VERSION, version_order, version_position
+from archive.reconnect import LATEST_VERSION, resolve_chat_id, version_order, version_position
 from archive.schema import DEFAULT_MEDIA_TYPES, DEFAULT_MEDIA_TYPES_JSON, migrate
 from archive.statistics_queries import StatisticsQueries
+from archive.timeline import (
+    PAGE_SIZE,
+    CompactTimelinePage,
+    SearchPage,
+    SearchQuery,
+    TimelinePage,
+    TimelineQueries,
+    TimelineQuery,
+)
 from archive.timezones import local_timestamp, zone_info
 from core import texts as T
 
@@ -33,7 +41,6 @@ BOOLEAN_SETTINGS = {
     "auto_delete_disconnected",
 }
 MEDIA_TYPES = set(DEFAULT_MEDIA_TYPES)
-FEED_KINDS = RECORD_KINDS[:-1] + ",'profile')"
 
 
 def _dict(row):
@@ -47,6 +54,7 @@ class ArchiveRepository(ArchiveOutbox):
         migrate(self.db)
         self.db.create_function("archive_local_time", 2, local_timestamp, deterministic=True)
         self.reports = StatisticsQueries(self.db)
+        self.timeline = TimelineQueries(self.db)
         if repaired := self.repair_legacy_edits():
             logger.info("archive_migration metadata_only_edits=%s", repaired)
 
@@ -269,10 +277,7 @@ class ArchiveRepository(ArchiveOutbox):
         return {**dict(row), "rights": json.loads(row["rights"])} if row else None
 
     def chat_id_for(self, owner_id: int, identifier: int) -> int:
-        row = self.db.execute(
-            "SELECT chat_id FROM archive_chat_aliases WHERE owner_id=? AND old_id=?", (owner_id, identifier)
-        ).fetchone()
-        return row[0] if row else identifier
+        return resolve_chat_id(self.db, owner_id, identifier)
 
     def _message_id_for(self, owner_id: int, identifier: int) -> int:
         row = self.db.execute(
@@ -979,111 +984,26 @@ class ArchiveRepository(ArchiveOutbox):
         before: float | None = None,
         kind: str = "all",
         chat_id: int = 0,
-        limit: int = 50,
+        limit: int = PAGE_SIZE,
         compact: bool = False,
         include_counts: bool = True,
         period: tuple[float, float] | None = None,
         query: str = "",
-    ) -> dict:
-        chat_id = self.chat_id_for(owner_id, chat_id)
-        where = "e.owner_id=? AND (?=0 OR e.chat_id=?)"
-        values = [owner_id, chat_id, chat_id]
-        if period:
-            where += " AND e.occurred_at>=? AND e.occurred_at<?"
-            values.extend(period)
-        scope, scope_values = where, tuple(values)
-        if cursor and before is None:
-            anchor = self.db.execute(
-                "SELECT occurred_at FROM archive_events WHERE owner_id=? AND id=? AND (?=0 OR chat_id=?)",
-                (owner_id, cursor, chat_id, chat_id),
-            ).fetchone()
-            if anchor:
-                before = anchor["occurred_at"]
-        if cursor and before is not None:
-            where += " AND (e.occurred_at,e.id)<(?,?)"
-            values.extend((before, cursor))
-        elif cursor:
-            where += " AND e.id<?"
-            values.append(cursor)
-        if kind == "favorites":
-            where += f" AND m.favorite=1 AND e.kind IN {RECORD_KINDS}"
-        elif kind == "all":
-            where += f" AND e.kind IN {FEED_KINDS}"
-        elif kind != "all":
-            kinds = FEED_CATEGORIES.get(event_category(kind))
-            if not kinds:
-                raise ValueError(T.ARCHIVE_REPOSITORY_UNKNOWN_EVENT_FILTER)
-            where += " AND e.kind IN (" + ",".join("?" for _ in kinds) + ")"
-            values.extend(kinds)
-        order = f"WHERE {where} ORDER BY e.occurred_at DESC,e.id DESC LIMIT ?"
-        match_cte, match_join, match_columns = "", "", ""
-        match_params = ()
-        if query:
-            words = re.findall(r"\w+", query[:200], re.UNICODE)[:12]
-            if not words:
-                return {"items": [], "counts": {}, "next_cursor": None, "next_before": None}
-            match_cte = f"""WITH matches AS (
-                SELECT s.message_id,v.body AS match_text,v.payload,
-                row_number() OVER (PARTITION BY s.message_id ORDER BY {version_order("v", descending=True)}) AS position
-                FROM archive_search s JOIN archive_versions v ON v.id=s.rowid AND v.owner_id=s.owner_id AND v.message_id=s.message_id
-                WHERE archive_search MATCH ? AND s.owner_id=?
-            )"""
-            match_params = (" AND ".join('"' + word + '"*' for word in words), owner_id)
-            match_join = "JOIN matches x ON x.message_id=e.message_id AND x.position=1"
-            match_columns = """, x.match_text,
-                (SELECT group_concat(json_extract(a.value,'$.filename'),', ')
-                FROM json_each(x.payload,'$.media') a) AS match_filenames"""
-        if compact:
-            join = (
-                "LEFT JOIN archive_messages m ON m.id=e.message_id AND m.owner_id=e.owner_id"
-                if kind == "favorites"
-                else ""
-            )
-            return {
-                "items": [
-                    dict(row)
-                    for row in self.db.execute(
-                        f"{match_cte} SELECT e.id FROM archive_events e {match_join} {join} {order}",
-                        (*match_params, *values, limit),
-                    )
-                ]
-            }
-        rows = self.db.execute(
-            f"""{match_cte} SELECT e.*,c.title AS chat_title,c.username,coalesce(v.body,m.body) AS body,m.favorite,m.outgoing,
-            (SELECT json_group_array(DISTINCT a.kind) FROM archive_media a
-              WHERE a.message_id=e.message_id AND a.owner_id=e.owner_id) AS media_kinds
-            {match_columns}
-            FROM archive_events e JOIN archive_chats c ON c.id=e.chat_id AND c.owner_id=e.owner_id
-            {match_join}
-            LEFT JOIN archive_messages m ON m.id=e.message_id AND m.owner_id=e.owner_id
-            LEFT JOIN archive_versions v ON v.id=e.version_id AND v.owner_id=e.owner_id AND v.message_id=e.message_id {order}""",
-            (*match_params, *values, limit + 1),
-        ).fetchall()
-        items = [
-            dict(row)
-            | {
-                "payload": json.loads(row["payload"]),
-                "category": event_category(row["kind"]),
-                "media_kinds": json.loads(row["media_kinds"]),
-            }
-            for row in rows[:limit]
-        ]
-        counts = {}
-        if include_counts and not query:
-            counts["deleted"] = 0
-            for row in self.db.execute(
-                f"SELECT e.kind,count(*) AS total FROM archive_events e WHERE {scope} AND e.kind IN {FEED_KINDS} GROUP BY e.kind",
-                scope_values,
-            ):
-                category = event_category(row["kind"])
-                counts[category] = counts.get(category, 0) + row["total"]
-        tail = items[-1] if len(rows) > limit else None
-        return {
-            "items": items,
-            "next_cursor": tail["id"] if tail else None,
-            "next_before": tail["occurred_at"] if tail else None,
-            "counts": counts,
-        }
+    ) -> TimelinePage | CompactTimelinePage:
+        return self.timeline.events(
+            owner_id,
+            TimelineQuery(
+                chat_id=chat_id,
+                cursor=cursor,
+                before=before,
+                kind=kind,
+                period=period,
+                text=query,
+                compact=compact,
+                include_counts=include_counts,
+                limit=limit,
+            ),
+        )
 
     def search(
         self,
@@ -1092,46 +1012,14 @@ class ArchiveRepository(ArchiveOutbox):
         *,
         chat_id: int = 0,
         cursor: int = 0,
-        limit: int = 50,
+        limit: int = PAGE_SIZE,
         mode: str = "all",
         events_only: bool = True,
-    ) -> dict:
-        chat_id = self.chat_id_for(owner_id, chat_id)
-        words = re.findall(r"\w+", query[:200], re.UNICODE)[:12]
-        if not words:
-            return {"items": [], "next_cursor": None}
-        match = " AND ".join('"' + word + '"*' for word in words)
-        conditions = {
-            "all": "1",
-            "deleted": "m.deleted_at IS NOT NULL",
-            "edited": "m.edited_at IS NOT NULL",
-            "favorites": "m.favorite=1",
-        }
-        category = event_category(mode)
-        kinds = ()
-        if category in conditions:
-            where = conditions[category]
-        elif kinds := FEED_CATEGORIES.get(category):
-            where = f"EXISTS(SELECT 1 FROM archive_events e WHERE e.message_id=m.id AND e.kind IN ({','.join('?' for _ in kinds)}))"
-        else:
-            raise ValueError(T.ARCHIVE_REPOSITORY_UNKNOWN_MESSAGE_FILTER)
-        if events_only:
-            where += f" AND {RETAINED_MESSAGE}"
-        rows = self.db.execute(
-            f"""SELECT m.*,c.title AS chat_title,c.username,v.body AS match_text,
-              (SELECT group_concat(json_extract(a.value,'$.filename'),', ')
-               FROM json_each(v.payload,'$.media') a) AS match_filenames FROM archive_messages m
-            JOIN archive_chats c ON c.id=m.chat_id AND c.owner_id=m.owner_id JOIN archive_versions v ON v.id=(
-              SELECT s.rowid FROM archive_search s JOIN archive_versions matched ON matched.id=s.rowid
-              AND matched.owner_id=s.owner_id AND matched.message_id=s.message_id
-              WHERE archive_search MATCH ? AND s.owner_id=? AND s.message_id=m.id
-              ORDER BY {version_order("matched", descending=True)} LIMIT 1)
-            WHERE m.owner_id=? AND (?=0 OR m.chat_id=?) AND (?=0 OR m.id<?) AND ({where})
-            ORDER BY m.id DESC LIMIT ?""",
-            (match, owner_id, owner_id, chat_id, chat_id, cursor, cursor, *kinds, limit + 1),
-        ).fetchall()
-        items = [dict(row) for row in rows[:limit]]
-        return {"items": items, "next_cursor": items[-1]["id"] if len(rows) > limit else None}
+    ) -> SearchPage:
+        return self.timeline.search(
+            owner_id,
+            SearchQuery(query, chat_id=chat_id, cursor=cursor, mode=mode, events_only=events_only, limit=limit),
+        )
 
     def favorite(self, owner_id: int, identifier: int, value: bool) -> None:
         identifier = self._message_id_for(owner_id, identifier)
