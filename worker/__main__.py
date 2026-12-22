@@ -23,7 +23,13 @@ def enable_media_diagnostics() -> None:
     handler = logging.StreamHandler()
     handler.setFormatter(SafeFormatter("%(asctime)s | %(message)s"))
     handler.addFilter(lambda record: record.getMessage().startswith("media_stage "))
-    for name in ("services.pipeline", "services.media", "services.http", "services.processes"):
+    for name in (
+        "services.media_stages",
+        "services.local_media",
+        "services.media",
+        "services.http",
+        "services.processes",
+    ):
         logger = logging.getLogger(name)
         logger.handlers[:] = [handler]
         logger.setLevel(logging.INFO)

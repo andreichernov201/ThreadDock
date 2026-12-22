@@ -20,6 +20,8 @@ CHECK = (
     "config.py",
     "services/media_ipc.py",
     "services/pipeline.py",
+    "services/local_media.py",
+    "services/media_stages.py",
     "services/processes.py",
     "scripts/benchmark_archive_ipc.py",
 )

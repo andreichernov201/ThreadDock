@@ -1,11 +1,30 @@
 import io
 import os
 import unittest
+from email.message import Message
 from unittest.mock import patch
 from urllib.error import HTTPError
 
 from archive.config import ArchiveSettings
 from scripts.check_web import check_public_app
+
+ORIGIN = "https://archive.example.org"
+
+
+def public_response(url, timeout):
+    if url.endswith("/api/session"):
+        raise HTTPError(url, 401, "Unauthorized", {}, None)
+    body, mime = {
+        "/healthz": (b'{"ok":true}', "application/json"),
+        "/": (b'<script src="/assets/app.js">', "text/html"),
+        "/assets/app.js": (b'import "./archive-api.js"; // /api/events', "text/javascript"),
+        "/assets/archive-api.js": (b"export function createArchiveClient() {}", "application/javascript"),
+    }[url.removeprefix(ORIGIN)]
+    response = io.BytesIO(body)
+    response.url = url
+    response.headers = Message()
+    response.headers["Content-Type"] = mime
+    return response
 
 
 class PublicationTests(unittest.TestCase):
@@ -23,22 +42,31 @@ class PublicationTests(unittest.TestCase):
                 ArchiveSettings.from_environment()
 
     def test_public_check_requires_assets_and_private_api(self):
-        origin = "https://archive.example.org"
+        with patch("scripts.check_web.urlopen", side_effect=public_response):
+            check_public_app(ORIGIN)
 
-        def response(url, timeout):
-            if url.endswith("/api/session"):
-                raise HTTPError(url, 401, "Unauthorized", {}, None)
-            body = {
-                "/healthz": b'{"ok":true}',
-                "/": b'<script src="/assets/app.js">',
-                "/assets/app.js": b"/api/events",
-            }[url.removeprefix(origin)]
-            result = io.BytesIO(body)
-            result.url = url
-            return result
+    def test_api_module_must_load_as_javascript(self):
+        for failure, expected in (
+            ("missing", HTTPError),
+            ("html", ValueError),
+            ("wrong_script", ValueError),
+        ):
+            with self.subTest(failure=failure):
 
-        with patch("scripts.check_web.urlopen", side_effect=response):
-            check_public_app(origin)
+                def response(url, timeout):
+                    if not url.endswith("/assets/archive-api.js"):
+                        return public_response(url, timeout)
+                    if failure == "missing":
+                        raise HTTPError(url, 404, "Not Found", {}, None)
+                    result = public_response(url, timeout)
+                    if failure == "html":
+                        result.headers.replace_header("Content-Type", "text/html")
+                    else:
+                        result.truncate(0)
+                    return result
+
+                with patch("scripts.check_web.urlopen", side_effect=response), self.assertRaises(expected):
+                    check_public_app(ORIGIN)
 
     def test_container_health_without_frontend_is_not_a_successful_publication(self):
         def response(url, timeout):
@@ -50,15 +78,10 @@ class PublicationTests(unittest.TestCase):
             check_public_app("https://archive.example.org")
 
     def test_public_check_rejects_https_downgrade_and_redirected_auth_failure(self):
-        origin = "https://archive.example.org"
-
         def response(url, timeout):
             if url.endswith("/api/session"):
                 raise HTTPError("https://elsewhere.example.org/api/session", 401, "Unauthorized", {}, None)
-            body = {"/healthz": b'{"ok":true}', "/": b'<script src="/assets/app.js">', "/assets/app.js": b"/api/events"}
-            result = io.BytesIO(body[url.removeprefix(origin)])
-            result.url = url
-            return result
+            return public_response(url, timeout)
 
         for downgrade in (False, True):
             with self.subTest(downgrade=downgrade):
@@ -70,4 +93,4 @@ class PublicationTests(unittest.TestCase):
                     return result
 
                 with patch("scripts.check_web.urlopen", side_effect=checked), self.assertRaises(ValueError):
-                    check_public_app(origin)
+                    check_public_app(ORIGIN)

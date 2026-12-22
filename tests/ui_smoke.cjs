@@ -34,6 +34,7 @@ const os = require("node:os");
             ![
                 "index.html",
                 "app.js",
+                "archive-api.js",
                 "playback.js",
                 "videojs-10.9.0.js",
                 "style.css",

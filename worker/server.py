@@ -16,8 +16,8 @@ from services.cobalt import Cobalt
 from services.cookies import local_scope
 from services.http import PublicHttp
 from services.links import normalize_url
+from services.local_media import LocalMedia
 from services.media import MediaTools
-from services.pipeline import LocalMedia
 from services.preview import PREVIEW_BYTES, VIDEO_FORMATS, preview_command
 from services.processes import run_process
 from services.resources import Governor
@@ -57,16 +57,14 @@ async def execute(settings: WorkerSettings, op: str, params: dict, directory: Pa
         if op == "resolve":
             wire.fields(params, "url")
             wire.check(link.is_short)
-            return {"url": (await media._resolve_short(link)).url}, []
+            return {"url": (await media.resolve(link)).url}, []
         wire.fields(params, "url", "photo_seconds", "live_limit", "prefer_tiktok_page")
         render = RenderOptions(wire.integer(params["photo_seconds"], 10), wire.integer(params["live_limit"], 10))
         prefer = wire.flag(params["prefer_tiktok_page"])
         scope = local_scope(settings, use_cookies=bool(settings.profile))
         comment = asyncio.create_task(media.comments.text(link)) if link.comment_id else None
         try:
-            bundle = await media._prepare_local(
-                link.without_comment if comment else link, directory, render, prefer, scope
-            )
+            bundle = await media.prepare(link.without_comment if comment else link, directory, render, prefer, scope)
             if comment:
                 bundle = replace(bundle, comment=await comment)
         finally:

@@ -1,6 +1,6 @@
+import { createArchiveClient, UserError } from "./archive-api.js";
 import { catalogs, fill, normalizeLanguage } from "./texts.js";
 import {
-  boundedMediaBlob,
   controlsWithin,
   loadPlaybackControls,
   MediaTooLarge,
@@ -191,142 +191,27 @@ let toastTimer, searchTimer;
 let viewRequest, pollRequest, chatsRequest, timezoneRequest, statisticsView;
 let pageObserver, thumbnailReads, detailRequest, mediaViewer;
 
-class UserError extends Error {
-  constructor(message, supportCode = "") {
-    super(message);
-    this.supportCode = supportCode;
-  }
-}
+const api = createArchiveClient({
+  getSession: () => ({
+    epoch: S.epoch,
+    token: S.token,
+    csrf: S.csrf,
+    language: S.lang,
+    readSignal: S.reads.signal,
+  }),
+  getCopy: () => COPY,
+  onSessionRejected(reason) {
+    if (reason === "locked") {
+      showLock();
+      return;
+    }
+    S.token = "";
+    S.csrf = "";
+    clearPrivate();
+    showLogin();
+  },
+});
 
-function apiError(response, payload) {
-  const keys = {
-    authentication: "SIGN_IN_AGAIN",
-    401: "SIGN_IN_AGAIN",
-    403: "ACCESS_DENIED",
-    404: "ITEM_NOT_FOUND",
-    429: "TRY_LATER",
-    locked: "YOUR_ARCHIVE_IS_LOCKED",
-    not_found: "ITEM_NOT_FOUND",
-    internal: "ACTION_FAILED",
-    pin_incorrect: "PIN_INCORRECT",
-    biometric_invalid: "BIOMETRIC_FAILED",
-    pin_length: "PIN_LENGTH",
-    protected_media: "PROTECTED_FILE",
-    remote_media: "REMOTE_MEDIA",
-    ephemeral_copy_missing: "EPHEMERAL_COPY_MISSING",
-    invalid_query: "INVALID_DETAILS",
-    invalid_body: "INVALID_DETAILS",
-    confirmation_required: "ACTION_FAILED",
-    consent_required: "CONSENT_REQUIRED",
-    export_format: "INVALID_DETAILS",
-    retry_confirmation: "CHECK_TELEGRAM_FIRST",
-    retry_stale: "CHECK_TELEGRAM_FIRST",
-    vault_not_private: "VAULT_NOT_PRIVATE",
-    vault_requirements: "VAULT_REQUIREMENTS",
-    invalid_details: "INVALID_DETAILS",
-    timezone_invalid: "TIMEZONE_INVALID",
-    invalid_request: "INVALID_DETAILS",
-  };
-  const key = Object.hasOwn(keys, payload.message_key)
-    ? keys[payload.message_key]
-    : Object.hasOwn(keys, payload.code)
-    ? keys[payload.code]
-    : undefined;
-  const operation = payload.operation_id ||
-    response.headers.get("X-Operation-Id") || "";
-  const supportCode = /^[a-f0-9]{32}$/.test(operation) ? operation : "";
-  return new UserError(
-    Object.hasOwn(COPY, key) ? COPY[key] : COPY.ACTION_FAILED,
-    supportCode,
-  );
-}
-
-class Client {
-  async request(path, options = {}) {
-    const epoch = S.epoch;
-    const method = options.method || "GET";
-    const signal = options.signal ||
-      (method === "GET" ? S.reads.signal : undefined);
-    const headers = {
-      Authorization: `Bearer ${S.token}`,
-      "X-CSRF-Token": S.csrf,
-      "Accept-Language": S.lang,
-      ...options.headers,
-    };
-    let body = options.body;
-    if (body && !(body instanceof FormData)) {
-      headers["Content-Type"] = "application/json";
-      body = JSON.stringify(body);
-    }
-    const response = await fetch(path, {
-      method,
-      headers,
-      body,
-      credentials: "omit",
-      cache: "no-store",
-      signal,
-    });
-    const data = await response.json().catch(() => null);
-    if (epoch !== S.epoch || signal?.aborted) {
-      throw new DOMException("Stale response", "AbortError");
-    }
-    if (!response.ok) {
-      if (response.status === 423) showLock();
-      if (response.status === 401) {
-        S.token = "";
-        S.csrf = "";
-        clearPrivate();
-        showLogin();
-      }
-      throw apiError(response, data || {});
-    }
-    if (!data) throw new UserError(COPY.ACTION_FAILED);
-    return data;
-  }
-  async media(id, {
-    preview,
-    head,
-    maxBytes = VIEWER_BYTES,
-    signal = S.reads.signal,
-  } = {}) {
-    const epoch = S.epoch;
-    const response = await fetch(
-      `/api/media/${id}/${preview ? "preview" : "file"}`,
-      {
-        method: head ? "HEAD" : "GET",
-        headers: { Authorization: `Bearer ${S.token}` },
-        cache: "no-store",
-        credentials: "omit",
-        signal,
-      },
-    );
-    if (!response.ok) {
-      const result = await response.json().catch(() => ({}));
-      if (epoch !== S.epoch || signal.aborted) {
-        throw new DOMException("Stale response", "AbortError");
-      }
-      if (response.status === 423) showLock();
-      if (response.status === 401) {
-        S.token = "";
-        S.csrf = "";
-        clearPrivate();
-        showLogin();
-      }
-      throw apiError(response, result);
-    }
-    if (epoch !== S.epoch || signal.aborted) {
-      await response.body?.cancel().catch(() => {});
-      throw new DOMException("Stale response", "AbortError");
-    }
-    if (head || response.status === 204) return null;
-    const blob = await boundedMediaBlob(response, maxBytes);
-    if (epoch !== S.epoch || signal.aborted) {
-      throw new DOMException("Stale response", "AbortError");
-    }
-    return blob;
-  }
-}
-const api = new Client();
 function clearToast() {
   clearTimeout(toastTimer);
   for (const selector of ["#toast", "#modal-toast"]) {

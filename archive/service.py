@@ -12,7 +12,6 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
-from datetime import datetime
 from pathlib import Path
 from threading import Event
 
@@ -36,8 +35,8 @@ from archive.blobs import (
     sync_publication,
 )
 from archive.config import PREFETCH_TTL, ArchiveSettings
-from archive.content import message_payload
 from archive.exports import bundle_export, iter_bundle_parts, write_export
+from archive.intake import captured_messages
 from archive.outbox import VaultTopicBusy, VaultTopicUncertain
 from archive.previews import VideoPreviews
 from archive.protected import (
@@ -195,48 +194,16 @@ class ArchiveService:
         owner = self.repository.owner(owner_id)
         if not owner or not owner["enabled"] or owner["paused"]:
             return
-        title = (
-            " ".join(part for part in (message.chat.first_name, message.chat.last_name) if part)
-            or message.chat.title
-            or str(message.chat.id)
-        )
-        for item in (message, message.reply_to_message):
-            if (
-                item is None
-                or item.chat.id != message.chat.id
-                or item.sender_business_bot
-                or item.message_id <= 0
-                or item.business_connection_id not in {None, message.business_connection_id}
-            ):
-                continue
-            if self.repository.author_excluded(item.from_user.id if item.from_user else None):
-                continue
-            sent_at = item.date.timestamp()
-            edited_at = item.edit_date
-            if isinstance(edited_at, datetime):
-                edited_at = edited_at.timestamp()
-            from_reply = item is message.reply_to_message
-            if from_reply and edited_at is not None and item.content_type == ContentType.LOCATION:
-                continue
-            payload = message_payload(item)
-            message_id = self.repository.ingest(
-                owner_id=owner_id,
-                connection_id=message.business_connection_id,
-                source_chat_id=message.chat.id,
-                title=title[:250],
-                username=message.chat.username or "",
-                telegram_id=item.message_id,
-                sent_at=sent_at,
-                changed_at=edited_at if edited_at is not None else sent_at,
-                outgoing=bool(item.from_user and item.from_user.id == owner_id),
-                sender_id=item.from_user.id if item.from_user else None,
-                media_group=item.media_group_id,
-                payload=payload,
-                captured_from_reply=from_reply,
-                edited_update=item.edit_date is not None if from_reply else edited,
-                update_id=None if from_reply else update_id,
-            )
-            if message_id and payload["media"] and (payload["ephemeral"] or from_reply):
+        for item in captured_messages(
+            message,
+            owner_id=owner_id,
+            edited=edited,
+            update_id=update_id,
+            author_excluded=self.repository.author_excluded,
+        ):
+            message_id = self.repository.ingest(**item)
+            payload = item["payload"]
+            if message_id and payload["media"] and (payload["ephemeral"] or item["captured_from_reply"]):
                 self._urgent_ready.set()
 
     async def deleted(self, event) -> None:

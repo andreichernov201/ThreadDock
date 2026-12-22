@@ -329,12 +329,12 @@ class MediaIpcTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_bundle_roles_comment_short_link_and_cache_without_local_adapters(self):
-        self.assertFalse(hasattr(self.pipeline, "tools"))
+        self.assertIsNone(self.pipeline.local)
         canonical = normalize_url("https://www.tiktok.com/@fixture/video/123?comment_id=456")
         with (
             patch("services.comments.TikTokComments.resolve", return_value=canonical) as resolve,
             patch("services.comments.TikTokComments.text", return_value="synthetic") as comment,
-            patch("worker.server.LocalMedia._prepare_local", side_effect=synthetic) as prepare,
+            patch("worker.server.LocalMedia.prepare", side_effect=synthetic) as prepare,
         ):
             result = await self.pipeline.fetch("https://vm.tiktok.com/fixture", render=RenderOptions(5, 10))
         resolve.assert_awaited_once()
@@ -399,7 +399,7 @@ class MediaIpcTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             return Asset("track.m4a", "audio", 3)
 
         with (
-            patch("worker.server.LocalMedia._prepare_local", side_effect=prepare),
+            patch("worker.server.LocalMedia.prepare", side_effect=prepare),
             patch("worker.server.MediaTools.extract_audio", side_effect=extract),
         ):
             first = await pipeline.fetch(URL, scope=scope)
@@ -432,7 +432,7 @@ class MediaIpcTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(finished.wait(), 2)
         self.assertFalse(list(self.pipeline.work.iterdir()))
         self.assertFalse(list(self.pipeline.cache.iterdir()))
-        with patch("worker.server.LocalMedia._prepare_local", side_effect=synthetic):
+        with patch("worker.server.LocalMedia.prepare", side_effect=synthetic):
             recovered = await self.pipeline.fetch(URL)
         self.assertTrue(recovered.video.path(recovered.directory).is_file())
 

@@ -917,7 +917,7 @@ class WebTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 200)
             self.assertNotIn("demo.js", await response.text())
             self.assertEqual((await client.get("/assets/demo.js")).status, 404)
-            for name in ("playback.js", "videojs-10.9.0.js"):
+            for name in ("archive-api.js", "playback.js", "videojs-10.9.0.js"):
                 player = await client.get(f"/assets/{name}")
                 self.assertEqual(player.status, 200)
                 self.assertIn("javascript", player.content_type)
