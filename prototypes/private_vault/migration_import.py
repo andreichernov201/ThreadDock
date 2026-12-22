@@ -117,6 +117,8 @@ def _verify_registry(
         raise MigrationRefused("The paired registry must contain only the selected empty vaults")
     store = SQLiteVaultStore(db, author_key=author_key)
     for consent in consents:
+        if head.reset_for(consent.pair.record.vault_id) is not None:
+            raise MigrationRefused("A cleared vault cannot be repopulated by historical import")
         consent.check(store, source_sha256, now)
     head.require_applied(db, author_key)
 

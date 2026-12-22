@@ -8,6 +8,30 @@ from archive.private_vault import OPAQUE_ID, RecordRef, positive_integer
 CONTEXT_SECONDS = 72 * 60 * 60
 MAX_HISTORY_POSITION = (1 << 31) - 1
 HistoryKind = Literal["initial", "edit", "deleted"]
+MIB = 1 << 20
+
+
+class HiddenContextFull(RuntimeError):
+    """The selected vault has no room for more unretained context."""
+
+
+@dataclass(frozen=True, slots=True)
+class HiddenContextBudget:
+    per_vault_objects: int = 1024
+    per_vault_bytes: int = 64 * MIB
+    all_vaults_objects: int = 8192
+    all_vaults_bytes: int = 256 * MIB
+
+    def __post_init__(self) -> None:
+        if (
+            not all(
+                positive_integer(n)
+                for n in (self.per_vault_objects, self.per_vault_bytes, self.all_vaults_objects, self.all_vaults_bytes)
+            )
+            or self.per_vault_objects > self.all_vaults_objects
+            or self.per_vault_bytes > self.all_vaults_bytes
+        ):
+            raise ValueError("Invalid hidden private capture budget")
 
 
 @dataclass(frozen=True, slots=True)

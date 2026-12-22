@@ -65,9 +65,10 @@ def main() -> int:
                 ["node", "tests/ui_smoke.cjs"],
             ]
         )
+    environment = os.environ | {"THREADDOCK_TEST_PYTHON": sys.executable}
     for command in commands:
         print("Running: " + " ".join(command), flush=True)
-        result = subprocess.run(command, check=False)
+        result = subprocess.run(command, check=False, env=environment)
         if result.returncode:
             return result.returncode
     if not arguments.full:

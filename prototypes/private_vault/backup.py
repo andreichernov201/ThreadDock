@@ -31,6 +31,7 @@ from archive.private_vault import (
 from archive.private_vault_media import CHUNK_BYTES, CiphertextFile
 from prototypes.private_vault.attachment_store import CiphertextFiles, StoredAttachment
 from prototypes.private_vault.author_policy import AuthorCheckpoint, AuthorExclusion, AuthorLedger
+from prototypes.private_vault.owner_erasure import AppliedVaultReset, has_owner_reset_reservation, require_vault_floor
 from prototypes.private_vault.sqlite_store import EXPERIMENT_SCHEMA
 
 FORMAT = "threaddock.private-vault.snapshot.v1"
@@ -73,6 +74,10 @@ class AuthoritativeErasureHead:
     applied_mac: bytes
     exclusions: tuple[AuthorExclusion, ...]
     root: Path
+    vault_resets: tuple[AppliedVaultReset, ...] = ()
+
+    def reset_for(self, vault_id: str) -> AppliedVaultReset | None:
+        return next((reset for reset in self.vault_resets if reset.selection.vault_id == vault_id), None)
 
     def require_marker(self, db: sqlite3.Connection) -> None:
         applied = db.execute("SELECT lineage,sequence,intent_mac FROM private_vault_erasure_applied").fetchall()
@@ -81,6 +86,7 @@ class AuthoritativeErasureHead:
 
     def require_applied(self, db: sqlite3.Connection, author_key: bytes) -> None:
         _require_prototype(db)
+        _require_owner_reset_finalized(db)
         _verify_author_history(db, self, author_key)
 
 
@@ -151,6 +157,9 @@ def _inventory(db: sqlite3.Connection) -> VaultInventory:
         "PRAGMA foreign_key_check"
     ).fetchone():
         raise VaultBackupError("Private vault SQLite checks failed")
+
+    if db.execute("SELECT 1 FROM private_vault_hidden_cleanup LIMIT 1").fetchone():
+        raise VaultBackupError("Private vault has an unfinished hidden attachment expiry")
 
     scopes = {}
     seen_keys = set()
@@ -364,6 +373,11 @@ def _verify_author_history(db: sqlite3.Connection, evidence: ErasureEvidence, au
         raise VaultBackupError("Private author history requires its verified checkpoint and routing key")
     if witness:
         evidence.require_marker(db)
+        try:
+            for reset in evidence.vault_resets:
+                require_vault_floor(db, reset, author_key=author_key, verify_rows=True)
+        except ValueError:
+            raise VaultBackupError("A cleared vault generation differs from the independent witness") from None
     elif db.execute("SELECT 1 FROM private_vault_erasure_applied LIMIT 1").fetchone():
         raise VaultBackupError("A managed archive cannot use an older erasure protocol")
 
@@ -391,6 +405,11 @@ def _verify_author_history(db: sqlite3.Connection, evidence: ErasureEvidence, au
         raise VaultBackupError("Private author history differs from the independent checkpoint") from None
     finally:
         db.row_factory = row_factory
+
+
+def _require_owner_reset_finalized(db: sqlite3.Connection) -> None:
+    if has_owner_reset_reservation(db):
+        raise VaultBackupError("An owner clear reservation must be finalized before copying the vault")
 
 
 def _discard_unretained_context(db: sqlite3.Connection) -> int:
@@ -429,6 +448,7 @@ def backup_stopped(
                 pass
             with closing(sqlite3.connect(snapshot)) as db:
                 source.backup(db)
+                _require_owner_reset_finalized(db)
                 _verify_author_history(db, evidence, author_key)
                 source_inventory = _inventory(db)
                 removed = _discard_unretained_context(db)
@@ -488,6 +508,7 @@ def restore_paused(
                 _transfer(bundle / DATABASE, output, database)
             with closing(sqlite3.connect(restored)) as db:
                 inventory = _inventory(db)
+                _require_owner_reset_finalized(db)
                 if inventory.manifest(checkpoint, database) != raw:
                     raise VaultBackupError("Private vault inventory differs from its database")
                 _verify_author_history(db, evidence, author_key)

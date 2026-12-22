@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import wave
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from secrets import token_bytes
@@ -23,7 +23,8 @@ from uuid import uuid4
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
-from aiogram.types import Update
+from aiogram.methods import SendVideo
+from aiogram.types import FSInputFile, Message, Update
 from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -49,6 +50,7 @@ from prototypes.private_vault.sqlite_store import EXPERIMENT_SCHEMA, SQLiteVault
 from prototypes.private_vault.timeline_store import SQLiteCiphertextHistory
 from services.application import Application
 from storage.database import Database
+from tests.private_vault_pilot import PREPARE_READY, PREPARE_RECEIPT, SOURCE_URL, pilot_transport
 
 OWNER = 20
 LEGACY = 10
@@ -67,6 +69,8 @@ DENIED_BODY = "Acceptance refused before consent"
 LEGACY_BODY = "Acceptance ordinary legacy owner"
 SYNTHETIC_TOKEN = "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
 TTL = 60
+PILOT_MESSAGE_ID = 101
+PILOT_LEGACY_UPDATES = 48
 
 
 class NoTelegramSession(BaseSession):
@@ -83,14 +87,57 @@ class NoTelegramSession(BaseSession):
         yield b""
 
 
+class PilotTelegramSession(NoTelegramSession):
+    def __init__(self):
+        super().__init__()
+        self.delivery = None
+
+    async def make_request(self, bot, method, timeout=None):
+        if not isinstance(method, SendVideo):
+            return await super().make_request(bot, method, timeout)
+        require(
+            self.delivery is None
+            and method.chat_id == LEGACY
+            and method.reply_parameters.message_id == PILOT_MESSAGE_ID
+            and isinstance(method.video, FSInputFile),
+            "Unexpected pilot Telegram delivery",
+        )
+        size = 0
+        async for part in method.video.read(bot):
+            if not size:
+                require(part[4:8] == b"ftyp", "Ordinary media did not produce an MP4")
+            size += len(part)
+        require(size > 0, "Empty ordinary media upload")
+        self.delivery = (time.monotonic(), size)
+        return Message.model_validate(
+            {
+                "message_id": 102,
+                "date": int(time.time()),
+                "chat": {"id": LEGACY, "type": "private"},
+                "video": {
+                    "file_id": "pilot-ordinary-delivery",
+                    "file_unique_id": "pilot-ordinary-unique",
+                    "width": method.width,
+                    "height": method.height,
+                    "duration": method.duration,
+                    "file_size": size,
+                },
+            },
+            context={"bot": bot},
+        )
+
+
 class FixtureMedia:
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, *, on_open=None):
         self.data = data
+        self.on_open = on_open
         self.opens = 0
 
     async def stream(self, file_id, *, size):
         require(file_id == MEDIA_FILE and size == len(self.data), "Unexpected fixture media scope")
         self.opens += 1
+        if self.on_open is not None:
+            await self.on_open()
         for offset in range(0, size, 64 * 1024):
             yield self.data[offset : offset + 64 * 1024]
 
@@ -132,6 +179,7 @@ class OwnerAcceptance:
         attachment_routes: bool = False,
         audio_seconds: int = 2,
         retention: int = TTL,
+        pilot_root: Path | None = None,
     ):
         self.root, self.origin = root, origin
         self.with_attachments = attachment_routes
@@ -139,7 +187,10 @@ class OwnerAcceptance:
         self.identity = Ed25519PrivateKey.generate()
         self.pin = {telegram.TelegramEnvironment.PRODUCTION: self.identity.public_key().public_bytes_raw()}
         self.author_key = token_bytes(32)
-        self.bot = Bot(SYNTHETIC_TOKEN, session=NoTelegramSession())
+        self.pilot_root = pilot_root
+        self.pilot_telegram = PilotTelegramSession() if pilot_root is not None else None
+        self.bot = Bot(SYNTHETIC_TOKEN, session=self.pilot_telegram or NoTelegramSession())
+        self.pilot_times = {}
         legacy, restorable, authority = (root / name for name in ("legacy", "vault", "authority"))
         for path in (legacy, restorable, authority):
             path.mkdir(mode=0o700)
@@ -164,7 +215,7 @@ class OwnerAcceptance:
             from tests.private_vault_attachment_fixture import fixture_audio
 
             data = accepted_sample(fixture_audio(), audio_seconds)
-        self.media = FixtureMedia(data)
+        self.media = FixtureMedia(data, on_open=self.pilot_legacy if pilot_root else None)
         self.now = int(time.time())
         intake = PairedVaultIntake(
             self.vault,
@@ -189,7 +240,20 @@ class OwnerAcceptance:
             if self.retained
             else {}
         )
-        settings = Settings(token=SYNTHETIC_TOKEN, data_dir=legacy)
+        media_settings = (
+            {
+                "media_mode": "isolated",
+                "media_socket": str(pilot_root / "media.sock"),
+                "workers": 1,
+                "media_shared_slots": 1,
+                "max_download_bytes": 64 * 1024**2,
+                "retries": 0,
+                "shutdown_timeout": 2,
+            }
+            if pilot_root is not None
+            else {}
+        )
+        settings = Settings(token=SYNTHETIC_TOKEN, data_dir=legacy, **media_settings)
         with patch.object(ArchiveSettings, "from_environment", return_value=ArchiveSettings(public_url=origin)):
             application = Application(
                 settings,
@@ -204,6 +268,7 @@ class OwnerAcceptance:
                 ),
             )
         self.archive = application.archive
+        self.queue = application.queue
         self.dispatcher = Dispatcher(app=application)
         self.dispatcher.include_routers(archive.router, business.router, links.router)
         for owner in (OWNER, LEGACY):
@@ -218,6 +283,7 @@ class OwnerAcceptance:
         self.updates = 0
 
     async def close(self):
+        await self.queue.close()
         self.vault_db.close()
         self.archive_db.close()
         await self.bot.session.close()
@@ -295,11 +361,13 @@ class OwnerAcceptance:
         fields["hash"] = hmac.digest(secret, payload.encode(), "sha256").hex()
         return urlencode(fields)
 
-    async def feed(self, kind, value, *, repeat: bool = False):
-        if not repeat:
+    async def feed(self, kind, value, *, update_id: int | None = None):
+        if update_id is None:
             self.updates += 1
-        update = Update.model_validate({"update_id": self.updates, kind: value}, context={"bot": self.bot})
+            update_id = self.updates
+        update = Update.model_validate({"update_id": update_id, kind: value}, context={"bot": self.bot})
         await self.dispatcher.feed_update(self.bot, update)
+        return update_id
 
     async def connect(self, owner: int):
         await self.feed(
@@ -397,8 +465,72 @@ class OwnerAcceptance:
         self.no_legacy_fallback()
         return {"retained_policy": self.retained}
 
+    async def pilot_start(self):
+        require(self.pilot_root is not None and not self.pilot_times, "Invalid pilot start")
+        value = self.message(LEGACY, PILOT_MESSAGE_ID, LEGACY, SOURCE_URL)
+        del value["business_connection_id"]
+        self.pilot_times["submitted"] = time.monotonic()
+        await self.feed("message", value)
+        marker = self.pilot_root / PREPARE_READY
+        async with asyncio.timeout(15):
+            while not marker.is_file():
+                await asyncio.sleep(0.02)
+        self.pilot_times["capture_started"] = time.monotonic()
+
+    async def pilot_legacy(self):
+        # The real Vault media intake has opened its source and is waiting
+        # for bytes. Exercise the other owner's Business handlers in that window.
+        require(self.pilot_times["capture_started"] > 0, "Pilot did not start its ordinary job")
+        self.pilot_times["legacy_started"] = time.monotonic()
+        expected, updates = [], []
+        for index in range(PILOT_LEGACY_UPDATES):
+            body = f"Synthetic legacy pilot update {index} " + "sample " * 64
+            expected.append((LEGACY, body.rstrip() + " "))
+            started = time.monotonic()
+            await self.feed("business_message", self.message(LEGACY, 200 + index, 110, body.rstrip()))
+            updates.append(time.monotonic() - started)
+        self.baseline += tuple(expected)
+        self.pilot_times["legacy_finished"] = time.monotonic()
+        self.pilot_times["legacy_p95"] = sorted(updates)[(95 * len(updates) + 99) // 100 - 1]
+        require(self.legacy_rows() == self.baseline, "Ordinary archive indexing changed under load")
+
+    async def pilot_result(self):
+        require(self.pilot_telegram is not None, "No pilot is running")
+        async with asyncio.timeout(70):
+            while True:
+                (job,) = self.archive_db.connection.execute("SELECT status,attempts,progress FROM jobs")
+                status, attempts, progress = job
+                require(status not in {"failed", "cancelled", "uncertain"}, "Ordinary media job did not finish")
+                if status == "done":
+                    break
+                await asyncio.sleep(0.03)
+        sent_at, sent_bytes = self.pilot_telegram.delivery
+        require(attempts == progress == 1, "Pilot media was not delivered exactly once")
+        times = self.pilot_times
+        prepare, prepared = json.loads((self.pilot_root / PREPARE_RECEIPT).read_text(encoding="ascii"))
+        require(
+            prepare
+            <= times["capture_started"]
+            <= times["legacy_started"]
+            < times["legacy_finished"]
+            < prepared
+            <= sent_at,
+            "No measured overlap of Vault capture, legacy updates and real media preparation",
+        )
+        return {
+            "ordinary_output_bytes": sent_bytes,
+            "ordinary_prepare_ms": round(1000 * (prepared - prepare)),
+            "ordinary_delivery_ms": round(1000 * (sent_at - times["submitted"])),
+            "vault_capture_ms": round(1000 * (times["capture_finished"] - times["capture_started"])),
+            "legacy_updates": PILOT_LEGACY_UPDATES,
+            "legacy_update_p95_ms": round(1000 * times["legacy_p95"], 2),
+            "legacy_while_media_active_ms": round(1000 * (times["legacy_finished"] - times["legacy_started"])),
+        }
+
     async def capture(self):
         require(self.initial is not None, "Start with an actual initial context update")
+        if self.pilot_root is not None:
+            await self.pilot_start()
         if self.retained:
             self.now += 1
             await self.feed("edited_business_message", self.initial | {"edit_date": self.now})
@@ -421,8 +553,8 @@ class OwnerAcceptance:
             }
             await self.feed("business_message", example | {"has_protected_content": True})
             require(self.media.opens == 0, "A protected update opened the ordinary file source")
-            await self.feed("business_message", example)
-            await self.feed("business_message", example, repeat=True)
+            update_id = await self.feed("business_message", example)
+            await self.feed("business_message", example, update_id=update_id)
             if self.retained:
                 self.now += 1
                 await self.feed(
@@ -454,6 +586,8 @@ class OwnerAcceptance:
         )
         self.no_legacy_fallback()
         self.old_backup = self.backup("before-erasure")
+        if self.pilot_root is not None:
+            self.pilot_times["capture_finished"] = time.monotonic()
         return {
             "records": self.counts()[0],
             "parent": asdict(self.parent_ref) if self.parent_ref else None,
@@ -575,6 +709,10 @@ async def serve(setup: dict, root: Path):
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
         candidate = setup.get("candidate")
+        pilot = setup.get("pilot") is True
+        pilot_root = Path(os.environ["VAULT_PILOT_PEER"]).resolve(strict=True) if pilot else None
+        if pilot:
+            require(candidate and setup.get("attachments") is True and pilot_root.is_dir(), "Need the local pilot peer")
         app = OwnerAcceptance(
             root,
             f"http://127.0.0.1:{port}",
@@ -582,6 +720,7 @@ async def serve(setup: dict, root: Path):
             attachment_routes=setup.get("attachments") is True,
             audio_seconds=setup.get("audio_seconds", 2),
             retention=3600 if candidate else TTL,
+            pilot_root=pilot_root,
         )
         supported = {
             "before-consent": app.before_consent,
@@ -592,7 +731,13 @@ async def serve(setup: dict, root: Path):
             "restore": app.restore,
         }
         try:
-            with patch.dict(telegram._PUBLIC_KEYS, app.pin, clear=True):
+            with (
+                patch.dict(telegram._PUBLIC_KEYS, app.pin, clear=True),
+                pilot_transport(pilot_root) if pilot else nullcontext(),
+            ):
+                if pilot:
+                    app.queue.start()
+                    supported["pilot-result"] = app.pilot_result
                 runner = web.AppRunner(app.web_app(candidate), access_log=None)
                 await runner.setup()
                 try:

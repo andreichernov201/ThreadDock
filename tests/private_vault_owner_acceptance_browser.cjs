@@ -39,8 +39,12 @@ test("actual candidate page to Dispatcher, scoped browser audio, erasure and pau
   const manifest_sha256 = process.env.VAULT_CANDIDATE_SHA256;
   assert(directory && manifest_sha256, "Build and pin the candidate asset before running acceptance");
   const { startAcceptedApp } = await import("./support_private_vault_owner.mjs");
+  const pilot = Boolean(process.env.VAULT_PILOT_PEER);
   const fixture = await startAcceptedApp({
-    attachments: true, audio_seconds: 2, candidate: { directory, manifest_sha256 },
+    attachments: true,
+    audio_seconds: Number(process.env.VAULT_ACCEPTANCE_AUDIO_SECONDS ?? 2),
+    candidate: { directory, manifest_sha256 },
+    pilot,
   });
   let browser;
   try {
@@ -112,6 +116,10 @@ test("actual candidate page to Dispatcher, scoped browser audio, erasure and pau
     assert.equal(result.records, 2);
     assert.equal(result.obsolete_backup_refused, true);
     assert.deepEqual(unexpected, []);
+    if (pilot) {
+      const traffic = await fixture.send({ step: "pilot-result" });
+      console.info("vault-pilot: " + JSON.stringify({ ...traffic, vault_audio_bytes: capture.media_bytes }));
+    }
     await context.close();
   } finally {
     await browser?.close();

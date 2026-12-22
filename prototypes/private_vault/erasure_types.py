@@ -8,3 +8,44 @@ CREATE TABLE private_vault_erasure_applied (
  intent_mac BLOB NOT NULL CHECK(length(intent_mac)=32)
 ) STRICT;
 """
+
+CLEAR_FROZEN = "Private vault is frozen for owner erasure"
+
+_CLEAR_FENCE = """
+CREATE TABLE private_vault_clear_pending (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+ vault_id TEXT NOT NULL REFERENCES private_vaults(vault_id),
+ request_id TEXT NOT NULL CHECK(length(request_id)=32),
+ body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 98304),
+ mac BLOB NOT NULL CHECK(length(mac)=32)
+) STRICT;
+"""
+
+
+def _freeze_trigger(table: str, action: str) -> str:
+    fields = (
+        ("NEW.vault_id", "OLD.vault_id")
+        if action == "UPDATE"
+        else (("NEW.vault_id",) if action == "INSERT" else ("OLD.vault_id",))
+    )
+    return f"""
+CREATE TRIGGER {table}_owner_clear_{action.lower()} BEFORE {action} ON {table}
+WHEN EXISTS(SELECT 1 FROM private_vault_clear_pending WHERE vault_id IN ({",".join(fields)}))
+BEGIN
+ SELECT RAISE(ABORT, '{CLEAR_FROZEN}');
+END;
+"""
+
+
+OWNER_CLEAR_SCHEMA = _CLEAR_FENCE + "".join(
+    _freeze_trigger(table, action)
+    for table, actions in (
+        ("private_vaults", ("UPDATE", "DELETE")),
+        ("private_vault_challenges", ("INSERT", "UPDATE")),
+        ("private_vault_records_v2", ("INSERT", "UPDATE", "DELETE")),
+        ("private_vault_attachments", ("INSERT", "UPDATE", "DELETE")),
+        ("private_vault_live_history", ("INSERT", "UPDATE")),
+        ("private_vault_ordinary_captures", ("INSERT", "UPDATE")),
+    )
+    for action in actions
+)

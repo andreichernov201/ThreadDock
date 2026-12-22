@@ -7,7 +7,7 @@ import sqlite3
 import stat
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -27,10 +27,19 @@ from prototypes.private_vault.backup import (
     _require_prototype,
     _verify_author_history,
 )
+from prototypes.private_vault.durable_sqlite import has_durable_writes
+from prototypes.private_vault.owner_erasure import (
+    OWNER_RESET,
+    AppliedVaultReset,
+    OwnerVaultReset,
+    apply_owner_reset,
+    owner_reset_selection,
+    require_hidden_cleanup_drained,
+    require_vault_floor,
+)
 
 FORMAT = "threaddock.private-vault.erasure-intent.v1"
 WITNESS_FILE = "erasure.sqlite3"
-SOURCE_JOURNALS = frozenset({"delete", "truncate", "persist", "wal"})
 MAX_EVENTS = 513
 MAX_EVENT_BYTES = 96 * 1024
 KINDS = {
@@ -41,8 +50,9 @@ KINDS = {
     "chat-delete",
     "message-delete",
     "retention-reduce",
+    OWNER_RESET,
 }
-APPLIED_KINDS = {"author-optout", "expiry-through"}
+APPLIED_KINDS = {"author-optout", "expiry-through", OWNER_RESET}
 EVENTS_SCHEMA = """
 CREATE TABLE events (
  number INTEGER PRIMARY KEY CHECK(number>=0),
@@ -66,6 +76,7 @@ class ErasureIntent:
     author: AuthorExclusion | None = None
     author_revision: int | None = None
     scope_id: str | None = None
+    owner_reset: OwnerVaultReset | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -78,6 +89,12 @@ class ErasureIntent:
             or not positive_integer(self.effective_at)
         ):
             raise ErasureAuthorityError("Invalid erasure intent")
+        if self.kind == OWNER_RESET:
+            if type(self.owner_reset) is not OwnerVaultReset:
+                raise ErasureAuthorityError("A scoped owner erasure is required")
+            _ = self.owner_reset.next_epoch
+        elif self.owner_reset is not None:
+            raise ErasureAuthorityError("Unexpected owner erasure scope")
         if self.kind == "author-optout":
             if (
                 not isinstance(self.author, AuthorExclusion)
@@ -88,9 +105,9 @@ class ErasureIntent:
                 raise ErasureAuthorityError("Invalid author erasure intent")
         elif self.author is not None or self.author_revision is not None:
             raise ErasureAuthorityError("Unexpected author erasure scope")
-        elif self.kind == "expiry-through":
+        elif self.kind in ("expiry-through", OWNER_RESET):
             if self.scope_id is not None:
-                raise ErasureAuthorityError("Unexpected expiry scope")
+                raise ErasureAuthorityError("Unexpected erasure scope")
         elif not isinstance(self.scope_id, str) or not OPAQUE_ID.fullmatch(self.scope_id):
             raise ErasureAuthorityError("An opaque erasure scope is required")
 
@@ -140,6 +157,26 @@ class _Pending:
     intent: ErasureIntent
     signed: AuthenticatedIntent
     stamp: bytes
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ReservedOwnerReset:
+    intent: ErasureIntent
+    signed: AuthenticatedIntent
+
+    def install(self, source: sqlite3.Connection) -> None:
+        source.execute(
+            "INSERT INTO private_vault_clear_pending VALUES (1,?,?,?,?)",
+            (self.intent.owner_reset.vault_id, self.intent.request_id, self.signed.body, self.signed.mac),
+        )
+
+    def remove(self, source: sqlite3.Connection) -> None:
+        removed = source.execute(
+            "DELETE FROM private_vault_clear_pending WHERE vault_id=? AND request_id=? AND body=? AND mac=?",
+            (self.intent.owner_reset.vault_id, self.intent.request_id, self.signed.body, self.signed.mac),
+        )
+        if removed.rowcount != 1:
+            raise ErasureAuthorityError("The owner clear reservation differs from the witness")
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -278,21 +315,22 @@ class SQLiteErasureWitness:
 
     def _intent_wire(self, intent: ErasureIntent) -> bytes:
         author = intent.author
-        return _json(
-            {
-                "format": FORMAT,
-                "lineage": self.lineage,
-                "request_id": intent.request_id,
-                "after_sequence": intent.after_sequence,
-                "kind": intent.kind,
-                "effective_at": intent.effective_at,
-                "author": None
-                if author is None
-                else [author.policy_tag.hex(), [[vault, tag.hex()] for vault, tag in author.targets]],
-                "author_revision": intent.author_revision,
-                "scope_id": intent.scope_id,
-            }
-        )
+        value = {
+            "format": FORMAT,
+            "lineage": self.lineage,
+            "request_id": intent.request_id,
+            "after_sequence": intent.after_sequence,
+            "kind": intent.kind,
+            "effective_at": intent.effective_at,
+            "author": None
+            if author is None
+            else [author.policy_tag.hex(), [[vault, tag.hex()] for vault, tag in author.targets]],
+            "author_revision": intent.author_revision,
+            "scope_id": intent.scope_id,
+        }
+        if intent.owner_reset is not None:
+            value["owner_reset"] = asdict(intent.owner_reset)
+        return _json(value)
 
     def sign(self, intent: ErasureIntent) -> AuthenticatedIntent:
         """Trusted offline issuer only; transport actor authorization is outside the rehearsal."""
@@ -315,7 +353,8 @@ class SQLiteErasureWitness:
             author = values.pop("author")
             if author is not None:
                 author = AuthorExclusion(_hex32(author[0]), tuple((v, _hex32(t)) for v, t in author[1]))
-            intent = ErasureIntent(**values, author=author)
+            reset = OwnerVaultReset(**values.pop("owner_reset")) if "owner_reset" in values else None
+            intent = ErasureIntent(**values, author=author, owner_reset=reset)
             if self._intent_wire(intent) != signed.body:
                 raise ValueError
         except (ValueError, KeyError, TypeError, IndexError, RecursionError):
@@ -370,11 +409,28 @@ class SQLiteErasureWitness:
         )
 
     @staticmethod
-    def _after(head: AuthoritativeErasureHead, intent: ErasureIntent, author: AuthorCheckpoint) -> tuple[int, tuple]:
+    def _after(
+        head: AuthoritativeErasureHead, intent: ErasureIntent, author: AuthorCheckpoint
+    ) -> AuthoritativeErasureHead:
+        if intent.kind == OWNER_RESET and intent.owner_reset is not None:
+            selection = intent.owner_reset
+            prior = head.reset_for(selection.vault_id)
+            if author != head.author_checkpoint or (
+                prior is not None
+                and (
+                    selection.consent_epoch < prior.selection.next_epoch
+                    or intent.effective_at < prior.effective_at
+                    or replace(selection, consent_epoch=prior.selection.consent_epoch) != prior.selection
+                )
+            ):
+                raise ErasureAuthorityError("Owner erasure would roll back the vault generation")
+            resets = {item.selection.vault_id: item for item in head.vault_resets}
+            resets[selection.vault_id] = AppliedVaultReset(selection, intent.effective_at)
+            return replace(head, vault_resets=tuple(resets.values()))
         if intent.kind == "expiry-through":
             if author != head.author_checkpoint or intent.effective_at < head.expiry_through:
                 raise ErasureAuthorityError("Erasure expiry would move backward or change author history")
-            return intent.effective_at, head.exclusions
+            return replace(head, expiry_through=intent.effective_at)
         if intent.kind == "author-optout" and intent.author is not None:
             if author != head.author_checkpoint and author.revision != head.author_checkpoint.revision + 1:
                 raise ErasureAuthorityError("Author erasure did not produce the next authenticated decision")
@@ -390,8 +446,21 @@ class SQLiteErasureWitness:
                 )
             else:
                 scopes[intent.author.policy_tag] = intent.author
-            return head.expiry_through, tuple(scopes.values())
+            return replace(head, author_checkpoint=author, exclusions=tuple(scopes.values()))
         raise ErasureAuthorityError("This erasure scope is not supported; restore is blocked")
+
+    def _advance(
+        self,
+        head: AuthoritativeErasureHead,
+        pending: _Pending,
+        author: AuthorCheckpoint,
+        mac: bytes,
+    ) -> AuthoritativeErasureHead:
+        return replace(
+            self._after(head, pending.intent, author),
+            checkpoint=ErasureCheckpoint(self.lineage, head.checkpoint.sequence + 1, mac.hex(), "witness-v1"),
+            applied_mac=pending.stamp,
+        )
 
     def _load(self, db: sqlite3.Connection) -> _State:
         head, pending = None, None
@@ -433,8 +502,7 @@ class SQLiteErasureWitness:
                     if set(value) != {"author", "intent_mac"} or _hex32(value["intent_mac"]) != pending.stamp:
                         raise ValueError
                     author = _author_head(value["author"])
-                    expiry, scopes = self._after(head, pending.intent, author)
-                    head = self._head(head.checkpoint.sequence + 1, mac, pending.stamp, author, expiry, scopes)
+                    head = self._advance(head, pending, author, mac)
                     receipt = ErasureReceipt(pending.intent.request_id, head.checkpoint)
                     completed[receipt.request_id] = pending.signed, receipt
                     pending = None
@@ -490,31 +558,87 @@ class SQLiteErasureWitness:
 
     def enqueue(self, signed: AuthenticatedIntent) -> ErasureReceipt | None:
         intent = self._authenticate(signed)
+        if intent.owner_reset is not None:
+            raise ErasureAuthorityError("A whole-vault clear requires a durable owner reservation")
+        with self._write() as witness:
+            return self._enqueue(witness, self._load(witness), intent, signed)
+
+    def request_owner_reset(
+        self,
+        source: sqlite3.Connection,
+        files: CiphertextFiles,
+        *,
+        expected: ErasureCheckpoint,
+        selection: OwnerVaultReset,
+        owner_id: int,
+        request_id: str,
+        author_key: bytes,
+        now: int,
+    ) -> None:
+        self._independent_author_key(author_key)
+        self._source(source)
+        self._objects(files)
         with self._write() as witness:
             state = self._load(witness)
-            if prior := state.completed.get(intent.request_id):
-                if prior[0] != signed:
-                    raise ErasureAuthorityError("Erasure request ID was already used")
-                return prior[1]
-            if state.pending is not None:
-                if state.pending.signed == signed:
-                    return None
-                raise ErasureAuthorityError("Another erasure must finish first")
-            if intent.kind == "expiry-through" and intent.effective_at < state.head.expiry_through:
-                raise ErasureAuthorityError("The expiry cutoff cannot move backward")
-            if intent.after_sequence != state.head.checkpoint.sequence or state.next_event + 1 >= MAX_EVENTS:
-                raise ErasureAuthorityError("Erasure intent has a stale predecessor or the witness is full")
-            self._append(
-                witness,
-                state.next_event,
-                "intent",
-                state.previous_mac,
-                {
-                    "intent": json.loads(signed.body),
-                    "signature": signed.mac.hex(),
-                },
-            )
+            if state.pending is not None or state.head.checkpoint != expected:
+                raise ErasureAuthorityError("The erasure witness changed before owner confirmation")
+            if request_id in state.completed or state.next_event + 1 >= MAX_EVENTS:
+                raise ErasureAuthorityError("The owner clear ID is in use or the witness is full")
+            files.require_no_unowned_stages()
+            intent = ErasureIntent(request_id, expected.sequence, OWNER_RESET, now, owner_reset=selection)
+            reservation = _ReservedOwnerReset(intent, self.sign(intent))
+            # Freeze writes before the independent witness commit. If the
+            # process stops between commits, replay has the exact signed intent.
+            with source:
+                source.execute("BEGIN IMMEDIATE")
+                require_hidden_cleanup_drained(source)
+                state.head.require_marker(source)
+                if (
+                    self._reserved_owner(source) is not None
+                    or owner_reset_selection(source, owner_id, author_key) != selection
+                ):
+                    raise ErasureAuthorityError("The confirmed vault no longer belongs to this owner and generation")
+                reservation.install(source)
+            sync_directory(self.archive_root)
+            self._enqueue(witness, state, intent, reservation.signed)
+
+    def _enqueue(
+        self, witness: sqlite3.Connection, state: _State, intent: ErasureIntent, signed: AuthenticatedIntent
+    ) -> ErasureReceipt | None:
+        if prior := state.completed.get(intent.request_id):
+            if prior[0] != signed:
+                raise ErasureAuthorityError("Erasure request ID was already used")
+            return prior[1]
+        if state.pending is not None:
+            if state.pending.signed == signed:
+                return None
+            raise ErasureAuthorityError("Another erasure must finish first")
+        if intent.kind == "expiry-through" and intent.effective_at < state.head.expiry_through:
+            raise ErasureAuthorityError("The expiry cutoff cannot move backward")
+        if intent.after_sequence != state.head.checkpoint.sequence or state.next_event + 1 >= MAX_EVENTS:
+            raise ErasureAuthorityError("Erasure intent has a stale predecessor or the witness is full")
+        self._append(
+            witness,
+            state.next_event,
+            "intent",
+            state.previous_mac,
+            {
+                "intent": json.loads(signed.body),
+                "signature": signed.mac.hex(),
+            },
+        )
         return None  # The intent is durable, not an erasure acknowledgment.
+
+    def _reserved_owner(self, source: sqlite3.Connection) -> _ReservedOwnerReset | None:
+        row = source.execute("SELECT vault_id,request_id,body,mac FROM private_vault_clear_pending").fetchone()
+        if row is None:
+            return None
+        vault_id, request, body, mac = row
+        signed = AuthenticatedIntent(body, mac)
+        intent = self._authenticate(signed)
+        if intent.owner_reset is None or (intent.owner_reset.vault_id, intent.request_id) != (vault_id, request):
+            raise ErasureAuthorityError("The owner clear reservation is not authentic")
+        return _ReservedOwnerReset(intent, signed)
 
     @staticmethod
     def _marker(db: sqlite3.Connection) -> tuple | None:
@@ -531,9 +655,7 @@ class SQLiteErasureWitness:
             or database.resolve() != database
             or not database.is_file()
             or db.in_transaction
-            or not db.execute("PRAGMA foreign_keys").fetchone()[0]
-            or db.execute("PRAGMA main.synchronous").fetchone()[0] not in (2, 3)  # FULL or EXTRA
-            or db.execute("PRAGMA main.journal_mode").fetchone()[0] not in SOURCE_JOURNALS
+            or not has_durable_writes(db)
         ):
             raise ErasureAuthorityError("A stopped, durable prototype archive is required")
         _require_prototype(db)
@@ -608,7 +730,10 @@ class SQLiteErasureWitness:
         self._objects(files)
         if not positive_integer(now) or intent.effective_at > now:
             raise ErasureAuthorityError("A stopped archive and current clock are required")
-        self.enqueue(signed)
+        with self._write() as witness:
+            if intent.owner_reset is not None or self._reserved_owner(source) is not None:
+                raise ErasureAuthorityError("The reserved owner clear must finish first")
+            self._enqueue(witness, self._load(witness), intent, signed)
         receipt = self.replay_stopped(
             source, files, author_key=author_key, now=now, expected_request_id=intent.request_id
         )
@@ -630,8 +755,68 @@ class SQLiteErasureWitness:
         self._objects(files)
         if not positive_integer(now):
             raise ErasureAuthorityError("A stopped archive and current clock are required")
+        self._witness_owner_reservation(source, expected_request_id)
+        receipt = self._replay(source, files, author_key=author_key, now=now, expected_request_id=expected_request_id)
+        if receipt is not None:
+            self._release_owner_reservation(source, receipt, author_key=author_key)
+        return receipt
+
+    def _witness_owner_reservation(self, source: sqlite3.Connection, expected_request_id: str | None) -> None:
+        if self._reserved_owner(source) is None:
+            return
+        with self._write() as witness:
+            reservation = self._reserved_owner(source)
+            if reservation is None:
+                return
+            state = self._load(witness)
+            request = reservation.intent.request_id
+            if expected_request_id is not None and expected_request_id != request:
+                raise ErasureAuthorityError("The reserved owner clear must finish first")
+            if state.pending is None and request not in state.completed:
+                require_hidden_cleanup_drained(source)
+                state.head.require_marker(source)
+                self._enqueue(witness, state, reservation.intent, reservation.signed)
+        # Exit and durably commit any recovered intent before the source is touched by replay.
+
+    def _release_owner_reservation(
+        self, source: sqlite3.Connection, receipt: ErasureReceipt, *, author_key: bytes
+    ) -> None:
+        reservation = self._reserved_owner(source)
+        if reservation is None or reservation.intent.request_id != receipt.request_id:
+            return
         with self._write() as witness:
             state = self._load(witness)
+            if state.pending is not None or state.completed.get(receipt.request_id) != (reservation.signed, receipt):
+                raise ErasureAuthorityError("The owner clear does not have a durable acknowledgment")
+            with source:
+                source.execute("BEGIN IMMEDIATE")
+                state.head.require_marker(source)
+                reset = AppliedVaultReset(reservation.intent.owner_reset, reservation.intent.effective_at)
+                require_vault_floor(source, reset, author_key=author_key, just_cleared=True)
+                reservation.remove(source)
+            sync_directory(self.archive_root)
+
+    def _replay(
+        self,
+        source: sqlite3.Connection,
+        files: CiphertextFiles,
+        *,
+        author_key: bytes,
+        now: int,
+        expected_request_id: str | None,
+    ) -> ErasureReceipt | None:
+        with self._write() as witness:
+            state = self._load(witness)
+            reservation = self._reserved_owner(source)
+            if reservation is not None:
+                request = reservation.intent.request_id
+                if expected_request_id is not None and expected_request_id != request:
+                    raise ErasureAuthorityError("The reserved owner clear must finish first")
+                expected_request_id = request
+                if state.pending is None and request not in state.completed:
+                    raise ErasureAuthorityError("The owner clear reservation is not yet independently witnessed")
+                if state.pending is not None and state.pending.signed != reservation.signed:
+                    raise ErasureAuthorityError("The owner clear reservation differs from the pending witness")
             pending = state.pending
             if pending is None:
                 _verify_author_history(source, state.head, author_key)
@@ -644,6 +829,11 @@ class SQLiteErasureWitness:
                 raise ErasureAuthorityError("This erasure scope is not supported; restore is blocked")
             if intent.effective_at > now:
                 raise ErasureAuthorityError("The erasure time is not current")
+            if intent.owner_reset is not None:
+                if reservation is None:
+                    raise ErasureAuthorityError("The signed owner clear has no durable write reservation")
+                require_hidden_cleanup_drained(source)
+                files.require_no_unowned_stages()
             sequence = state.head.checkpoint.sequence + 1
             marker = (self.lineage, sequence, pending.stamp)
             with source:
@@ -660,6 +850,13 @@ class SQLiteErasureWitness:
                         source.execute(
                             "DELETE FROM private_vault_records_v2 WHERE expires_at<=?", (intent.effective_at,)
                         )
+                    elif intent.owner_reset is not None:
+                        # Only the erasure transaction may temporarily remove its
+                        # fence; the same signed fence stays after this commit.
+                        require_hidden_cleanup_drained(source)
+                        reservation.remove(source)
+                        apply_owner_reset(source, intent.owner_reset, author_key=author_key, now=intent.effective_at)
+                        reservation.install(source)
                     else:
                         with self._authors(source, author_key) as ledger:
                             ledger.replay_exclusion(
@@ -671,17 +868,28 @@ class SQLiteErasureWitness:
                     if intent.author is not None and author != state.head.author_checkpoint:
                         if ledger.verify_erased(intent.author).revision != author.revision:
                             raise ErasureAuthorityError("The latest author decision is not the pending exclusion")
-                expiry, exclusions = self._after(state.head, intent, author)
-                evidence = self._head(sequence, pending.stamp, pending.stamp, author, expiry, exclusions)
+                evidence = self._advance(state.head, pending, author, pending.stamp)
                 _verify_author_history(source, evidence, author_key)
+                if intent.owner_reset is not None:
+                    require_vault_floor(
+                        source,
+                        AppliedVaultReset(intent.owner_reset, intent.effective_at),
+                        author_key=author_key,
+                        just_cleared=True,
+                    )
 
             # FULL does not necessarily sync a DELETE journal's directory.
             # Make the archive commit durable before reaping unindexed objects.
             sync_directory(self.archive_root)
             attachments = _inventory(source).attachments
             objects = self._objects(files)
-            files.reconcile_stopped(attachments)
-            _entries(objects, {item.object_name for item in attachments})
+            if intent.owner_reset is None:
+                files.reconcile_stopped(attachments)
+                _entries(objects, {item.object_name for item in attachments})
+            else:
+                vault_id = intent.owner_reset.vault_id
+                files.reconcile_stopped(attachments, vault_id=vault_id)
+                files.require_no_vault_objects(vault_id)
             sync_directory(objects)
             head_mac = self._append(
                 witness,

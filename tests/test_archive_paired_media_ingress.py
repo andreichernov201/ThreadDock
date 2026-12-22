@@ -69,9 +69,10 @@ class FixtureAttachmentSealer(paired.ProofSealer):
 class PairedMediaFixture(ingress.ArchiveIngressFixture):
     max_bytes = 256
     quota_bytes = 100
+    object_directory = "private-objects"
 
     def configure_writer(self):
-        self.files = CiphertextFiles(self.root / "private-objects")
+        self.files = CiphertextFiles(self.root / self.object_directory)
         self.source = FakeBotFileSource()
         self.record_sealer, self.attachment_sealer, self.public = self.make_recipients()
         self.enrollment = PairedVaultEnrollment(self.store, self.record_sealer, self.attachment_sealer)

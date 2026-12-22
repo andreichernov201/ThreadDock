@@ -65,6 +65,7 @@ class VaultCaptureResult(Enum):
     REPEATED = "repeated"
     UNCHANGED = "unchanged"
     UNRESOLVED = "unresolved"
+    QUOTA = "quota"
     EXCLUDED = "excluded"
     UNSUPPORTED = "unsupported"
     DENIED = "denied"

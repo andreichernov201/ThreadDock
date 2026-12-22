@@ -3,13 +3,15 @@
 import hmac
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from pathlib import Path
 from uuid import uuid4
 
 from archive.private_vault import (
     AGE_MAGIC,
     HPKE_MAGIC,
     HPKE_OVERHEAD,
+    OPAQUE_ID,
     AuthorWritePermit,
     PairedVaultRecipients,
     RecordRef,
@@ -29,8 +31,19 @@ from archive.private_vault_enrollment import (
 )
 from archive.private_vault_media import CiphertextFile
 from archive.private_vault_pairs import PairChallengeRef, PairDigests, Role
-from archive.private_vault_retention import MAX_HISTORY_POSITION, CaptureHistoryChange, CaptureHistoryHead
-from prototypes.private_vault.attachment_store import CiphertextFiles, StagedAttachment, StoredAttachment
+from archive.private_vault_retention import (
+    MAX_HISTORY_POSITION,
+    CaptureHistoryChange,
+    CaptureHistoryHead,
+    HiddenContextBudget,
+    HiddenContextFull,
+)
+from prototypes.private_vault.attachment_store import (
+    CiphertextFiles,
+    ExpiredHiddenObject,
+    StagedAttachment,
+    StoredAttachment,
+)
 from prototypes.private_vault.author_policy import (
     AUTHOR_POLICY_SCHEMA,
     AuthorCheckpoint,
@@ -38,7 +51,8 @@ from prototypes.private_vault.author_policy import (
     AuthorLedger,
     AuthorPolicyReceipt,
 )
-from prototypes.private_vault.erasure_types import ERASURE_APPLIED_SCHEMA
+from prototypes.private_vault.durable_sqlite import has_durable_writes
+from prototypes.private_vault.erasure_types import CLEAR_FROZEN, ERASURE_APPLIED_SCHEMA, OWNER_CLEAR_SCHEMA
 
 EXPERIMENT_SCHEMA = (
     f"""
@@ -114,10 +128,21 @@ CREATE TABLE private_vault_live_history (
  kind TEXT NOT NULL CHECK(kind IN ('initial','edit','deleted')),
  position INTEGER NOT NULL CHECK(position BETWEEN 1 AND {MAX_HISTORY_POSITION}),
  retained INTEGER NOT NULL CHECK(retained IN (0,1)),
+ objects INTEGER NOT NULL CHECK(objects IN (1,2)),
+ ciphertext_bytes INTEGER NOT NULL CHECK(ciphertext_bytes>0),
+ CHECK(retained=1 OR kind='initial'),
  PRIMARY KEY (vault_id,record_id),
  FOREIGN KEY (vault_id,record_id) REFERENCES private_vault_records_v2(vault_id,record_id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 CREATE UNIQUE INDEX private_vault_live_route ON private_vault_live_history(vault_id,route_id,position DESC);
+CREATE INDEX private_vault_hidden_expiry
+ ON private_vault_live_history(vault_id,context_until,record_id,objects,ciphertext_bytes) WHERE retained=0;
+CREATE TABLE private_vault_hidden_cleanup (
+ vault_id TEXT NOT NULL REFERENCES private_vaults(vault_id),
+ record_id TEXT NOT NULL,
+ ciphertext_bytes INTEGER NOT NULL CHECK(ciphertext_bytes>0),
+ PRIMARY KEY (vault_id,record_id)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE private_vault_ordinary_captures (
  vault_id TEXT NOT NULL,
  record_id TEXT NOT NULL,
@@ -127,6 +152,7 @@ CREATE TABLE private_vault_ordinary_captures (
 """
     + AUTHOR_POLICY_SCHEMA
     + ERASURE_APPLIED_SCHEMA
+    + OWNER_CLEAR_SCHEMA
 )
 
 
@@ -134,19 +160,42 @@ class RecordConflict(ValueError):
     pass
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class HiddenExpiryBatch:
+    removed_records: int
+    objects: tuple[ExpiredHiddenObject, ...]
+
+
+MAX_HIDDEN_SWEEP_BATCH = 32
+
+
 class SQLiteVaultStore:
-    def __init__(self, database: sqlite3.Connection, *, author_key: bytes | None = None):
+    def __init__(
+        self,
+        database: sqlite3.Connection,
+        *,
+        author_key: bytes | None = None,
+        hidden_budget: HiddenContextBudget = HiddenContextBudget(),
+    ):
         self._db = database
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys=ON")
         self._authors = AuthorLedger(self._db, author_key)
+        if not isinstance(hidden_budget, HiddenContextBudget):
+            raise TypeError("Invalid hidden private capture budget")
+        self._hidden_budget = hidden_budget
 
     @contextmanager
     def _write(self):
         # Consent changes and publishing take the same write lock before reading current state.
-        with self._db:
-            self._db.execute("BEGIN IMMEDIATE")
-            yield
+        try:
+            with self._db:
+                self._db.execute("BEGIN IMMEDIATE")
+                yield
+        except sqlite3.IntegrityError as error:
+            if error.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_TRIGGER and str(error) == CLEAR_FROZEN:
+                raise VaultAccessDenied(CLEAR_FROZEN) from None
+            raise
 
     def initialize_author_policy(self) -> None:
         with self._write():
@@ -643,6 +692,16 @@ class SQLiteVaultStore:
     def _insert_attachment(self, staged: StagedAttachment, files: CiphertextFiles, *, paired: bool) -> None:
         attachment = staged.attachment
         ref = attachment.ref
+        if self._db.execute(
+            "SELECT 1 FROM private_vault_hidden_cleanup WHERE vault_id=? AND record_id=?",
+            (ref.vault_id, ref.record_id),
+        ).fetchone():
+            raise RecordConflict("Private attachment expiry is still pending")
+        if self._db.execute(
+            "SELECT 1 FROM private_vault_live_history WHERE vault_id=? AND record_id=? AND retained=0",
+            (ref.vault_id, attachment.parent_id),
+        ).fetchone():
+            raise VaultAccessDenied("An unretained attachment must be published with its parent")
         # A crash before the index commit can leave an unindexed ciphertext link, never plaintext.
         if paired:
             files.install(staged, required_prefix=AGE_MAGIC)
@@ -737,12 +796,64 @@ class SQLiteVaultStore:
         ):
             raise VaultAccessDenied("Private capture history changed before publication")
 
-    def _publish_history(self, ref: RecordRef, change: CaptureHistoryChange, author_tag: bytes) -> None:
+    def _require_hidden_room(
+        self, record: SealedRecord, change: CaptureHistoryChange, attachment_bytes: int = 0
+    ) -> None:
+        if change.kind != "initial":
+            return
+        vault_id = record.ref.vault_id
+        usage = self._db.execute(
+            """SELECT coalesce(sum(objects),0),coalesce(sum(bytes),0),
+               coalesce(sum(CASE WHEN vault_id=? THEN objects ELSE 0 END),0),
+               coalesce(sum(CASE WHEN vault_id=? THEN bytes ELSE 0 END),0)
+               FROM (
+                  SELECT vault_id,objects,ciphertext_bytes AS bytes FROM private_vault_live_history WHERE retained=0
+                  UNION ALL
+                  SELECT vault_id,1,ciphertext_bytes FROM private_vault_hidden_cleanup
+               )""",
+            (vault_id, vault_id),
+        ).fetchone()
+        all_objects, all_bytes, owner_objects, owner_bytes = usage
+        budget = self._hidden_budget
+        objects = 1 + bool(attachment_bytes)
+        size = len(record.ciphertext) + attachment_bytes
+        if (
+            owner_objects + objects > budget.per_vault_objects
+            or owner_bytes + size > budget.per_vault_bytes
+            or all_objects + objects > budget.all_vaults_objects
+            or all_bytes + size > budget.all_vaults_bytes
+        ):
+            raise HiddenContextFull("Private capture exceeds the hidden context budget")
+
+    def _check_hidden_media_room(
+        self,
+        record: SealedRecord,
+        change: CaptureHistoryChange,
+        attachment_limit: int,
+        *,
+        now: int,
+        author: AuthorWritePermit,
+    ) -> None:
+        if change.kind != "initial":
+            return
+        if not positive_integer(attachment_limit):
+            raise ValueError("Invalid private attachment budget")
+        ref = record.ref
+        with self._write():
+            state = self._authorize_write(ref, now, paired=True, role="record")
+            self._record_author(ref, state, author, now=now)
+            self._check_history(ref, change, author, now=now)
+            self._require_hidden_room(record, change, attachment_limit)
+
+    def _publish_history(
+        self, record: SealedRecord, change: CaptureHistoryChange, author_tag: bytes, *, attachment_bytes: int = 0
+    ) -> None:
+        ref = record.ref
         retained = change.kind != "initial"
         self._db.execute(
             """INSERT INTO private_vault_live_history
-               (vault_id,record_id,route_id,sent_at,changed_at,context_until,kind,position,retained)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
+               (vault_id,record_id,route_id,sent_at,changed_at,context_until,kind,position,retained,objects,ciphertext_bytes)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 ref.vault_id,
                 ref.record_id,
@@ -753,6 +864,8 @@ class SQLiteVaultStore:
                 change.kind,
                 change.position,
                 retained,
+                1 + bool(attachment_bytes),
+                len(record.ciphertext) + attachment_bytes,
             ),
         )
         if retained:
@@ -780,9 +893,10 @@ class SQLiteVaultStore:
             self._require_record_format(record, paired=True)
             tag = self._record_author(ref, state, author, now=now)
             self._check_history(ref, change, author, now=now)
+            self._require_hidden_room(record, change)
             inserted = self._insert_record(record, state.owner_id, tag, now=now)
             if inserted:
-                self._publish_history(ref, change, author.vault_tag)
+                self._publish_history(record, change, tag)
             return inserted
 
     def _append_capture(
@@ -819,6 +933,7 @@ class SQLiteVaultStore:
                 raise VaultAccessDenied("Private capture exceeds the ciphertext quota")
             if history is not None:
                 self._check_history(ref, history, author, now=now)
+                self._require_hidden_room(record, history, child.receipt.size)
             self._insert_record(record, state.owner_id, author_tag, now=now)
             self._authorize_attachment(child, now=now, paired=True)
             self._insert_attachment(staged, files, paired=True)
@@ -827,7 +942,92 @@ class SQLiteVaultStore:
                 (child.ref.vault_id, child.ref.record_id),
             )
             if history is not None:
-                self._publish_history(ref, history, author.vault_tag)
+                self._publish_history(record, history, author_tag, attachment_bytes=child.receipt.size)
+
+    def require_hidden_objects(self, files: CiphertextFiles) -> Path:
+        main = next(row[2] for row in self._db.execute("PRAGMA database_list") if row[1] == "main")
+        database = Path(main)
+        if (
+            not database.is_absolute()
+            or database.resolve(strict=True) != database
+            or database.parent / "objects" != files.root
+            or files.root.resolve(strict=True) != files.root
+        ):
+            raise VaultAccessDenied("Private expiry object directory does not belong to this archive")
+        return database.parent
+
+    def _require_hidden_scope(self, owner_id: int, vault_id: str) -> None:
+        state = self._owner_state(owner_id, paired=True)
+        if state is None or state.vault_id != vault_id or state.key_pair is None or state.consent_epoch == 0:
+            raise VaultAccessDenied("Private expiry scope is unavailable")
+        if not has_durable_writes(self._db):
+            raise VaultAccessDenied("Private expiry requires durable SQLite writes")
+
+    def _hidden_pending(self, vault_id: str, limit: int) -> tuple[ExpiredHiddenObject, ...]:
+        pending = []
+        for vault, record, size, live in self._db.execute(
+            """SELECT q.vault_id,q.record_id,q.ciphertext_bytes,a.record_id
+               FROM private_vault_hidden_cleanup q LEFT JOIN private_vault_attachments a
+               ON (a.vault_id,a.record_id)=(q.vault_id,q.record_id)
+               WHERE q.vault_id=? ORDER BY q.record_id LIMIT ?""",
+            (vault_id, limit),
+        ):
+            if live is not None:
+                raise VaultAccessDenied("A pending private expiry object still has a live index")
+            pending.append(ExpiredHiddenObject(vault, record, size))
+        return tuple(pending)
+
+    def expire_hidden(self, owner_id: int, vault_id: str, *, now: int, limit: int) -> HiddenExpiryBatch:
+        """Delete a bounded set of expired context, leaving a receipt before any file unlink."""
+        if (
+            not positive_integer(owner_id)
+            or not isinstance(vault_id, str)
+            or not OPAQUE_ID.fullmatch(vault_id)
+            or not positive_integer(now)
+            or type(limit) is not int
+            or not 1 <= limit <= MAX_HIDDEN_SWEEP_BATCH
+        ):
+            raise ValueError("Invalid private expiry batch")
+        with self._write():
+            self._require_hidden_scope(owner_id, vault_id)
+            pending = self._hidden_pending(vault_id, limit)
+            if len(pending) == limit:
+                return HiddenExpiryBatch(0, pending)
+            expired = self._db.execute(
+                """SELECT record_id,objects FROM private_vault_live_history
+                   WHERE vault_id=? AND retained=0 AND context_until<=?
+                   ORDER BY context_until,record_id LIMIT ?""",
+                (vault_id, now, limit - len(pending)),
+            ).fetchall()
+            for row in expired:
+                record_id, objects = row
+                linked = self._db.execute(
+                    """SELECT record_id,ciphertext_size FROM private_vault_attachments
+                       WHERE vault_id=? AND parent_id=? LIMIT 2""",
+                    (vault_id, record_id),
+                ).fetchall()
+                if len(linked) != objects - 1:
+                    raise VaultAccessDenied("Private expiry attachment inventory changed")
+                self._db.executemany(
+                    "INSERT INTO private_vault_hidden_cleanup VALUES (?,?,?)",
+                    ((vault_id, child_id, child_size) for child_id, child_size in linked),
+                )
+                self._db.execute(
+                    "DELETE FROM private_vault_records_v2 WHERE vault_id=? AND record_id=?",
+                    (vault_id, record_id),
+                )
+            return HiddenExpiryBatch(len(expired), self._hidden_pending(vault_id, limit))
+
+    def complete_hidden_expiry(self, owner_id: int, vault_id: str, objects: tuple[ExpiredHiddenObject, ...]) -> None:
+        if len(objects) > MAX_HIDDEN_SWEEP_BATCH or any(item.vault_id != vault_id for item in objects):
+            raise ValueError("Invalid private expiry receipt")
+        with self._write():
+            self._require_hidden_scope(owner_id, vault_id)
+            self._db.executemany(
+                """DELETE FROM private_vault_hidden_cleanup
+                   WHERE vault_id=? AND record_id=? AND ciphertext_bytes=?""",
+                ((item.vault_id, item.record_id, item.size) for item in objects),
+            )
 
     def reconcile_attachments_stopped(self, files: CiphertextFiles) -> int:
         with self._write():
@@ -835,7 +1035,10 @@ class SQLiteVaultStore:
             return files.reconcile_stopped(self._attachment(row) for row in rows)
 
     def purge_expired(self, *, now: int) -> int:
+        """Offline unmanaged rehearsal only; managed expiry has its own authorities."""
         with self._write():
+            if self._db.execute("SELECT 1 FROM private_vault_erasure_applied LIMIT 1").fetchone():
+                raise VaultAccessDenied("Use the managed private vault expiry authority")
             self._purge_challenges(now)
             self._db.execute("DELETE FROM private_vault_attachments WHERE expires_at<=?", (now,))
             return self._db.execute(
@@ -869,6 +1072,17 @@ class PairedVaultWrites:
         self, record: SealedRecord, change: CaptureHistoryChange, *, now: int, author: AuthorWritePermit
     ) -> bool:
         return self._store._append_history(record, change, now=now, author=author)
+
+    def check_hidden_media_room(
+        self,
+        record: SealedRecord,
+        change: CaptureHistoryChange,
+        attachment_limit: int,
+        *,
+        now: int,
+        author: AuthorWritePermit,
+    ) -> None:
+        self._store._check_hidden_media_room(record, change, attachment_limit, now=now, author=author)
 
     def append_capture(
         self,

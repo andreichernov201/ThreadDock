@@ -4,8 +4,11 @@ const { once } = require("node:events");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
 
-async function startVaultHttpFixture(setup, { module = "tests.private_vault_read_fixture" } = {}) {
-  const child = spawn(process.env.VAULT_PYTHON || "python3", ["-B", "-m", module], {
+async function startHttpFixture(
+  setup,
+  { module = "tests.private_vault_read_fixture", python = process.env.VAULT_PYTHON || "python3" } = {},
+) {
+  const child = spawn(python, ["-B", "-m", module], {
     cwd: path.resolve(__dirname, ".."),
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -58,4 +61,4 @@ async function startVaultHttpFixture(setup, { module = "tests.private_vault_read
   }
 }
 
-module.exports = { startVaultHttpFixture };
+module.exports = { startHttpFixture, startVaultHttpFixture: startHttpFixture };

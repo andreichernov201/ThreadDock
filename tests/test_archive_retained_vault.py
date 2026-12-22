@@ -15,6 +15,7 @@ from archive.private_vault_enrollment import VaultAccessDenied
 from prototypes.private_vault.attachment_read_adapter import SQLiteCiphertextAttachments
 from prototypes.private_vault.backup import DATABASE, OBJECTS, backup_stopped
 from prototypes.private_vault.erasure_authority import SQLiteErasureWitness
+from prototypes.private_vault.hidden_context_sweep import HiddenContextSweeper
 from prototypes.private_vault.timeline_read_adapter import SQLiteManagedCiphertextHistory
 from prototypes.private_vault.timeline_store import SQLiteCiphertextHistory
 from tests import test_archive_paired_media_ingress as ingress
@@ -25,8 +26,9 @@ INITIAL = "Synthetic original kept behind capture history"
 EDITED = "Synthetic edited content"
 
 
-class RetainedVaultDispatcherTests(ingress.PairedMediaFixture):
+class RetainedVaultFixture(ingress.PairedMediaFixture):
     quota_bytes = 4096
+    object_directory = "objects"
 
     def configure_writer(self):
         super().configure_writer()
@@ -83,6 +85,8 @@ class RetainedVaultDispatcherTests(ingress.PairedMediaFixture):
             "message_ids": list(ids),
         }
 
+
+class RetainedVaultDispatcherTests(RetainedVaultFixture):
     async def test_initial_and_metadata_only_stay_hidden_then_edit_promotes_only_one_owner(self):
         for owner in (10, 20):
             await self.connect(owner)
@@ -352,7 +356,18 @@ class RetainedVaultDispatcherTests(ingress.PairedMediaFixture):
             self.assertEqual(copied.execute("SELECT count(*) FROM private_vault_live_history").fetchone()[0], 0)
         self.assertEqual(list((snapshot / OBJECTS).iterdir()), [])
         self.assert_counts(1, 1)
-        self.assertEqual(self.store.purge_expired(now=NOW + 300), 1)
-        self.assertEqual(self.store.reconcile_attachments_stopped(self.files), 1)
+        with self.assertRaises(VaultAccessDenied):
+            self.store.purge_expired(now=NOW + 300)
+        self.assert_counts(1, 1)
+        self.clock = NOW + 300
+        sweeper = HiddenContextSweeper(
+            self.store,
+            self.files,
+            owner_id=20,
+            vault_id=self.store.paired_status(20).vault_id,
+            clock=lambda: self.clock,
+        )
+        result = await sweeper.sweep_once()
+        self.assertEqual((result.expired_records, result.removed_objects), (1, 1))
         self.assert_counts(0, 0)
         self.assert_no_trace()

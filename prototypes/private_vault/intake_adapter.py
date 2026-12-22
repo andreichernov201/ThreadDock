@@ -1,10 +1,12 @@
 """Private capture for explicitly selected synthetic Business sessions."""
 
 import asyncio
+import errno
 import hmac
 import json
 import math
 import re
+import sqlite3
 import time
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import aclosing
@@ -25,9 +27,9 @@ from archive.private_vault import (
 )
 from archive.private_vault_enrollment import VaultAccessDenied, VaultState
 from archive.private_vault_media import Attachment, AttachmentSealer
-from archive.private_vault_retention import CaptureHistoryChange
+from archive.private_vault_retention import CaptureHistoryChange, HiddenContextFull
 from archive.protected import finish_io
-from prototypes.private_vault.attachment_store import CiphertextFiles
+from prototypes.private_vault.attachment_store import CiphertextFiles, attachment_stage_limit
 from prototypes.private_vault.intake_history import IntakeHistory
 from prototypes.private_vault.sqlite_store import RecordConflict, SQLiteVaultStore
 
@@ -49,6 +51,16 @@ class _CapturePlan:
 
 
 TELEGRAM_FILE_ID = re.compile(r"[A-Za-z0-9_-]{1,512}")
+
+
+def _at_capacity(error: Exception) -> bool:
+    return (
+        isinstance(error, HiddenContextFull)
+        or isinstance(error, OSError)
+        and error.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}
+        or isinstance(error, sqlite3.Error)
+        and getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
+    )
 
 
 class VaultAttachmentSource(Protocol):
@@ -227,6 +239,10 @@ class PairedVaultIntake(VaultTextIntake):
             if self._paired.append_history(sealed, observed.change, now=now, author=plan.author):
                 self._history.remember(observed, plan.ref, item["owner_id"])
                 return VaultCaptureResult.STORED
+        except (HiddenContextFull, OSError, sqlite3.Error) as error:
+            if _at_capacity(error):
+                return VaultCaptureResult.QUOTA
+            raise
         except (MissingVaultRecipient, VaultAccessDenied):
             raise VaultCaptureDenied("Private vault authorization changed") from None
         return VaultCaptureResult.REPEATED
@@ -336,6 +352,15 @@ class PairedVaultIntake(VaultTextIntake):
                 record = await self._prepare(plan, self._event_capture(capture, observed.change))
                 if await self._verified_repeat(plan, authorize):
                     return VaultCaptureResult.REPEATED
+                if observed.change.kind == "initial":
+                    now = self._clock()
+                    self._paired.check_hidden_media_room(
+                        record,
+                        observed.change,
+                        attachment_stage_limit(recipient, ref, media, now=now, max_bytes=self._max_bytes),
+                        now=now,
+                        author=plan.author,
+                    )
                 async with self._files.stage(
                     recipient,
                     ref,
@@ -364,6 +389,10 @@ class PairedVaultIntake(VaultTextIntake):
                             return VaultCaptureResult.REPEATED
                         raise
                     self._history.remember(observed, plan.ref, item["owner_id"])
+        except (HiddenContextFull, OSError, sqlite3.Error) as error:
+            if _at_capacity(error):
+                return VaultCaptureResult.QUOTA
+            raise
         except (MissingVaultRecipient, VaultAccessDenied):
             raise VaultCaptureDenied("Private vault authorization changed") from None
         return VaultCaptureResult.STORED

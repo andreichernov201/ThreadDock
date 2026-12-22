@@ -262,6 +262,7 @@ class ArchiveService:
         if result in {
             VaultCaptureResult.UNSUPPORTED,
             VaultCaptureResult.UNRESOLVED,
+            VaultCaptureResult.QUOTA,
             VaultCaptureResult.DENIED,
             VaultCaptureResult.TIMEOUT,
             VaultCaptureResult.FAILED,

@@ -128,6 +128,9 @@ jobs:
         with:
           node-version: "24"
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            prototypes/private_vault/client/package-lock.json
       - run: uv sync --locked --extra media
       - name: Install FFmpeg and age from Ubuntu
         shell: bash
@@ -171,25 +174,55 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: uv run --locked --extra media --with "$COVERAGE_REQUIREMENT" python scripts/check.py --full --record-coverage
       - name: Test synthetic SQLCipher and encrypted media
+        shell: bash
         run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = X64
+          umask 077
+          vault="$RUNNER_TEMP/private-vault-ci"
+          mkdir "$vault"
+          package=age-v1.4.0-linux-amd64.tar.gz
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 10 --max-time 60 --retry 2 --retry-max-time 120 --max-filesize 25165824 \
+            "https://github.com/FiloSottile/age/releases/download/v1.4.0/$package" -o "$vault/$package"
+          VAULT_AGE="$(python3 -B -m tests.private_vault_pilot --extract-age "$vault/$package" "$vault/age-bin")"
+          export VAULT_AGE
+          test "$("$VAULT_AGE" --version)" = v1.4.0
+          test -x "${VAULT_AGE%/*}/age-keygen"
           suites=(prototypes.crypto_lab.test_crypto prototypes.crypto_lab.test_protected_backup
                   prototypes.crypto_lab.test_protected_migrate tests.test_storage_keys
                   tests.test_telegram_identity tests.test_private_vault_http.SignedPrivateVaultTests
                   tests.test_private_vault_migration_rehearsal
                   tests.test_private_vault_paired_http.SignedPairedHTTPTests.test_real_signatures_allow_each_owner_only_their_own_key_pair
                   tests.test_private_vault_read_http.CiphertextReadHTTPTests
-                  tests.test_private_vault_attachment_http tests.test_private_vault_managed_timeline)
-          age_path="$(command -v age)"
-          age_version="$("$age_path" --version)"
-          if [[ "$age_version" == "v1.4.0" && -x "${age_path%/*}/age-keygen" ]]; then
-            export VAULT_AGE="$age_path"
-            suites+=(tests.test_private_vault_saved_migration tests.test_private_vault_migration_import)
-          else
-            echo "Saved-media migration and import require official age 1.4.0 with age-keygen; installed: $age_version."
-          fi
-          uv run --locked --python 3.13 --group crypto-lab python -m unittest -v "${suites[@]}"
-          uv run --locked --python 3.15 --group crypto-lab python -m unittest -v "${suites[@]}"
+                  tests.test_private_vault_attachment_http tests.test_private_vault_managed_timeline
+                  tests.test_private_vault_saved_migration tests.test_private_vault_migration_import
+                  tests.test_private_vault_owner_erasure)
+          for version in 3.13 3.15; do
+            export UV_PROJECT_ENVIRONMENT="$vault/python-$version"
+            uv run --locked --python "$version" --group crypto-lab python -m unittest -v "${suites[@]}"
+          done
           uv run --locked --python 3.15 --group crypto-lab python -B -m prototypes.crypto_lab.migration_rehearsal
+          printf 'VAULT_AGE=%s\nVAULT_AGE_ARCHIVE=%s\nVAULT_PYTHON=%s\n' \
+            "$VAULT_AGE" "$vault/$package" "$vault/python-3.13/bin/python" >> "$GITHUB_ENV"
+      - name: Check Private Vault recovery and concurrent media in Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          client=prototypes/private_vault/client
+          npm --prefix "$client" ci --ignore-scripts --include=dev --include=optional --no-audit --no-fund
+          npm --prefix "$client" audit --audit-level=high
+          export VAULT_CANDIDATE_DIR="$RUNNER_TEMP/private-vault-candidate"
+          npm --prefix "$client" run build:candidate -- "$VAULT_CANDIDATE_DIR"
+          VAULT_CANDIDATE_SHA256="$(sha256sum -- "$VAULT_CANDIDATE_DIR/manifest.json" | cut -d' ' -f1)"
+          VAULT_CHROMIUM="$(node -p 'require("playwright").chromium.executablePath()')"
+          export VAULT_CANDIDATE_SHA256 VAULT_CHROMIUM PLAYWRIGHT_CHROMIUM_EXECUTABLE="$VAULT_CHROMIUM"
+          test -x "$VAULT_CHROMIUM"
+          node --test tests/private_vault_candidate_browser.cjs
+          cpu="$("$VAULT_PYTHON" -B -c 'import os; print(min(os.sched_getaffinity(0)))')"
+          taskset -c "$cpu" "$VAULT_PYTHON" -B -m tests.private_vault_pilot \
+            --age-archive "$VAULT_AGE_ARCHIVE" --candidate-dir "$VAULT_CANDIDATE_DIR" \
+            --candidate-sha256 "$VAULT_CANDIDATE_SHA256"
       - name: Save archive screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

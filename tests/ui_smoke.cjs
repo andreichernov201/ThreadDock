@@ -1,66 +1,25 @@
 const { chromium } = require("playwright");
-const http = require("node:http");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
 const os = require("node:os");
+const { startHttpFixture } = require("./support_private_vault_http.cjs");
 
 (async () => {
     const { createArchiveFixture } = await import("./archive_fixture.mjs");
-    const root = path.resolve("archive/web");
-    const webSource = await fs.readFile("archive/web.py", "utf8");
-    const csp = webSource.match(/"Content-Security-Policy": "([^"]+)"/)[1];
     const sampleDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "td-playback-"));
     async function mediaSample(name, ...args) {
         const output = path.join(sampleDirectory, name);
         execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", ...args, output], { timeout: 10000 });
         return fs.readFile(output);
     }
-    const types = {
-        ".html": "text/html",
-        ".js": "text/javascript",
-        ".css": "text/css",
-        ".svg": "image/svg+xml",
-        ".woff2": "font/woff2",
-    };
-    const server = http.createServer(async (req, res) => {
-        const name = new URL(req.url, "http://localhost").pathname.replace(
-            /^\/assets\//,
-            "/",
-        );
-        const file = name === "/" ? "index.html" : name.slice(1);
-        if (
-            ![
-                "index.html",
-                "app.js",
-                "archive-api.js",
-                "playback.js",
-                "videojs-10.9.0.js",
-                "style.css",
-                "texts.js",
-                "statistics.js",
-                "icon.svg",
-                "onest-cyrillic.woff2",
-                "onest-latin.woff2",
-            ].includes(file)
-        ) {
-            res.writeHead(404).end();
-            return;
-        }
-        try {
-            res.writeHead(200, {
-                "Content-Type": types[path.extname(file)],
-                "Content-Security-Policy": csp,
-            });
-            res.end(await fs.readFile(path.join(root, file)));
-        } catch {
-            res.writeHead(500).end();
-        }
-    });
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    let browser;
+    let server, browser;
     try {
+        server = await startHttpFixture({}, {
+            module: "tests.legacy_ui_fixture",
+            python: process.env.THREADDOCK_TEST_PYTHON || "python3",
+        });
         browser = await chromium.launch({
             ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
                 ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE }
@@ -74,13 +33,21 @@ const os = require("node:os");
         const errors = [];
         page.on("pageerror", (error) => errors.push(error.message));
         await page.route("https://telegram.org/**", (route) => route.abort());
-        const url = "http://127.0.0.1:" + server.address().port + "/";
+        const url = server.origin + "/";
         const guest = await browser.newPage();
         await guest.route("https://telegram.org/**", (route) => route.abort());
-        await guest.goto(url + "?demo=1");
+        const home = await guest.goto(url + "?demo=1");
+        assert.equal(home.status(), 200);
+        const csp = home.headers()["content-security-policy"];
+        assert.ok(csp, "Legacy archive response is missing its content security policy");
+        const directives = csp.split(";").map((part) => part.trim());
+        assert.ok(directives.includes("script-src 'self' https://telegram.org"));
+        assert.ok(directives.includes("media-src 'self' blob:"));
+        assert.ok(directives.includes("object-src 'none'"));
         await guest.getByRole("heading", { name: "ThreadDock" }).waitFor();
         assert.equal(await guest.locator(".event-row").count(), 0);
         assert.equal((await guest.request.get(url + "assets/demo.js")).status(), 404);
+        assert.equal((await guest.request.get(url + "private-vault")).status(), 404);
         await guest.close();
         const fixture = createArchiveFixture();
         await fixture.request("/api/settings", { body: { timezone_auto: true, enabled: false } });
@@ -1117,8 +1084,11 @@ const os = require("node:os");
         try {
             await browser?.close();
         } finally {
-            server.close();
-        await fs.rm(sampleDirectory, { recursive: true, force: true });
+            try {
+                await server?.close();
+            } finally {
+                await fs.rm(sampleDirectory, { recursive: true, force: true });
+            }
         }
     }
 })().catch((error) => {

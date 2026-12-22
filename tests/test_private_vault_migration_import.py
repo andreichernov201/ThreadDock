@@ -188,6 +188,29 @@ class PausedMigrationImportTests(SavedMigrationFixture, IsolatedAsyncioTestCase)
                 self.assert_no_paused()
                 self.assertEqual(self.migration.source_fingerprint(self.source), self.snapshot)
 
+    async def test_refreshed_approval_cannot_repopulate_a_cleared_vault(self):
+        from prototypes.private_vault.owner_erasure import owner_reset_selection
+
+        approval = await self.approval()
+        files = CiphertextFiles(self.registry_root / "objects")
+        selection = owner_reset_selection(self.db, 1, self.author_key)
+        self.witness.request_owner_reset(
+            self.db,
+            files,
+            expected=approval.erasure.checkpoint,
+            selection=selection,
+            owner_id=1,
+            request_id=uuid4().hex,
+            author_key=self.author_key,
+            now=NOW,
+        )
+        self.witness.replay_stopped(self.db, files, author_key=self.author_key, now=NOW)
+        with self.witness.fence() as current:
+            fresh = replace(approval, erasure=current)
+        with self.assertRaisesRegex(self.importer.MigrationRefused, "cleared vault"):
+            self.import_candidate(fresh)
+        self.assert_no_paused()
+
     async def test_stale_erasure_refused_even_when_candidate_and_source_unchanged(self):
         approval = await self.approval()
         self.apply_erasure("expiry-through")

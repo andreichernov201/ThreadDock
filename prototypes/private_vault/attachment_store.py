@@ -12,7 +12,7 @@ from typing import BinaryIO
 from uuid import uuid4
 
 from archive.blobs import sync_directory
-from archive.private_vault import RecordRef, VaultRecipient
+from archive.private_vault import OPAQUE_ID, RecordRef, VaultRecipient, positive_integer
 from archive.private_vault_media import (
     CHUNK_BYTES,
     Attachment,
@@ -27,6 +27,41 @@ OBJECT_NAME = re.compile(r"[0-9a-f]{32}-[0-9a-f]{32}\.age")
 PART_NAME = re.compile(r"stage-[0-9a-f]{32}\.part")
 
 
+def _object_name(vault_id: str, record_id: str) -> str:
+    name = f"{vault_id}-{record_id}.age"
+    if not OBJECT_NAME.fullmatch(name):
+        raise ValueError("Invalid private attachment object")
+    return name
+
+
+def _sealing_limit(size: int) -> int:
+    # Age framing and block allowance, not a second copy of the object.
+    return size + 16 * 1024 + 64 * (size // CHUNK_BYTES + 1)
+
+
+def attachment_stage_limit(
+    recipient: VaultRecipient, ref: RecordRef, media: Attachment, *, now: int, max_bytes: int
+) -> int:
+    header = attachment_header(recipient, ref, media, max_bytes=max_bytes, now=now)
+    return _sealing_limit(media.size + len(header))
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class ExpiredHiddenObject:
+    vault_id: str
+    record_id: str
+    size: int
+
+    def __post_init__(self) -> None:
+        _object_name(self.vault_id, self.record_id)
+        if not positive_integer(self.size):
+            raise ValueError("Invalid hidden attachment size")
+
+    @property
+    def object_name(self) -> str:
+        return _object_name(self.vault_id, self.record_id)
+
+
 @dataclass(frozen=True, slots=True)
 class StoredAttachment:
     ref: RecordRef
@@ -35,7 +70,7 @@ class StoredAttachment:
 
     @property
     def object_name(self) -> str:
-        return f"{self.ref.vault_id}-{self.ref.record_id}.age"
+        return _object_name(self.ref.vault_id, self.ref.record_id)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -111,8 +146,7 @@ class CiphertextFiles:
             async with aclosing(source):
                 header = attachment_header(recipient, ref, media, max_bytes=max_bytes, now=now)
                 size = media.size + len(header)
-                # Allow age's header and block overhead, not another copy of the object.
-                limit = size + 16 * 1024 + 64 * (size // CHUNK_BYTES + 1)
+                limit = _sealing_limit(size)
                 fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 created = True
                 with os.fdopen(fd, "wb") as stream:
@@ -122,7 +156,7 @@ class CiphertextFiles:
                         )
                     stream.flush()
                     os.fsync(stream.fileno())
-                if temporary.stat().st_size != receipt.size:
+                if receipt.size > limit or temporary.stat().st_size != receipt.size:
                     raise ValueError("Invalid staged private attachment length")
             yield StagedAttachment(StoredAttachment(ref, media.parent_id, receipt), temporary)
         finally:
@@ -171,15 +205,54 @@ class CiphertextFiles:
         if digest.hexdigest() != attachment.receipt.sha256:
             raise ValueError("Private attachment ciphertext digest changed")
 
-    def reconcile_stopped(self, attachments: Iterable[StoredAttachment]) -> int:
-        """With the writer stopped, verify referenced objects before reaping unindexed files."""
+    def remove_expired_hidden(self, objects: tuple[ExpiredHiddenObject, ...]) -> int:
+        """Remove only named, unindexed objects from a durable expiry batch."""
+        removed = 0
+        for item in objects:
+            path = local_path(self.root, item.object_name)
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != item.size:
+                raise ValueError("Expired private attachment differs from its receipt")
+            path.unlink()
+            removed += 1
+        if objects:
+            # Retry a directory sync even if a previous attempt already unlinked the file.
+            sync_directory(self.root)
+        return removed
+
+    def require_no_unowned_stages(self) -> None:
+        if any(PART_NAME.fullmatch(path.name) for path in self.root.iterdir()):
+            raise ValueError("An unassigned staged attachment must be reconciled before a vault clear")
+
+    def require_no_vault_objects(self, vault_id: str) -> None:
+        if any(self._vault_object(path.name, vault_id) for path in self.root.iterdir()):
+            raise ValueError("The erased vault still has local ciphertext")
+
+    @staticmethod
+    def _vault_object(name: str, vault_id: str) -> bool:
+        return bool(name.startswith(vault_id + "-") and OBJECT_NAME.fullmatch(name))
+
+    def reconcile_stopped(self, attachments: Iterable[StoredAttachment], *, vault_id: str | None = None) -> int:
+        """Verify indexed files before reaping any orphan; optionally reap just one vault."""
+        if vault_id is not None:
+            if not isinstance(vault_id, str) or not OPAQUE_ID.fullmatch(vault_id):
+                raise ValueError("Invalid vault object scope")
+            self.require_no_unowned_stages()
         live = set()
         for attachment in attachments:
             self.verify(attachment)
             live.add(attachment.object_name)
         removed = 0
         for path in self.root.iterdir():
-            if path.name in live or not (PART_NAME.fullmatch(path.name) or OBJECT_NAME.fullmatch(path.name)):
+            matches = (
+                self._vault_object(path.name, vault_id)
+                if vault_id is not None
+                else (PART_NAME.fullmatch(path.name) or OBJECT_NAME.fullmatch(path.name))
+            )
+            if path.name in live or not matches:
                 continue
             if not stat.S_ISREG(path.lstat().st_mode):
                 raise ValueError("Invalid private attachment orphan")

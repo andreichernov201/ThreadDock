@@ -20,6 +20,7 @@ from archive.private_vault_enrollment import VaultAccessDenied
 from archive.private_vault_read import PAGE_RECORDS, PairedHpkeReadScope, ReadErasurePosition
 from prototypes.private_vault.author_policy import AuthorCheckpoint
 from prototypes.private_vault.backup import AuthoritativeErasureHead, ErasureCheckpoint
+from prototypes.private_vault.owner_erasure import has_owner_reset_reservation, require_vault_floor
 from prototypes.private_vault.sqlite_store import SQLiteVaultStore
 
 if TYPE_CHECKING:
@@ -42,8 +43,11 @@ class ReadErasureScope:
     head: AuthoritativeErasureHead
     vault_id: str
     blocked: frozenset[bytes] = field(init=False, repr=False)
+    floor: int = field(init=False)
 
     def __post_init__(self) -> None:
+        reset = self.head.reset_for(self.vault_id)
+        object.__setattr__(self, "floor", 0 if reset is None else reset.selection.next_epoch)
         object.__setattr__(
             self,
             "blocked",
@@ -55,11 +59,12 @@ class ReadErasureScope:
             ),
         )
 
-    def require_row(self, tag: object, expires_at: int | None) -> None:
+    def require_row(self, tag: object, expires_at: int | None, consent_epoch: int) -> None:
         if (
             not isinstance(tag, bytes)
             or len(tag) != 32
             or tag in self.blocked
+            or consent_epoch < self.floor
             or (expires_at is not None and expires_at <= self.head.expiry_through)
         ):
             raise VaultAccessDenied("Private history row is outside the witnessed erasure policy")
@@ -73,7 +78,7 @@ class SQLiteCiphertextHistory:
         author_key: bytes,
         trusted_head: Callable[[], AuthorCheckpoint] | None = None,
     ):
-        self._db = database
+        self._db, self._author_key = database, author_key
         self._vault = SQLiteVaultStore(database, author_key=author_key)
         self._authority = trusted_head
         self._verified_head: AuthorCheckpoint | None = None
@@ -125,11 +130,16 @@ class SQLiteCiphertextHistory:
         if position.authority != "witness-v1":
             raise VaultAccessDenied("Private history requires verified witness evidence")
         erasure.require_marker(self._db)
-        return self._scope(
+        scope = self._scope(
             owner_id,
             erasure.author_checkpoint,
             witness=ReadErasurePosition(position.lineage, position.sequence, position.head_digest),
         )
+        if has_owner_reset_reservation(self._db, scope.vault_id):
+            raise VaultAccessDenied("The vault clear is not yet finalized")
+        if reset := erasure.reset_for(scope.vault_id):
+            require_vault_floor(self._db, reset, author_key=self._author_key)
+        return scope
 
     def managed_scope(self, owner_id: int, erasure: AuthoritativeErasureHead) -> PairedHpkeReadScope:
         with self._snapshot():
@@ -162,8 +172,8 @@ class SQLiteCiphertextHistory:
             ).fetchone()
             if eligible is None:
                 raise VaultAccessDenied("Private attachment is outside the author erasure policy")
-            erasure_scope.require_row(eligible["author_tag"], parent_ref.expires_at)
-            erasure_scope.require_row(eligible["author_tag"], child_ref.expires_at)
+            erasure_scope.require_row(eligible["author_tag"], parent_ref.expires_at, parent_ref.consent_epoch)
+            erasure_scope.require_row(eligible["author_tag"], child_ref.expires_at, child_ref.consent_epoch)
             record = self._vault.get(owner_id, parent_ref.record_id, now=now)
             child = self._vault.get_attachment(owner_id, child_ref.record_id, now=now)
             if (
@@ -232,7 +242,7 @@ class SQLiteCiphertextHistory:
         records = []
         for row in rows:
             if erasure_scope is not None:
-                erasure_scope.require_row(row["author_tag"], row["expires_at"])
+                erasure_scope.require_row(row["author_tag"], row["expires_at"], row["consent_epoch"])
             ciphertext = row["ciphertext"]
             if not _is_hpke(ciphertext):
                 raise VaultAccessDenied("Unsupported private timeline record format")
