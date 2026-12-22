@@ -4,8 +4,8 @@ import time
 from collections import Counter
 from datetime import datetime, timedelta
 
-from archive.categories import category_sql
-from archive.timezones import date_bounds, local_sql, owner_zone
+from archive.reporting import ReportingSource, ReportPeriod, ReportScope
+from archive.timezones import date_bounds, owner_zone
 from core import texts as T
 
 GROUPS = {"hour", "day", "week"}
@@ -13,7 +13,15 @@ MAX_DAYS = 366
 ARCHIVE_EVENT_KINDS = ("deleted", "edited", "view_once", "disappearing", "attachment", "profile", "keyword")
 
 
-def dashboard_for(repository, owner, *, chat_id=0, days=30, dates=None, group="day"):
+def dashboard_for(
+    repository: ReportingSource,
+    owner: dict,
+    *,
+    chat_id: int = 0,
+    days: int = 30,
+    dates: tuple[str, str] | None = None,
+    group: str = "day",
+) -> dict:
     if group not in GROUPS or not 1 <= days <= MAX_DAYS:
         raise ValueError(T.ARCHIVE_WEB_INVALID_QUERY)
     owner_id = owner["owner_id"]
@@ -37,66 +45,24 @@ def dashboard_for(repository, owner, *, chat_id=0, days=30, dates=None, group="d
         end = time.time()
         start = end - days * 86400
         previous_start = start - days * 86400
-    bounds = (owner_id, previous_start, end, chat_id, chat_id)
-    db = repository.db
-    sent_local, sent_zone = local_sql(owner, "sent_at")
-    event_local, event_zone = local_sql(owner, "occurred_at")
+    scope = ReportScope.from_owner(owner_id, chat_id, owner)
+    data = repository.reports.dashboard(scope, ReportPeriod(start, end, previous_start), hourly=group == "hour")
     date_format = "%Y-%m-%dT%H:00" if group == "hour" else "%Y-%m-%d"
 
-    def bucket(value):
+    def bucket(value: str) -> str:
         if group != "week":
             return value
         day = datetime.fromisoformat(value).date()
         return (day - timedelta(days=day.weekday())).isoformat()
 
-    messages = [Counter(), Counter()]
     trend = {}
     calendar = Counter()
-    for row in db.execute(
-        f"""SELECT sent_at>=? AS current, strftime('{date_format}',{sent_local},'unixepoch') AS slot,
-        count(*) AS total, coalesce(sum(outgoing),0) AS outgoing
-        FROM archive_message_statistics
-        WHERE owner_id=? AND sent_at>=? AND sent_at<? AND (?=0 OR chat_id=?)
-        GROUP BY current,slot ORDER BY slot""",
-        (start, sent_zone, *bounds),
-    ):
-        total, outgoing = row["total"], row["outgoing"]
-        counts = {"total": total, "incoming": total - outgoing, "outgoing": outgoing}
-        messages[row["current"]].update(counts)
-        if row["current"]:
-            trend.setdefault(bucket(row["slot"]), Counter()).update(counts)
-            calendar[row["slot"][:10]] += total
-    chats = [
-        dict(row)
-        for row in db.execute(
-            """SELECT m.chat_id,c.title,c.username,count(*) AS total,
-            count(*)-sum(m.outgoing) AS incoming,sum(m.outgoing) AS outgoing
-            FROM archive_message_statistics m JOIN archive_chats c ON c.id=m.chat_id AND c.owner_id=m.owner_id
-            WHERE m.owner_id=? AND m.sent_at>=? AND m.sent_at<? AND (?=0 OR m.chat_id=?)
-            GROUP BY m.chat_id ORDER BY total DESC,m.chat_id LIMIT 30""",
-            (owner_id, start, end, chat_id, chat_id),
-        )
-    ]
-    for row in db.execute(
-        """SELECT sent_at>=? AS current,count(DISTINCT chat_id) AS chats
-        FROM archive_message_statistics WHERE owner_id=? AND sent_at>=? AND sent_at<? AND (?=0 OR chat_id=?)
-        GROUP BY current""",
-        (start, *bounds),
-    ):
-        messages[row["current"]]["chats"] = row["chats"]
-
-    events = [Counter(), Counter()]
+    for slot, (total, outgoing) in data.message_slots.items():
+        trend.setdefault(bucket(slot), Counter()).update(incoming=total - outgoing, outgoing=outgoing)
+        calendar[slot[:10]] += total
     event_trend = Counter()
-    for row in db.execute(
-        f"""SELECT occurred_at>=? AS current, strftime('{date_format}',{event_local},'unixepoch') AS slot,
-        {category_sql("kind")} AS category,count(*) AS total FROM archive_event_statistics
-        WHERE owner_id=? AND occurred_at>=? AND occurred_at<? AND (?=0 OR chat_id=?)
-        GROUP BY current,slot,category ORDER BY slot""",
-        (start, event_zone, *bounds),
-    ):
-        events[row["current"]][row["category"]] += row["total"]
-        if row["current"]:
-            event_trend[bucket(row["slot"])] += row["total"]
+    for slot, total in data.events.current_slots.items():
+        event_trend[bucket(slot)] += total
 
     first = datetime.fromtimestamp(start, zone).replace(tzinfo=None)
     last = datetime.fromtimestamp(end - 1e-6, zone).replace(tzinfo=None)
@@ -123,7 +89,6 @@ def dashboard_for(repository, owner, *, chat_id=0, days=30, dates=None, group="d
             counts = trend.get(slot, Counter())
             series.append([slot, counts["incoming"], counts["outgoing"], event_trend[slot]])
         position += step
-    previous, current = [{key: count[key] for key in ("total", "incoming", "outgoing", "chats")} for count in messages]
     return {
         "group": group,
         "period": {
@@ -133,15 +98,20 @@ def dashboard_for(repository, owner, *, chat_id=0, days=30, dates=None, group="d
             "first_day": first.date().isoformat(),
             "last_day": last.date().isoformat(),
         },
-        "messages": {"previous": previous, "current": current},
+        "messages": {"previous": data.previous, "current": data.current},
         "archive": {
             "counts": [
-                {"kind": kind, "current": events[1][kind], "previous": events[0][kind]} for kind in ARCHIVE_EVENT_KINDS
+                {
+                    "kind": kind,
+                    "current": data.events.current.get(kind, 0),
+                    "previous": data.events.previous.get(kind, 0),
+                }
+                for kind in ARCHIVE_EVENT_KINDS
             ],
-            "total": sum(events[1].values()),
-            "previous_total": sum(events[0].values()),
+            "total": sum(data.events.current.values()),
+            "previous_total": sum(data.events.previous.values()),
         },
         "series": series,
         "calendar": dict(calendar),
-        "chats": chats,
+        "chats": data.chats,
     }

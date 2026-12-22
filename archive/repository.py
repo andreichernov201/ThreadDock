@@ -14,6 +14,7 @@ from archive.content import keyword_matches, visible_content, word_diff
 from archive.outbox import ArchiveOutbox
 from archive.reconnect import LATEST_VERSION, version_order, version_position
 from archive.schema import DEFAULT_MEDIA_TYPES, DEFAULT_MEDIA_TYPES_JSON, migrate
+from archive.statistics_queries import StatisticsQueries
 from archive.timezones import local_timestamp, zone_info
 from core import texts as T
 
@@ -45,6 +46,7 @@ class ArchiveRepository(ArchiveOutbox):
         self.db = database.connection
         migrate(self.db)
         self.db.create_function("archive_local_time", 2, local_timestamp, deterministic=True)
+        self.reports = StatisticsQueries(self.db)
         if repaired := self.repair_legacy_edits():
             logger.info("archive_migration metadata_only_edits=%s", repaired)
 

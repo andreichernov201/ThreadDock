@@ -11,7 +11,6 @@ from archive.private_vault import (
     CiphertextWriter,
     MissingVaultRecipient,
     PrivateVaultWriter,
-    RecordRef,
     RecordSealer,
     VaultRecipient,
 )
@@ -20,8 +19,8 @@ from archive.private_vault import (
 class PrivateVaultWriterTests(TestCase):
     def setUp(self):
         vault = uuid.uuid4().hex
-        self.recipient = VaultRecipient(17, vault, 1, "test-adapter-public-recipient")
-        self.ref = RecordRef(vault, uuid.uuid4().hex, 1, 200)
+        self.recipient = VaultRecipient(17, vault, 1, 1, "test-adapter-public-recipient")
+        self.ref = self.recipient.record_ref(uuid.uuid4().hex, 200)
         self.capture = CapturedMessage(
             owner_id=17,
             connection_id="fixture-route",
@@ -67,6 +66,8 @@ class PrivateVaultWriterTests(TestCase):
             (replace(self.recipient, owner_id=18), ValueError),
             (replace(self.recipient, vault_id=uuid.uuid4().hex), ValueError),
             (replace(self.recipient, key_epoch=2), ValueError),
+            (replace(self.recipient, consent_epoch=2), ValueError),
+            (replace(self.recipient, public_key="wrong-fixture-key"), ValueError),
         ]
         for recipient, error in attempts:
             with self.subTest(recipient=recipient), self.assertRaises(error):

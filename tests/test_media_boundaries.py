@@ -46,8 +46,15 @@ from config import Settings
 from services.application import Application
 from storage.database import Database
 
-with TemporaryDirectory() as path:
-    settings = Settings(token="", data_dir=Path(path), media_mode="isolated")
+with TemporaryDirectory() as directory:
+    root = Path(directory).resolve()
+    settings = Settings(
+        token="",
+        data_dir=root,
+        media_mode="isolated",
+        media_socket=str(root / "public.sock"),
+        preview_socket=str(root / "preview.sock"),
+    )
     with closing(Database(settings.data_dir / "fixture.sqlite3", settings.data_dir)) as database:
         app = Application(settings, database, SimpleNamespace(id=1), None)
         assert app.pipeline.local is None

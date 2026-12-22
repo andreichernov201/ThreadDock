@@ -22,13 +22,6 @@ def local_timestamp(timestamp: float, name: str) -> float:
     return datetime.fromtimestamp(timestamp, zone_info(name)).replace(tzinfo=UTC).timestamp()
 
 
-def local_sql(owner: dict, column: str) -> tuple[str, str | int]:
-    name = owner.get("timezone_name")
-    if name:
-        return f"archive_local_time({column},?)", name
-    return f"{column}+?", owner["utc_offset"] * 60
-
-
 def date_bounds(owner: dict, first: str, last: str) -> tuple[float, float]:
     zone = owner_zone(owner)
     start = datetime.combine(date.fromisoformat(first), time.min, zone)
