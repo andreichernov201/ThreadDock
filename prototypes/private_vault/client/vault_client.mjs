@@ -4,6 +4,10 @@ export {
     openHpkeChallenge,
     readHpkeMessage,
 } from "./hpke_vault.mjs";
+export { openPrivateAttachment } from "./attachment_http.mjs";
+export { createDeviceKeyStore } from "./device_keys.mjs";
+export { openPairedChallenge } from "./paired_proof.mjs";
+export { createPairedVaultSession } from "./paired_session.mjs";
 export { readAttachment } from "./read_attachment.mjs";
 export {
     exportRecoveryBundle,

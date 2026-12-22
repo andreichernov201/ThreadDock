@@ -29,6 +29,18 @@
         <button id="recover" type="submit" disabled>Восстановить ключи</button>
       </form>
       <p id="status" role="status" aria-live="polite"></p>
+      <section id="paired-settings" aria-label="Доступ и сохранение" hidden>
+        <button id="paired-copy-saved" type="button" hidden>Я сохранил файл и код</button>
+        <button id="paired-open" type="button">Открыть архив на этом устройстве</button>
+        <label for="paired-retention">Срок записи</label>
+        <select id="paired-retention">
+          <option value="3600">1 час</option>
+          <option value="86400" selected>1 день</option>
+          <option value="604800">7 дней</option>
+        </select>
+        <button id="paired-capture" type="button" disabled>Включить сохранение</button>
+        <button id="paired-logout" type="button">Выйти и забыть устройство</button>
+      </section>
       <section id="timeline" hidden>
         <h2>Лента архива</h2>
         <label for="timeline-search">Поиск по загруженным записям</label>

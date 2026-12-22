@@ -4,6 +4,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,11 +32,10 @@ def public_recipient() -> str:
 
 class CiphertextReadHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        if find_spec("cryptography") is None:
+            self.skipTest("cryptography is not installed")
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        try:
-            self.fx = CiphertextReadFixture(root)
-        except ImportError:
-            self.skipTest("PyCA with HPKE is not installed")
+        self.fx = CiphertextReadFixture(root)
         self.addCleanup(self.fx.close)
         self.enterContext(patch.dict(telegram._PUBLIC_KEYS, self.fx.pin, clear=True))
         self.fx.seed(FIRST, public_recipient(), "age1pq1" + "q" * 1952)

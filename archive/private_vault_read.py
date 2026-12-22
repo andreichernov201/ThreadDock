@@ -3,6 +3,7 @@
 import base64
 import re
 import secrets
+from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, field
 from typing import Protocol
 
@@ -17,6 +18,24 @@ _CURSOR = re.compile(r"[A-Za-z0-9_-]{32}")
 
 
 @dataclass(frozen=True, slots=True)
+class ReadErasurePosition:
+    lineage: str
+    sequence: int
+    digest: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.lineage, str)
+            or not OPAQUE_ID.fullmatch(self.lineage)
+            or type(self.sequence) is not int
+            or not 0 <= self.sequence < 2**53
+            or not isinstance(self.digest, str)
+            or not KEY_FINGERPRINT.fullmatch(self.digest)
+        ):
+            raise VaultAccessDenied("Invalid private history erasure position")
+
+
+@dataclass(frozen=True, slots=True)
 class PairedHpkeReadScope:
     owner_id: int
     vault_id: str
@@ -25,6 +44,7 @@ class PairedHpkeReadScope:
     attachment_fingerprint: str
     erasure_revision: int
     erasure_head: bytes = field(repr=False)
+    witness: ReadErasurePosition | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if (
@@ -37,6 +57,7 @@ class PairedHpkeReadScope:
             or not 0 <= self.erasure_revision < 2**53
             or not isinstance(self.erasure_head, bytes)
             or len(self.erasure_head) != 32
+            or (self.witness is not None and type(self.witness) is not ReadErasurePosition)
         ):
             raise VaultAccessDenied("Invalid private history scope")
 
@@ -47,6 +68,10 @@ class VaultCiphertextHistory(Protocol):
     async def read(
         self, scope: PairedHpkeReadScope, *, after: str, limit: int, now: int
     ) -> tuple[SealedRecord, ...]: ...
+
+
+class VaultCiphertextViews(Protocol):
+    def view(self, owner_id: int) -> AbstractContextManager[VaultCiphertextHistory]: ...
 
 
 class InvalidReadCursor(ValueError):

@@ -37,6 +37,7 @@ from prototypes.private_vault.author_policy import (
     AuthorLedger,
     AuthorPolicyReceipt,
 )
+from prototypes.private_vault.erasure_types import ERASURE_APPLIED_SCHEMA
 
 EXPERIMENT_SCHEMA = (
     """
@@ -102,8 +103,15 @@ CREATE TABLE private_vault_attachments (
  FOREIGN KEY (vault_id,parent_id) REFERENCES private_vault_records_v2(vault_id,record_id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX private_vault_attachment_parent ON private_vault_attachments(vault_id,parent_id);
+CREATE TABLE private_vault_ordinary_captures (
+ vault_id TEXT NOT NULL,
+ record_id TEXT NOT NULL,
+ PRIMARY KEY (vault_id,record_id),
+ FOREIGN KEY (vault_id,record_id) REFERENCES private_vault_attachments(vault_id,record_id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
 """
     + AUTHOR_POLICY_SCHEMA
+    + ERASURE_APPLIED_SCHEMA
 )
 
 
@@ -701,6 +709,10 @@ class SQLiteVaultStore:
             self._insert_record(record, state.owner_id, author_tag, now=now)
             self._authorize_attachment(child, now=now, paired=True)
             self._insert_attachment(staged, files, paired=True)
+            self._db.execute(
+                "INSERT INTO private_vault_ordinary_captures(vault_id,record_id) VALUES (?,?)",
+                (child.ref.vault_id, child.ref.record_id),
+            )
 
     def reconcile_attachments_stopped(self, files: CiphertextFiles) -> int:
         with self._write():

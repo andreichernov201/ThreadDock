@@ -10,36 +10,40 @@ import tempfile
 import time
 from contextlib import closing
 from dataclasses import asdict, replace
+from importlib.util import find_spec
 from pathlib import Path
 from secrets import token_bytes
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
-from archive.blobs import BLOCK_BYTES, BlobRef
-from archive.encrypted_blobs import EncryptedBlobs
+from archive.blobs import BLOCK_BYTES
 from archive.private_vault import HPKE_KEY_PREFIX, HPKE_MAGIC, RecordRef, VaultKeyPair
 from archive.private_vault_pairs import PairAnswers, PairedVaultEnrollment
 from prototypes.private_vault.age_sealer import AgeSealer
 from prototypes.private_vault.rehearsal import NOW, actor
 from prototypes.private_vault.sqlite_store import EXPERIMENT_SCHEMA, SQLiteVaultStore
 
-MARKER = b"synthetic authenticated saved media, not a Telegram resource\n"
 
+class SavedMigrationFixture:
+    tied_edits = False
+    file_registry = False
 
-class SavedMigrationTests(IsolatedAsyncioTestCase):
     def setUp(self):
+        missing = [name for name in ("cryptography", "sqlcipher3") if find_spec(name) is None]
+        if missing:
+            self.skipTest("Missing optional packages: " + ", ".join(missing))
         if os.name != "posix" or not (age_path := os.environ.get("VAULT_AGE")):
             self.skipTest("Set VAULT_AGE to official age 1.4 with age-keygen beside it on POSIX")
-        try:
-            from cryptography.exceptions import InvalidTag
-            from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-            from cryptography.hazmat.primitives.hpke import AEAD, KDF, KEM, Suite
 
-            from prototypes.private_vault import migration_saved_bytes as migration
-            from prototypes.private_vault.hpke_sealer import HpkeSealer
-            from prototypes.private_vault.migration_fixture import protected_source
-        except ImportError:
-            self.skipTest("SQLCipher or PyCA with HPKE is not installed")
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+        from cryptography.hazmat.primitives.hpke import AEAD, KDF, KEM, Suite
+
+        from archive.encrypted_blobs import EncryptedBlobs
+        from prototypes.private_vault import migration_saved_bytes as migration
+        from prototypes.private_vault.hpke_sealer import HpkeSealer
+        from prototypes.private_vault.migration_fixture import SAVED_BYTES_MARKER, protected_source, saved_fixture_file
+
         self.migration = migration
         self.invalid_tag = InvalidTag
         self.suite = Suite(KEM.X25519, KDF.HKDF_SHA256, AEAD.AES_128_GCM)
@@ -50,44 +54,31 @@ class SavedMigrationTests(IsolatedAsyncioTestCase):
         source_root = self.root / "source-only"
         source_root.mkdir(mode=0o700)
         self.source = source_root / "archive.sqlite3"
-        self.cipher = protected_source(self.source)
+        self.cipher = protected_source(self.source, tied_edits=self.tied_edits)
         self.blobs = EncryptedBlobs(source_root, 1, token_bytes(32))
         self.target = self.root / "inactive-candidate"
         self.size = int(os.environ.get("VAULT_SAVED_FIXTURE_BYTES", 2 * BLOCK_BYTES + 37))
-        self.digest = hashlib.sha256()
-        self.make_saved_media()
+        self.marker = SAVED_BYTES_MARKER
+        self.ref, self.plaintext_sha, self.expected_blob_sha = saved_fixture_file(
+            self.source, self.cipher, self.blobs, self.size
+        )
+        self.old_blob = self.blobs.encrypted_path(self.ref)
         self.snapshot = migration.source_fingerprint(self.source)
 
-        self.db = sqlite3.connect(":memory:")
+        self.registry_root = self.root / "archive-registry"
+        self.registry_root.mkdir(mode=0o700)
+        self.db = sqlite3.connect(self.registry_root / "archive.sqlite3" if self.file_registry else ":memory:")
         self.addCleanup(self.db.close)
         self.db.executescript(EXPERIMENT_SCHEMA)
-        self.store = SQLiteVaultStore(self.db)
+        self.author_key = token_bytes(32)
+        self.store = SQLiteVaultStore(self.db, author_key=self.author_key)
+        self.store.initialize_author_policy()
         self.enrollment = PairedVaultEnrollment(self.store, HpkeSealer(), self.age)
         client = self.root / "client-only"
         client.mkdir(mode=0o700)
         self.identities = {owner: client / f"owner{owner}.age-key" for owner in (1, 2)}
         self.record_keys = {owner: X25519PrivateKey.generate() for owner in (1, 2)}
         self.grants = tuple(self.enroll(owner) for owner in (1, 2))
-
-    def make_saved_media(self):
-        def chunks():
-            pattern = (MARKER * (BLOCK_BYTES // len(MARKER) + 1))[:BLOCK_BYTES]
-            for offset in range(0, self.size, BLOCK_BYTES):
-                block = pattern[: self.size - offset]
-                self.digest.update(block)
-                yield block
-
-        with closing(self.cipher.open_existing(self.source)) as db:
-            row = db.execute("SELECT id FROM archive_media WHERE owner_id=1").fetchone()
-            self.ref = BlobRef(1, row[0], self.size)
-            saved = self.blobs.write_stream(self.ref, chunks())
-            with db:
-                db.execute(
-                    "UPDATE archive_media SET size=?,status='ready',local_path=? WHERE id=?",
-                    (saved.size, saved.relative, self.ref.identifier),
-                )
-        self.old_blob = self.blobs.encrypted_path(self.ref)
-        self.expected_blob_sha = self.blob_sha()
 
     def blob_sha(self):
         with self.old_blob.open("rb") as stream:
@@ -184,7 +175,7 @@ class SavedMigrationTests(IsolatedAsyncioTestCase):
 
     def scan_no_plaintext(self, files):
         markers = (
-            MARKER,
+            self.marker,
             b"fixture-file-token-1",
             b"fixture-unique-1",
             b"synthetic-1.txt",
@@ -201,6 +192,8 @@ class SavedMigrationTests(IsolatedAsyncioTestCase):
                     self.assertTrue(all(marker not in previous + block for marker in markers), path.name)
                     previous = block[-max(map(len, markers)) :]
 
+
+class SavedMigrationTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
     async def test_real_saved_bytes_versions_dispositions_and_two_client_slots(self):
         original = AgeSealer.seal_stream
 
@@ -240,7 +233,7 @@ class SavedMigrationTests(IsolatedAsyncioTestCase):
             (header["media"]["parent_id"], header["media"]["protected"], header["media"]["ephemeral"]),
             (saved.parent_id, True, True),
         )
-        self.assertEqual((length, digest), (self.size, self.digest.hexdigest()))
+        self.assertEqual((length, digest), (self.size, self.plaintext_sha))
         wrong = self.command(self.age.executable, "-d", "-i", self.identities[2], sealed, check=False)
         self.assertNotEqual(wrong.returncode, 0)
         self.assertEqual(wrong.stdout, b"")

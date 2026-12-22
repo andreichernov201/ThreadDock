@@ -30,7 +30,7 @@ from archive.private_vault import (
 )
 from archive.private_vault_media import CHUNK_BYTES, CiphertextFile
 from prototypes.private_vault.attachment_store import CiphertextFiles, StoredAttachment
-from prototypes.private_vault.author_policy import AuthorCheckpoint, AuthorLedger
+from prototypes.private_vault.author_policy import AuthorCheckpoint, AuthorExclusion, AuthorLedger
 from prototypes.private_vault.sqlite_store import EXPERIMENT_SCHEMA
 
 FORMAT = "threaddock.private-vault.snapshot.v1"
@@ -50,7 +50,7 @@ class ErasureCheckpoint:
     lineage: str
     sequence: int
     head_digest: str
-    authority: Literal["external", "author-v1"] = "external"
+    authority: Literal["external", "author-v1", "witness-v1"] = "external"
 
     def __post_init__(self) -> None:
         if (
@@ -60,12 +60,32 @@ class ErasureCheckpoint:
             or not 0 <= self.sequence < 2**53
             or not isinstance(self.head_digest, str)
             or not KEY_FINGERPRINT.fullmatch(self.head_digest)
-            or self.authority not in ("external", "author-v1")
+            or self.authority not in ("external", "author-v1", "witness-v1")
         ):
             raise VaultBackupError("Invalid erasure ledger checkpoint")
 
 
-ErasureFence = Callable[[], AbstractContextManager[ErasureCheckpoint]]
+@dataclass(frozen=True, slots=True, repr=False)
+class AuthoritativeErasureHead:
+    checkpoint: ErasureCheckpoint
+    author_checkpoint: AuthorCheckpoint
+    expiry_through: int
+    applied_mac: bytes
+    exclusions: tuple[AuthorExclusion, ...]
+    root: Path
+
+    def require_marker(self, db: sqlite3.Connection) -> None:
+        applied = db.execute("SELECT lineage,sequence,intent_mac FROM private_vault_erasure_applied").fetchall()
+        if [tuple(row) for row in applied] != [(self.checkpoint.lineage, self.checkpoint.sequence, self.applied_mac)]:
+            raise VaultBackupError("Archive erasure state differs from the independent witness")
+
+    def require_applied(self, db: sqlite3.Connection, author_key: bytes) -> None:
+        _require_prototype(db)
+        _verify_author_history(db, self, author_key)
+
+
+ErasureEvidence = ErasureCheckpoint | AuthoritativeErasureHead
+ErasureFence = Callable[[], AbstractContextManager[ErasureEvidence]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,21 +338,53 @@ def _freeze(db: sqlite3.Connection) -> None:
     db.execute("VACUUM")
 
 
-def _verify_author_history(db: sqlite3.Connection, checkpoint: ErasureCheckpoint, author_key: bytes | None) -> None:
-    author_mode = checkpoint.authority == "author-v1"
+def _checkpoint(evidence: ErasureEvidence) -> ErasureCheckpoint:
+    return evidence.checkpoint if isinstance(evidence, AuthoritativeErasureHead) else evidence
+
+
+def _separate_witness(evidence: ErasureEvidence, *paths: Path) -> None:
+    if not isinstance(evidence, AuthoritativeErasureHead):
+        return
+    root = evidence.root.resolve()
+    for path in paths:
+        path = path.resolve()
+        if path == root or path in root.parents or root in path.parents:
+            raise VaultBackupError("The erasure witness must be outside the restorable data")
+
+
+def _verify_author_history(db: sqlite3.Connection, evidence: ErasureEvidence, author_key: bytes | None) -> None:
+    checkpoint = _checkpoint(evidence)
+    witness = isinstance(evidence, AuthoritativeErasureHead)
+    if witness != (checkpoint.authority == "witness-v1"):
+        raise VaultBackupError("A managed archive requires verified erasure evidence")
+    author_mode = witness or checkpoint.authority == "author-v1"
     if author_mode != (author_key is not None):
         raise VaultBackupError("Private author history requires its verified checkpoint and routing key")
+    if witness:
+        evidence.require_marker(db)
+    elif db.execute("SELECT 1 FROM private_vault_erasure_applied LIMIT 1").fetchone():
+        raise VaultBackupError("A managed archive cannot use an older erasure protocol")
+
     row_factory = db.row_factory
     db.row_factory = sqlite3.Row
     try:
         ledger = AuthorLedger(db, author_key)
-        if author_mode:
+        if witness:
+            ledger.verify_checkpoint(evidence.author_checkpoint)
+            for scope in evidence.exclusions:
+                ledger.verify_erased(scope)
+            for table in ("private_vault_records_v2", "private_vault_attachments"):
+                if db.execute(
+                    f"SELECT 1 FROM {table} WHERE expires_at<=? LIMIT 1", (evidence.expiry_through,)
+                ).fetchone():
+                    raise VaultBackupError("Archive contains records covered by a witnessed expiry")
+        elif author_mode:
             expected = AuthorCheckpoint(checkpoint.sequence, bytes.fromhex(checkpoint.head_digest))
             ledger.verify_checkpoint(expected)
         else:
-            # With no routing key this rejects an author-controlled DB, rather
-            # than letting a generic checkpoint bypass the author ledger.
             ledger.authorize_writer()
+    except VaultBackupError:
+        raise
     except ValueError:
         raise VaultBackupError("Private author history differs from the independent checkpoint") from None
     finally:
@@ -355,15 +407,18 @@ def backup_stopped(
     try:
         # Preserve the pairing until the backup inventory is durable. The
         # caller supplies the source's applied head, not a head read from a copy.
-        with erasure_fence() as checkpoint, _new_directory(destination):
+        with erasure_fence() as evidence, _new_directory(destination):
+            checkpoint = _checkpoint(evidence)
             _require_current(applied_erasure, checkpoint)
+            main = next(row[2] for row in source.execute("PRAGMA database_list") if row[1] == "main")
+            _separate_witness(evidence, Path(main).parent, files.root, destination)
             snapshot = destination / DATABASE
             with _new_file(snapshot):
                 pass
             with closing(sqlite3.connect(snapshot)) as db:
                 source.backup(db)
                 inventory = _inventory(db)
-                _verify_author_history(db, checkpoint, author_key)
+                _verify_author_history(db, evidence, author_key)
                 _freeze(db)
             _copy_objects(files.root, destination / OBJECTS, inventory)
             manifest = inventory.manifest(checkpoint, _transfer(snapshot, None))
@@ -410,8 +465,9 @@ def restore_paused(
         raise VaultBackupError("An independent inventory digest and authoritative erasure fence are required")
     try:
         raw, checkpoint, database = _verify_manifest(bundle, trusted_digest)
-        with erasure_fence() as current:
-            _require_current(checkpoint, current)
+        with erasure_fence() as evidence:
+            _require_current(checkpoint, _checkpoint(evidence))
+            _separate_witness(evidence, bundle, destination)
         with _new_directory(destination):
             restored = destination / DATABASE
             with _new_file(restored) as output:
@@ -420,11 +476,13 @@ def restore_paused(
                 inventory = _inventory(db)
                 if inventory.manifest(checkpoint, database) != raw:
                     raise VaultBackupError("Private vault inventory differs from its database")
-                _verify_author_history(db, checkpoint, author_key)
+                _verify_author_history(db, evidence, author_key)
                 _freeze(db)
             _copy_objects(bundle / OBJECTS, destination / OBJECTS, inventory)
             with erasure_fence() as current:
-                _require_current(checkpoint, current)
+                _require_current(checkpoint, _checkpoint(current))
+                if current != evidence:
+                    raise VaultBackupError("Authoritative erasure evidence changed during restore")
                 # Until this receipt exists, the output is incomplete. Even
                 # with it, no application is started and capture stays paused.
                 _publish_marker(

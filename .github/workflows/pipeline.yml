@@ -177,7 +177,16 @@ jobs:
                   tests.test_telegram_identity tests.test_private_vault_http.SignedPrivateVaultTests
                   tests.test_private_vault_migration_rehearsal
                   tests.test_private_vault_paired_http.SignedPairedHTTPTests.test_real_signatures_allow_each_owner_only_their_own_key_pair
-                  tests.test_private_vault_read_http.CiphertextReadHTTPTests)
+                  tests.test_private_vault_read_http.CiphertextReadHTTPTests
+                  tests.test_private_vault_attachment_http tests.test_private_vault_managed_timeline)
+          age_path="$(command -v age)"
+          age_version="$("$age_path" --version)"
+          if [[ "$age_version" == "v1.4.0" && -x "${age_path%/*}/age-keygen" ]]; then
+            export VAULT_AGE="$age_path"
+            suites+=(tests.test_private_vault_saved_migration tests.test_private_vault_migration_import)
+          else
+            echo "Saved-media migration and import require official age 1.4.0 with age-keygen; installed: $age_version."
+          fi
           uv run --locked --python 3.13 --group crypto-lab python -m unittest -v "${suites[@]}"
           uv run --locked --python 3.15 --group crypto-lab python -m unittest -v "${suites[@]}"
           uv run --locked --python 3.15 --group crypto-lab python -B -m prototypes.crypto_lab.migration_rehearsal

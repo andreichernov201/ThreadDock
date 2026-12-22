@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import os
 import secrets
 import sqlite3
 import sys
@@ -26,7 +27,6 @@ from archive.service import ArchiveService
 from archive.web import create_web_app
 from config import Settings
 from prototypes.private_vault.sqlite_store import EXPERIMENT_SCHEMA, SQLiteVaultStore
-from prototypes.private_vault.timeline_rehearsal import capture
 from storage.database import Database
 
 
@@ -47,14 +47,16 @@ class CiphertextReadFixture:
         self.service = ArchiveService(settings, self.archive_db, self.bot, ArchiveSettings(public_url=web_origin))
         self.vault_db = sqlite3.connect(path / "synthetic-vault.sqlite3", timeout=1)
         self.vault_db.executescript(EXPERIMENT_SCHEMA)
-        key = secrets.token_bytes(32)
-        self.vault = SQLiteVaultStore(self.vault_db, author_key=key)
+        self.author_key = secrets.token_bytes(32)
+        self.vault = SQLiteVaultStore(self.vault_db, author_key=self.author_key)
         self.vault.initialize_author_policy()
         self.authority = self.vault.author_checkpoint()
         self.sealer = HpkeSealer()
-        # This reader fixture never calls the paired enrollment sealer.
-        self.enrollment = PairedVaultEnrollment(self.vault, self.sealer, AgeSealer(Path("/usr/bin/age")))
-        self.history = SQLiteCiphertextHistory(self.vault_db, author_key=key, trusted_head=lambda: self.authority)
+        age = Path(os.environ.get("VAULT_AGE", "/usr/bin/age")).resolve()
+        self.enrollment = PairedVaultEnrollment(self.vault, self.sealer, AgeSealer(age))
+        self.history = SQLiteCiphertextHistory(
+            self.vault_db, author_key=self.author_key, trusted_head=lambda: self.authority
+        )
 
     def close(self):
         self.vault_db.close()
@@ -86,15 +88,18 @@ class CiphertextReadFixture:
         update_id: int = 1,
         edited: bool = False,
         born: int | None = None,
+        live: bool = False,
         author: int | None = None,
     ):
+        from prototypes.private_vault.timeline_rehearsal import capture
+
         now = self.now if born is None else born
-        value = capture(owner, message, update_id, edited=edited, fixture_time=now)
+        value = capture(owner, message, update_id, edited=edited, fixture_time=now + 90 if live else now)
         if author is not None:
             value["sender_id"] = author
             value["outgoing"] = author == owner
         recipient = self.vault.paired_recipients_for_capture(owner).record
-        ref = recipient.record_ref(record_id, int(value["sent_at"]) + 600)
+        ref = recipient.record_ref(record_id, int(value["sent_at"]) + self.vault.paired_status(owner).retention_seconds)
         writer = PrivateVaultWriter(self.sealer, self.vault.paired_writes())
         sealed = writer.prepare(recipient, ref, value, now=now)
         permit = self.vault.prepare_author(ref, owner if author is None else author, int(value["sent_at"]))
@@ -123,12 +128,17 @@ async def serve(setup: dict, root: Path) -> None:
     fx = CiphertextReadFixture(root, web_origin=setup["origin"])
     try:
         sessions = []
+        client_session = setup.get("mode") == "client-session"
         for index, owner in enumerate(setup["owners"]):
-            context = owner["scope"]
-            owner_id = context["owner_id"]
-            fx.seed(context, owner["recipients"]["record"], owner["recipients"]["attachment"])
-            fx.add(owner_id, record_id(1), f"Архив владельца {index + 1}")
-            fx.add(owner_id, record_id(2), f"Правка владельца {index + 1}", update_id=2, edited=True)
+            if client_session:
+                owner_id = owner
+                fx.service.repository.ensure_owner(owner_id)
+            else:
+                context = owner["scope"]
+                owner_id = context["owner_id"]
+                fx.seed(context, owner["recipients"]["record"], owner["recipients"]["attachment"])
+                fx.add(owner_id, record_id(1), f"Архив владельца {index + 1}")
+                fx.add(owner_id, record_id(2), f"Правка владельца {index + 1}", update_id=2, edited=True)
             sessions.append(fx.session(owner_id))
         with patch.dict(telegram._PUBLIC_KEYS, fx.pin, clear=True):
             runner = web.AppRunner(fx.app(), access_log=None)
@@ -136,7 +146,23 @@ async def serve(setup: dict, root: Path) -> None:
             try:
                 await web.TCPSite(runner, "127.0.0.1", 0).start()
                 print(json.dumps({"port": runner.addresses[0][1], "sessions": sessions}), flush=True)
-                await asyncio.to_thread(sys.stdin.buffer.readline)
+                while line := await asyncio.to_thread(sys.stdin.buffer.readline):
+                    command = json.loads(line)
+                    owner_id = command["owner_id"]
+                    if not client_session or owner_id not in setup["owners"]:
+                        raise ValueError("Invalid browser fixture operation")
+                    if command["op"] == "session":
+                        result = {"session": fx.session(owner_id)}
+                    elif command["op"] == "capture":
+                        # Only the actual paired consent endpoint can enable this writer.
+                        state = fx.vault.paired_status(owner_id)
+                        while int(time.time()) <= state.capture_after:
+                            await asyncio.sleep(0.2)
+                        fx.add(owner_id, record_id(1), "Запись из парного сеанса", born=int(time.time()), live=True)
+                        result = {"ok": True}
+                    else:
+                        raise ValueError("Invalid browser fixture operation")
+                    print(json.dumps(result), flush=True)
             finally:
                 await runner.cleanup()
     finally:

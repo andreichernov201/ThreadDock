@@ -105,6 +105,10 @@ class SavedMigrationReceipt:
     database_sha256: str
 
 
+def saved_receipt_bytes(receipt: SavedMigrationReceipt) -> bytes:
+    return json.dumps({"format": FORMAT, **asdict(receipt)}, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
 def _verify_source_blob(blobs: EncryptedBlobs, approved: SavedBlobApproval) -> None:
     file = blobs.encrypted_path(approved.ref)
     info = file.lstat()
@@ -315,11 +319,7 @@ async def migrate_saved_bytes_rehearsal(
                 os.fsync(stream.fileno())
             receipt = SavedMigrationReceipt(records, tuple(attachments), source_fingerprint(database))
             with new_blob(pending / RECEIPT) as stream:
-                stream.write(
-                    json.dumps({"format": FORMAT, **asdict(receipt)}, sort_keys=True, separators=(",", ":")).encode(
-                        "ascii"
-                    )
-                )
+                stream.write(saved_receipt_bytes(receipt))
             if not hmac.compare_digest(source_fingerprint(source), source_sha256):
                 raise MigrationRefused("The synthetic source changed while sealing the candidate")
             for approval in approvals:

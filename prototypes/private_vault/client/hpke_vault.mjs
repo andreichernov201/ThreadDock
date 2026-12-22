@@ -1,4 +1,5 @@
 import { Aes128Gcm, CipherSuite, DhkemX25519HkdfSha256, HkdfSha256 } from "@hpke/core";
+import { PAIRED_PROOF_BYTES, pairedProofAnswer, pairedProofInfo } from "./paired_proof_wire.mjs";
 import { challengeAnswer, challengeRef, challengeSealInfo, recordCapture, recordSealInfo } from "./vault_format.mjs";
 import { ciphertextBytes, parseEnvelope, publicKeyFingerprint } from "./vault_wire.mjs";
 
@@ -9,7 +10,7 @@ const encapsulationBytes = 32;
 const overhead = magic.length + encapsulationBytes + 16;
 const recordLimit = 64 * 1024 + overhead;
 
-export async function generateRecordKey() {
+export function generateRecordKey() {
   return suite.kem.generateKeyPair();
 }
 
@@ -53,7 +54,11 @@ async function openEnvelope(privateKey, ciphertext, maxBytes, info) {
   }
   const start = magic.length;
   const end = start + encapsulationBytes;
-  const context = await suite.createRecipientContext({ recipientKey: privateKey, enc: ciphertext.slice(start, end), info });
+  const context = await suite.createRecipientContext({
+    recipientKey: privateKey,
+    enc: ciphertext.slice(start, end),
+    info,
+  });
   return parseEnvelope(await context.open(ciphertext.slice(end)));
 }
 
@@ -66,6 +71,11 @@ export async function openHpkeChallenge({ keyPair, wire, expected, now }) {
   } catch {
     throw new Error("Cannot confirm private vault key");
   }
+}
+
+export async function openHpkePairedRecord({ keyPair, ciphertext, ref }) {
+  const value = await openEnvelope(keyPair.privateKey, ciphertext, PAIRED_PROOF_BYTES, pairedProofInfo(ref, "record"));
+  return pairedProofAnswer(value, ref, "record");
 }
 
 export async function readHpkeMessage({ keyPair, ciphertext, expected, ownerId }) {

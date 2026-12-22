@@ -5,9 +5,10 @@ import os
 import re
 import stat
 from collections.abc import AsyncGenerator, Iterable, Iterator
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 from uuid import uuid4
 
 from archive.blobs import sync_directory
@@ -41,6 +42,39 @@ class StoredAttachment:
 class StagedAttachment:
     attachment: StoredAttachment
     path: Path
+
+
+def _file_stamp(info: os.stat_result) -> tuple:
+    return info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+class PinnedCiphertextFile:
+    def __init__(self, path: Path, stream: BinaryIO, size: int):
+        self._path, self._stream = path, stream
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise ValueError("Private attachment ciphertext length changed")
+        self._stamp = _file_stamp(info)
+        self._check()
+
+    def _check(self) -> None:
+        if (
+            _file_stamp(os.fstat(self._stream.fileno())) != self._stamp
+            or _file_stamp(self._path.lstat()) != self._stamp
+        ):
+            raise ValueError("Private attachment changed while open")
+
+    def read(self, size: int) -> bytes:
+        if not 0 < size <= CHUNK_BYTES:
+            raise ValueError("Invalid ciphertext block size")
+        self._check()
+        chunk = self._stream.read(size)
+        self._check()
+        return chunk
+
+    def rewind(self) -> None:
+        self._check()
+        self._stream.seek(0)
 
 
 class CiphertextFiles:
@@ -111,6 +145,13 @@ class CiphertextFiles:
                     raise ValueError("Invalid staged private attachment format")
         os.link(temporary, self.path(staged.attachment), follow_symlinks=False)
         sync_directory(self.root)
+
+    @contextmanager
+    def pinned(self, attachment: StoredAttachment) -> Iterator[PinnedCiphertextFile]:
+        path = self.path(attachment)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            yield PinnedCiphertextFile(path, stream, attachment.receipt.size)
 
     def verified_path_length(self, attachment: StoredAttachment) -> Path:
         path = self.path(attachment)

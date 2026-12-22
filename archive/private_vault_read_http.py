@@ -1,5 +1,7 @@
 """Explicit registration for the authorized ciphertext page; no default route."""
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING
 
 from aiohttp import web
@@ -14,6 +16,7 @@ from archive.private_vault_read import (
     PairedHpkeReadScope,
     ReadCursors,
     VaultCiphertextHistory,
+    VaultCiphertextViews,
     page_records,
 )
 
@@ -25,6 +28,20 @@ TIMELINE_PATH = "/api/private-vault/v2/timeline/page"
 
 def private_vault_timeline_routes(
     access: "PrivateVaultHTTPAccess", history: VaultCiphertextHistory
+) -> list[web.RouteDef]:
+    return _timeline_routes(access, lambda _owner: nullcontext(history))
+
+
+def private_vault_managed_timeline_routes(
+    access: "PrivateVaultHTTPAccess", views: VaultCiphertextViews
+) -> list[web.RouteDef]:
+    """Explicit managed mount, with the same wire format and admission as the old fixture."""
+    return _timeline_routes(access, views.view)
+
+
+def _timeline_routes(
+    access: "PrivateVaultHTTPAccess",
+    open_view: Callable[[int], AbstractContextManager[VaultCiphertextHistory]],
 ) -> list[web.RouteDef]:
     cursors = ReadCursors()
 
@@ -39,7 +56,7 @@ def private_vault_timeline_routes(
         if type(limit) is not int or not 1 <= limit <= PAGE_RECORDS:
             raise web.HTTPBadRequest()
         try:
-            with vault_operation():
+            with vault_operation(), open_view(actor.owner_id) as history:
                 scope = history.scope(actor.owner_id)
                 if type(scope) is not PairedHpkeReadScope or (scope.owner_id, scope.vault_id, scope.key_epoch) != (
                     actor.owner_id,

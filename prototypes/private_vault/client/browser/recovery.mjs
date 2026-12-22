@@ -1,5 +1,7 @@
 import { generateIdentity } from "age-encryption";
+import { createDeviceKeyStore } from "../device_keys.mjs";
 import { generateRecordKey, readHpkeMessage } from "../hpke_vault.mjs";
+import { createPairedVaultSession } from "../paired_session.mjs";
 import { readAttachment } from "../read_attachment.mjs";
 import { exportRecoveryBundle, importRecoveryBundle, recoveryRecipients } from "../recovery_bundle.mjs";
 import { MAX_RECOVERY_FILE_BYTES } from "../recovery_file.mjs";
@@ -15,11 +17,41 @@ const recover = document.querySelector("#recover");
 const backup = document.querySelector("#backup");
 const code = document.querySelector("#code");
 const status = document.querySelector("#status");
-let account, keys, download, activeOperation;
-const timeline = timelinePanel(document.querySelector("#timeline"), () => {
-  clearDevice();
-  updateActions();
-});
+const pairedSettings = document.querySelector("#paired-settings");
+const pairedCopySaved = document.querySelector("#paired-copy-saved");
+const pairedOpen = document.querySelector("#paired-open");
+const pairedRetention = document.querySelector("#paired-retention");
+const pairedCapture = document.querySelector("#paired-capture");
+const pairedLogout = document.querySelector("#paired-logout");
+let account, keys, download, activeOperation, paired;
+const timeline = timelinePanel(
+  document.querySelector("#timeline"),
+  async () => {
+    const current = paired;
+    clearDevice();
+    updateActions();
+    if (current) {
+      const pending = current.lock();
+      updateActions();
+      const saved = await pending;
+      if (paired !== current) return;
+      updateActions();
+      if (!saved.device) {
+        report(
+          "device-lock-failed",
+          saved.server
+            ? "Архив закрыт в этой вкладке. Устройство не сохранило блокировку."
+            : "Архив закрыт в этой вкладке. Устройство и сервер не подтвердили блокировку.",
+        );
+      } else {
+        report(
+          "device-closed",
+          saved.server ? "Архив закрыт." : "Архив закрыт здесь. Сервер не подтвердил блокировку.",
+        );
+      }
+    }
+  },
+);
 
 function report(result, text) {
   status.dataset.result = result;
@@ -43,9 +75,73 @@ function clearDevice() {
 }
 
 function updateActions() {
-  create.disabled = !account ||
-    Boolean(account.recipients || activeOperation);
-  recover.disabled = !account?.recipients || Boolean(activeOperation);
+  const busy = Boolean(activeOperation) ||
+    ["locking", "signing_out"].includes(paired?.status().phase);
+  if (!paired) {
+    create.disabled = !account || Boolean(account.recipients || busy);
+    recover.disabled = !account?.recipients || busy;
+    pairedSettings.hidden = true;
+    return;
+  }
+  pairedSettings.hidden = false;
+  const state = paired.status();
+  create.disabled = busy || state.phase !== "empty";
+  recover.disabled = busy || state.phase !== "recover";
+  pairedOpen.disabled = busy ||
+    ["signed_out", "backup_required", "ready"].includes(state.phase);
+  pairedCopySaved.hidden = state.phase !== "backup_required";
+  pairedCopySaved.disabled = busy;
+  pairedLogout.disabled = busy || state.phase === "signed_out";
+  pairedRetention.disabled = busy || state.capture || state.phase !== "ready";
+  pairedCapture.disabled = busy ||
+    !(state.capture || state.phase === "ready");
+  pairedCapture.textContent = state.capture ? "Приостановить сохранение" : "Включить сохранение";
+}
+
+function showRecoveryFile(recovery) {
+  if (download) URL.revokeObjectURL(download);
+  download = URL.createObjectURL(
+    new Blob([recovery.backup], { type: "application/octet-stream" }),
+  );
+  save.href = download;
+  save.hidden = false;
+  shownCode.textContent = recovery.code;
+  shownCode.hidden = hideCode.hidden = false;
+}
+
+async function pairedTimeline(session, current) {
+  const viewer = await session.timeline();
+  if (viewer && current()) timeline.show(viewer);
+  else viewer?.lock();
+}
+
+async function openPaired(interactive) {
+  await run(async (_account, current) => {
+    const session = paired;
+    const state = await session.open({ interactive });
+    if (!current()) return;
+    if (state.phase === "ready") {
+      await pairedTimeline(session, current);
+      if (current()) {
+        report("device-ready", "Архив открыт на этом устройстве.");
+      }
+    } else if (state.phase === "empty") {
+      report(
+        "enrollment-ready",
+        "Создай ключи и сохрани зашифрованную копию.",
+      );
+    } else if (state.phase === "device_locked") {
+      report(
+        "device-locked",
+        "Нажми «Открыть архив на этом устройстве».",
+      );
+    } else {
+      report(
+        "recovery-needed",
+        "Выбери зашифрованную копию и введи код.",
+      );
+    }
+  }, "Не удалось открыть архив. Проверь вход в Telegram.");
 }
 
 async function run(action, failure) {
@@ -56,7 +152,7 @@ async function run(action, failure) {
   updateActions();
   report("working", "Проверяю ключи…");
   try {
-    await action(operation.account, current);
+    await action(operation.account ?? {}, current);
   } catch {
     if (current()) report("failed", failure);
   } finally {
@@ -67,6 +163,35 @@ async function run(action, failure) {
 
 create.addEventListener("click", () =>
   run(async ({ context }, current) => {
+    if (paired) {
+      const session = paired;
+      const result = await session.enroll();
+      if (!current()) return;
+      showRecoveryFile(result.recovery);
+      if (result.phase === "ready") {
+        await pairedTimeline(session, current);
+      }
+      if (!current()) return;
+      if (result.phase === "backup_required") {
+        report(
+          "backup-required",
+          "Устройство не сохраняет ключи. Сохрани файл и код, затем подтверди копию.",
+        );
+      } else if (result.phase === "pending") {
+        report(
+          "enrollment-pending",
+          "Проверь вход. Не потеряй копию и код.",
+        );
+      } else {
+        report(
+          "created",
+          result.remembered
+            ? "Сохрани код и скачай зашифрованную копию."
+            : "Ключи не сохранились на устройстве. После закрытия понадобятся копия и код.",
+        );
+      }
+      return;
+    }
     const [attachmentIdentity, recordKeyPair] = await Promise.all([
       generateIdentity(),
       generateRecordKey(),
@@ -79,13 +204,7 @@ create.addEventListener("click", () =>
     if (!current()) return;
     keys = candidate;
     account = { context, recipients: recovery.recipients };
-    download = URL.createObjectURL(
-      new Blob([recovery.backup], { type: "application/octet-stream" }),
-    );
-    save.href = download;
-    save.hidden = false;
-    shownCode.textContent = recovery.code;
-    shownCode.hidden = hideCode.hidden = false;
+    showRecoveryFile(recovery);
     report("created", "Сохрани код и скачай зашифрованную копию.");
   }, "Не удалось создать ключи."));
 
@@ -98,6 +217,24 @@ document.querySelector("#restore").addEventListener("submit", (event) => {
     const recoveryCode = code.value;
     code.value = "";
     if (!file || file.size > MAX_RECOVERY_FILE_BYTES) throw new Error();
+    if (paired) {
+      const session = paired;
+      const result = await session.restore({
+        backup: new Uint8Array(await file.arrayBuffer()),
+        code: recoveryCode,
+      });
+      if (!current()) return;
+      await pairedTimeline(session, current);
+      if (current()) {
+        report(
+          "restored",
+          result.remembered
+            ? "Ключи восстановлены на этом устройстве."
+            : "Архив открыт. После закрытия снова понадобятся копия и код.",
+        );
+      }
+      return;
+    }
     const candidate = await importRecoveryBundle({
       backup: new Uint8Array(await file.arrayBuffer()),
       code: recoveryCode,
@@ -110,7 +247,78 @@ document.querySelector("#restore").addEventListener("submit", (event) => {
   }, "Копия или код не подошли. Проверь файл и код.");
 });
 
+pairedCopySaved.addEventListener(
+  "click",
+  () =>
+    run(async (_account, current) => {
+      const session = paired;
+      const result = await session.confirmSavedCopy();
+      if (!current()) return;
+      if (result.expired) {
+        hideRecoveryCode();
+        save.hidden = true;
+        save.removeAttribute("href");
+        if (download) URL.revokeObjectURL(download);
+        download = undefined;
+        report(
+          "enrollment-ready",
+          "Время подтверждения вышло. Создай ключи заново и сохрани новую копию.",
+        );
+      } else if (result.phase === "ready") {
+        await pairedTimeline(session, current);
+        if (current()) {
+          report(
+            "created",
+            "Ключи готовы. После закрытия понадобятся копия и код.",
+          );
+        }
+      } else {
+        report(
+          "enrollment-pending",
+          "Проверь вход. Не потеряй копию и код.",
+        );
+      }
+    }, "Не удалось подтвердить ключи."),
+);
+pairedOpen.addEventListener("click", () => openPaired(true));
+pairedCapture.addEventListener("click", () =>
+  run(async (_account, current) => {
+    const session = paired;
+    const result = await session.changeCapture(
+      !session.status().capture,
+      Number(pairedRetention.value),
+    );
+    if (current()) {
+      report(
+        result.capture ? "capture-on" : "capture-paused",
+        result.capture ? "Сохранение включено." : "Новые записи не сохраняются. История доступна.",
+      );
+    }
+  }, "Не удалось изменить сохранение архива."));
+pairedLogout.addEventListener("click", async () => {
+  const session = paired;
+  if (!session) return;
+  clearDevice();
+  const pending = session.logout();
+  updateActions();
+  const result = await pending;
+  if (paired !== session) return;
+  updateActions();
+  if (!result.device) {
+    report(
+      "device-forget-failed",
+      "Не удалось удалить ключи с устройства.",
+    );
+  } else if (!result.server) {
+    report(
+      "logout-local",
+      "Ключи удалены здесь. Сервер не подтвердил выход.",
+    );
+  } else report("signed-out", "Ты вышел. Ключи удалены с этого устройства.");
+});
+
 globalThis.addEventListener("pagehide", () => {
+  paired?.closeView();
   clearDevice();
   account = undefined;
   updateActions();
@@ -137,10 +345,35 @@ function checkScope(expected, context) {
 // private keys remain in the browser module.
 globalThis.recoveryFixture = Object.freeze({
   setAccount(context, recipients) {
+    paired?.closeView();
+    paired = undefined;
     clearDevice();
     account = { context, recipients };
     report("ready", "");
     updateActions();
+  },
+  async connectPaired({ ownerId, session, storageUnavailable = false }) {
+    paired?.closeView();
+    clearDevice();
+    account = undefined;
+    paired = createPairedVaultSession({
+      ownerId,
+      session,
+      device: createDeviceKeyStore(
+        storageUnavailable
+          ? {
+            open() {
+              throw new Error("Synthetic storage failure");
+            },
+          }
+          : undefined,
+      ),
+    });
+    updateActions();
+    await openPaired(false);
+  },
+  pairedStatus() {
+    return paired?.status() ?? null;
   },
   publicRecipients() {
     return onDevice(recoveryRecipients);

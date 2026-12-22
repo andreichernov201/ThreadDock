@@ -1,3 +1,5 @@
+import { isOpaqueId } from "./vault_format.mjs";
+
 const temporaryKinds = new Set([null, "view_once", "disappearing"]);
 
 function boundedText(value, limit) {
@@ -16,6 +18,40 @@ function attachment(item) {
     throw new Error("Invalid private timeline attachment");
   }
   return Object.freeze({ kind: item.kind, filename: item.filename, mime_type: item.mime_type, size: item.size });
+}
+
+const legacyFormat = "threaddock.private-vault.legacy-metadata.v1";
+
+function importedHistory(payload) {
+  if (!Object.hasOwn(payload, "legacy_import")) return null;
+  const item = payload.legacy_import;
+  if (
+    !item || item.format !== legacyFormat || !Number.isSafeInteger(item.position_from_latest) ||
+    item.position_from_latest < 0 ||
+    !(item.sequence === null || Number.isSafeInteger(item.sequence) && item.sequence >= 0)
+  ) {
+    throw new Error("Invalid imported private timeline position");
+  }
+  if (item.position_from_latest !== 0) {
+    if (Object.hasOwn(item, "media_metadata")) throw new Error("Unexpected saved attachment index");
+    return { position: item.position_from_latest, saved: [] };
+  }
+  if (!Array.isArray(item.media_metadata) || item.media_metadata.length > 128) {
+    throw new Error("Invalid saved attachment index");
+  }
+  const seen = new Set();
+  const saved = [];
+  for (const media of item.media_metadata) {
+    if (!media || typeof media.copied_bytes !== "boolean") throw new Error("Invalid saved attachment");
+    if (!media.copied_bytes) continue;
+    const id = media.attachment_record_id;
+    if (!isOpaqueId(id) || seen.has(id) || typeof media.protected !== "boolean" || typeof media.ephemeral !== "boolean") {
+      throw new Error("Invalid saved attachment");
+    }
+    seen.add(id);
+    saved.push(Object.freeze({ id, ...attachment(media), protected: media.protected, ephemeral: media.ephemeral }));
+  }
+  return { position: item.position_from_latest, saved };
 }
 
 export function timelineVersion(ref, capture) {
@@ -47,6 +83,7 @@ export function timelineVersion(ref, capture) {
   ) {
     throw new Error("Invalid private timeline entry");
   }
+  const history = importedHistory(payload);
   const view = Object.freeze({
     id: ref.record_id,
     kind: edited_update ? "edit" : "new",
@@ -59,11 +96,13 @@ export function timelineVersion(ref, capture) {
     ephemeral: payload.ephemeral,
     temporary_kind: payload.temporary_kind,
     media: Object.freeze(payload.media.map(attachment)),
+    ...(history && { saved_attachments: Object.freeze(history.saved) }),
   });
   return {
     message: JSON.stringify([ref.vault_id, connection_id, source_chat_id, telegram_id, sent_at]),
     expires: ref.expires_at,
     order: update_id ?? 0,
+    importedPosition: history?.position ?? null,
     reply: captured_from_reply,
     view,
   };
@@ -74,9 +113,15 @@ function compareId(a, b) {
 }
 
 function compareVersion(a, b) {
-  return b.view.changed_at - a.view.changed_at || Number(a.reply) - Number(b.reply) ||
-    b.order - a.order || Number(b.view.kind === "edit") - Number(a.view.kind === "edit") ||
-    compareId(a.view.id, b.view.id);
+  const time = b.view.changed_at - a.view.changed_at;
+  if (time) return time;
+  // Imported equal-second edits retain the source SQL order. Keep the
+  // live-update tiebreaker unchanged and deterministic in mixed windows.
+  const source = Number(a.importedPosition !== null) - Number(b.importedPosition !== null);
+  if (source) return source;
+  const position = (a.importedPosition ?? 0) - (b.importedPosition ?? 0);
+  return position || Number(a.reply) - Number(b.reply) || b.order - a.order ||
+    Number(b.view.kind === "edit") - Number(a.view.kind === "edit") || compareId(a.view.id, b.view.id);
 }
 
 export function timelineGroups(versions, aliases) {

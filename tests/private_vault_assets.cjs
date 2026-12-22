@@ -153,7 +153,7 @@ test(
     assert.ok(!manifest.packages.some(({ name }) => name === "esbuild"));
     assert.match(
       manifest.content_security_policy,
-      /(?:^|; )script-src 'self'; connect-src 'none';/,
+      /(?:^|; )script-src 'self'; connect-src 'self';/,
     );
     for (const file of [asset, "licenses.txt"]) {
       const bytes = await fs.readFile(path.join(firstBuild, file));
@@ -196,11 +196,17 @@ test(
     const result = await second.page.evaluate(
       async ({ wrapped, wires, scope }) => {
         const bundle = await import("/vault-client.mjs");
-        const keys = await bundle.importRecoveryBundle({
+        const recovered = await bundle.importRecoveryBundle({
           ...wrapped,
           backup: Uint8Array.from(wrapped.backup),
           context: scope,
         });
+        const keyStore = bundle.createDeviceKeyStore();
+        const account = { context: scope, recipients: wrapped.recipients };
+        const remembered = await keyStore.save({ ...account, keys: recovered });
+        const { status, keys } = await bundle.createDeviceKeyStore().load(
+          account,
+        );
         const timeline = await bundle.openPrivateTimeline({
           context: scope,
           keyPair: keys.recordKeyPair,
@@ -234,6 +240,11 @@ test(
           }),
         });
         return {
+          remembered,
+          stored: status,
+          paired: typeof bundle.createPairedVaultSession === "function" &&
+            typeof bundle.openPairedChallenge === "function",
+          attachmentClient: typeof bundle.openPrivateAttachment === "function",
           loaded: loaded.opened,
           body: search[0]?.latest.body,
           lockedResults: timeline.search().length,
@@ -243,6 +254,10 @@ test(
       { wrapped, wires, scope },
     );
     assert.deepEqual(result, {
+      remembered: true,
+      stored: "ready",
+      paired: true,
+      attachmentClient: true,
       loaded: 1,
       body: "Confidential fixture 1 — проверка",
       lockedResults: 0,

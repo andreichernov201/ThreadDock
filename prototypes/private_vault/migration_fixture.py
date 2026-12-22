@@ -1,6 +1,7 @@
 """Synthetic protected archive and client-only HPKE migration fixture."""
 
 import base64
+import hashlib
 import sqlite3
 import tempfile
 from contextlib import closing
@@ -11,7 +12,9 @@ from unittest.mock import patch
 
 import sqlcipher3
 
+from archive.blobs import BLOCK_BYTES, BlobRef
 from archive.content import message_payload
+from archive.encrypted_blobs import EncryptedBlobs
 from archive.intake import captured_messages
 from archive.private_vault import RecordRef
 from archive.private_vault_enrollment import VaultEnrollment
@@ -26,9 +29,10 @@ from storage.database import SCHEMA, Database
 
 UNSELECTED = "synthetic source owner never selected for migration"
 UNRETAINED = "synthetic ordinary message outside retained archive history"
+SAVED_BYTES_MARKER = b"synthetic authenticated saved media, not a Telegram resource\n"
 
 
-def protected_source(path: Path) -> SqlCipher:
+def protected_source(path: Path, *, tied_edits: bool = False) -> SqlCipher:
     cipher = SqlCipher(token_bytes(32))
     path.touch(mode=0o600, exist_ok=False)
     with closing(sqlcipher3.connect(path.as_uri() + "?mode=rw", uri=True)) as bootstrap:
@@ -63,6 +67,11 @@ def protected_source(path: Path) -> SqlCipher:
             repo.ingest(
                 **(incoming | {"payload": edited, "changed_at": NOW - 28, "edited_update": True, "update_id": 322})
             )
+            if tied_edits:
+                later = edited | {"body": "Final edit at the same second — проверка"}
+                repo.ingest(
+                    **(incoming | {"payload": later, "changed_at": NOW - 28, "edited_update": True, "update_id": 323})
+                )
             repo.delete_messages(
                 1,
                 incoming["connection_id"],
@@ -95,6 +104,30 @@ def protected_source(path: Path) -> SqlCipher:
         database.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         database.connection.execute("PRAGMA journal_mode=DELETE")
     return cipher
+
+
+def saved_fixture_file(path: Path, cipher: SqlCipher, blobs: EncryptedBlobs, size: int) -> tuple[BlobRef, str, str]:
+    digest = hashlib.sha256()
+
+    def chunks():
+        pattern = (SAVED_BYTES_MARKER * (BLOCK_BYTES // len(SAVED_BYTES_MARKER) + 1))[:BLOCK_BYTES]
+        for offset in range(0, size, BLOCK_BYTES):
+            block = pattern[: size - offset]
+            digest.update(block)
+            yield block
+
+    with closing(cipher.open_existing(path)) as db:
+        identifier = db.execute("SELECT id FROM archive_media WHERE owner_id=1").fetchone()[0]
+        ref = BlobRef(1, identifier, size)
+        saved = blobs.write_stream(ref, chunks())
+        with db:
+            db.execute(
+                "UPDATE archive_media SET size=?,status='ready',local_path=? WHERE id=?",
+                (size, saved.relative, identifier),
+            )
+    with blobs.encrypted_path(ref).open("rb") as stream:
+        ciphertext = hashlib.file_digest(stream, "sha256").hexdigest()
+    return ref, digest.hexdigest(), ciphertext
 
 
 def held_consents(store: SQLiteVaultStore, snapshot: str) -> tuple[MigrationConsent, ...]:

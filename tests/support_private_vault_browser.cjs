@@ -6,29 +6,54 @@ const path = require("node:path");
 const { chromium } = require("playwright");
 
 const timelinePath = "/api/private-vault/v2/timeline/page";
+const attachmentPath = "/api/private-vault/v2/attachment";
 
-function proxyTimeline(req, res, port, unexpected) {
+const pairedPaths = new Set([
+  timelinePath,
+  "/api/private-vault/v2/status",
+  "/api/private-vault/v2/enrollment/begin",
+  "/api/private-vault/v2/recovery/begin",
+  "/api/private-vault/v2/proof/confirm",
+  "/api/private-vault/v2/capture",
+  "/api/lock",
+  "/api/logout",
+]);
+
+function proxyCiphertext(req, res, port, route, unexpected) {
   // Fixed localhost endpoint for the test. No raw request body or session is logged.
-  const allowed = ["authorization", "x-csrf-token", "content-type", "content-length", "origin"];
+  const allowed = [
+    "authorization",
+    "x-csrf-token",
+    "content-type",
+    "content-length",
+    "origin",
+  ];
   const headers = Object.fromEntries(
-    allowed.map((name) => [name, req.headers[name]]).filter(([, value]) => typeof value === "string"),
+    allowed.map((name) => [name, req.headers[name]]).filter(([, value]) =>
+      typeof value === "string"
+    ),
   );
   const upstream = http.request({
     hostname: "127.0.0.1",
     port,
-    path: timelinePath,
+    path: route,
     method: "POST",
     headers,
   }, (response) => {
-    res.writeHead(response.statusCode, {
+    const received = {
       "Content-Type": response.headers["content-type"] ?? "application/json",
       "Cache-Control": response.headers["cache-control"] ?? "no-store",
-    });
+    };
+    if (response.headers["content-length"]) {
+      received["Content-Length"] = response.headers["content-length"];
+    }
+    res.writeHead(response.statusCode, received);
+    response.once("aborted", () => res.destroy());
     response.pipe(res);
   });
   upstream.on("error", () => {
     if (res.destroyed || req.destroyed) return;
-    unexpected.push("local timeline request failed");
+    unexpected.push("local ciphertext request failed");
     if (!res.headersSent) res.writeHead(502);
     res.end();
   });
@@ -51,6 +76,13 @@ const vendor = {
 };
 const localModules = new Set([
   "/browser/recovery.mjs",
+  "/device_keys.mjs",
+  "/paired_http.mjs",
+  "/paired_proof.mjs",
+  "/paired_proof_wire.mjs",
+  "/paired_session.mjs",
+  "/private_keyset.mjs",
+  "/vault_http.mjs",
   "/browser/timeline.mjs",
   "/timeline.mjs",
   "/timeline_http.mjs",
@@ -61,6 +93,7 @@ const localModules = new Set([
   "/recovery_bundle.mjs",
   "/hpke_vault.mjs",
   "/read_attachment.mjs",
+  "/attachment_http.mjs",
   "/envelope.mjs",
   "/vault_format.mjs",
   "/vault_wire.mjs",
@@ -74,7 +107,9 @@ function digest(value, format = "hex") {
   return createHash("sha256").update(value).digest(format);
 }
 
-async function startFixture(httpRead) {
+async function startFixture({ httpRead, paired, attachmentRead }) {
+  const routes = new Set(paired ? pairedPaths : httpRead ? [timelinePath] : []);
+  if (attachmentRead) routes.add(attachmentPath);
   const importMap = JSON.stringify({ imports: vendor });
   const html = (await fs.readFile(path.join(client, "browser/recovery.html"), "utf8"))
     .replace(
@@ -82,7 +117,9 @@ async function startFixture(httpRead) {
       `<script type="importmap">${importMap}</script>`,
     );
   const csp = `default-src 'none'; script-src 'self' 'sha256-${digest(importMap, "base64")}'; ` +
-    "connect-src " + (httpRead ? "'self'" : "'none'") + "; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+    "connect-src " + (routes.size ? "'self'" : "'none'") + "; " +
+    (attachmentRead ? "media-src blob:; " : "") +
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
   const unexpected = [];
   let timelinePort;
   const server = http.createServer(async (req, res) => {
@@ -90,8 +127,11 @@ async function startFixture(httpRead) {
     res.setHeader("Content-Security-Policy", csp);
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    if (httpRead && timelinePort && url.pathname === timelinePath && req.method === "POST" && !url.search) {
-      proxyTimeline(req, res, timelinePort, unexpected);
+    if (
+      timelinePort && routes.has(url.pathname) && req.method === "POST" &&
+      !url.search
+    ) {
+      proxyCiphertext(req, res, timelinePort, url.pathname, unexpected);
       return;
     }
     if (req.method !== "GET" || url.search) {
@@ -133,9 +173,12 @@ async function startFixture(httpRead) {
   return {
     server,
     unexpected,
-    httpRead,
+    routes,
+    attachmentRead,
     bindTimeline(port) {
-      if (!httpRead || !Number.isSafeInteger(port) || port < 1 || port > 65535) {
+      if (
+        !routes.size || !Number.isSafeInteger(port) || port < 1 || port > 65535
+      ) {
         throw new Error("Invalid local service");
       }
       timelinePort = port;
@@ -144,8 +187,14 @@ async function startFixture(httpRead) {
   };
 }
 
-async function device(browser, fixture, recipients, accountScope = scope) {
-  const context = await browser.newContext({
+async function device(
+  browser,
+  fixture,
+  recipients,
+  accountScope = scope,
+  existingContext,
+) {
+  const context = existingContext ?? await browser.newContext({
     acceptDownloads: true,
     viewport: { width: 390, height: 844 },
   });
@@ -162,9 +211,17 @@ async function device(browser, fixture, recipients, accountScope = scope) {
   page.on("console", (message) => {
     // Chromium reports our deliberately denied HTTP request even if app JS is silent.
     if (
-      fixture.httpRead && message.type() === "error" &&
-      message.location().url === fixture.origin + timelinePath &&
-      /^Failed to load resource: the server responded with a status of 403(?: \(Forbidden\))?$/.test(message.text())
+      message.type() === "error" &&
+      [...fixture.routes].some((route) => message.location().url === fixture.origin + route) &&
+      /^Failed to load resource: the server responded with a status of (?:401|403|423)(?: \([A-Za-z ]+\))?$/
+        .test(
+          message.text(),
+        )
+    ) return;
+    if (
+      fixture.attachmentRead && message.type() === "error" &&
+      message.location().url === fixture.origin + attachmentPath &&
+      message.text() === "Failed to load resource: net::ERR_ABORTED"
     ) return;
     fixture.unexpected.push("browser console output");
   });
@@ -192,12 +249,14 @@ function hasNoPersistentSecrets(page) {
   );
 }
 
-async function withFixture(run, { httpRead = false } = {}) {
-  const fixture = await startFixture(httpRead);
+async function withFixture(run, { httpRead = false, paired = false, attachmentRead = false } = {}) {
+  const fixture = await startFixture({ httpRead, paired, attachmentRead });
   let browser;
   try {
     const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
-    browser = await chromium.launch(executablePath ? { executablePath } : { channel: "chromium" });
+    browser = await chromium.launch(
+      executablePath ? { executablePath } : { channel: "chromium" },
+    );
     await run(browser, fixture);
   } finally {
     try {
@@ -208,4 +267,13 @@ async function withFixture(run, { httpRead = false } = {}) {
   }
 }
 
-module.exports = { device, digest, hasNoPersistentSecrets, scope, setAccount, timelinePath, withFixture };
+module.exports = {
+  attachmentPath,
+  device,
+  digest,
+  hasNoPersistentSecrets,
+  scope,
+  setAccount,
+  timelinePath,
+  withFixture,
+};

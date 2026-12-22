@@ -3,9 +3,10 @@
 import hmac
 import json
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from archive.private_vault import AuthorWritePermit, RecordRef, positive_integer
+from archive.private_vault import OPAQUE_ID, AuthorWritePermit, RecordRef, positive_integer
 from archive.private_vault_enrollment import VaultAccessDenied
 
 AUTHOR_POLICY_SCHEMA = """
@@ -54,6 +55,30 @@ class AuthorCheckpoint:
             or len(self.mac) != 32
         ):
             raise ValueError("Invalid private author checkpoint")
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class AuthorExclusion:
+    """Replayable removal selectors, without a clear sender or chat ID."""
+
+    policy_tag: bytes
+    targets: tuple[tuple[str, bytes], ...]
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.policy_tag, bytes)
+            or len(self.policy_tag) != 32
+            or not isinstance(self.targets, tuple)
+            or len(self.targets) > 512
+        ):
+            raise ValueError("Invalid private author erasure scope")
+        previous = ""
+        for vault, tag in self.targets:
+            if not isinstance(vault, str) or not OPAQUE_ID.fullmatch(vault) or previous >= vault:
+                raise ValueError("Invalid private author erasure scope")
+            if not isinstance(tag, bytes) or len(tag) != 32:
+                raise ValueError("Invalid private author erasure scope")
+            previous = vault
 
 
 def _wire(parts: tuple) -> bytes:
@@ -135,9 +160,45 @@ class AuthorLedger:
         self._require_enabled()
         return self._current(self._identity(sender_id))
 
+    def _vaults(self) -> Iterable[str]:
+        return (row[0] for row in self._db.execute("SELECT vault_id FROM private_vaults ORDER BY vault_id"))
+
+    def exclusion(self, sender_id: int) -> AuthorExclusion:
+        self._require_enabled()
+        tag = self._identity(sender_id)
+        vaults = self._db.execute("SELECT vault_id FROM private_vaults ORDER BY vault_id LIMIT 513").fetchall()
+        return AuthorExclusion(tag, tuple((vault, self._vault_tag(vault, sender_id)) for (vault,) in vaults))
+
+    def replay_exclusion(self, scope: AuthorExclusion, *, expected_revision: int, now: int) -> AuthorPolicyReceipt:
+        """The caller must authenticate the previously prepared stopped-store scope."""
+        self._require_enabled()
+        if not isinstance(scope, AuthorExclusion) or tuple(vault for vault, _ in scope.targets) != tuple(
+            self._vaults()
+        ):
+            raise VaultAccessDenied("Private author erasure scope changed")
+        return self._change(scope.policy_tag, True, expected_revision, now, scope.targets)
+
+    def verify_erased(self, scope: AuthorExclusion) -> AuthorDecision:
+        self._require_enabled()
+        decision = self._current(scope.policy_tag)
+        if not decision.excluded or any(
+            self._db.execute(
+                "SELECT 1 FROM private_vault_records_v2 WHERE vault_id=? AND author_tag=? LIMIT 1", (vault, tag)
+            ).fetchone()
+            for vault, tag in scope.targets
+        ):
+            raise VaultAccessDenied("Private author erasure has not been applied")
+        return decision
+
     def change(self, sender_id: int, *, excluded: bool, expected_revision: int, now: int) -> AuthorPolicyReceipt:
         self._require_enabled()
         tag = self._identity(sender_id)
+        targets = ((vault, self._vault_tag(vault, sender_id)) for vault in self._vaults()) if excluded is True else ()
+        return self._change(tag, excluded, expected_revision, now, targets)
+
+    def _change(
+        self, tag: bytes, excluded: bool, expected_revision: int, now: int, targets: Iterable[tuple[str, bytes]]
+    ) -> AuthorPolicyReceipt:
         current = self._current(tag)
         if (
             type(excluded) is not bool
@@ -157,10 +218,9 @@ class AuthorLedger:
         )
         removed = 0
         if excluded:
-            for (vault_id,) in self._db.execute("SELECT vault_id FROM private_vaults"):
+            for vault_id, vault_tag in targets:
                 removed += self._db.execute(
-                    "DELETE FROM private_vault_records_v2 WHERE vault_id=? AND author_tag=?",
-                    (vault_id, self._vault_tag(vault_id, sender_id)),
+                    "DELETE FROM private_vault_records_v2 WHERE vault_id=? AND author_tag=?", (vault_id, vault_tag)
                 ).rowcount
         return AuthorPolicyReceipt(decision, removed)
 

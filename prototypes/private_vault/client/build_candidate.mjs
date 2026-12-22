@@ -29,21 +29,30 @@ const ENTRY = "vault_client.mjs";
 const OUTPUT = "vault-client.mjs";
 const LICENSES = "licenses.txt";
 const CSP =
-    "default-src 'none'; script-src 'self'; connect-src 'none'; object-src 'none'; " +
+    "default-src 'none'; script-src 'self'; connect-src 'self'; object-src 'none'; " +
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const MODULES = [
+    "attachment_http.mjs",
     "browser/timeline.mjs",
     "browser/webcrypto.mjs",
+    "device_keys.mjs",
     "envelope.mjs",
     "hpke_vault.mjs",
+    "paired_http.mjs",
+    "paired_proof.mjs",
+    "paired_proof_wire.mjs",
+    "paired_session.mjs",
+    "private_keyset.mjs",
     "read_attachment.mjs",
     "recovery_bundle.mjs",
     "recovery_file.mjs",
     "timeline.mjs",
     "timeline_entry.mjs",
+    "timeline_http.mjs",
     "timeline_page.mjs",
     ENTRY,
     "vault_format.mjs",
+    "vault_http.mjs",
     "vault_wire.mjs",
 ];
 

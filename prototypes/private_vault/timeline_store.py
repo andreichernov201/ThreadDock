@@ -1,7 +1,10 @@
 """Read the inactive vault's ciphertext index, not the bot archive or its FTS."""
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from archive.private_vault import (
     HPKE_MAGIC,
@@ -12,23 +15,80 @@ from archive.private_vault import (
     SealedRecord,
     key_fingerprint,
 )
+from archive.private_vault_attachment_read import AttachmentReadPermit, AttachmentSelection
 from archive.private_vault_enrollment import VaultAccessDenied
-from archive.private_vault_read import PAGE_RECORDS, PairedHpkeReadScope
+from archive.private_vault_read import PAGE_RECORDS, PairedHpkeReadScope, ReadErasurePosition
 from prototypes.private_vault.author_policy import AuthorCheckpoint
+from prototypes.private_vault.backup import AuthoritativeErasureHead, ErasureCheckpoint
 from prototypes.private_vault.sqlite_store import SQLiteVaultStore
+
+if TYPE_CHECKING:
+    from prototypes.private_vault.erasure_authority import ErasureReadGuard
+
+
+@contextmanager
+def current_erasure(
+    guard: "ErasureReadGuard", expected: Callable[[], ErasureCheckpoint]
+) -> Iterator[AuthoritativeErasureHead]:
+    """Pin the external view only while checking local ciphertext authorization."""
+    with guard.fence() as head:
+        if head is not guard.head or head.checkpoint != expected():
+            raise VaultAccessDenied("Private erasure state changed during reading")
+        yield head
+
+
+@dataclass(frozen=True, slots=True)
+class ReadErasureScope:
+    head: AuthoritativeErasureHead
+    vault_id: str
+    blocked: frozenset[bytes] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "blocked",
+            frozenset(
+                author_tag
+                for exclusion in self.head.exclusions
+                for vault_id, author_tag in exclusion.targets
+                if vault_id == self.vault_id
+            ),
+        )
+
+    def require_row(self, tag: object, expires_at: int | None) -> None:
+        if (
+            not isinstance(tag, bytes)
+            or len(tag) != 32
+            or tag in self.blocked
+            or (expires_at is not None and expires_at <= self.head.expiry_through)
+        ):
+            raise VaultAccessDenied("Private history row is outside the witnessed erasure policy")
 
 
 class SQLiteCiphertextHistory:
     def __init__(
-        self, database: sqlite3.Connection, *, author_key: bytes, trusted_head: Callable[[], AuthorCheckpoint]
+        self,
+        database: sqlite3.Connection,
+        *,
+        author_key: bytes,
+        trusted_head: Callable[[], AuthorCheckpoint] | None = None,
     ):
         self._db = database
         self._vault = SQLiteVaultStore(database, author_key=author_key)
         self._authority = trusted_head
         self._verified_head: AuthorCheckpoint | None = None
 
-    def scope(self, owner_id: int) -> PairedHpkeReadScope:
-        expected = self._authority()
+    @contextmanager
+    def _snapshot(self) -> Iterator[None]:
+        if self._db.in_transaction:
+            raise VaultAccessDenied("Private history connection is already in use")
+        with self._db:
+            self._db.execute("BEGIN")
+            yield
+
+    def _scope(
+        self, owner_id: int, expected: AuthorCheckpoint, *, witness: ReadErasurePosition | None = None
+    ) -> PairedHpkeReadScope:
         if not isinstance(expected, AuthorCheckpoint) or self._vault.author_checkpoint() != expected:
             raise VaultAccessDenied("Private erasure authority differs from the active history")
         if expected != self._verified_head:
@@ -45,17 +105,109 @@ class SQLiteCiphertextHistory:
             key_fingerprint(state.key_pair.attachment_key),
             expected.revision,
             expected.mac,
+            witness,
         )
 
-    async def read(self, scope: PairedHpkeReadScope, *, after: str, limit: int, now: int) -> tuple[SealedRecord, ...]:
+    def _unmanaged_scope(self, owner_id: int) -> PairedHpkeReadScope:
         if (
-            self.scope(scope.owner_id) != scope
-            or (after and not OPAQUE_ID.fullmatch(after))
-            or not 1 <= limit <= PAGE_RECORDS
+            self._authority is None
+            or self._db.execute("SELECT 1 FROM main.private_vault_erasure_applied LIMIT 1").fetchone()
         ):
+            raise VaultAccessDenied("Private history requires the managed read authority")
+        return self._scope(owner_id, self._authority())
+
+    def scope(self, owner_id: int) -> PairedHpkeReadScope:
+        with self._snapshot():
+            return self._unmanaged_scope(owner_id)
+
+    def _managed_scope(self, owner_id: int, erasure: AuthoritativeErasureHead) -> PairedHpkeReadScope:
+        position = erasure.checkpoint
+        if position.authority != "witness-v1":
+            raise VaultAccessDenied("Private history requires verified witness evidence")
+        erasure.require_marker(self._db)
+        return self._scope(
+            owner_id,
+            erasure.author_checkpoint,
+            witness=ReadErasurePosition(position.lineage, position.sequence, position.head_digest),
+        )
+
+    def managed_scope(self, owner_id: int, erasure: AuthoritativeErasureHead) -> PairedHpkeReadScope:
+        with self._snapshot():
+            return self._managed_scope(owner_id, erasure)
+
+    def attachment(
+        self, owner_id: int, selection: AttachmentSelection, *, now: int, erasure_scope: ReadErasureScope
+    ) -> AttachmentReadPermit:
+        parent_ref, child_ref = selection.parent, selection.attachment
+        erasure = erasure_scope.head
+        # This read snapshot ends before opening or transferring any file bytes.
+        with self._snapshot():
+            scope = self._managed_scope(owner_id, erasure)
+            state = self._vault.paired_status(owner_id)
+            if (
+                erasure_scope.vault_id != scope.vault_id
+                or state is None
+                or (parent_ref.vault_id, parent_ref.key_epoch, parent_ref.recipient_fingerprint)
+                != (scope.vault_id, scope.key_epoch, scope.fingerprint)
+                or child_ref.recipient_fingerprint != scope.attachment_fingerprint
+            ):
+                raise VaultAccessDenied("Private attachment is not available")
+            eligible = self._db.execute(
+                """SELECT r.author_tag FROM private_vault_ordinary_captures c
+                   JOIN private_vault_records_v2 r ON (r.vault_id,r.record_id)=(c.vault_id,?)
+                   WHERE (c.vault_id,c.record_id)=(?,?) AND r.author_tag IS NOT NULL""",
+                (parent_ref.record_id, scope.vault_id, child_ref.record_id),
+            ).fetchone()
+            if eligible is None:
+                raise VaultAccessDenied("Private attachment is outside the author erasure policy")
+            erasure_scope.require_row(eligible["author_tag"], parent_ref.expires_at)
+            erasure_scope.require_row(eligible["author_tag"], child_ref.expires_at)
+            record = self._vault.get(owner_id, parent_ref.record_id, now=now)
+            child = self._vault.get_attachment(owner_id, child_ref.record_id, now=now)
+            if (
+                record is None
+                or record.ref != parent_ref
+                or not _is_hpke(record.ciphertext)
+                or child is None
+                or child.ref != child_ref
+                or child.parent_id != parent_ref.record_id
+            ):
+                raise VaultAccessDenied("Private attachment index does not match")
+            head = erasure.checkpoint
+            return AttachmentReadPermit(
+                selection, scope, state.consent_epoch, (head.lineage, head.sequence, head.head_digest), child.receipt
+            )
+
+    async def read(self, scope: PairedHpkeReadScope, *, after: str, limit: int, now: int) -> tuple[SealedRecord, ...]:
+        with self._snapshot():
+            if self._unmanaged_scope(scope.owner_id) != scope:
+                raise VaultAccessDenied("Invalid private timeline selection")
+            return self._records(scope, after=after, limit=limit, now=now)
+
+    def read_managed(
+        self, scope: PairedHpkeReadScope, *, after: str, limit: int, now: int, erasure_scope: ReadErasureScope
+    ) -> tuple[SealedRecord, ...]:
+        with self._snapshot():
+            if (
+                erasure_scope.vault_id != scope.vault_id
+                or self._managed_scope(scope.owner_id, erasure_scope.head) != scope
+            ):
+                raise VaultAccessDenied("Invalid managed private timeline selection")
+            return self._records(scope, after=after, limit=limit, now=now, erasure_scope=erasure_scope)
+
+    def _records(
+        self,
+        scope: PairedHpkeReadScope,
+        *,
+        after: str,
+        limit: int,
+        now: int,
+        erasure_scope: ReadErasureScope | None = None,
+    ) -> tuple[SealedRecord, ...]:
+        if (after and not OPAQUE_ID.fullmatch(after)) or not 1 <= limit <= PAGE_RECORDS:
             raise VaultAccessDenied("Invalid private timeline selection")
         rows = self._db.execute(
-            """SELECT r.record_id,r.consent_epoch,r.expires_at,
+            """SELECT r.record_id,r.consent_epoch,r.expires_at,r.author_tag,
                       CASE WHEN length(r.ciphertext)<=? THEN r.ciphertext END AS ciphertext
                FROM private_vault_records_v2 r JOIN private_vaults v ON v.vault_id=r.vault_id
                WHERE v.owner_id=? AND r.vault_id=? AND v.key_epoch=r.key_epoch AND r.key_epoch=?
@@ -75,12 +227,10 @@ class SQLiteCiphertextHistory:
         ).fetchall()
         records = []
         for row in rows:
+            if erasure_scope is not None:
+                erasure_scope.require_row(row["author_tag"], row["expires_at"])
             ciphertext = row["ciphertext"]
-            if (
-                not isinstance(ciphertext, bytes)
-                or not ciphertext.startswith(HPKE_MAGIC)
-                or len(ciphertext) <= HPKE_OVERHEAD
-            ):
+            if not _is_hpke(ciphertext):
                 raise VaultAccessDenied("Unsupported private timeline record format")
             records.append(
                 SealedRecord(
@@ -96,3 +246,11 @@ class SQLiteCiphertextHistory:
                 )
             )
         return tuple(records)
+
+
+def _is_hpke(ciphertext: object) -> bool:
+    return (
+        isinstance(ciphertext, bytes)
+        and HPKE_OVERHEAD < len(ciphertext) <= MAX_RECORD_BYTES + HPKE_OVERHEAD
+        and ciphertext.startswith(HPKE_MAGIC)
+    )
