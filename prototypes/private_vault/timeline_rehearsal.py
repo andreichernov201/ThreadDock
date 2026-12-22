@@ -23,14 +23,15 @@ def capture(
     chat_id: int = 102,
     message_id: int = 5,
     temporary: bool = False,
+    fixture_time: int = NOW,
 ) -> CapturedMessage:
     sample = fixture(owner_id)
     update = {
         "message_id": message_id,
         "caption": body,
         "chat": sample.chat.model_copy(update={"id": chat_id}),
-        "date": datetime.fromtimestamp(NOW - 90, UTC),
-        "edit_date": datetime.fromtimestamp(NOW - 60, UTC) if edited else None,
+        "date": datetime.fromtimestamp(fixture_time - 90, UTC),
+        "edit_date": datetime.fromtimestamp(fixture_time - 60, UTC) if edited else None,
         "business_connection_id": connection,
     }
     if temporary:

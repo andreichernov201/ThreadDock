@@ -106,6 +106,15 @@ export function timelinePanel(root, lockDevice) {
     const page = await model.next();
     if (pending !== request) return;
     pending = undefined;
+    if (page.status === "locked") {
+      lockDevice();
+      return;
+    }
+    if (page.status === "reset") {
+      clearScreen();
+      report("reset", "Эта часть ленты устарела. Загрузите записи снова.");
+      return;
+    }
     if (page.status === "loaded") {
       more = page.more;
       full = page.windowFull;

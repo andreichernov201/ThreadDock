@@ -1,6 +1,12 @@
 import { publicRecordKey, readHpkeMessage } from "./hpke_vault.mjs";
 import { searchTimeline, timelineGroups, timelineVersion } from "./timeline_entry.mjs";
-import { readTimelinePage, TIMELINE_PAGE_SIZE, timelineScope } from "./timeline_page.mjs";
+import {
+  readTimelinePage,
+  TIMELINE_PAGE_SIZE,
+  TimelineAccessLost,
+  timelineScope,
+  TimelineWindowExpired,
+} from "./timeline_page.mjs";
 import { ciphertextBytes, publicKeyFingerprint } from "./vault_wire.mjs";
 
 const maxPages = 8;
@@ -105,8 +111,17 @@ export async function openPrivateTimeline({ context, recordRecipient, keyPair, r
       if (!complete) seen.add(cursor);
       pages++;
       return { status: "loaded", opened, omitted, more: !complete, windowFull: pages >= maxPages && !complete };
-    } catch {
-      return { status: current() ? "unavailable" : "cancelled" };
+    } catch (error) {
+      if (!current()) return { status: "cancelled" };
+      if (error instanceof TimelineAccessLost) {
+        lock();
+        return { status: "locked" };
+      }
+      if (error instanceof TimelineWindowExpired) {
+        clearWindow();
+        return { status: "reset" };
+      }
+      return { status: "unavailable" };
     } finally {
       if (current()) operation = undefined;
     }

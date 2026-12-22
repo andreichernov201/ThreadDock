@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 from math import floor, isfinite
 
+from archive.blobs import BlobRef
 from archive.categories import RETAINED_MESSAGE
 from archive.intake import CapturedMessage
 from archive.private_vault import MAX_RECORD_BYTES
@@ -34,10 +35,20 @@ class ScopeInventory:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class LegacySavedMedia:
+    source: BlobRef
+    filename: str
+    mime_type: str
+    protected: bool
+    ephemeral: bool
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class LegacyVersion:
     source_id: int
     expires_at: int | None
     capture: CapturedMessage
+    saved_media: tuple[LegacySavedMedia, ...] = ()
 
 
 _OWNED_TABLES = ("archive_messages", "archive_versions", "archive_events", "archive_media")
@@ -52,13 +63,6 @@ _UNSUPPORTED = (
         """SELECT 1 FROM archive_messages m JOIN archive_chats c ON c.id=m.chat_id
       WHERE m.owner_id=? AND (c.excluded!=0 OR EXISTS
       (SELECT 1 FROM archive_author_optouts o WHERE o.sender_id=m.sender_id))""",
-    ),
-    (
-        "attachment copies or pending attachment transfer",
-        f"""SELECT 1 FROM archive_media a JOIN archive_messages m ON m.id=a.message_id
-       WHERE a.owner_id=? AND {RETAINED_MESSAGE} AND
-      (a.local_path IS NOT NULL OR a.vault_message_id IS NOT NULL OR a.status NOT IN ('remote','protected') OR
-      EXISTS (SELECT 1 FROM archive_media_cache x WHERE x.media_id=a.id))""",
     ),
     ("existing Telegram attachment copies", "SELECT 1 FROM archive_vault_copies WHERE owner_id=?"),
     (
@@ -122,8 +126,9 @@ def _deadline(message, source_days: int, approved_seconds: int | None, now: int)
 
 
 class LegacyArchive:
-    def __init__(self, source):
+    def __init__(self, source, *, saved_bytes: bool = False):
         self._source = source
+        self._saved_bytes = saved_bytes
 
     def verify_copy(self) -> None:
         marker = self._source.execute("SELECT value FROM state WHERE key=?", (SOURCE_MARKER,)).fetchone()
@@ -143,6 +148,23 @@ class LegacyArchive:
         for reason, query in _UNSUPPORTED:
             if self._source.execute(query + " LIMIT 1", (owner_id,)).fetchone() is not None:
                 raise MigrationRefused(f"The selected owner has unsupported {reason}")
+        condition = (
+            "a.local_path IS NULL OR a.status!='ready' OR a.size<=0 OR a.vault_message_id IS NOT NULL"
+            if self._saved_bytes
+            else "a.local_path IS NOT NULL OR a.vault_message_id IS NOT NULL OR a.status NOT IN ('remote','protected')"
+        )
+        if self._source.execute(
+            f"""SELECT 1 FROM archive_media a JOIN archive_messages m ON (m.id,m.owner_id)=(a.message_id,a.owner_id)
+                WHERE a.owner_id=? AND {RETAINED_MESSAGE} AND ({condition}
+                OR EXISTS (SELECT 1 FROM archive_media_cache x WHERE x.media_id=a.id)) LIMIT 1""",
+            (owner_id,),
+        ).fetchone():
+            action = (
+                "without verified local saved bytes"
+                if self._saved_bytes
+                else "with unsupported attachment copies or pending attachment transfer"
+            )
+            raise MigrationRefused(f"The selected owner has retained media {action}")
         totals, retained = [], []
         for table in _OWNED_TABLES:
             totals.append(
@@ -159,7 +181,7 @@ class LegacyArchive:
             ScopeCounts(*retained), ScopeCounts(*(total - kept for total, kept in zip(totals, retained, strict=True)))
         )
 
-    def _related(self, owner_id: int, message_id: int) -> tuple[list[dict], list[dict]]:
+    def _related(self, owner_id: int, message_id: int) -> tuple[list[dict], list[dict], tuple[LegacySavedMedia, ...]]:
         events = []
         for row in self._source.execute(
             """SELECT id,version_id,kind,occurred_at,payload FROM archive_events INDEXED BY archive_events_message
@@ -172,8 +194,9 @@ class LegacyArchive:
             event["payload"] = _json_object(event["payload"])
             events.append(event)
         media = []
+        saved = []
         for row in self._source.execute(
-            """SELECT id,file_id,unique_id,kind,filename,mime_type,size,protected,ephemeral,status,created_at
+            """SELECT id,file_id,unique_id,kind,filename,mime_type,size,protected,ephemeral,status,created_at,local_path
                FROM archive_media WHERE owner_id=? AND message_id=? ORDER BY unique_id,kind LIMIT ?""",
             (owner_id, message_id, _MAX_RELATED + 1),
         ):
@@ -183,8 +206,16 @@ class LegacyArchive:
             item["protected"] = _flag(item["protected"])
             item["ephemeral"] = _flag(item["ephemeral"])
             item["copied_bytes"] = False
+            path = item.pop("local_path")
+            if self._saved_bytes:
+                ref = BlobRef(owner_id, item["id"], item["size"])
+                if path != ref.relative:
+                    raise MigrationRefused("A saved legacy attachment path does not match the archive reference")
+                saved.append(
+                    LegacySavedMedia(ref, item["filename"], item["mime_type"], item["protected"], item["ephemeral"])
+                )
             media.append(item)
-        return events, media
+        return events, media, tuple(saved)
 
     def versions(self, owner_id: int, *, retention_seconds: int | None, now: int):
         scope = self._source.execute(
@@ -202,7 +233,7 @@ class LegacyArchive:
         for message in messages:
             original_id = message["id"]
             deadline = _deadline(message, scope["retention_days"], retention_seconds, now)
-            events, media = self._related(owner_id, original_id)
+            events, media, saved = self._related(owner_id, original_id)
             by_media = {(item["unique_id"], item["kind"]): item for item in media}
             versions = self._source.execute(
                 f"""SELECT id,changed_at,body,payload,sequence FROM archive_versions
@@ -264,4 +295,5 @@ class LegacyArchive:
                         edited_update=_flag(payload.get("archive_edit", version["changed_at"] > message["sent_at"])),
                         update_id=None,
                     ),
+                    saved if index == 0 else (),
                 )

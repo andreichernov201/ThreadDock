@@ -8,7 +8,7 @@ import sqlite3
 import stat
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -21,13 +21,20 @@ from archive.private_vault import (
     KEY_FINGERPRINT,
     AuthorWritePermit,
     PrivateVaultWriter,
+    RecordRef,
     RecordSealer,
     SealedRecord,
     VaultRecipient,
 )
 from archive.private_vault_enrollment import VerifiedVaultSession
 from prototypes.private_vault.hpke_sealer import HPKE_MAGIC, HpkeSealer
-from prototypes.private_vault.migration_source import LegacyArchive, MigrationRefused, ScopeCounts, ScopeInventory
+from prototypes.private_vault.migration_source import (
+    LegacyArchive,
+    LegacyVersion,
+    MigrationRefused,
+    ScopeCounts,
+    ScopeInventory,
+)
 from prototypes.private_vault.sqlite_store import SQLiteVaultStore
 from storage.cipher import SqlCipher
 
@@ -157,6 +164,14 @@ class _SealedCandidate:
         )
         return True
 
+    def has_record(self, ref: RecordRef) -> bool:
+        row = self._db.execute(
+            """SELECT key_epoch,consent_epoch,recipient_fingerprint,expires_at FROM migration_records
+               WHERE vault_id=? AND record_id=?""",
+            (ref.vault_id, ref.record_id),
+        ).fetchone()
+        return row == (ref.key_epoch, ref.consent_epoch, ref.recipient_fingerprint, ref.expires_at)
+
     def checkpoint(self) -> None:
         self._db.commit()
 
@@ -175,10 +190,10 @@ class _SealedCandidate:
             raise MigrationRefused("The candidate has a different number of sealed records")
         return MigrationScope(vault_id, inventory.retained, inventory.excluded_unretained, digest.hexdigest())
 
-    def complete(self, receipt: MigrationReceipt) -> None:
+    def complete(self, receipt: MigrationReceipt, *, format_name: str = FORMAT) -> None:
         self._db.execute(
             "INSERT INTO migration_receipt VALUES (1,?)",
-            (json.dumps({"format": FORMAT, **asdict(receipt)}, sort_keys=True, separators=(",", ":")),),
+            (json.dumps({"format": format_name, **asdict(receipt)}, sort_keys=True, separators=(",", ":")),),
         )
         self._db.commit()
         if self._db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
@@ -188,9 +203,37 @@ class _SealedCandidate:
 
 
 def _record_id(key: bytes, source_sha256: str, vault_id: str, version_id: int) -> str:
-    scope = f"{source_sha256}/{vault_id}/{version_id}".encode("ascii")
+    return _opaque_id(key, source_sha256, vault_id, str(version_id))
+
+
+def _opaque_id(key: bytes, source_sha256: str, vault_id: str, source_ref: str) -> str:
+    scope = f"{source_sha256}/{vault_id}/{source_ref}".encode("ascii")
     digest = hmac.digest(key, b"ThreadDock private-vault synthetic migration v1\0" + scope, "sha256")
     return UUID(bytes=digest[:16], version=4).hex
+
+
+def _checked_versions(
+    source: LegacyArchive,
+    recipient: VaultRecipient,
+    inventory: ScopeInventory,
+    *,
+    retention_seconds: int | None,
+    now: int,
+) -> Iterator[tuple[int, LegacyVersion]]:
+    expected = inventory.retained
+    messages = versions = events = media = 0
+    for version in source.versions(recipient.owner_id, retention_seconds=retention_seconds, now=now):
+        imported = version.capture["payload"]["legacy_import"]
+        if imported["position_from_latest"] == 0:
+            messages += 1
+            events += len(imported["events"])
+            media += len(imported["media_metadata"])
+        versions += 1
+        if versions > expected.versions:
+            raise MigrationRefused("The source has more versions than its frozen inventory")
+        yield versions, version
+    if ScopeCounts(messages, versions, events, media) != expected:
+        raise MigrationRefused("The migration did not cover the expected owner relationships")
 
 
 def _migrate_owner(
@@ -204,26 +247,33 @@ def _migrate_owner(
     verify_consent: Callable[[], None],
 ) -> MigrationScope:
     owner = consent.recipient
-    scope = inventory.retained
-    messages = versions = events = media = 0
-    for version in source.versions(owner.owner_id, retention_seconds=consent.retention_seconds, now=now):
-        imported = version.capture["payload"]["legacy_import"]
-        if imported["position_from_latest"] == 0:
-            messages += 1
-            events += len(imported["events"])
-            media += len(imported["media_metadata"])
+    for number, version in _checked_versions(
+        source, owner, inventory, retention_seconds=consent.retention_seconds, now=now
+    ):
         identity = _record_id(routing_key, consent.source_sha256, owner.vault_id, version.source_id)
         ref = owner.record_ref(identity, version.expires_at)
         writer.publish(writer.prepare(owner, ref, version.capture, now=now), now=now)
-        versions += 1
-        if versions > scope.versions:
-            raise MigrationRefused("The source has more versions than its frozen inventory")
-        if versions % _BATCH_RECORDS == 0:
+        if number % _BATCH_RECORDS == 0:
             verify_consent()
             candidate.checkpoint()
-    if ScopeCounts(messages, versions, events, media) != scope:
-        raise MigrationRefused("The migration did not cover the expected owner relationships")
     return candidate.scope(owner.vault_id, inventory)
+
+
+def _check_request(destination: Path, source_sha256: str, owners: Sequence[int], routing_key: bytes) -> None:
+    if (
+        not destination.is_absolute()
+        or destination.parent.resolve() != destination.parent
+        or not destination.parent.is_dir()
+        or (os.name == "posix" and stat.S_IMODE(destination.parent.stat().st_mode) != 0o700)
+        or os.path.lexists(destination)
+        or not 0 < len(owners) <= 32
+        or len(set(owners)) != len(owners)
+        or not isinstance(source_sha256, str)
+        or not KEY_FINGERPRINT.fullmatch(source_sha256)
+        or not isinstance(routing_key, bytes)
+        or len(routing_key) != 32
+    ):
+        raise MigrationRefused("A new destination and explicit synthetic owner approvals are required")
 
 
 def migrate_rehearsal(
@@ -239,20 +289,7 @@ def migrate_rehearsal(
     clock: Callable[[], int] = lambda: int(time.time()),
 ) -> MigrationReceipt:
     """Publish an inert rehearsal artifact, never an application-selectable Vault."""
-    if (
-        not destination.is_absolute()
-        or destination.parent.resolve() != destination.parent
-        or not destination.parent.is_dir()
-        or (os.name == "posix" and stat.S_IMODE(destination.parent.stat().st_mode) != 0o700)
-        or os.path.lexists(destination)
-        or not 0 < len(consents) <= 32
-        or len({consent.actor.owner_id for consent in consents}) != len(consents)
-        or not isinstance(source_sha256, str)
-        or not KEY_FINGERPRINT.fullmatch(source_sha256)
-        or not isinstance(routing_key, bytes)
-        or len(routing_key) != 32
-    ):
-        raise MigrationRefused("A new destination and explicit synthetic owner approvals are required")
+    _check_request(destination, source_sha256, [consent.actor.owner_id for consent in consents], routing_key)
     try:
         if not hmac.compare_digest(source_fingerprint(source), source_sha256):
             raise MigrationRefused("The stopped source does not match the approved fingerprint")

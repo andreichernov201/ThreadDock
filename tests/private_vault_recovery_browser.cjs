@@ -1,137 +1,13 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
-const { createHash } = require("node:crypto");
 const fs = require("node:fs/promises");
-const http = require("node:http");
 const path = require("node:path");
 const { test } = require("node:test");
-const { chromium } = require("playwright");
 
-const client = path.resolve(__dirname, "../prototypes/private_vault/client");
-const vendor = {
-  "@hpke/core": "/vendor/@hpke/core/esm/mod.js",
-  "@hpke/common": "/vendor/@hpke/common/esm/mod.js",
-  "age-encryption": "/vendor/age-encryption/dist/index.js",
-  "@scure/base": "/vendor/@scure/base/index.js",
-  "@noble/ciphers/": "/vendor/@noble/ciphers/",
-  "@noble/curves/": "/vendor/@noble/curves/",
-  "@noble/hashes/": "/vendor/@noble/hashes/",
-  "@noble/post-quantum/": "/vendor/@noble/post-quantum/",
-};
-const localModules = new Set([
-  "/browser/recovery.mjs",
-  "/browser/timeline.mjs",
-  "/timeline.mjs",
-  "/timeline_entry.mjs",
-  "/timeline_page.mjs",
-  "/recovery.mjs",
-  "/recovery_file.mjs",
-  "/recovery_bundle.mjs",
-  "/hpke_vault.mjs",
-  "/read_attachment.mjs",
-  "/envelope.mjs",
-  "/vault_format.mjs",
-  "/vault_wire.mjs",
-]);
-const scope = {
-  owner_id: 1,
-  vault_id: "79b07f147695460590114e019b31f4c7",
-  key_epoch: 1,
-};
+const { device, digest, hasNoPersistentSecrets, scope, setAccount, withFixture } = require(
+  "./support_private_vault_browser.cjs",
+);
 const otherVault = "cee948e4ca87438fb396807ec7d33593";
-
-function digest(value, format = "hex") {
-  return createHash("sha256").update(value).digest(format);
-}
-
-async function startFixture() {
-  const importMap = JSON.stringify({ imports: vendor });
-  const html = (await fs.readFile(path.join(client, "browser/recovery.html"), "utf8"))
-    .replace(
-      "<!-- FIXTURE_IMPORT_MAP -->",
-      `<script type="importmap">${importMap}</script>`,
-    );
-  const csp = `default-src 'none'; script-src 'self' 'sha256-${digest(importMap, "base64")}'; ` +
-    "connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-  const unexpected = [];
-  const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, "http://fixture.invalid");
-    res.setHeader("Content-Security-Policy", csp);
-    res.setHeader("Cache-Control", "no-store");
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    if (req.method !== "GET" || url.search) {
-      unexpected.push("non-static request");
-      res.writeHead(404).end();
-      return;
-    }
-    if (url.pathname === "/") {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(
-        html,
-      );
-      return;
-    }
-    if (url.pathname === "/favicon.ico") {
-      res.writeHead(204).end();
-      return;
-    }
-    const vendorPath =
-      /^\/vendor\/(?:age-encryption\/dist|@hpke\/(?:core|common)\/esm|@scure\/base|@noble\/(?:ciphers|curves|hashes|post-quantum))\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_.-]+\.js$/
-        .test(url.pathname);
-    if (!localModules.has(url.pathname) && !vendorPath) {
-      unexpected.push("unknown static request");
-      res.writeHead(404).end();
-      return;
-    }
-    const relative = vendorPath ? `node_modules/${url.pathname.slice("/vendor/".length)}` : url.pathname.slice(1);
-    try {
-      const bytes = await fs.readFile(path.join(client, relative));
-      res.writeHead(200, { "Content-Type": "text/javascript" }).end(bytes);
-    } catch {
-      unexpected.push("static asset not found");
-      res.writeHead(404).end();
-    }
-  });
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
-  });
-  return {
-    server,
-    unexpected,
-    origin: `http://127.0.0.1:${server.address().port}`,
-  };
-}
-
-async function device(browser, fixture, recipients, accountScope = scope) {
-  const context = await browser.newContext({
-    acceptDownloads: true,
-    viewport: { width: 390, height: 844 },
-  });
-  const page = await context.newPage();
-  page.setDefaultTimeout(7000);
-  await page.route("**/*", (route) => {
-    if (new URL(route.request().url()).origin === fixture.origin) {
-      return route.continue();
-    }
-    fixture.unexpected.push("remote request");
-    return route.abort();
-  });
-  page.on("pageerror", () => fixture.unexpected.push("page error"));
-  page.on("console", () => fixture.unexpected.push("browser console output"));
-  await page.goto(fixture.origin);
-  await page.waitForFunction(() => globalThis.recoveryFixture);
-  const secure = await page.evaluate(() => isSecureContext && Boolean(crypto.subtle));
-  assert.ok(secure, "Chromium did not provide a secure Web Crypto context");
-  await setAccount(page, accountScope, recipients);
-  return { context, page };
-}
-
-function setAccount(page, context, recipients) {
-  return page.evaluate(
-    ({ context, recipients }) => recoveryFixture.setAccount(context, recipients),
-    { context, recipients },
-  );
-}
 
 function pythonFixture(module, input, ...args) {
   // The sealer receives only public recipients and the synthetic account.
@@ -267,31 +143,6 @@ async function restore(page, backup, code, result) {
   await page.locator(`#status[data-result=${result}]`).waitFor();
   const cleared = await page.locator("#code").evaluate((input) => input.value === "");
   assert.ok(cleared, "The recovery code remained in the form");
-}
-
-function hasNoPersistentSecrets(page) {
-  return page.evaluate(async () =>
-    localStorage.length === 0 && sessionStorage.length === 0 &&
-    !document.cookie &&
-    (await indexedDB.databases()).length === 0 &&
-    (await caches.keys()).length === 0
-  );
-}
-
-async function withFixture(run) {
-  const fixture = await startFixture();
-  let browser;
-  try {
-    const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
-    browser = await chromium.launch(executablePath ? { executablePath } : { channel: "chromium" });
-    await run(browser, fixture);
-  } finally {
-    try {
-      await browser?.close();
-    } finally {
-      await new Promise((resolve) => fixture.server.close(resolve));
-    }
-  }
 }
 
 test(

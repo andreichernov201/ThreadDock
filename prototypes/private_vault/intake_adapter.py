@@ -1,16 +1,32 @@
-"""Connect the disabled Business text path to the existing test vault."""
+"""Private capture for explicitly selected synthetic Business sessions."""
 
 import asyncio
 import hmac
 import json
+import math
+import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
+from contextlib import aclosing
 from dataclasses import dataclass
-from uuid import UUID
+from typing import Protocol
+from uuid import UUID, uuid4
 
-from archive.intake import CapturedMessage, VaultCaptureDenied, VaultCaptureResult
-from archive.private_vault import MissingVaultRecipient, PrivateVaultWriter
-from archive.private_vault_enrollment import VaultAccessDenied
+from archive.intake import VAULT_MEDIA_TYPES, CapturedMessage, VaultCaptureDenied, VaultCaptureResult
+from archive.private_vault import (
+    AuthorWritePermit,
+    MissingVaultRecipient,
+    PrivateVaultWriter,
+    RecordRef,
+    RecordSealer,
+    SealedRecord,
+    VaultRecipient,
+    positive_integer,
+)
+from archive.private_vault_enrollment import VaultAccessDenied, VaultState
+from archive.private_vault_media import Attachment, AttachmentSealer
+from archive.protected import finish_io
+from prototypes.private_vault.attachment_store import CiphertextFiles
 from prototypes.private_vault.sqlite_store import RecordConflict, SQLiteVaultStore
 
 
@@ -19,6 +35,24 @@ class VaultIntakeBinding:
     connection_id: str
     chat_ids: frozenset[int]
     consent_epoch: int
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _CapturePlan:
+    recipient: VaultRecipient
+    attachment: VaultRecipient | None
+    ref: RecordRef
+    author: AuthorWritePermit
+    now: int
+
+
+TELEGRAM_FILE_ID = re.compile(r"[A-Za-z0-9_-]{1,512}")
+
+
+class VaultAttachmentSource(Protocol):
+    def stream(self, file_id: str, *, size: int) -> AsyncGenerator[bytes, None]:
+        """Yield at most one CHUNK_BYTES block at a time; close the upstream on exit."""
+        ...
 
 
 class VaultTextIntake:
@@ -38,8 +72,7 @@ class VaultTextIntake:
         self._routing_key, self._clock = routing_key, clock
 
     def _record_id(self, item: CapturedMessage, vault_id: str) -> str:
-        # Use a keyed tag so a store snapshot alone does not list Telegram routes.
-        # The operator with this routing key can still correlate known routes.
+        # A store snapshot does not contain a list of Telegram routes. A holder of the routing key can correlate known routes.
         route = json.dumps(
             (
                 vault_id,
@@ -57,19 +90,20 @@ class VaultTextIntake:
         digest = hmac.digest(self._routing_key, b"ThreadDock private intake v1\0" + route, "sha256")
         return UUID(bytes=digest[:16], version=4).hex
 
-    async def __call__(self, item: CapturedMessage, authorize: Callable[[], None]) -> VaultCaptureResult:
-        binding = self._bindings.get(item["owner_id"])
+    def _active(self, owner_id: int) -> tuple[VaultState | None, VaultRecipient | None, VaultRecipient | None]:
+        return self._store.status(owner_id), self._store.recipient_for_capture(owner_id), None
+
+    def _plan(self, item: CapturedMessage, authorize: Callable[[], None]) -> _CapturePlan | VaultCaptureResult:
+        owner_id = item["owner_id"]
+        binding = self._bindings.get(owner_id)
         if (
             binding is None
             or binding.connection_id != item["connection_id"]
             or item["source_chat_id"] not in binding.chat_ids
         ):
             raise VaultCaptureDenied("Private intake is not authorized for this connection")
-
         authorize()
-        owner_id = item["owner_id"]
-        state = self._store.status(owner_id)
-        recipient = self._store.recipient_for_capture(owner_id)
+        state, recipient, attachment = self._active(owner_id)
         if (
             state is None
             or recipient is None
@@ -81,28 +115,174 @@ class VaultTextIntake:
         sent_at, changed_at = item["sent_at"], item["changed_at"]
         if not 0 < sent_at <= min(changed_at, now) or changed_at > now + 30:
             return VaultCaptureResult.UNSUPPORTED
-        if sent_at <= state.capture_after or item["sender_id"] is None:
-            return VaultCaptureResult.DENIED
-        record_id = self._record_id(item, recipient.vault_id)
-
-        # A replay does not extend an original message's retention period.
+        sender_id = item["sender_id"]
         original = int(sent_at)
+        if original <= state.capture_after or sender_id is None:
+            return VaultCaptureResult.DENIED
+
         expires_at = None if state.retention_seconds is None else original + state.retention_seconds
         if expires_at is not None and expires_at <= now:
             return VaultCaptureResult.DENIED
-        ref = recipient.record_ref(record_id, expires_at)
+        ref = recipient.record_ref(self._record_id(item, recipient.vault_id), expires_at)
+        author = self._store.prepare_author(ref, sender_id, original)
+        return _CapturePlan(recipient, attachment, ref, author, now)
+
+    async def _prepare(self, plan: _CapturePlan, item: CapturedMessage) -> SealedRecord:
+        return await finish_io(self._writer.prepare, plan.recipient, plan.ref, item, now=plan.now)
+
+    async def __call__(self, item: CapturedMessage, authorize: Callable[[], None]) -> VaultCaptureResult:
+        payload = item["payload"]
+        if payload["media"] or payload["ephemeral"] or payload["protected"]:
+            return VaultCaptureResult.UNSUPPORTED
+        owner_id = item["owner_id"]
         try:
-            author = self._store.prepare_author(ref, item["sender_id"], original)
-            if self._store.get(owner_id, record_id, now=now) is not None:
+            plan = self._plan(item, authorize)
+            if isinstance(plan, VaultCaptureResult):
+                return plan
+            if self._store.get(owner_id, plan.ref.record_id, now=plan.now) is not None:
                 return VaultCaptureResult.REPEATED
-            sealed = await asyncio.to_thread(self._writer.prepare, recipient, ref, item, now=now)
+            sealed = await self._prepare(plan, item)
             authorize()
-            inserted = self._writer.publish(sealed, now=self._clock(), author=author)
+            inserted = self._writer.publish(sealed, now=self._clock(), author=plan.author)
         except (MissingVaultRecipient, VaultAccessDenied):
             raise VaultCaptureDenied("Private vault authorization changed") from None
         except RecordConflict:
-            # The same Bot API update may have won the publication race.
-            if self._store.get(owner_id, record_id, now=self._clock()) is None:
+            if self._store.get(owner_id, plan.ref.record_id, now=self._clock()) is None:
                 raise
             return VaultCaptureResult.REPEATED
         return VaultCaptureResult.STORED if inserted else VaultCaptureResult.REPEATED
+
+
+class PairedVaultIntake(VaultTextIntake):
+    """Text and one bounded, ordinary attachment per authorized Business update."""
+
+    def __init__(
+        self,
+        store: SQLiteVaultStore,
+        record_sealer: RecordSealer,
+        bindings: Mapping[int, VaultIntakeBinding],
+        routing_key: bytes,
+        *,
+        source: VaultAttachmentSource,
+        files: CiphertextFiles,
+        attachment_sealer: AttachmentSealer,
+        max_bytes: int,
+        quota_bytes: int,
+        timeout: float = 30,
+        clock: Callable[[], int] = lambda: int(time.time()),
+    ):
+        if (
+            not positive_integer(max_bytes)
+            or not positive_integer(quota_bytes)
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("Invalid private attachment budget")
+        self._paired = store.paired_writes()
+        super().__init__(store, PrivateVaultWriter(record_sealer, self._paired), bindings, routing_key, clock=clock)
+        self._source, self._files, self._attachment_sealer = source, files, attachment_sealer
+        self._max_bytes, self._quota_bytes, self._timeout = max_bytes, quota_bytes, timeout
+        self._admission = asyncio.BoundedSemaphore(1)
+
+    def _active(self, owner_id: int) -> tuple[VaultState | None, VaultRecipient | None, VaultRecipient | None]:
+        state = self._store.paired_status(owner_id)
+        recipients = self._store.paired_recipients_for_capture(owner_id)
+        return (state, None, None) if recipients is None else (state, recipients.record, recipients.attachment)
+
+    async def capture_media(self, item: CapturedMessage, authorize: Callable[[], None]) -> VaultCaptureResult:
+        payload = item["payload"]
+        if (
+            payload["ephemeral"]
+            or payload["protected"]
+            or len(payload["media"]) != 1
+            or item["captured_from_reply"]
+            or payload["reply_to"] is not None
+            or item["media_group"] is not None
+        ):
+            return VaultCaptureResult.UNSUPPORTED
+        (metadata,) = payload["media"]
+        file_id, size, kind = metadata["file_id"], metadata["size"], metadata["kind"]
+        if (
+            kind not in VAULT_MEDIA_TYPES
+            or not isinstance(file_id, str)
+            or not TELEGRAM_FILE_ID.fullmatch(file_id)
+            or not positive_integer(size)
+            or size > min(self._max_bytes, self._quota_bytes)
+        ):
+            return VaultCaptureResult.UNSUPPORTED
+        try:
+            plan = self._plan(item, authorize)
+            if isinstance(plan, VaultCaptureResult):
+                return plan
+            recipient = plan.attachment
+            if recipient is None:
+                raise VaultCaptureDenied("No paired attachment recipient")
+            if self._admission.locked():
+                return VaultCaptureResult.FAILED
+            ref = recipient.record_ref(uuid4().hex, plan.ref.expires_at)
+            media = Attachment(item["owner_id"], plan.ref.record_id, metadata["filename"], metadata["mime_type"], size)
+            capture = item | {
+                "payload": payload
+                | {
+                    "media": [
+                        {
+                            "attachment_id": ref.record_id,
+                            "kind": kind,
+                            "filename": media.filename,
+                            "mime_type": media.mime_type,
+                            "size": media.size,
+                        }
+                    ]
+                }
+            }
+            async with self._admission:
+                if await self._verified_repeat(plan, authorize):
+                    return VaultCaptureResult.REPEATED
+                record = await self._prepare(plan, capture)
+                if await self._verified_repeat(plan, authorize):
+                    return VaultCaptureResult.REPEATED
+                async with self._files.stage(
+                    recipient,
+                    ref,
+                    media,
+                    self._chunks(file_id, size, authorize),
+                    self._attachment_sealer,
+                    now=plan.now,
+                    max_bytes=self._max_bytes,
+                    timeout=self._timeout,
+                ) as staged:
+                    authorize()
+                    try:
+                        self._paired.append_capture(
+                            record,
+                            staged,
+                            self._files,
+                            now=self._clock(),
+                            author=plan.author,
+                            quota_bytes=self._quota_bytes,
+                        )
+                    except RecordConflict:
+                        if await self._verified_repeat(plan, authorize):
+                            return VaultCaptureResult.REPEATED
+                        raise
+        except (MissingVaultRecipient, VaultAccessDenied):
+            raise VaultCaptureDenied("Private vault authorization changed") from None
+        return VaultCaptureResult.STORED
+
+    async def _verified_repeat(self, plan: _CapturePlan, authorize: Callable[[], None]) -> bool:
+        authorize()
+        stored = self._paired.capture_attachment(plan.ref, now=self._clock(), author=plan.author)
+        if stored is None:
+            return False
+        await finish_io(self._files.verify, stored)
+        authorize()
+        if self._paired.capture_attachment(plan.ref, now=self._clock(), author=plan.author) != stored:
+            raise VaultCaptureDenied("Private capture changed during verification")
+        return True
+
+    async def _chunks(self, file_id: str, size: int, authorize: Callable[[], None]) -> AsyncGenerator[bytes, None]:
+        authorize()
+        async with aclosing(self._source.stream(file_id, size=size)) as chunks:
+            async for chunk in chunks:
+                authorize()
+                yield chunk

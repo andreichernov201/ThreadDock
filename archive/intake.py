@@ -12,6 +12,17 @@ from aiogram.types import Message
 
 from archive.content import message_payload
 
+VAULT_MEDIA_TYPES = frozenset(
+    {
+        ContentType.PHOTO,
+        ContentType.VIDEO,
+        ContentType.VIDEO_NOTE,
+        ContentType.AUDIO,
+        ContentType.VOICE,
+        ContentType.DOCUMENT,
+    }
+)
+
 
 class CapturedMessage(TypedDict):
     owner_id: int
@@ -50,17 +61,24 @@ class VaultCaptureDenied(RuntimeError):
     """The selected vault write must not go ahead."""
 
 
+VaultCapture = Callable[[CapturedMessage, Callable[[], None]], Awaitable[VaultCaptureResult]]
+
+
 @dataclass(frozen=True, slots=True)
 class ArchiveIngressRouting:
     """Trusted application wiring, not a setting clients can submit."""
 
     mode_for: Callable[[int], ArchiveWriteMode | None]
-    write_vault: Callable[[CapturedMessage, Callable[[], None]], Awaitable[VaultCaptureResult]] | None = None
+    write_vault: VaultCapture | None = None
     text_timeout_seconds: float = 5.0
+    write_vault_media: VaultCapture | None = None
+    media_timeout_seconds: float = 30.0
 
     def __post_init__(self) -> None:
-        if not math.isfinite(self.text_timeout_seconds) or self.text_timeout_seconds <= 0:
-            raise ValueError("Invalid private text capture deadline")
+        if any(
+            not math.isfinite(value) or value <= 0 for value in (self.text_timeout_seconds, self.media_timeout_seconds)
+        ):
+            raise ValueError("Invalid private capture deadline")
 
 
 @dataclass(frozen=True, slots=True)

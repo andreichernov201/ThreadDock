@@ -131,6 +131,16 @@ class PrivateVaultPairedTests(IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             VaultKeyPair(alias, self.public.attachment_key)
 
+    def test_off_loop_candidate_cannot_be_submitted_under_another_scope_or_after_expiry(self):
+        plan = self.pair.prepare_enrollment(self.principal, self.public, now=NOW)
+        sealed = self.pair.seal_challenge(plan)
+        with self.assertRaises(VaultAccessDenied):
+            self.pair.publish_challenge(actor(1, "another"), sealed, now=NOW)
+        with self.assertRaises(VaultAccessDenied):
+            self.pair.publish_challenge(self.principal, sealed, now=plan.ref.scope.expires_at)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM private_vault_challenges").fetchone()[0], 0)
+        self.assertEqual(self.pair.publish_challenge(self.principal, sealed, now=NOW), sealed.challenge)
+
     def test_pair_confirmation_is_atomic_role_bound_and_idempotent(self):
         challenge = self.pair.begin_enrollment(self.principal, self.public, now=NOW)
         grace = self.pair.begin_enrollment(actor(1, "another"), keys(2), now=NOW)

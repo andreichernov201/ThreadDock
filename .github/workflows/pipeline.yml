@@ -175,7 +175,9 @@ jobs:
           suites=(prototypes.crypto_lab.test_crypto prototypes.crypto_lab.test_protected_backup
                   prototypes.crypto_lab.test_protected_migrate tests.test_storage_keys
                   tests.test_telegram_identity tests.test_private_vault_http.SignedPrivateVaultTests
-                  tests.test_private_vault_migration_rehearsal)
+                  tests.test_private_vault_migration_rehearsal
+                  tests.test_private_vault_paired_http.SignedPairedHTTPTests.test_real_signatures_allow_each_owner_only_their_own_key_pair
+                  tests.test_private_vault_read_http.CiphertextReadHTTPTests)
           uv run --locked --python 3.13 --group crypto-lab python -m unittest -v "${suites[@]}"
           uv run --locked --python 3.15 --group crypto-lab python -m unittest -v "${suites[@]}"
           uv run --locked --python 3.15 --group crypto-lab python -B -m prototypes.crypto_lab.migration_rehearsal

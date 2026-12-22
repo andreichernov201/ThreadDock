@@ -4,7 +4,9 @@ import { hasFields } from "./vault_wire.mjs";
 export const TIMELINE_PAGE_FORMAT = "threaddock.private-vault.timeline-page.v1";
 export const TIMELINE_PAGE_SIZE = 32;
 const pageFields = ["format", "owner_id", "vault_id", "key_epoch", "cursor", "next_cursor", "records"];
-const maxPageCiphertext = 512 * 1024;
+export const TIMELINE_CIPHERTEXT_BYTES = 512 * 1024;
+export class TimelineAccessLost extends Error {}
+export class TimelineWindowExpired extends Error {}
 
 export function timelineScope(value) {
   const { owner_id, vault_id, key_epoch } = value;
@@ -35,7 +37,7 @@ export function readTimelinePage(page, scope, fingerprint, cursor, seen, now) {
   for (const row of page.records) {
     if (typeof row?.ciphertext === "string") {
       bytes += row.ciphertext.length;
-      if (bytes > maxPageCiphertext) throw new Error("Private timeline page is too large");
+      if (bytes > TIMELINE_CIPHERTEXT_BYTES) throw new Error("Private timeline page is too large");
     }
     if (!hasFields(row, ["ref", "ciphertext"]) || typeof row.ciphertext !== "string" || !validRecordRef(row.ref)) {
       continue;

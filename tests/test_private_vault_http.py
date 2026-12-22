@@ -15,6 +15,7 @@ from aiohttp import ClientTimeout
 from aiohttp.test_utils import TestClient, TestServer
 
 from archive import private_vault_http as http
+from archive import private_vault_http_access as access
 from archive import request_limits
 from archive import telegram_identity as telegram
 from archive.auth import hash_pin, token_hash
@@ -127,10 +128,12 @@ class StatefulPrivateVaultTests(HttpFixture):
                 raise telegram.TelegramIdentityError("Synthetic assertion not accepted")
             return telegram.TelegramIdentity(bot_id, match[raw], int(time.time()), environment)
 
-        self.verify = self.enterContext(patch.object(http, "verify_telegram_identity", side_effect=synthetic))
+        self.verify = self.enterContext(patch.object(access, "verify_telegram_identity", side_effect=synthetic))
 
     async def test_not_mounted_without_injection_or_get(self):
         normal = await self.make_client(None)
+        self.assertNotIn(access.PRIVATE_VAULT_HTTP_ACCESS, normal.server.app)
+        self.assertIsInstance(self.client.server.app[access.PRIVATE_VAULT_HTTP_ACCESS], access.PrivateVaultHTTPAccess)
         for path in ("status", "enrollment/begin", "recovery/begin", "proof/confirm", "capture"):
             await self.request(path, client=normal, status=404)
         async with self.client.get(f"{http.PREFIX}/status", headers=self.first) as response:
@@ -222,7 +225,9 @@ class StatefulPrivateVaultTests(HttpFixture):
         start = self.answer_fields(await self.begin("enrollment"))
         next_app = await self.make_client(self.wiring)
         await self.request("proof/confirm", client=next_app, status=403, **start)
-        await self.plain_post("/api/logout")
+        with patch.object(access._SessionScopes, "drop", autospec=True) as drop:
+            await self.plain_post("/api/logout")
+        self.assertEqual(drop.call_args.args[1], token_hash(self.first["Authorization"][7:]))
         await self.request("proof/confirm", status=401, **start)
         replacement = await self.login(OWNER)
         await self.request("proof/confirm", headers=replacement, status=403, **start)
@@ -234,15 +239,15 @@ class StatefulPrivateVaultTests(HttpFixture):
 
     async def test_rechecks_current_session_after_body_arrives(self):
         started, resume = asyncio.Event(), asyncio.Event()
-        read_body = http._read_body
+        read_body = access._read_body
 
-        async def hold(request, fields):
-            body = await read_body(request, fields)
+        async def hold(request, *, protocol, fields):
+            body = await read_body(request, protocol=protocol, fields=fields)
             started.set()
             await resume.wait()
             return body
 
-        with patch.object(http, "_read_body", side_effect=hold):
+        with patch.object(access, "_read_body", side_effect=hold):
             pending = asyncio.create_task(self.request("enrollment/begin", status=401, recipient=KEY_1))
             try:
                 await asyncio.wait_for(started.wait(), timeout=3)
@@ -269,6 +274,22 @@ class StatefulPrivateVaultTests(HttpFixture):
         self.assertIsNone(self.store.status(OWNER).public_key)
         self.assertIsNone(self.store.recipient_for_capture(OWNER))
 
+    async def test_does_not_return_challenge_after_proof_scope_is_rotated(self):
+        scope = token_hash(self.first["Authorization"][7:])
+        gate = self.client.server.app[access.PRIVATE_VAULT_HTTP_ACCESS]
+        seal = self.sealer.seal
+
+        def rotate_during_seal(*args, **kwargs):
+            ciphertext = seal(*args, **kwargs)
+            gate.revoke(scope)
+            return ciphertext
+
+        with patch.object(self.sealer, "seal", side_effect=rotate_during_seal):
+            denied = await self.request("enrollment/begin", status=401, recipient=KEY_1)
+        self.assertNotIn("ciphertext", denied)
+        self.assertIsNotNone(self.repo.session(self.first["Authorization"][7:]))
+        self.assertIsNone(self.store.status(OWNER).public_key)
+
     async def test_limits_and_protocol_reject_before_crypto_or_persistence(self):
         wrong_csrf = self.first | {"X-CSRF-Token": "wrong"}
         await self.request("status", headers=wrong_csrf, status=403)
@@ -278,14 +299,14 @@ class StatefulPrivateVaultTests(HttpFixture):
         private = "AGE-SECRET-KEY-PQ-1-MUST-NOT-BE-STORED"
         recovery_code = "SYNTHETIC-SENSITIVE-RECOVERY-CODE"
         await self.request("enrollment/begin", status=400, recipient=KEY_1, recovery_code=recovery_code)
-        await self.request("status", status=400, raw="a" * (http.MAX_INIT_DATA + 1))
+        await self.request("status", status=400, raw="a" * (access.MAX_INIT_DATA + 1))
 
         async def chunks():
             for _ in range(7):
                 yield b"a" * 4096
 
         for data, expected in (
-            (b"a" * (http.MAX_BODY + 1), 413),
+            (b"a" * (access.MAX_BODY + 1), 413),
             (chunks(), 413),
             (json.dumps(self.request_body(owner=OWNER))[:-1] + ',"protocol":"duplicate"}', 400),
         ):
@@ -302,14 +323,14 @@ class StatefulPrivateVaultTests(HttpFixture):
     async def test_rate_limit_is_per_owner_and_applied_before_signature_validation(self):
         started_at = time.monotonic()
         with patch.object(request_limits, "time", SimpleNamespace(monotonic=lambda: started_at)):
-            for _ in range(http.OWNER_BURST):
+            for _ in range(access.OWNER_BURST):
                 await self.request("status")
             async with self.client.post(
                 f"{http.PREFIX}/status", headers=self.first, json=self.request_body(owner=OWNER)
             ) as response:
                 self.assertEqual(response.status, 429)
                 self.assertGreater(int(response.headers["Retry-After"]), 0)
-            self.assertEqual(self.verify.call_count, http.OWNER_BURST)
+            self.assertEqual(self.verify.call_count, access.OWNER_BURST)
             await self.request("status", owner=OTHER)
         self.assertFalse(self.sealer.payloads)
 
@@ -403,6 +424,11 @@ class SignedPrivateVaultTests(HttpFixture):
         self.assertFalse(self.store.status(OWNER).capture_enabled)
         self.assert_not_persisted(valid, self.answer_fields(challenge)["answer"])
 
+    async def test_challenge_cannot_outlive_signed_init_data(self):
+        date = int(time.time()) - 270
+        challenge = await self.request("enrollment/begin", raw=self.init_data(date=date), recipient=KEY_1)
+        self.assertEqual(challenge["ref"]["expires_at"], date + telegram.TELEGRAM_IDENTITY_MAX_AGE)
+
     async def test_real_hpke_single_recipient_challenge_is_opened_only_by_its_client(self):
         try:
             from cryptography.exceptions import InvalidTag
@@ -449,7 +475,7 @@ class SignedPrivateVaultTests(HttpFixture):
 
 class VolatileScopeTests(unittest.TestCase):
     def test_scopes_are_bounded_and_do_not_evict_or_revive_live_sessions(self):
-        scopes = http._SessionScopes(capacity=1)
+        scopes = access._SessionScopes(capacity=1)
         first = scopes.get("first-test-session-digest", 10, 1)
         self.assertEqual(scopes.get("first-test-session-digest", 10, 9), first)
         with self.assertRaises(http.web.HTTPTooManyRequests):

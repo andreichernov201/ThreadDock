@@ -35,7 +35,7 @@ class RecordingSealer(FixtureSealer):
         return super().seal(public_key, plaintext, info=info)
 
 
-class ArchiveIngressTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
+class ArchiveIngressFixture(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         super().setUp()
         self.private_path = self.root / "vault-fixture.sqlite3"
@@ -46,7 +46,6 @@ class ArchiveIngressTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.routing_key = b"r" * 32
         self.store = SQLiteVaultStore(self.private, author_key=self.routing_key)
         self.store.initialize_author_policy()
-        self.sealer = RecordingSealer()
         self.clock = NOW
         self.mode = {
             10: ArchiveWriteMode.LEGACY,
@@ -57,7 +56,7 @@ class ArchiveIngressTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             20: VaultIntakeBinding("conn-20", frozenset({120}), 1),
             30: VaultIntakeBinding("conn-30", frozenset({130}), 1),
         }
-        self.writer = PrivateVaultWriter(self.sealer, self.store)
+        self.configure_writer()
         self.adapter = self.build_adapter()
         self.bot = Bot(self.settings.token)
         self.addAsyncCleanup(self.bot.session.close)
@@ -66,7 +65,7 @@ class ArchiveIngressTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             self.database,
             self.bot,
             None,
-            archive_ingress=ArchiveIngressRouting(self.mode.get, self.write, text_timeout_seconds=1),
+            archive_ingress=self.routing(),
         )
         self.dispatcher = Dispatcher(app=self.app)
         archive_router, business_router, download_router = Router(), Router(), Router()
@@ -84,6 +83,16 @@ class ArchiveIngressTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             repo.update_owner(owner, {"enabled": True, "paused": False})
 
         self.vault_session = session(20, now=NOW - 1)
+        self.enabled = self.enroll_owner()
+
+    def configure_writer(self):
+        self.sealer = RecordingSealer()
+        self.writer = PrivateVaultWriter(self.sealer, self.store)
+
+    def routing(self):
+        return ArchiveIngressRouting(self.mode.get, self.write, text_timeout_seconds=1)
+
+    def enroll_owner(self):
         enrollment = VaultEnrollment(self.store, self.sealer)
         challenge = enrollment.begin_enrollment(self.vault_session, "fixture-owner-recipient", now=NOW - 1)
         proof = enrollment.confirm(
@@ -93,7 +102,7 @@ class ArchiveIngressTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             self.sealer.answer(challenge),
             now=NOW - 1,
         )
-        self.enabled = enrollment.set_capture(
+        return enrollment.set_capture(
             self.vault_session,
             expected_epoch=0,
             enabled=True,
@@ -169,6 +178,8 @@ class ArchiveIngressTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                     0,
                 )
 
+
+class ArchiveIngressTests(ArchiveIngressFixture):
     async def test_dispatcher_routes_legacy_and_vault_text_edit_and_replay_separately(self):
         for owner in (10, 20):
             await self.connect(owner)

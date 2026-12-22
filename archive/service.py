@@ -35,6 +35,7 @@ from archive.blobs import (
 from archive.config import PREFETCH_TTL, ArchiveSettings
 from archive.exports import bundle_export, iter_bundle_parts, write_export
 from archive.intake import (
+    VAULT_MEDIA_TYPES,
     ArchiveIngressRoute,
     ArchiveIngressRouting,
     ArchiveWriteMode,
@@ -108,6 +109,7 @@ class ArchiveService:
         self.repository = ArchiveRepository(database)
         self._notifications = ArchiveNotifications(self.repository, bot)
         self._ingress = ingress
+        self._vault_connections_in_flight: dict[int, set[asyncio.Event]] = {}
         self.previews = VideoPreviews(
             settings.ffmpeg,
             RemoteMedia.offline_preview(settings, admission=media_admission)
@@ -173,7 +175,10 @@ class ArchiveService:
         )
 
     def connection_changed(self, connection) -> None:
-        if self._ingress_mode(connection.user.id) is ArchiveWriteMode.LEGACY:
+        owner_id = connection.user.id
+        for capture in self._vault_connections_in_flight.get(owner_id, ()):
+            capture.set()
+        if self._ingress_mode(owner_id) is ArchiveWriteMode.LEGACY:
             self._save_legacy_connection(connection)
 
     async def ensure_connection(self, identifier: str) -> ArchiveIngressRoute | None:
@@ -218,14 +223,19 @@ class ArchiveService:
             logger.warning("private_archive_ingress result=%s operation=%s", result.value, operation)
         return result
 
-    async def _capture_vault_text(
+    async def _capture_vault(
         self, message: Message, *, owner_id: int, edited: bool, update_id: int | None
     ) -> VaultCaptureResult:
         routing = self._ingress
-        if routing is None or routing.write_vault is None:
+        if routing is None:
             return VaultCaptureResult.DENIED
+        media = message.content_type in VAULT_MEDIA_TYPES
         if (
-            message.content_type != ContentType.TEXT
+            (not media and message.content_type != ContentType.TEXT)
+            or (
+                media
+                and (routing.write_vault_media is None or message.media_group_id is not None or message.paid_media)
+            )
             or message.reply_to_message is not None
             or message.from_user is None
             or (edited and message.edit_date is None)
@@ -233,6 +243,13 @@ class ArchiveService:
             or update_id <= 0
         ):
             return VaultCaptureResult.UNSUPPORTED
+        writer = routing.write_vault_media if media else routing.write_vault
+        if writer is None:
+            return VaultCaptureResult.DENIED
+        timeout = routing.media_timeout_seconds if media else routing.text_timeout_seconds
+        changed = asyncio.Event()
+        connection_captures = self._vault_connections_in_flight.setdefault(owner_id, set())
+        connection_captures.add(changed)
         try:
             item = next(
                 captured_messages(
@@ -247,7 +264,7 @@ class ArchiveService:
             if item is None:
                 return VaultCaptureResult.EXCLUDED
             payload = item["payload"]
-            if payload["media"] or payload["ephemeral"] or payload["protected"]:
+            if len(payload["media"]) != int(media) or payload["ephemeral"] or payload["protected"]:
                 return VaultCaptureResult.UNSUPPORTED
 
             connection_id, sender_id = item["connection_id"], item["sender_id"]
@@ -255,7 +272,8 @@ class ArchiveService:
             def authorize() -> None:
                 info = self.database.connection_info(connection_id)
                 if (
-                    self._ingress_mode(owner_id) is not ArchiveWriteMode.VAULT
+                    changed.is_set()
+                    or self._ingress_mode(owner_id) is not ArchiveWriteMode.VAULT
                     or info is None
                     or not info["enabled"]
                     or info["owner_id"] != owner_id
@@ -265,8 +283,8 @@ class ArchiveService:
                     raise VaultCaptureDenied("Private archive authorization changed")
 
             authorize()
-            async with asyncio.timeout(routing.text_timeout_seconds):
-                result = await routing.write_vault(item, authorize)
+            async with asyncio.timeout(timeout):
+                result = await writer(item, authorize)
             return result if isinstance(result, VaultCaptureResult) else VaultCaptureResult.FAILED
         except VaultCaptureDenied:
             return VaultCaptureResult.DENIED
@@ -275,6 +293,10 @@ class ArchiveService:
         except Exception:
             # Do not log exceptions that may contain the incoming update or media reference.
             return VaultCaptureResult.FAILED
+        finally:
+            connection_captures.remove(changed)
+            if not connection_captures:
+                self._vault_connections_in_flight.pop(owner_id)
 
     async def capture(
         self, message: Message, *, edited: bool = False, update_id: int | None = None
@@ -298,7 +320,7 @@ class ArchiveService:
         owner_id = route.owner_id
         operation = "edit" if edited else "message"
         if route.mode is ArchiveWriteMode.VAULT:
-            result = await self._capture_vault_text(message, owner_id=owner_id, edited=edited, update_id=update_id)
+            result = await self._capture_vault(message, owner_id=owner_id, edited=edited, update_id=update_id)
             return self._report_vault_capture(result, operation)
         if route.mode is not ArchiveWriteMode.LEGACY:
             return self._report_vault_capture(VaultCaptureResult.DENIED, operation)

@@ -17,6 +17,7 @@ from archive.private_vault import (
     VaultKeyPair,
     VaultRecipient,
     key_fingerprint,
+    positive_integer,
 )
 from archive.private_vault_enrollment import (
     ChallengeRef,
@@ -488,38 +489,52 @@ class SQLiteVaultStore:
         ref = record.ref
         with self._write():
             state = self._authorize_write(ref, now, paired=paired, role="record")
-            if paired and (not record.ciphertext.startswith(HPKE_MAGIC) or len(record.ciphertext) <= HPKE_OVERHEAD):
-                raise VaultAccessDenied("Paired vault record requires the HPKE format")
-            author_tag = self._authors.authorize_record(ref, author)
-            if author is not None:
-                if not state.capture_after < author.sent_at <= now:
-                    raise VaultAccessDenied("Private record is outside the authorized intake period")
-                duration = state.retention_seconds
-                if ref.expires_at != (None if duration is None else author.sent_at + duration):
-                    raise VaultAccessDenied("Private record has a different retention deadline")
-            inserted = self._db.execute(
-                """INSERT INTO private_vault_records_v2(
-                     vault_id,record_id,key_epoch,consent_epoch,recipient_fingerprint,expires_at,ciphertext,author_tag
-                ) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(vault_id,record_id) DO NOTHING""",
-                (
-                    ref.vault_id,
-                    ref.record_id,
-                    ref.key_epoch,
-                    ref.consent_epoch,
-                    ref.recipient_fingerprint,
-                    ref.expires_at,
-                    record.ciphertext,
-                    author_tag,
-                ),
-            ).rowcount
-            if not inserted:
-                row = self._db.execute(
-                    "SELECT author_tag FROM private_vault_records_v2 WHERE vault_id=? AND record_id=?",
-                    (ref.vault_id, ref.record_id),
-                ).fetchone()
-                if row["author_tag"] != author_tag or self.get(state.owner_id, ref.record_id, now=now) != record:
-                    raise RecordConflict("Private record identity is already in use")
-            return bool(inserted)
+            self._require_record_format(record, paired=paired)
+            author_tag = self._record_author(ref, state, author, now=now)
+            return self._insert_record(record, state.owner_id, author_tag, now=now)
+
+    @staticmethod
+    def _require_record_format(record: SealedRecord, *, paired: bool) -> None:
+        if paired and (not record.ciphertext.startswith(HPKE_MAGIC) or len(record.ciphertext) <= HPKE_OVERHEAD):
+            raise VaultAccessDenied("Paired vault record requires the HPKE format")
+
+    def _record_author(
+        self, ref: RecordRef, state: VaultState, author: AuthorWritePermit | None, *, now: int
+    ) -> bytes | None:
+        author_tag = self._authors.authorize_record(ref, author)
+        if author is not None:
+            if not state.capture_after < author.sent_at <= now:
+                raise VaultAccessDenied("Private record is outside the authorized intake period")
+            duration = state.retention_seconds
+            if ref.expires_at != (None if duration is None else author.sent_at + duration):
+                raise VaultAccessDenied("Private record has a different retention deadline")
+        return author_tag
+
+    def _insert_record(self, record: SealedRecord, owner_id: int, author_tag: bytes | None, *, now: int) -> bool:
+        ref = record.ref
+        inserted = self._db.execute(
+            """INSERT INTO private_vault_records_v2(
+                 vault_id,record_id,key_epoch,consent_epoch,recipient_fingerprint,expires_at,ciphertext,author_tag
+            ) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(vault_id,record_id) DO NOTHING""",
+            (
+                ref.vault_id,
+                ref.record_id,
+                ref.key_epoch,
+                ref.consent_epoch,
+                ref.recipient_fingerprint,
+                ref.expires_at,
+                record.ciphertext,
+                author_tag,
+            ),
+        ).rowcount
+        if not inserted:
+            row = self._db.execute(
+                "SELECT author_tag FROM private_vault_records_v2 WHERE vault_id=? AND record_id=?",
+                (ref.vault_id, ref.record_id),
+            ).fetchone()
+            if row["author_tag"] != author_tag or self.get(owner_id, ref.record_id, now=now) != record:
+                raise RecordConflict("Private record identity is already in use")
+        return bool(inserted)
 
     def get(self, owner_id: int, record_id: str, *, now: int) -> SealedRecord | None:
         """Fetch encrypted content scoped to the verified owner."""
@@ -566,59 +581,126 @@ class SQLiteVaultStore:
         attachment = staged.attachment
         ref = attachment.ref
         with self._write():
-            self._authors.authorize_writer()
-            state = self._authorize_write(ref, now, paired=paired, role="attachment")
-            parent = self.get(state.owner_id, attachment.parent_id, now=now)
-            if (
-                parent is None
-                or parent.ref
-                != replace(
-                    ref,
-                    record_id=attachment.parent_id,
-                    recipient_fingerprint=key_fingerprint(state.public_key),
-                    expires_at=parent.ref.expires_at,
-                )
-                or (
-                    parent.ref.expires_at is not None
-                    and (ref.expires_at is None or ref.expires_at > parent.ref.expires_at)
-                )
-            ):
-                raise VaultAccessDenied("Private attachment parent no longer authorized")
+            state = self._authorize_attachment(attachment, now=now, paired=paired)
             old = self.get_attachment(state.owner_id, ref.record_id, now=now)
             if old is None:
-                # The directory entry becomes durable before committing the index.
-                # A crash in between can leave unindexed ciphertext, never plaintext.
-                if paired:
-                    files.install(staged, required_prefix=AGE_MAGIC)
-                else:
-                    files.install(staged)
-                self._db.execute(
-                    """INSERT INTO private_vault_attachments(vault_id,record_id,parent_id,key_epoch,consent_epoch,
-                       recipient_fingerprint,expires_at,ciphertext_size,ciphertext_sha256) VALUES (?,?,?,?,?,?,?,?,?)""",
-                    (
-                        ref.vault_id,
-                        ref.record_id,
-                        attachment.parent_id,
-                        ref.key_epoch,
-                        ref.consent_epoch,
-                        ref.recipient_fingerprint,
-                        ref.expires_at,
-                        attachment.receipt.size,
-                        attachment.receipt.sha256,
-                    ),
-                )
+                self._insert_attachment(staged, files, paired=paired)
                 return True
             if old != attachment:
                 raise RecordConflict("Private attachment identity is already in use")
-        # A retry checks the durable bytes without holding a SQLite write lock
-        # while reading a potentially large object.
+        # Read potentially large ciphertext without holding a SQLite write lock.
         files.verify(attachment)
         with self._write():
-            self._authors.authorize_writer()
-            state = self._authorize_write(ref, now, paired=paired, role="attachment")
+            state = self._authorize_attachment(attachment, now=now, paired=paired)
             if self.get_attachment(state.owner_id, ref.record_id, now=now) != attachment:
                 raise VaultAccessDenied("Private attachment changed during verification")
         return False
+
+    def _authorize_attachment(self, attachment: StoredAttachment, *, now: int, paired: bool) -> VaultState:
+        self._authors.authorize_writer()
+        ref = attachment.ref
+        state = self._authorize_write(ref, now, paired=paired, role="attachment")
+        parent = self.get(state.owner_id, attachment.parent_id, now=now)
+        if (
+            parent is None
+            or parent.ref
+            != replace(
+                ref,
+                record_id=attachment.parent_id,
+                recipient_fingerprint=key_fingerprint(state.public_key),
+                expires_at=parent.ref.expires_at,
+            )
+            or (
+                parent.ref.expires_at is not None and (ref.expires_at is None or ref.expires_at > parent.ref.expires_at)
+            )
+        ):
+            raise VaultAccessDenied("Private attachment parent no longer authorized")
+        return state
+
+    def _insert_attachment(self, staged: StagedAttachment, files: CiphertextFiles, *, paired: bool) -> None:
+        attachment = staged.attachment
+        ref = attachment.ref
+        # A crash before the index commit can leave an unindexed ciphertext link, never plaintext.
+        if paired:
+            files.install(staged, required_prefix=AGE_MAGIC)
+        else:
+            files.install(staged)
+        self._db.execute(
+            """INSERT INTO private_vault_attachments(vault_id,record_id,parent_id,key_epoch,consent_epoch,
+               recipient_fingerprint,expires_at,ciphertext_size,ciphertext_sha256) VALUES (?,?,?,?,?,?,?,?,?)""",
+            (
+                ref.vault_id,
+                ref.record_id,
+                attachment.parent_id,
+                ref.key_epoch,
+                ref.consent_epoch,
+                ref.recipient_fingerprint,
+                ref.expires_at,
+                attachment.receipt.size,
+                attachment.receipt.sha256,
+            ),
+        )
+
+    def _stored_capture(
+        self, ref: RecordRef, state: VaultState, *, now: int, author_tag: bytes | None
+    ) -> StoredAttachment | None:
+        record = self.get(state.owner_id, ref.record_id, now=now)
+        if record is None:
+            return None
+        rows = self._db.execute(
+            "SELECT * FROM private_vault_attachments WHERE vault_id=? AND parent_id=? LIMIT 2",
+            (ref.vault_id, ref.record_id),
+        ).fetchall()
+        saved_author = self._db.execute(
+            "SELECT author_tag FROM private_vault_records_v2 WHERE vault_id=? AND record_id=?",
+            (ref.vault_id, ref.record_id),
+        ).fetchone()[0]
+        if record.ref != ref or saved_author != author_tag or len(rows) != 1:
+            raise RecordConflict("Private capture identity is already in use")
+        attachment = self._attachment(rows[0])
+        self._authorize_attachment(attachment, now=now, paired=True)
+        return attachment
+
+    def _capture_attachment(self, ref: RecordRef, *, now: int, author: AuthorWritePermit) -> StoredAttachment | None:
+        with self._write():
+            state = self._authorize_write(ref, now, paired=True, role="record")
+            author_tag = self._record_author(ref, state, author, now=now)
+            return self._stored_capture(ref, state, now=now, author_tag=author_tag)
+
+    def _append_capture(
+        self,
+        record: SealedRecord,
+        staged: StagedAttachment,
+        files: CiphertextFiles,
+        *,
+        now: int,
+        author: AuthorWritePermit,
+        quota_bytes: int,
+    ) -> None:
+        """Publish the sealed record and its one attachment in the same index transaction."""
+        ref, child = record.ref, staged.attachment
+        if (
+            child.parent_id != ref.record_id
+            or replace(child.ref, record_id=ref.record_id, recipient_fingerprint=ref.recipient_fingerprint) != ref
+        ):
+            raise ValueError("Private capture attachment does not belong to its record")
+        if not positive_integer(quota_bytes):
+            raise ValueError("Invalid private capture quota")
+        with self._write():
+            state = self._authorize_write(ref, now, paired=True, role="record")
+            self._require_record_format(record, paired=True)
+            author_tag = self._record_author(ref, state, author, now=now)
+            if self._stored_capture(ref, state, now=now, author_tag=author_tag) is not None:
+                raise RecordConflict("Private capture already exists")
+            used = self._db.execute(
+                "SELECT coalesce(sum(ciphertext_size), 0) FROM private_vault_attachments WHERE vault_id=?",
+                (ref.vault_id,),
+            ).fetchone()[0]
+            if used + child.receipt.size > quota_bytes:
+                raise VaultAccessDenied("Private capture exceeds the ciphertext quota")
+            self._insert_record(record, state.owner_id, author_tag, now=now)
+            self._authorize_attachment(child, now=now, paired=True)
+            self._insert_attachment(staged, files, paired=True)
 
     def reconcile_attachments_stopped(self, files: CiphertextFiles) -> int:
         with self._write():
@@ -643,3 +725,19 @@ class PairedVaultWrites:
 
     def append_attachment(self, staged: StagedAttachment, files: CiphertextFiles, *, now: int) -> bool:
         return self._store._append_attachment(staged, files, now=now, paired=True)
+
+    def capture_attachment(self, ref: RecordRef, *, now: int, author: AuthorWritePermit) -> StoredAttachment | None:
+        """Read an authorized immutable receipt, not a verification of the bytes."""
+        return self._store._capture_attachment(ref, now=now, author=author)
+
+    def append_capture(
+        self,
+        record: SealedRecord,
+        staged: StagedAttachment,
+        files: CiphertextFiles,
+        *,
+        now: int,
+        author: AuthorWritePermit,
+        quota_bytes: int,
+    ) -> None:
+        self._store._append_capture(record, staged, files, now=now, author=author, quota_bytes=quota_bytes)

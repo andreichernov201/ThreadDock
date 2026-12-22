@@ -22,6 +22,8 @@ from archive.exports import FORMATS
 from archive.http_params import number
 from archive.previews import VIDEO_FORMATS
 from archive.private_vault_http import PrivateVaultHTTP, PrivateVaultWeb
+from archive.private_vault_http_access import PRIVATE_VAULT_HTTP_ACCESS, PrivateVaultHTTPAccess
+from archive.private_vault_paired_http import PairedPrivateVaultHTTP, PairedPrivateVaultWeb
 from archive.protected import bound_ref
 from archive.request_limits import RequestLimits
 from archive.sessions import ArchiveLocked, current_owner
@@ -132,15 +134,18 @@ def create_web_app(
     *,
     attachment_reader: StreamingBlobStore | None = None,
     private_vault: PrivateVaultWeb | None = None,
+    paired_vault: PairedPrivateVaultWeb | None = None,
 ) -> web.Application:
     repository, config = service.repository, service.config
-    vault_http = (
-        PrivateVaultHTTP(private_vault, repository, bot_id=service.bot.id) if private_vault is not None else None
+    vault_access = (
+        PrivateVaultHTTPAccess(repository, bot_id=service.bot.id)
+        if private_vault is not None or paired_vault is not None
+        else None
     )
 
     def revoke_vault_proofs(request):
-        if vault_http is not None:
-            vault_http.revoke(request["session"]["token_hash"])
+        if vault_access is not None:
+            vault_access.revoke(request["session"]["token_hash"])
 
     # Never infer an identity from client-controlled forwarding headers.
     ingress = RequestLimits(capacity=300, per_minute=1800, max_keys=1)
@@ -434,6 +439,7 @@ def create_web_app(
             repository.db.execute(
                 "DELETE FROM archive_sessions WHERE token_hash=?", (request["session"]["token_hash"],)
             )
+        revoke_vault_proofs(request)
         return web.json_response({"ok": True})
 
     @routes.post("/api/pin")
@@ -849,8 +855,12 @@ def create_web_app(
     app.add_routes(routes)
     app.add_routes(timeline_routes(repository.timeline))
     app.add_routes(detail_routes(repository.detail))
-    if vault_http is not None:
-        app.add_routes(vault_http.routes())
+    if vault_access is not None:
+        app[PRIVATE_VAULT_HTTP_ACCESS] = vault_access
+        if private_vault is not None:
+            app.add_routes(PrivateVaultHTTP(private_vault, vault_access).routes())
+        if paired_vault is not None:
+            app.add_routes(PairedPrivateVaultHTTP(paired_vault, vault_access).routes())
     return app
 
 

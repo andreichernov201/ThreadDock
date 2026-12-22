@@ -81,6 +81,20 @@ class PairDigests:
             raise VaultAccessDenied("Invalid private vault paired digests")
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class PairChallengePlan:
+    actor: VerifiedVaultSession
+    ref: PairChallengeRef
+    keys: VaultKeyPair
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class SealedPairChallenge:
+    plan: PairChallengePlan
+    challenge: PairChallenge
+    digests: PairDigests
+
+
 class PairedEnrollmentStore(Protocol):
     def ensure_pair(self, owner_id: int) -> VaultState: ...
 
@@ -123,24 +137,33 @@ class PairedVaultEnrollment:
         return self._store.paired_status(actor.owner_id)
 
     def begin_enrollment(self, actor: VerifiedVaultSession, keys: VaultKeyPair, *, now: int) -> PairChallenge:
+        plan = self.prepare_enrollment(actor, keys, now=now)
+        return self.publish_challenge(actor, self.seal_challenge(plan), now=now)
+
+    def begin_recovery(self, actor: VerifiedVaultSession, *, now: int) -> PairChallenge:
+        plan = self.prepare_recovery(actor, now=now)
+        return self.publish_challenge(actor, self.seal_challenge(plan), now=now)
+
+    def prepare_enrollment(self, actor: VerifiedVaultSession, keys: VaultKeyPair, *, now: int) -> PairChallengePlan:
         actor.require_current(now)
         if not isinstance(keys, VaultKeyPair):
             raise VaultAccessDenied("Invalid private vault key pair")
         state = self._store.ensure_pair(actor.owner_id)
         if state.public_key is not None:
             raise VaultAccessDenied("Private vault already has a key")
-        return self._issue(actor, state, "enroll", keys, now=now)
+        return self._plan(actor, state, "enroll", keys, now=now)
 
-    def begin_recovery(self, actor: VerifiedVaultSession, *, now: int) -> PairChallenge:
+    def prepare_recovery(self, actor: VerifiedVaultSession, *, now: int) -> PairChallengePlan:
         actor.require_current(now)
         state = self._store.paired_status(actor.owner_id)
         if state is None or state.key_pair is None:
             raise VaultAccessDenied("Private vault has no key pair to recover")
-        return self._issue(actor, state, "recover", state.key_pair, now=now)
+        return self._plan(actor, state, "recover", state.key_pair, now=now)
 
-    def _issue(
-        self, actor: VerifiedVaultSession, state: VaultState, purpose: Purpose, keys: VaultKeyPair, *, now: int
-    ) -> PairChallenge:
+    @staticmethod
+    def _plan(
+        actor: VerifiedVaultSession, state: VaultState, purpose: Purpose, keys: VaultKeyPair, *, now: int
+    ) -> PairChallengePlan:
         scope = ChallengeRef(
             uuid4().hex,
             state.owner_id,
@@ -150,12 +173,25 @@ class PairedVaultEnrollment:
             state.consent_epoch,
             min(actor.expires_at, now + CHALLENGE_TTL),
         )
-        ref = PairChallengeRef.for_keys(scope, keys)
+        return PairChallengePlan(actor, PairChallengeRef.for_keys(scope, keys), keys)
+
+    def seal_challenge(self, plan: PairChallengePlan) -> SealedPairChallenge:
+        """Cryptographic work only. This phase never reads or writes the store."""
+        ref, keys = plan.ref, plan.keys
         answers = PairAnswers(secrets.token_urlsafe(32), secrets.token_urlsafe(32))
         record = self._seal(self._record_sealer, keys.record_key, ref, "record", answers.record)
         attachment = self._seal(self._attachment_sealer, keys.attachment_key, ref, "attachment", answers.attachment)
-        self._store.issue_pair(actor, ref, keys, answers.digests(), now=now)
-        return PairChallenge(ref, record, attachment)
+        return SealedPairChallenge(plan, PairChallenge(ref, record, attachment), answers.digests())
+
+    def publish_challenge(self, actor: VerifiedVaultSession, sealed: SealedPairChallenge, *, now: int) -> PairChallenge:
+        """Persist both digests together after the caller rechecks the live session."""
+        actor.require_current(now)
+        plan = sealed.plan
+        if plan.actor != actor or sealed.challenge.ref != plan.ref:
+            raise VaultAccessDenied("Private vault paired proof scope changed")
+        # The store rechecks the vault owner, both epochs and the expiry in its write transaction.
+        self._store.issue_pair(actor, plan.ref, plan.keys, sealed.digests, now=now)
+        return sealed.challenge
 
     @staticmethod
     def _seal(sealer: RecordSealer, public_key: str, ref: PairChallengeRef, role: Role, answer: str) -> bytes:

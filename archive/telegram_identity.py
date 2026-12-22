@@ -21,7 +21,7 @@ _PUBLIC_KEYS = {
 }
 _MAX_FIELDS = 32
 _MAX_QUERY_BYTES = 16_384
-_MAX_AGE = 300
+TELEGRAM_IDENTITY_MAX_AGE = 300
 _FUTURE_SKEW = 30
 _INVALID_QUERY = re.compile(r"[\x00-\x20\x7f]|%(?![0-9a-fA-F]{2})")
 _FIELD_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -125,7 +125,7 @@ def verify_telegram_identity(
         if not _AUTH_DATE.fullmatch(date_text):
             raise _invalid()
         auth_date = int(date_text)
-        if not -_FUTURE_SKEW <= timestamp - auth_date <= _MAX_AGE:
+        if not -_FUTURE_SKEW <= timestamp - auth_date <= TELEGRAM_IDENTITY_MAX_AGE:
             raise _invalid()
 
         # Telegram signs the decoded field values, not newly serialized JSON.
