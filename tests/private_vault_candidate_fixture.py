@@ -1,0 +1,113 @@
+"""Loopback composition of the actual candidate, with two signed synthetic accounts."""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import socket
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qsl, urlencode
+
+from aiohttp import web
+
+from archive import telegram_identity as telegram
+from archive.auth import hash_pin
+from archive.private_vault_candidate import CandidateAssets, PrivateVaultCandidateWeb
+from archive.private_vault_paired_http import PairedPrivateVaultWeb
+from archive.web import create_web_app
+from prototypes.private_vault.timeline_read_adapter import SQLiteManagedCiphertextHistory
+from tests.private_vault_attachment_fixture import AttachmentReadFixture
+from tests.private_vault_read_fixture import record_id
+
+OWNERS = {41, 42}
+ERASED_AUTHOR = 314
+AUDIO_RECORD = 7
+TEXT_MARKER = "Synthetic candidate visible history"
+ERASE_MARKER = "Synthetic candidate erased history"
+
+
+def launch(fixture: AttachmentReadFixture, owner_id: int, *, age: int = 0, legacy_only: bool = False) -> str:
+    fields = dict(parse_qsl(fixture.assertion(owner_id, age=age)))
+    if legacy_only:
+        fields.pop("signature")
+    signed = "\n".join(f"{key}={value}" for key, value in sorted(fields.items()))
+    secret = hmac.new(b"WebAppData", fixture.service.settings.token.encode(), hashlib.sha256).digest()
+    fields["hash"] = hmac.new(secret, signed.encode(), hashlib.sha256).hexdigest()
+    return urlencode(fields)
+
+
+async def operation(fixture: AttachmentReadFixture, body: dict) -> dict:
+    owner = body["owner"]
+    if owner not in OWNERS:
+        raise ValueError("Invalid fixture account")
+    action = body["op"]
+    if action == "launch":
+        return {"assertion": launch(fixture, owner, age=body.get("age", 0), legacy_only=body.get("legacy_only", False))}
+    if action == "capture":
+        now = int(time.time())
+        state = fixture.vault.paired_status(owner)
+        while now <= state.capture_after:
+            await asyncio.sleep(0.1)
+            now = int(time.time())
+        fixture.add(owner, record_id(1), TEXT_MARKER, born=now, live=True)
+        fixture.add(owner, record_id(2), ERASE_MARKER, born=now + 1, live=True, author=ERASED_AUTHOR)
+        await fixture.add_attachment(owner, AUDIO_RECORD, born=now + 92)
+    elif action == "erase-author":
+        fixture.erase_author(ERASED_AUTHOR)
+    elif action == "revoke":
+        fixture.archive_db.connection.execute("DELETE FROM archive_sessions WHERE owner_id=?", (owner,))
+        fixture.archive_db.connection.commit()
+    else:
+        raise ValueError("Unknown fixture operation")
+    return {"ok": True}
+
+
+async def serve(setup: dict, directory: Path) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as local:
+        local.bind(("127.0.0.1", 0))
+        port = local.getsockname()[1]
+        origin = f"http://127.0.0.1:{port}"
+        fx = AttachmentReadFixture(directory, web_origin=origin, age_path=Path(setup["age"]))
+        try:
+            for owner in OWNERS:
+                fx.service.repository.ensure_owner(owner, "ru")
+            secret, salt = hash_pin("463812")
+            with fx.service.repository.db:
+                fx.service.repository.db.execute(
+                    "UPDATE archive_owners SET pin_hash=?,pin_salt=? WHERE owner_id=42",
+                    (secret, salt),
+                )
+            managed = SQLiteManagedCiphertextHistory(
+                fx.history, witness=fx.witness, expected_erasure=lambda: fx.erasure_checkpoint
+            )
+            assets = CandidateAssets.load(Path(setup["compiled"]), manifest_sha256=setup["manifest"])
+            paired = PairedPrivateVaultWeb(fx.enrollment)
+            default = create_web_app(fx.service)
+            assert all(not resource.canonical.startswith("/private-vault") for resource in default.router.resources())
+            app = create_web_app(
+                fx.service,
+                paired_vault=paired,
+                vault_candidate=PrivateVaultCandidateWeb(assets, views=managed, attachments=fx.reader),
+            )
+            with patch.dict(telegram._PUBLIC_KEYS, fx.pin, clear=True):
+                runner = web.AppRunner(app, access_log=None)
+                await runner.setup()
+                try:
+                    await web.SockSite(runner, local).start()
+                    print(json.dumps({"origin": origin}), flush=True)
+                    while line := await asyncio.to_thread(sys.stdin.buffer.readline):
+                        result = await operation(fx, json.loads(line))
+                        print(json.dumps(result), flush=True)
+                finally:
+                    await runner.cleanup()
+        finally:
+            fx.close()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="vault-candidate-app-") as work:
+        asyncio.run(serve(json.loads(sys.stdin.buffer.readline(16_384)), Path(work)))

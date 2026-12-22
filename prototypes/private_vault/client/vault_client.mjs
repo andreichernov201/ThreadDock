@@ -1,3 +1,5 @@
+import "./browser/candidate.mjs";
+
 export { generateIdentity } from "age-encryption";
 export {
     generateRecordKey,

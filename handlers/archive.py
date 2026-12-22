@@ -27,6 +27,7 @@ async def author_policy(message: Message, app: Application):
         return
     excluded = (message.text or "").split()[0].split("@")[0] == "/optout"
     owners = app.archive.repository.set_author_optout(message.from_user.id, excluded)
+    app.archive.author_policy_changed(message.from_user.id)
     for owner_id in owners:
         app.archive.invalidate_export(owner_id)
     for owner_id in owners:
@@ -47,8 +48,8 @@ async def archive_edit(message: Message, app: Application, event_update: Update)
 
 
 @router.deleted_business_messages()
-async def archive_deleted(event: BusinessMessagesDeleted, app: Application):
-    await app.archive.deleted(event)
+async def archive_deleted(event: BusinessMessagesDeleted, app: Application, event_update: Update):
+    await app.archive.deleted(event, update_id=event_update.update_id)
 
 
 @router.message(

@@ -429,7 +429,7 @@ class NativePairedMediaIngressTests(PairedMediaFixture):
         await self.feed(1, "business_message", legacy)
         await self.feed(2, "business_message", self.message(20, "Paired text remains capturable"))
         self.source.data = PLAIN * 2900
-        await self.feed(3, "business_message", self.video(file_size=len(self.source.data)))
+        await self.feed(3, "business_message", self.video(file_size=len(self.source.data), message_id=22))
         self.assert_counts(2, 1)
         self.assertEqual(self.source.opened, [(FILE_ID, len(self.source.data))])
         self.assertEqual(self.source.closed, 1)

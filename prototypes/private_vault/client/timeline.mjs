@@ -7,14 +7,29 @@ import {
   timelineScope,
   TimelineWindowExpired,
 } from "./timeline_page.mjs";
+import { isOpaqueId } from "./vault_format.mjs";
 import { ciphertextBytes, publicKeyFingerprint } from "./vault_wire.mjs";
 
 const maxPages = 8;
 const unixSeconds = () => Math.floor(Date.now() / 1000);
 
+// Only freshly sealed ordinary capture links have the exact same expiry and epochs as their parent.
+function ordinaryLinks(ref, payload, accepts) {
+  if (payload.protected || payload.ephemeral || Object.hasOwn(payload, "legacy_import")) return [];
+  return payload.media.map(({ attachment_id, mime_type }) =>
+    isOpaqueId(attachment_id) && attachment_id !== ref.record_id &&
+      payload.media.filter((item) => item.attachment_id === attachment_id).length === 1 &&
+      accepts(mime_type)
+      ? { parentRef: ref, attachmentId: attachment_id }
+      : null
+  );
+}
+
 // The adapter is already bound to the verified account. It receives only the
 // page cursor and limit. Search and message details do not call the adapter.
-export async function openPrivateTimeline({ context, recordRecipient, keyPair, readPage, now = unixSeconds }) {
+export async function openPrivateTimeline(
+  { context, recordRecipient, keyPair, readPage, readMedia, now = unixSeconds },
+) {
   const scope = timelineScope(context);
   const initialKeys = { publicKey: keyPair.publicKey, privateKey: keyPair.privateKey };
   const publicKey = await publicRecordKey(initialKeys.publicKey);
@@ -23,7 +38,7 @@ export async function openPrivateTimeline({ context, recordRecipient, keyPair, r
   }
   const fingerprint = await publicKeyFingerprint(publicKey);
   let keys = initialKeys;
-  let adapter = readPage;
+  let adapter = readPage, mediaAdapter = readMedia;
   let operation, cursor = null, complete = false, pages = 0;
   let seen = new Set([null]);
   const versions = new Map();
@@ -48,7 +63,7 @@ export async function openPrivateTimeline({ context, recordRecipient, keyPair, r
   }
 
   function lock() {
-    keys = adapter = undefined;
+    keys = adapter = mediaAdapter = undefined;
     cancel();
   }
 
@@ -94,7 +109,9 @@ export async function openPrivateTimeline({ context, recordRecipient, keyPair, r
             ownerId: scope.owner_id,
           });
           if (!current()) return { status: "cancelled" };
-          staged.push(timelineVersion(row.ref, capture));
+          const version = timelineVersion(row.ref, capture);
+          version.mediaLinks = mediaAdapter ? ordinaryLinks(row.ref, capture.payload, mediaAdapter.accepts) : [];
+          staged.push(version);
         } catch {
           omitted++;
         }
@@ -127,10 +144,33 @@ export async function openPrivateTimeline({ context, recordRecipient, keyPair, r
     }
   }
 
+  function playable(id, index) {
+    const version = versions.get(id);
+    return keys && mediaAdapter && (version?.expires === null || version?.expires > now())
+      ? version.mediaLinks[index] ?? null
+      : null;
+  }
+
+  async function media(id, index, signal) {
+    const link = playable(id, index);
+    if (!link) return null;
+    const blob = await mediaAdapter.open(link, signal);
+    return !signal?.aborted && playable(id, index) === link ? blob : null;
+  }
+
   return Object.freeze({
     next,
     cancel,
     lock,
+    media,
+    canPlay: (id, index) => Boolean(playable(id, index)),
+    expiresSoonest() {
+      let earliest = Infinity;
+      for (const { expires } of versions.values()) {
+        if (expires !== null && expires > now()) earliest = Math.min(earliest, expires);
+      }
+      return earliest;
+    },
     nextWindow() {
       if (!keys || operation || complete || pages < maxPages) return false;
       clearWindow(cursor);

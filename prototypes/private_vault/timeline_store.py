@@ -155,7 +155,9 @@ class SQLiteCiphertextHistory:
             eligible = self._db.execute(
                 """SELECT r.author_tag FROM private_vault_ordinary_captures c
                    JOIN private_vault_records_v2 r ON (r.vault_id,r.record_id)=(c.vault_id,?)
-                   WHERE (c.vault_id,c.record_id)=(?,?) AND r.author_tag IS NOT NULL""",
+                   WHERE (c.vault_id,c.record_id)=(?,?) AND r.author_tag IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM private_vault_live_history h
+                       WHERE (h.vault_id,h.record_id)=(r.vault_id,r.record_id) AND h.retained=0)""",
                 (parent_ref.record_id, scope.vault_id, child_ref.record_id),
             ).fetchone()
             if eligible is None:
@@ -213,6 +215,8 @@ class SQLiteCiphertextHistory:
                WHERE v.owner_id=? AND r.vault_id=? AND v.key_epoch=r.key_epoch AND r.key_epoch=?
                AND r.recipient_fingerprint=? AND r.record_id>? AND r.author_tag IS NOT NULL
                AND (r.expires_at IS NULL OR r.expires_at>?)
+               AND NOT EXISTS (SELECT 1 FROM private_vault_live_history h
+                   WHERE (h.vault_id,h.record_id)=(r.vault_id,r.record_id) AND h.retained=0)
                ORDER BY r.record_id LIMIT ?""",
             (
                 MAX_RECORD_BYTES + HPKE_OVERHEAD,

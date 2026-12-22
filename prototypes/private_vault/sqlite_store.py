@@ -29,6 +29,7 @@ from archive.private_vault_enrollment import (
 )
 from archive.private_vault_media import CiphertextFile
 from archive.private_vault_pairs import PairChallengeRef, PairDigests, Role
+from archive.private_vault_retention import MAX_HISTORY_POSITION, CaptureHistoryChange, CaptureHistoryHead
 from prototypes.private_vault.attachment_store import CiphertextFiles, StagedAttachment, StoredAttachment
 from prototypes.private_vault.author_policy import (
     AUTHOR_POLICY_SCHEMA,
@@ -40,7 +41,7 @@ from prototypes.private_vault.author_policy import (
 from prototypes.private_vault.erasure_types import ERASURE_APPLIED_SCHEMA
 
 EXPERIMENT_SCHEMA = (
-    """
+    f"""
 CREATE TABLE private_vaults (
  owner_id INTEGER PRIMARY KEY,
  vault_id TEXT NOT NULL UNIQUE,
@@ -103,6 +104,20 @@ CREATE TABLE private_vault_attachments (
  FOREIGN KEY (vault_id,parent_id) REFERENCES private_vault_records_v2(vault_id,record_id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX private_vault_attachment_parent ON private_vault_attachments(vault_id,parent_id);
+CREATE TABLE private_vault_live_history (
+ vault_id TEXT NOT NULL,
+ record_id TEXT NOT NULL,
+ route_id TEXT NOT NULL,
+ sent_at INTEGER NOT NULL,
+ changed_at INTEGER NOT NULL,
+ context_until INTEGER NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('initial','edit','deleted')),
+ position INTEGER NOT NULL CHECK(position BETWEEN 1 AND {MAX_HISTORY_POSITION}),
+ retained INTEGER NOT NULL CHECK(retained IN (0,1)),
+ PRIMARY KEY (vault_id,record_id),
+ FOREIGN KEY (vault_id,record_id) REFERENCES private_vault_records_v2(vault_id,record_id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX private_vault_live_route ON private_vault_live_history(vault_id,route_id,position DESC);
 CREATE TABLE private_vault_ordinary_captures (
  vault_id TEXT NOT NULL,
  record_id TEXT NOT NULL,
@@ -675,6 +690,101 @@ class SQLiteVaultStore:
             author_tag = self._record_author(ref, state, author, now=now)
             return self._stored_capture(ref, state, now=now, author_tag=author_tag)
 
+    def _history_head(self, ref: RecordRef, route_id: str, *, now: int) -> CaptureHistoryHead | None:
+        row = self._db.execute(
+            """SELECT r.record_id,r.expires_at,r.author_tag,h.sent_at,h.changed_at,h.kind,h.position
+               FROM private_vault_live_history h JOIN private_vault_records_v2 r
+               ON (r.vault_id,r.record_id)=(h.vault_id,h.record_id)
+               WHERE h.vault_id=? AND h.route_id=? AND r.key_epoch=? AND r.consent_epoch=?
+               AND r.recipient_fingerprint=? AND (r.expires_at IS NULL OR r.expires_at>?)
+               AND (h.retained=1 OR h.context_until>?)
+               ORDER BY h.position DESC LIMIT 1""",
+            (ref.vault_id, route_id, ref.key_epoch, ref.consent_epoch, ref.recipient_fingerprint, now, now),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["author_tag"] is None:
+            raise VaultAccessDenied("Private capture history lacks author evidence")
+        return CaptureHistoryHead(
+            replace(ref, record_id=row["record_id"], expires_at=row["expires_at"]),
+            row["sent_at"],
+            row["changed_at"],
+            row["kind"],
+            row["position"],
+            row["author_tag"],
+        )
+
+    def _check_history(
+        self, ref: RecordRef, change: CaptureHistoryChange, author: AuthorWritePermit, *, now: int
+    ) -> None:
+        previous = self._history_head(ref, change.route_id, now=now)
+        if (
+            previous != change.previous
+            or author.sent_at != change.sent_at
+            or change.changed_at > now + 30
+            or (ref.expires_at is not None and change.context_until > ref.expires_at)
+            or (previous is None and (change.kind == "deleted" or change.context_until <= now))
+            or (
+                previous is not None
+                and (
+                    previous.kind == "deleted"
+                    or change.kind == "initial"
+                    or previous.sent_at != change.sent_at
+                    or previous.author_tag != author.vault_tag
+                    or previous.changed_at > change.changed_at
+                )
+            )
+        ):
+            raise VaultAccessDenied("Private capture history changed before publication")
+
+    def _publish_history(self, ref: RecordRef, change: CaptureHistoryChange, author_tag: bytes) -> None:
+        retained = change.kind != "initial"
+        self._db.execute(
+            """INSERT INTO private_vault_live_history
+               (vault_id,record_id,route_id,sent_at,changed_at,context_until,kind,position,retained)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (
+                ref.vault_id,
+                ref.record_id,
+                change.route_id,
+                change.sent_at,
+                change.changed_at,
+                change.context_until,
+                change.kind,
+                change.position,
+                retained,
+            ),
+        )
+        if retained:
+            self._db.execute(
+                """UPDATE private_vault_live_history SET retained=1 WHERE vault_id=? AND route_id=?
+                   AND record_id IN (SELECT record_id FROM private_vault_records_v2
+                   WHERE vault_id=? AND key_epoch=? AND consent_epoch=? AND recipient_fingerprint=? AND author_tag=?)""",
+                (
+                    ref.vault_id,
+                    change.route_id,
+                    ref.vault_id,
+                    ref.key_epoch,
+                    ref.consent_epoch,
+                    ref.recipient_fingerprint,
+                    author_tag,
+                ),
+            )
+
+    def _append_history(
+        self, record: SealedRecord, change: CaptureHistoryChange, *, now: int, author: AuthorWritePermit
+    ) -> bool:
+        ref = record.ref
+        with self._write():
+            state = self._authorize_write(ref, now, paired=True, role="record")
+            self._require_record_format(record, paired=True)
+            tag = self._record_author(ref, state, author, now=now)
+            self._check_history(ref, change, author, now=now)
+            inserted = self._insert_record(record, state.owner_id, tag, now=now)
+            if inserted:
+                self._publish_history(ref, change, author.vault_tag)
+            return inserted
+
     def _append_capture(
         self,
         record: SealedRecord,
@@ -684,6 +794,7 @@ class SQLiteVaultStore:
         now: int,
         author: AuthorWritePermit,
         quota_bytes: int,
+        history: CaptureHistoryChange | None = None,
     ) -> None:
         """Publish the sealed record and its one attachment in the same index transaction."""
         ref, child = record.ref, staged.attachment
@@ -706,6 +817,8 @@ class SQLiteVaultStore:
             ).fetchone()[0]
             if used + child.receipt.size > quota_bytes:
                 raise VaultAccessDenied("Private capture exceeds the ciphertext quota")
+            if history is not None:
+                self._check_history(ref, history, author, now=now)
             self._insert_record(record, state.owner_id, author_tag, now=now)
             self._authorize_attachment(child, now=now, paired=True)
             self._insert_attachment(staged, files, paired=True)
@@ -713,6 +826,8 @@ class SQLiteVaultStore:
                 "INSERT INTO private_vault_ordinary_captures(vault_id,record_id) VALUES (?,?)",
                 (child.ref.vault_id, child.ref.record_id),
             )
+            if history is not None:
+                self._publish_history(ref, history, author.vault_tag)
 
     def reconcile_attachments_stopped(self, files: CiphertextFiles) -> int:
         with self._write():
@@ -723,7 +838,12 @@ class SQLiteVaultStore:
         with self._write():
             self._purge_challenges(now)
             self._db.execute("DELETE FROM private_vault_attachments WHERE expires_at<=?", (now,))
-            return self._db.execute("DELETE FROM private_vault_records_v2 WHERE expires_at<=?", (now,)).rowcount
+            return self._db.execute(
+                """DELETE FROM private_vault_records_v2 AS r WHERE expires_at<=? OR EXISTS (
+                   SELECT 1 FROM private_vault_live_history h WHERE (h.vault_id,h.record_id)=(r.vault_id,r.record_id)
+                   AND h.retained=0 AND h.context_until<=?)""",
+                (now, now),
+            ).rowcount
 
 
 class PairedVaultWrites:
@@ -742,6 +862,14 @@ class PairedVaultWrites:
         """Read an authorized immutable receipt, not a verification of the bytes."""
         return self._store._capture_attachment(ref, now=now, author=author)
 
+    def history_head(self, ref: RecordRef, route_id: str, *, now: int) -> CaptureHistoryHead | None:
+        return self._store._history_head(ref, route_id, now=now)
+
+    def append_history(
+        self, record: SealedRecord, change: CaptureHistoryChange, *, now: int, author: AuthorWritePermit
+    ) -> bool:
+        return self._store._append_history(record, change, now=now, author=author)
+
     def append_capture(
         self,
         record: SealedRecord,
@@ -751,5 +879,8 @@ class PairedVaultWrites:
         now: int,
         author: AuthorWritePermit,
         quota_bytes: int,
+        history: CaptureHistoryChange | None = None,
     ) -> None:
-        self._store._append_capture(record, staged, files, now=now, author=author, quota_bytes=quota_bytes)
+        self._store._append_capture(
+            record, staged, files, now=now, author=author, quota_bytes=quota_bytes, history=history
+        )

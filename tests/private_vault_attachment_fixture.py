@@ -122,7 +122,8 @@ class AttachmentReadFixture(CiphertextReadFixture):
         writer_port = self.vault.paired_writes()
         peers = self.vault.paired_recipients_for_capture(owner_id)
         item = capture(owner_id, "Synthetic private attachment", number, edited=False, fixture_time=now)
-        parent = peers.record.record_ref(record_id(number), int(item["sent_at"]) + 600)
+        retention = self.vault.paired_status(owner_id).retention_seconds
+        parent = peers.record.record_ref(record_id(number), int(item["sent_at"]) + retention)
         child = peers.attachment.record_ref(record_id(number + 100), parent.expires_at)
         media = Attachment(owner_id, parent.record_id, MEDIA_FILENAME, MEDIA_TYPE, len(data), protected=not ordinary)
         item["payload"]["media"] = [

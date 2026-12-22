@@ -315,8 +315,10 @@ def _transfer(
     return receipt
 
 
-def _copy_objects(source: Path, target: Path, inventory: VaultInventory) -> None:
-    _entries(source, {item.object_name for item in inventory.attachments})
+def _copy_objects(
+    source: Path, target: Path, inventory: VaultInventory, *, source_inventory: VaultInventory | None = None
+) -> None:
+    _entries(source, {item.object_name for item in (source_inventory or inventory).attachments})
     target_files = CiphertextFiles(target)
     for item in inventory.attachments:
         with _new_file(target_files.path(item)) as output:
@@ -391,6 +393,16 @@ def _verify_author_history(db: sqlite3.Connection, evidence: ErasureEvidence, au
         db.row_factory = row_factory
 
 
+def _discard_unretained_context(db: sqlite3.Connection) -> int:
+    db.execute("PRAGMA foreign_keys=ON")
+    with db:
+        return db.execute(
+            """DELETE FROM private_vault_records_v2 AS r WHERE EXISTS (
+               SELECT 1 FROM private_vault_live_history h
+               WHERE (h.vault_id,h.record_id)=(r.vault_id,r.record_id) AND h.retained=0)"""
+        ).rowcount
+
+
 def backup_stopped(
     source: sqlite3.Connection,
     files: CiphertextFiles,
@@ -417,10 +429,12 @@ def backup_stopped(
                 pass
             with closing(sqlite3.connect(snapshot)) as db:
                 source.backup(db)
-                inventory = _inventory(db)
                 _verify_author_history(db, evidence, author_key)
+                source_inventory = _inventory(db)
+                removed = _discard_unretained_context(db)
+                inventory = _inventory(db) if removed else source_inventory
                 _freeze(db)
-            _copy_objects(files.root, destination / OBJECTS, inventory)
+            _copy_objects(files.root, destination / OBJECTS, inventory, source_inventory=source_inventory)
             manifest = inventory.manifest(checkpoint, _transfer(snapshot, None))
             _publish_marker(destination / MANIFEST, manifest)
             return hashlib.sha256(manifest).hexdigest()

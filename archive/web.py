@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
 from aiohttp import web
@@ -32,6 +33,9 @@ from archive.timezones import date_bounds
 from core import texts as T
 from core.errors import MediaError
 from services.processes import remove_directory
+
+if TYPE_CHECKING:
+    from archive.private_vault_candidate import PrivateVaultCandidateWeb
 
 ASSETS = Path(__file__).parent / "web"
 logger = logging.getLogger(__name__)
@@ -135,7 +139,10 @@ def create_web_app(
     attachment_reader: StreamingBlobStore | None = None,
     private_vault: PrivateVaultWeb | None = None,
     paired_vault: PairedPrivateVaultWeb | None = None,
+    vault_candidate: "PrivateVaultCandidateWeb | None" = None,
 ) -> web.Application:
+    if vault_candidate is not None and paired_vault is None:
+        raise ValueError("The Vault candidate needs paired enrollment")
     repository, config = service.repository, service.config
     vault_access = (
         PrivateVaultHTTPAccess(repository, bot_id=service.bot.id)
@@ -258,12 +265,15 @@ def create_web_app(
 
     def response_headers(request, response):
         response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org",
+        )
         response.headers.update(
             {
                 "X-Operation-Id": request[OPERATION],
                 "X-Content-Type-Options": "nosniff",
                 "Referrer-Policy": "no-referrer",
-                "Content-Security-Policy": "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org",
                 "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
             }
         )
@@ -861,6 +871,8 @@ def create_web_app(
             app.add_routes(PrivateVaultHTTP(private_vault, vault_access).routes())
         if paired_vault is not None:
             app.add_routes(PairedPrivateVaultHTTP(paired_vault, vault_access).routes())
+            if vault_candidate is not None:
+                app.add_routes(vault_candidate.routes(vault_access))
     return app
 
 

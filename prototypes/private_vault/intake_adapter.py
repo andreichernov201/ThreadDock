@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID, uuid4
 
-from archive.intake import VAULT_MEDIA_TYPES, CapturedMessage, VaultCaptureDenied, VaultCaptureResult
+from archive.intake import VAULT_MEDIA_TYPES, CapturedDeletion, CapturedMessage, VaultCaptureDenied, VaultCaptureResult
 from archive.private_vault import (
     AuthorWritePermit,
     MissingVaultRecipient,
@@ -25,8 +25,10 @@ from archive.private_vault import (
 )
 from archive.private_vault_enrollment import VaultAccessDenied, VaultState
 from archive.private_vault_media import Attachment, AttachmentSealer
+from archive.private_vault_retention import CaptureHistoryChange
 from archive.protected import finish_io
 from prototypes.private_vault.attachment_store import CiphertextFiles
+from prototypes.private_vault.intake_history import IntakeHistory
 from prototypes.private_vault.sqlite_store import RecordConflict, SQLiteVaultStore
 
 
@@ -93,16 +95,12 @@ class VaultTextIntake:
     def _active(self, owner_id: int) -> tuple[VaultState | None, VaultRecipient | None, VaultRecipient | None]:
         return self._store.status(owner_id), self._store.recipient_for_capture(owner_id), None
 
-    def _plan(self, item: CapturedMessage, authorize: Callable[[], None]) -> _CapturePlan | VaultCaptureResult:
-        owner_id = item["owner_id"]
+    def _authorized_scope(
+        self, owner_id: int, connection_id: str, source_chat_id: int
+    ) -> tuple[VaultState, VaultRecipient, VaultRecipient | None]:
         binding = self._bindings.get(owner_id)
-        if (
-            binding is None
-            or binding.connection_id != item["connection_id"]
-            or item["source_chat_id"] not in binding.chat_ids
-        ):
+        if binding is None or binding.connection_id != connection_id or source_chat_id not in binding.chat_ids:
             raise VaultCaptureDenied("Private intake is not authorized for this connection")
-        authorize()
         state, recipient, attachment = self._active(owner_id)
         if (
             state is None
@@ -111,6 +109,13 @@ class VaultTextIntake:
             or binding.consent_epoch != recipient.consent_epoch
         ):
             raise VaultCaptureDenied("Private intake has no active consent")
+        return state, recipient, attachment
+
+    def _plan(self, item: CapturedMessage, authorize: Callable[[], None]) -> _CapturePlan | VaultCaptureResult:
+        authorize()
+        state, recipient, attachment = self._authorized_scope(
+            item["owner_id"], item["connection_id"], item["source_chat_id"]
+        )
         now = self._clock()
         sent_at, changed_at = item["sent_at"], item["changed_at"]
         if not 0 < sent_at <= min(changed_at, now) or changed_at > now + 30:
@@ -183,11 +188,98 @@ class PairedVaultIntake(VaultTextIntake):
         self._source, self._files, self._attachment_sealer = source, files, attachment_sealer
         self._max_bytes, self._quota_bytes, self._timeout = max_bytes, quota_bytes, timeout
         self._admission = asyncio.BoundedSemaphore(1)
+        self._history = IntakeHistory(self._paired, routing_key)
 
     def _active(self, owner_id: int) -> tuple[VaultState | None, VaultRecipient | None, VaultRecipient | None]:
         state = self._store.paired_status(owner_id)
         recipients = self._store.paired_recipients_for_capture(owner_id)
         return (state, None, None) if recipients is None else (state, recipients.record, recipients.attachment)
+
+    @staticmethod
+    def _event_capture(item: CapturedMessage, change: CaptureHistoryChange) -> CapturedMessage:
+        if change.kind == "edit" and change.previous is None:
+            return {**item, "original_missing": True}
+        return item
+
+    def author_policy_changed(self, author_id: int) -> None:
+        self._history.forget_author(author_id)
+
+    def connection_changed(self, owner_id: int) -> None:
+        self._history.forget_connection(owner_id)
+
+    async def __call__(self, item: CapturedMessage, authorize: Callable[[], None]) -> VaultCaptureResult:
+        payload = item["payload"]
+        if payload["media"] or payload["ephemeral"] or payload["protected"]:
+            return VaultCaptureResult.UNSUPPORTED
+        try:
+            plan = self._plan(item, authorize)
+            if isinstance(plan, VaultCaptureResult):
+                return plan
+            if self._store.get(item["owner_id"], plan.ref.record_id, now=plan.now) is not None:
+                return VaultCaptureResult.REPEATED
+            observed = self._history.observe(item, plan.recipient, plan.ref, now=plan.now)
+            if isinstance(observed, VaultCaptureResult):
+                return observed
+            sealed = await self._prepare(plan, self._event_capture(item, observed.change))
+            authorize()
+            now = self._clock()
+            self._history.require_current(observed, now=now)
+            if self._paired.append_history(sealed, observed.change, now=now, author=plan.author):
+                self._history.remember(observed, plan.ref, item["owner_id"])
+                return VaultCaptureResult.STORED
+        except (MissingVaultRecipient, VaultAccessDenied):
+            raise VaultCaptureDenied("Private vault authorization changed") from None
+        return VaultCaptureResult.REPEATED
+
+    async def delete(self, item: CapturedDeletion, authorize: Callable[[int | None], None]) -> VaultCaptureResult:
+        try:
+            authorize(None)
+            state, recipient, _ = self._authorized_scope(item.owner_id, item.connection_id, item.source_chat_id)
+            now = self._clock()
+            known = self._history.prior_deletion(item, recipient, now=now)
+            if isinstance(known, VaultCaptureResult):
+                return known
+            observed, ref = known
+            change, sender_id = observed.change, observed.author_id
+            if change.sent_at <= state.capture_after:
+                raise VaultCaptureDenied("Private message predates the current consent")
+            authorize(sender_id)
+            capture = CapturedMessage(
+                owner_id=item.owner_id,
+                connection_id=item.connection_id,
+                source_chat_id=item.source_chat_id,
+                title=item.title,
+                username=item.username,
+                telegram_id=item.telegram_id,
+                sent_at=change.sent_at,
+                changed_at=now,
+                outgoing=sender_id == item.owner_id,
+                sender_id=sender_id,
+                media_group=None,
+                payload={
+                    "body": "",
+                    "media": [],
+                    "protected": False,
+                    "ephemeral": False,
+                    "temporary_kind": None,
+                    "reply_to": None,
+                },
+                captured_from_reply=False,
+                edited_update=False,
+                update_id=item.update_id,
+                deleted_update=True,
+            )
+            author = self._store.prepare_author(ref, sender_id, change.sent_at)
+            sealed = await self._prepare(_CapturePlan(recipient, None, ref, author, now), capture)
+            authorize(sender_id)
+            now = self._clock()
+            self._history.require_current(observed, now=now)
+            if self._paired.append_history(sealed, change, now=now, author=author):
+                self._history.remember(observed, ref, item.owner_id)
+                return VaultCaptureResult.STORED
+            return VaultCaptureResult.REPEATED
+        except (MissingVaultRecipient, VaultAccessDenied):
+            raise VaultCaptureDenied("Private vault authorization changed") from None
 
     async def capture_media(self, item: CapturedMessage, authorize: Callable[[], None]) -> VaultCaptureResult:
         payload = item["payload"]
@@ -238,7 +330,10 @@ class PairedVaultIntake(VaultTextIntake):
             async with self._admission:
                 if await self._verified_repeat(plan, authorize):
                     return VaultCaptureResult.REPEATED
-                record = await self._prepare(plan, capture)
+                observed = self._history.observe(item, plan.recipient, plan.ref, now=plan.now)
+                if isinstance(observed, VaultCaptureResult):
+                    return observed
+                record = await self._prepare(plan, self._event_capture(capture, observed.change))
                 if await self._verified_repeat(plan, authorize):
                     return VaultCaptureResult.REPEATED
                 async with self._files.stage(
@@ -252,19 +347,23 @@ class PairedVaultIntake(VaultTextIntake):
                     timeout=self._timeout,
                 ) as staged:
                     authorize()
+                    now = self._clock()
+                    self._history.require_current(observed, now=now)
                     try:
                         self._paired.append_capture(
                             record,
                             staged,
                             self._files,
-                            now=self._clock(),
+                            now=now,
                             author=plan.author,
                             quota_bytes=self._quota_bytes,
+                            history=observed.change,
                         )
                     except RecordConflict:
                         if await self._verified_repeat(plan, authorize):
                             return VaultCaptureResult.REPEATED
                         raise
+                    self._history.remember(observed, plan.ref, item["owner_id"])
         except (MissingVaultRecipient, VaultAccessDenied):
             raise VaultCaptureDenied("Private vault authorization changed") from None
         return VaultCaptureResult.STORED

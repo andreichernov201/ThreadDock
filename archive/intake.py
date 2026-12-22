@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from aiogram.enums import ContentType
 from aiogram.types import Message
@@ -40,6 +40,19 @@ class CapturedMessage(TypedDict):
     captured_from_reply: bool
     edited_update: bool
     update_id: int | None
+    deleted_update: NotRequired[bool]
+    original_missing: NotRequired[bool]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class CapturedDeletion:
+    owner_id: int
+    connection_id: str
+    source_chat_id: int
+    telegram_id: int
+    title: str
+    username: str
+    update_id: int
 
 
 class ArchiveWriteMode(Enum):
@@ -50,6 +63,8 @@ class ArchiveWriteMode(Enum):
 class VaultCaptureResult(Enum):
     STORED = "stored"
     REPEATED = "repeated"
+    UNCHANGED = "unchanged"
+    UNRESOLVED = "unresolved"
     EXCLUDED = "excluded"
     UNSUPPORTED = "unsupported"
     DENIED = "denied"
@@ -62,6 +77,7 @@ class VaultCaptureDenied(RuntimeError):
 
 
 VaultCapture = Callable[[CapturedMessage, Callable[[], None]], Awaitable[VaultCaptureResult]]
+VaultDeletion = Callable[[CapturedDeletion, Callable[[int | None], None]], Awaitable[VaultCaptureResult]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +89,9 @@ class ArchiveIngressRouting:
     text_timeout_seconds: float = 5.0
     write_vault_media: VaultCapture | None = None
     media_timeout_seconds: float = 30.0
+    delete_vault: VaultDeletion | None = None
+    invalidate_vault_author: Callable[[int], None] | None = None
+    invalidate_vault_connection: Callable[[int], None] | None = None
 
     def __post_init__(self) -> None:
         if any(

@@ -64,6 +64,8 @@ export function timelineVersion(ref, capture) {
     title,
     outgoing,
     edited_update,
+    deleted_update = false,
+    original_missing = false,
     captured_from_reply,
     update_id,
     payload,
@@ -76,6 +78,8 @@ export function timelineVersion(ref, capture) {
     !boundedText(title, 500) || typeof outgoing !== "boolean" ||
     typeof edited_update !== "boolean" || typeof captured_from_reply !== "boolean" ||
     !(update_id === null || Number.isSafeInteger(update_id) && update_id > 0) ||
+    typeof deleted_update !== "boolean" || typeof original_missing !== "boolean" ||
+    (deleted_update && (edited_update || original_missing)) || (original_missing && !edited_update) ||
     !payload || typeof payload.body !== "string" || typeof payload.protected !== "boolean" ||
     typeof payload.ephemeral !== "boolean" || !temporaryKinds.has(payload.temporary_kind) ||
     payload.ephemeral !== (payload.temporary_kind !== null) ||
@@ -84,9 +88,12 @@ export function timelineVersion(ref, capture) {
     throw new Error("Invalid private timeline entry");
   }
   const history = importedHistory(payload);
+  if ((deleted_update || original_missing) && (history || update_id === null)) {
+    throw new Error("Invalid live private timeline event");
+  }
   const view = Object.freeze({
     id: ref.record_id,
-    kind: edited_update ? "edit" : "new",
+    kind: deleted_update ? "deleted" : edited_update ? "edit" : "new",
     sent_at,
     changed_at,
     title,
@@ -97,6 +104,7 @@ export function timelineVersion(ref, capture) {
     temporary_kind: payload.temporary_kind,
     media: Object.freeze(payload.media.map(attachment)),
     ...(history && { saved_attachments: Object.freeze(history.saved) }),
+    ...(original_missing ? { original_missing: true } : {}),
   });
   return {
     message: JSON.stringify([ref.vault_id, connection_id, source_chat_id, telegram_id, sent_at]),
@@ -120,7 +128,8 @@ function compareVersion(a, b) {
   const source = Number(a.importedPosition !== null) - Number(b.importedPosition !== null);
   if (source) return source;
   const position = (a.importedPosition ?? 0) - (b.importedPosition ?? 0);
-  return position || Number(a.reply) - Number(b.reply) || b.order - a.order ||
+  return position || Number(b.view.kind === "deleted") - Number(a.view.kind === "deleted") ||
+    Number(a.reply) - Number(b.reply) || b.order - a.order ||
     Number(b.view.kind === "edit") - Number(a.view.kind === "edit") || compareId(a.view.id, b.view.id);
 }
 

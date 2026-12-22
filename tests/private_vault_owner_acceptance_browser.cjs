@@ -1,0 +1,120 @@
+const assert = require("node:assert/strict");
+const { test } = require("node:test");
+const { chromium } = require("playwright");
+
+const EDIT = "Acceptance retained private edit";
+const AUDIO = "Acceptance audio: client decrypts this caption";
+const KEPT = "Acceptance retained after backup";
+const DENIED = "Acceptance refused before consent";
+const INITIAL = "Acceptance unedited private version";
+
+function launchURL(fixture, initData) {
+  return fixture.origin + "/private-vault#" + new URLSearchParams({ tgWebAppData: initData });
+}
+
+async function visible(page, selector) {
+  await page.locator(selector).waitFor({ state: "visible", timeout: 30_000 });
+}
+
+async function contents(page, selector, text) {
+  await page.waitForFunction(
+    ({ selector, text }) => document.querySelector(selector)?.textContent.includes(text),
+    { selector, text },
+    { timeout: 30_000 },
+  );
+}
+async function loadTimeline(page, expected, absent = []) {
+  const next = page.locator("#timeline-next");
+  if (!(await next.isEnabled())) await page.locator("#timeline-clear").click();
+  await next.click();
+  await page.locator("#timeline-status[data-result='loaded']").waitFor({ state: "attached", timeout: 30_000 });
+  for (const text of expected) await contents(page, "#timeline-list", text);
+  const items = await page.locator("#timeline-list").textContent();
+  for (const text of absent) assert(!items.includes(text), text);
+  assert.equal((await page.locator("#timeline-status").textContent()).trim(), "");
+}
+
+test("actual candidate page to Dispatcher, scoped browser audio, erasure and paused restore", async () => {
+  const directory = process.env.VAULT_CANDIDATE_DIR;
+  const manifest_sha256 = process.env.VAULT_CANDIDATE_SHA256;
+  assert(directory && manifest_sha256, "Build and pin the candidate asset before running acceptance");
+  const { startAcceptedApp } = await import("./support_private_vault_owner.mjs");
+  const fixture = await startAcceptedApp({
+    attachments: true, audio_seconds: 2, candidate: { directory, manifest_sha256 },
+  });
+  let browser;
+  try {
+    browser = await chromium.launch({ executablePath: process.env.VAULT_CHROMIUM });
+    const context = await browser.newContext({
+      acceptDownloads: true,
+      locale: "ru-RU",
+      viewport: { width: 390, height: 844 },
+    });
+    const unexpected = [];
+    context.on("request", (request) => {
+      if (new URL(request.url()).origin !== fixture.origin) unexpected.push(request.url());
+    });
+    await context.route("**/*", (route) =>
+      new URL(route.request().url()).origin === fixture.origin ? route.continue() : route.abort()
+    );
+    const owner = await context.newPage();
+    const response = await owner.goto(launchURL(fixture, fixture.owner));
+    assert.equal(response.status(), 200);
+    assert.match(response.headers()["content-security-policy"], /script-src 'sha256-/);
+    await visible(owner, "#vault-create");
+    await owner.locator("#vault-create").click();
+    await visible(owner, "#vault-status[data-result='ready'], #vault-copy-saved:not([hidden])");
+    const save = owner.waitForEvent("download");
+    await owner.locator("#vault-save").click();
+    assert.match((await save).suggestedFilename(), /recovery\.age$/);
+    if (await owner.locator("#vault-copy-saved").isVisible()) {
+      await owner.locator("#vault-copy-saved").click();
+    }
+    await visible(owner, "#vault-status[data-result='ready']");
+    await owner.locator("#vault-copy-hide").click();
+    assert.deepEqual(await fixture.send({ step: "before-consent" }), { paused: true, legacy_rows: 1 });
+    await owner.locator("#vault-retention").selectOption(String(fixture.retention));
+    await owner.locator("#vault-capture").click();
+    await visible(owner, "#vault-status[data-result='capture-on']");
+
+    const initial = await fixture.send({ step: "initial-context" });
+    assert.equal(initial.retained_policy, true, "Browser acceptance needs the retained-history adapter");
+    await loadTimeline(owner, [], [INITIAL]);
+    const capture = await fixture.send({ step: "capture" });
+    assert(capture.attachment);
+    await loadTimeline(owner, [EDIT, KEPT], [DENIED]);
+    await owner.locator("#timeline-search").fill(AUDIO);
+    assert.equal(await owner.locator("#timeline-list button").count(), 1);
+    await owner.locator("#timeline-list button").click();
+    await contents(owner, "#timeline-details", "Удалено в Telegram");
+    await owner.locator("#timeline-details").getByRole("button", { name: "Открыть fixture-vault-only.wav" }).click();
+    const audible = owner.locator("#vault-media-body audio");
+    await audible.waitFor({ state: "visible" });
+    await owner.waitForFunction(() => {
+      const player = document.querySelector("#vault-media-body audio");
+      return player?.readyState >= 2 && player.duration > 1;
+    }, null, { timeout: 30_000 });
+    assert.match(await audible.getAttribute("src"), /^blob:/);
+    assert.match(await audible.getAttribute("controlsList"), /nodownload/);
+    await audible.evaluate((audio) => audio.play());
+    await owner.waitForFunction(() => document.querySelector("#vault-media-body audio")?.currentTime > 0);
+    await owner.locator("#vault-media button[type='submit']").click();
+    assert.equal(await owner.locator("#vault-media-body audio").count(), 0);
+
+    await fixture.send({ step: "erase-author" });
+    await loadTimeline(owner, [KEPT], [EDIT]);
+    await fixture.send({ step: "expire" });
+    await loadTimeline(owner, [KEPT], [EDIT, AUDIO]);
+    await owner.locator("#timeline-search").fill(AUDIO);
+    assert.equal(await owner.locator("#timeline-list button").count(), 0);
+    const result = await fixture.send({ step: "restore" });
+    assert.equal(result.paused, true);
+    assert.equal(result.records, 2);
+    assert.equal(result.obsolete_backup_refused, true);
+    assert.deepEqual(unexpected, []);
+    await context.close();
+  } finally {
+    await browser?.close();
+    await fixture.close();
+  }
+});

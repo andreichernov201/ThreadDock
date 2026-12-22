@@ -33,6 +33,10 @@ const CSP =
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const MODULES = [
     "attachment_http.mjs",
+    "browser/candidate.mjs",
+    "browser/candidate_launch.mjs",
+    "browser/candidate_media.mjs",
+    "browser/candidate_text.mjs",
     "browser/timeline.mjs",
     "browser/webcrypto.mjs",
     "device_keys.mjs",

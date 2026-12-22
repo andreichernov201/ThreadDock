@@ -9,7 +9,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import Event
 
@@ -39,6 +39,7 @@ from archive.intake import (
     ArchiveIngressRoute,
     ArchiveIngressRouting,
     ArchiveWriteMode,
+    CapturedDeletion,
     VaultCaptureDenied,
     VaultCaptureResult,
     captured_messages,
@@ -110,6 +111,7 @@ class ArchiveService:
         self._notifications = ArchiveNotifications(self.repository, bot)
         self._ingress = ingress
         self._vault_connections_in_flight: dict[int, set[asyncio.Event]] = {}
+        self._vault_authors_in_flight: dict[int, set[asyncio.Event]] = {}
         self.previews = VideoPreviews(
             settings.ffmpeg,
             RemoteMedia.offline_preview(settings, admission=media_admission)
@@ -178,6 +180,8 @@ class ArchiveService:
         owner_id = connection.user.id
         for capture in self._vault_connections_in_flight.get(owner_id, ()):
             capture.set()
+        if self._ingress is not None and self._ingress.invalidate_vault_connection is not None:
+            self._ingress.invalidate_vault_connection(owner_id)
         if self._ingress_mode(owner_id) is ArchiveWriteMode.LEGACY:
             self._save_legacy_connection(connection)
 
@@ -212,10 +216,52 @@ class ArchiveService:
                 self._save_legacy_connection(connection)
         return ArchiveIngressRoute(owner_id, mode) if info["enabled"] else None
 
+    def author_policy_changed(self, sender_id: int) -> None:
+        for capture in self._vault_authors_in_flight.get(sender_id, ()):
+            capture.set()
+        if self._ingress is not None and self._ingress.invalidate_vault_author is not None:
+            self._ingress.invalidate_vault_author(sender_id)
+
+    @contextmanager
+    def _vault_authorization(self, owner_id: int, connection_id: str):
+        changed = asyncio.Event()
+        captures = self._vault_connections_in_flight.setdefault(owner_id, set())
+        captures.add(changed)
+        authors = set()
+
+        def authorize(sender_id: int | None) -> None:
+            info = self.database.connection_info(connection_id)
+            if (
+                changed.is_set()
+                or self._ingress_mode(owner_id) is not ArchiveWriteMode.VAULT
+                or info is None
+                or not info["enabled"]
+                or info["owner_id"] != owner_id
+                or self.database.has_other_enabled_connection(owner_id, connection_id)
+                or self.repository.author_excluded(sender_id)
+            ):
+                raise VaultCaptureDenied("Private archive authorization changed")
+            if sender_id is not None and sender_id not in authors:
+                authors.add(sender_id)
+                self._vault_authors_in_flight.setdefault(sender_id, set()).add(changed)
+
+        try:
+            yield authorize
+        finally:
+            for sender_id in authors:
+                authored = self._vault_authors_in_flight[sender_id]
+                authored.remove(changed)
+                if not authored:
+                    del self._vault_authors_in_flight[sender_id]
+            captures.remove(changed)
+            if not captures:
+                del self._vault_connections_in_flight[owner_id]
+
     @staticmethod
     def _report_vault_capture(result: VaultCaptureResult, operation: str) -> VaultCaptureResult:
         if result in {
             VaultCaptureResult.UNSUPPORTED,
+            VaultCaptureResult.UNRESOLVED,
             VaultCaptureResult.DENIED,
             VaultCaptureResult.TIMEOUT,
             VaultCaptureResult.FAILED,
@@ -247,9 +293,6 @@ class ArchiveService:
         if writer is None:
             return VaultCaptureResult.DENIED
         timeout = routing.media_timeout_seconds if media else routing.text_timeout_seconds
-        changed = asyncio.Event()
-        connection_captures = self._vault_connections_in_flight.setdefault(owner_id, set())
-        connection_captures.add(changed)
         try:
             item = next(
                 captured_messages(
@@ -269,22 +312,14 @@ class ArchiveService:
 
             connection_id, sender_id = item["connection_id"], item["sender_id"]
 
-            def authorize() -> None:
-                info = self.database.connection_info(connection_id)
-                if (
-                    changed.is_set()
-                    or self._ingress_mode(owner_id) is not ArchiveWriteMode.VAULT
-                    or info is None
-                    or not info["enabled"]
-                    or info["owner_id"] != owner_id
-                    or self.database.has_other_enabled_connection(owner_id, connection_id)
-                    or self.repository.author_excluded(sender_id)
-                ):
-                    raise VaultCaptureDenied("Private archive authorization changed")
+            with self._vault_authorization(owner_id, connection_id) as check:
 
-            authorize()
-            async with asyncio.timeout(timeout):
-                result = await writer(item, authorize)
+                def authorize() -> None:
+                    check(sender_id)
+
+                authorize()
+                async with asyncio.timeout(timeout):
+                    result = await writer(item, authorize)
             return result if isinstance(result, VaultCaptureResult) else VaultCaptureResult.FAILED
         except VaultCaptureDenied:
             return VaultCaptureResult.DENIED
@@ -293,10 +328,6 @@ class ArchiveService:
         except Exception:
             # Do not log exceptions that may contain the incoming update or media reference.
             return VaultCaptureResult.FAILED
-        finally:
-            connection_captures.remove(changed)
-            if not connection_captures:
-                self._vault_connections_in_flight.pop(owner_id)
 
     async def capture(
         self, message: Message, *, edited: bool = False, update_id: int | None = None
@@ -343,7 +374,7 @@ class ArchiveService:
                 self._urgent_ready.set()
         return None
 
-    async def deleted(self, event) -> VaultCaptureResult | None:
+    async def deleted(self, event, *, update_id: int | None = None) -> VaultCaptureResult | None:
         if (
             event.chat.type != "private"
             or not self.settings.business_enabled
@@ -353,12 +384,12 @@ class ArchiveService:
         route = await self.ensure_connection(event.business_connection_id)
         if route is None:
             return None
-        if route.mode is not ArchiveWriteMode.LEGACY:
-            result = (
-                VaultCaptureResult.UNSUPPORTED if route.mode is ArchiveWriteMode.VAULT else VaultCaptureResult.DENIED
-            )
-            return self._report_vault_capture(result, "delete")
         title = " ".join(part for part in (event.chat.first_name, event.chat.last_name) if part) or str(event.chat.id)
+        if route.mode is ArchiveWriteMode.VAULT:
+            result = await self._delete_vault(event, route.owner_id, title, update_id)
+            return self._report_vault_capture(result, "delete")
+        if route.mode is not ArchiveWriteMode.LEGACY:
+            return self._report_vault_capture(VaultCaptureResult.DENIED, "delete")
         self.repository.delete_messages(
             route.owner_id,
             event.business_connection_id,
@@ -368,6 +399,44 @@ class ArchiveService:
             event.chat.username or "",
         )
         return None
+
+    async def _delete_vault(self, event, owner_id: int, title: str, update_id: int | None) -> VaultCaptureResult:
+        routing = self._ingress
+        if (
+            routing is None
+            or routing.delete_vault is None
+            or type(update_id) is not int
+            or update_id <= 0
+            or not 1 <= len(event.message_ids) <= 100
+            or any(type(value) is not int or value <= 0 for value in event.message_ids)
+        ):
+            return VaultCaptureResult.UNSUPPORTED
+        outcomes = set()
+        try:
+            with self._vault_authorization(owner_id, event.business_connection_id) as authorize:
+                authorize(None)
+                async with asyncio.timeout(routing.text_timeout_seconds):
+                    for telegram_id in dict.fromkeys(event.message_ids):
+                        item = CapturedDeletion(
+                            owner_id,
+                            event.business_connection_id,
+                            event.chat.id,
+                            telegram_id,
+                            title[:250],
+                            event.chat.username or "",
+                            update_id,
+                        )
+                        outcomes.add(await routing.delete_vault(item, authorize))
+        except VaultCaptureDenied:
+            return VaultCaptureResult.DENIED
+        except TimeoutError:
+            return VaultCaptureResult.TIMEOUT
+        except Exception:
+            return VaultCaptureResult.FAILED
+        for result in (VaultCaptureResult.UNRESOLVED, VaultCaptureResult.STORED, VaultCaptureResult.REPEATED):
+            if result in outcomes:
+                return result
+        return VaultCaptureResult.FAILED
 
     def web_button(
         self, text: str | None = None, *, chat_id: int = 0, message_id: int = 0

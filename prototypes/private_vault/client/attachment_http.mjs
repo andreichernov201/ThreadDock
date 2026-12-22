@@ -1,5 +1,6 @@
 import { recipientFingerprint } from "./envelope.mjs";
 import { readAttachment } from "./read_attachment.mjs";
+import { TimelineAccessLost } from "./timeline_page.mjs";
 
 export const ATTACHMENT_PATH = "/api/private-vault/v2/attachment";
 const protocol = "threaddock.private-vault.attachment-stream.v1";
@@ -17,6 +18,10 @@ const playable = new Set([
     "video/mp4",
     "video/webm",
 ]);
+
+export function playableAttachmentKind(type) {
+    return playable.has(type) ? type.slice(0, type.indexOf("/")) : null;
+}
 
 function blocks(stream) {
     return stream.pipeThrough(
@@ -72,6 +77,9 @@ export async function openPrivateAttachment({
             }),
             signal,
         });
+        if (response.status === 401 || response.status === 423) {
+            throw new TimelineAccessLost();
+        }
         const length = response.headers.get("Content-Length");
         const encoding = response.headers.get("Content-Encoding");
         if (
@@ -98,13 +106,15 @@ export async function openPrivateAttachment({
         });
         signal?.throwIfAborted();
         if (
-            media.ephemeral || media.protected || !playable.has(media.mime_type)
+            media.ephemeral || media.protected ||
+            !playableAttachmentKind(media.mime_type)
         ) throw new Error();
         return new Blob(chunks, { type: media.mime_type });
-    } catch {
+    } catch (error) {
         if (response?.body && !response.body.locked) {
             await response.body.cancel().catch(() => {});
         }
+        if (error instanceof TimelineAccessLost) throw error;
         throw new Error("Cannot open private vault attachment");
     } finally {
         for (const chunk of chunks) chunk.fill(0);

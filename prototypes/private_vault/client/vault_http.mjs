@@ -5,7 +5,7 @@ export class VaultHTTPError extends Error {
   }
 }
 
-const privatePath = /^\/api\/(?:private-vault\/v2\/(?:[a-z-]+\/)*[a-z-]+|lock|logout)$/;
+const privatePath = /^\/api\/(?:private-vault\/v2\/(?:[a-z-]+\/)*[a-z-]+|auth|unlock|lock|logout)$/;
 
 async function bodyJSON(response, maxBytes) {
   const size = Number(response.headers.get("Content-Length"));
@@ -45,8 +45,10 @@ export async function postVaultJSON(path, { session, data, signal, maxBytes = 32
     cache: "no-store",
     redirect: "error",
     headers: {
-      Authorization: "Bearer " + session.token,
-      "X-CSRF-Token": session.csrf,
+      ...(path === "/api/auth" ? {} : {
+        Authorization: "Bearer " + session.token,
+        "X-CSRF-Token": session.csrf,
+      }),
       "Content-Type": "application/json",
     },
     body: JSON.stringify(data),

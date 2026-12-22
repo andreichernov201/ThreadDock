@@ -1,4 +1,44 @@
-const displayTime = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" });
+const words = {
+  ru: {
+    protected: "Защищённое",
+    once: "Одноразовое",
+    disappearing: "Исчезающее",
+    next: "Загрузить записи",
+    part: "Загрузить следующую часть",
+    edit: "Правка",
+    deleted: "Удалено в Telegram",
+    originalMissing: "Исходная версия не получена.",
+    message: "Сообщение",
+    play: "Открыть",
+    cleared: "Лента очищена.",
+    loading: "Загружаю записи…",
+    reset: "Эта часть ленты устарела. Загрузите записи снова.",
+    omitted: "Часть записей не открылась.",
+    unavailable: "Не удалось открыть страницу.",
+  },
+  en: {
+    protected: "Protected",
+    once: "View once",
+    disappearing: "Disappearing",
+    next: "Load entries",
+    part: "Load the next part",
+    edit: "Edit",
+    deleted: "Deleted in Telegram",
+    originalMissing: "The original version was not received.",
+    message: "Message",
+    play: "Open",
+    cleared: "The timeline is clear.",
+    loading: "Loading entries…",
+    reset: "This part of the timeline expired. Load the entries again.",
+    omitted: "Some entries could not be opened.",
+    unavailable: "Could not open the page.",
+  },
+};
+const displayTime = Object.fromEntries(
+  Object.keys(words).map((
+    locale,
+  ) => [locale, new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" })]),
+);
 
 function element(tag, text) {
   const node = document.createElement(tag);
@@ -6,22 +46,23 @@ function element(tag, text) {
   return node;
 }
 
-function badges(version) {
+function badges(version, t) {
   const flags = [];
-  if (version.protected) flags.push("Защищённое");
-  if (version.ephemeral) flags.push(version.temporary_kind === "view_once" ? "Одноразовое" : "Исчезающее");
+  if (version.protected) flags.push(t("protected"));
+  if (version.ephemeral) flags.push(t(version.temporary_kind === "view_once" ? "once" : "disappearing"));
   return flags.join(", ");
 }
 
-export function timelinePanel(root, lockDevice) {
+export function timelinePanel(root, accessLost, { media, locale = () => "ru", lock = accessLost } = {}) {
   const search = root.querySelector("#timeline-search");
   const next = root.querySelector("#timeline-next");
   const clear = root.querySelector("#timeline-clear");
-  const lock = root.querySelector("#timeline-lock");
+  const lockButton = root.querySelector("#timeline-lock");
   const status = root.querySelector("#timeline-status");
   const list = root.querySelector("#timeline-list");
   const details = root.querySelector("#timeline-details");
-  let model, pending, selected, more = true, full = false;
+  let model, pending, selected, expiry, more = true, full = false;
+  const t = (key) => words[locale()][key];
 
   function report(result, text = "") {
     status.dataset.result = result;
@@ -30,7 +71,7 @@ export function timelinePanel(root, lockDevice) {
 
   function buttons() {
     next.disabled = !model || Boolean(pending) || !more;
-    next.textContent = full ? "Загрузить следующую часть" : "Загрузить записи";
+    next.textContent = t(full ? "part" : "next");
   }
 
   function showDetails() {
@@ -39,16 +80,30 @@ export function timelinePanel(root, lockDevice) {
     for (const version of message?.versions ?? []) {
       const row = element("article", "");
       const changed = new Date(version.changed_at * 1000);
-      const time = element("time", displayTime.format(changed));
+      const time = element("time", displayTime[locale()].format(changed));
       time.dateTime = changed.toISOString();
       row.append(
-        element("h3", version.kind === "edit" ? "Правка" : "Сообщение"),
+        element("h3", t(version.kind === "deleted" ? "deleted" : version.kind === "edit" ? "edit" : "message")),
         time,
         element("p", version.body),
       );
-      const flags = badges(version);
+      if (version.original_missing) row.append(element("p", t("originalMissing")));
+      const flags = badges(version, t);
       if (flags) row.append(element("p", flags));
-      for (const attachment of version.media) row.append(element("p", attachment.filename));
+      for (const [index, attachment] of version.media.entries()) {
+        const item = element("p", attachment.filename);
+        if (media && model.canPlay(version.id, index)) {
+          const button = element("button", t("play") + " " + attachment.filename);
+          button.className = "button small";
+          button.type = "button";
+          button.addEventListener("click", () => {
+            const view = model;
+            media.open((signal) => view.media(version.id, index, signal), attachment.filename);
+          });
+          item.append(" ", button);
+        }
+        row.append(item);
+      }
       details.append(row);
     }
   }
@@ -57,9 +112,11 @@ export function timelinePanel(root, lockDevice) {
     list.replaceChildren();
     for (const row of model?.search(search.value) ?? []) {
       const li = element("li", "");
-      const button = element("button", (row.latest.body || row.latest.title).slice(0, 160));
+      const label = row.latest.kind === "deleted" ? t("deleted") : row.latest.body || row.latest.title;
+      const button = element("button", label.slice(0, 160));
       button.type = "button";
       button.addEventListener("click", () => {
+        media?.close();
         selected = row.id;
         showDetails();
       });
@@ -67,10 +124,19 @@ export function timelinePanel(root, lockDevice) {
       list.append(li);
     }
     showDetails();
+    clearTimeout(expiry);
+    const expires = model?.expiresSoonest();
+    if (media && Number.isFinite(expires)) {
+      expiry = setTimeout(() => {
+        media.close();
+        render();
+      }, Math.min(Math.max(0, expires * 1000 - Date.now()), 2 ** 31 - 1));
+    }
   }
 
   function clearScreen() {
     pending = selected = undefined;
+    media?.close();
     search.value = "";
     more = true;
     full = false;
@@ -88,39 +154,40 @@ export function timelinePanel(root, lockDevice) {
 
   search.addEventListener("input", () => {
     selected = undefined;
+    media?.close();
     render();
   });
   clear.addEventListener("click", () => {
     model?.cancel();
     clearScreen();
-    report("cleared", "Лента очищена.");
+    report("cleared", t("cleared"));
   });
-  lock.addEventListener("click", lockDevice);
+  lockButton.addEventListener("click", lock);
   next.addEventListener("click", async () => {
     if (!model || pending || !more) return;
     if (full && model.nextWindow()) clearScreen();
     const request = {};
     pending = request;
     buttons();
-    report("loading", "Загружаю записи…");
+    report("loading", t("loading"));
     const page = await model.next();
     if (pending !== request) return;
     pending = undefined;
     if (page.status === "locked") {
-      lockDevice();
+      accessLost();
       return;
     }
     if (page.status === "reset") {
       clearScreen();
-      report("reset", "Эта часть ленты устарела. Загрузите записи снова.");
+      report("reset", t("reset"));
       return;
     }
     if (page.status === "loaded") {
       more = page.more;
       full = page.windowFull;
-      report("loaded", page.omitted ? "Часть записей не открылась." : "");
+      report("loaded", page.omitted ? t("omitted") : "");
     } else {
-      report(page.status, page.status === "unavailable" ? "Не удалось открыть страницу." : "");
+      report(page.status, page.status === "unavailable" ? t("unavailable") : "");
     }
     render();
     buttons();

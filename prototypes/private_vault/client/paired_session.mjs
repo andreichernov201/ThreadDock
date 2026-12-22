@@ -8,7 +8,7 @@ import { exportRecoveryBundle, importRecoveryBundle } from "./recovery_bundle.mj
 import { openPrivateTimeline } from "./timeline.mjs";
 import { timelineHttp } from "./timeline_http.mjs";
 import { isOpaqueId } from "./vault_format.mjs";
-import { hasFields, sameFields } from "./vault_wire.mjs";
+import { hasFields, publicKeyFingerprint, sameFields } from "./vault_wire.mjs";
 
 const scopeFields = ["owner_id", "vault_id", "key_epoch"];
 const roles = ["attachment", "record"];
@@ -68,7 +68,7 @@ function requireKeyset(state, context, recipients) {
 }
 
 export function createPairedVaultSession(
-  { ownerId, session, device = createDeviceKeyStore(), now = unixSeconds },
+  { ownerId, session, device = createDeviceKeyStore(), attachment, now = unixSeconds },
 ) {
   if (!count(ownerId, 1)) throw new Error("Invalid private vault account");
   let credentials = { ...session };
@@ -392,14 +392,32 @@ export function createPairedVaultSession(
       if (!keys || !state?.recipients || !credentials) return null;
       const activeKeys = keys;
       const current = state;
+      const activeSession = credentials;
+      const attachmentFingerprint = await publicKeyFingerprint(current.recipients.attachment);
       const next = await openPrivateTimeline({
         context: current.context,
         keyPair: activeKeys.recordKeyPair,
         recordRecipient: current.recipients.record,
         readPage: timelineHttp({
           context: current.context,
-          session: credentials,
+          session: activeSession,
         }),
+        readMedia: attachment && {
+          accepts: attachment.accepts,
+          open: ({ parentRef, attachmentId }, signal) =>
+            attachment.open({
+              ownerId,
+              identity: activeKeys.attachmentIdentity,
+              parentRef,
+              attachmentRef: {
+                ...parentRef,
+                record_id: attachmentId,
+                recipient_fingerprint: attachmentFingerprint,
+              },
+              session: activeSession,
+              signal,
+            }),
+        },
         now,
       });
       if (keys !== activeKeys || !credentials) {
