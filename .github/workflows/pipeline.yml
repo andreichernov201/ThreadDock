@@ -99,7 +99,10 @@ jobs:
           version: "0.13.10"
           enable-cache: true
       - run: uv sync --locked
-      - run: uv run --locked python scripts/check.py
+      - if: runner.os != 'macOS'
+        run: uv run --locked python scripts/check.py
+      - if: runner.os == 'macOS'
+        run: uv run --locked python scripts/check.py --diagnose-hangs
   test:
     name: Media and web integration
     concurrency:
@@ -107,6 +110,8 @@ jobs:
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      COVERAGE_REQUIREMENT: coverage==7.18.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,11 +129,47 @@ jobs:
           node-version: "24"
           cache: npm
       - run: uv sync --locked --extra media
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg age
+      - name: Install FFmpeg and age from Ubuntu
+        shell: bash
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sources=/etc/apt/sources.list.d/ubuntu.sources
+          mirrors=/etc/apt/apt-mirrors.txt
+          keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+          test -r "$keyring"
+          grep -Fxq "Signed-By: $keyring" "$sources"
+          apt_options=(
+            -o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=-
+            -o Acquire::Languages=none -o Acquire::Retries=1 -o APT::Update::Error-Mode=any
+            -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15
+          )
+          packages=(--no-install-recommends -y ffmpeg age)
+          fetch_packages() {
+            # Bound elapsed network time even when a mirror sends a few bytes at a time.
+            sudo -n timeout -k 5s 45s apt-get "${apt_options[@]}" update &&
+              sudo -n timeout -k 5s 90s apt-get "${apt_options[@]}" --download-only install "${packages[@]}"
+          }
+          if ! fetch_packages; then
+            # The runner's Deb822 sources keep their pockets and Ubuntu signing key.
+            if ! grep -Fxq "URIs: mirror+file:$mirrors" "$sources"; then
+              echo 'Cannot retry: Ubuntu sources do not use the runner mirror list.' >&2
+              exit 1
+            fi
+            echo 'Runner mirror failed or was too slow; retrying against the Ubuntu archive.'
+            printf '%s\tpriority:1\n%s\tpriority:2\n' \
+              'https://archive.ubuntu.com/ubuntu/' 'https://security.ubuntu.com/ubuntu/' \
+              | sudo -n tee "$mirrors" >/dev/null
+            fetch_packages
+          fi
+          # Do not interrupt dpkg at the download deadline or fetch unverified files by URL.
+          sudo -n env DEBIAN_FRONTEND=noninteractive apt-get "${apt_options[@]}" --no-download install "${packages[@]}"
+          ffmpeg -version | sed -n '1p'
+          ffprobe -version | sed -n '1p'
+          age --version
       - run: npm ci --ignore-scripts
       - run: npm audit --audit-level=high
       - run: npx playwright install --with-deps chromium
-      - run: uv run --locked --extra media python scripts/check.py --full
+      - run: uv run --locked --extra media --with "$COVERAGE_REQUIREMENT" python scripts/check.py --full --record-coverage
       - name: Test synthetic SQLCipher and encrypted media
         run: |
           suites=(prototypes.crypto_lab.test_crypto prototypes.crypto_lab.test_protected_backup
@@ -145,10 +186,8 @@ jobs:
           path: ${{ runner.temp }}/threaddock-ui/*.png
           if-no-files-found: ignore
           retention-days: 7
-      - name: Measure Python coverage
-        run: |
-          uv run --locked --extra media --with coverage==7.18.0 coverage run --source=archive,services,storage,handlers,core,worker -m unittest discover -s tests
-          uv run --locked --extra media --with coverage==7.18.0 coverage report --fail-under=70
+      - name: Require 70% Python coverage
+        run: uv run --locked --extra media --with "$COVERAGE_REQUIREMENT" coverage report --fail-under=70
       - run: for file in scripts/*.sh; do bash -n "$file"; done
       - run: cp .env.example .env
       - run: docker compose config --quiet

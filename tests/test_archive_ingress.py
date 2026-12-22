@@ -29,10 +29,10 @@ SAFE_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 class RecordingSealer(FixtureSealer):
     before_seal = None
 
-    def seal(self, public_key, plaintext):
+    def seal(self, public_key, plaintext, *, info=b""):
         if self.before_seal is not None:
             self.before_seal()
-        return super().seal(public_key, plaintext)
+        return super().seal(public_key, plaintext, info=info)
 
 
 class ArchiveIngressTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
@@ -43,7 +43,9 @@ class ArchiveIngressTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.private.close)
         self.private.execute("PRAGMA journal_mode=WAL")
         self.private.executescript(EXPERIMENT_SCHEMA)
-        self.store = SQLiteVaultStore(self.private)
+        self.routing_key = b"r" * 32
+        self.store = SQLiteVaultStore(self.private, author_key=self.routing_key)
+        self.store.initialize_author_policy()
         self.sealer = RecordingSealer()
         self.clock = NOW
         self.mode = {
@@ -52,10 +54,9 @@ class ArchiveIngressTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             30: ArchiveWriteMode.VAULT,
         }
         self.bindings = {
-            20: VaultIntakeBinding("conn-20", frozenset({120}), NOW - 10, 1),
-            30: VaultIntakeBinding("conn-30", frozenset({130}), NOW - 10, 1),
+            20: VaultIntakeBinding("conn-20", frozenset({120}), 1),
+            30: VaultIntakeBinding("conn-30", frozenset({130}), 1),
         }
-        self.routing_key = b"r" * 32
         self.writer = PrivateVaultWriter(self.sealer, self.store)
         self.adapter = self.build_adapter()
         self.bot = Bot(self.settings.token)
@@ -82,15 +83,15 @@ class ArchiveIngressTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             repo.ensure_owner(owner)
             repo.update_owner(owner, {"enabled": True, "paused": False})
 
-        self.vault_session = session(20)
+        self.vault_session = session(20, now=NOW - 1)
         enrollment = VaultEnrollment(self.store, self.sealer)
-        challenge = enrollment.begin_enrollment(self.vault_session, "fixture-owner-recipient", now=NOW)
+        challenge = enrollment.begin_enrollment(self.vault_session, "fixture-owner-recipient", now=NOW - 1)
         proof = enrollment.confirm(
             self.vault_session,
             challenge.ref.challenge_id,
             "enroll",
             self.sealer.answer(challenge),
-            now=NOW,
+            now=NOW - 1,
         )
         self.enabled = enrollment.set_capture(
             self.vault_session,
@@ -98,7 +99,7 @@ class ArchiveIngressTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             enabled=True,
             retention_seconds=300,
             proof_id=proof.challenge_id,
-            now=NOW,
+            now=NOW - 1,
         )
 
     def build_adapter(self):
@@ -356,6 +357,42 @@ class ArchiveIngressTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assert_no_legacy_vault_writes()
         self.assert_no_plaintext(DENIED_TEXT)
 
+    async def test_vault_author_removal_fences_the_actual_intake_after_sealing_and_resume(self):
+        await self.connect(20)
+        first = self.message(20, VAULT_TEXT)
+        await self.feed(1, "business_message", first)
+        await self.feed(2, "edited_business_message", first | {"text": VAULT_EDIT, "edit_date": NOW + 1})
+        self.assertEqual(len(self.private_payloads()), 2)
+
+        def revoke_after_seal_started():
+            with closing(sqlite3.connect(self.private_path)) as db:
+                other = SQLiteVaultStore(db, author_key=self.routing_key)
+                receipt = other.change_author_policy(120, excluded=True, expected_revision=0, now=NOW + 1)
+                self.assertEqual(receipt.removed_records, 2)
+
+        self.clock = NOW + 1
+        self.sealer.before_seal = revoke_after_seal_started
+        with self.assertLogs("archive.service", level="WARNING") as logs:
+            await self.feed(3, "business_message", self.message(20, DENIED_TEXT, message_id=22, date=NOW + 1))
+        self.assertIn("result=denied operation=message", "\n".join(logs.output))
+        self.assertEqual(self.private_payloads(), [])
+
+        self.sealer.before_seal = None
+        self.clock = NOW + 4
+        revision = self.store.author_status(120).revision
+        self.store.change_author_policy(120, excluded=False, expected_revision=revision, now=NOW + 3)
+        self.adapter = self.build_adapter()
+        with self.assertLogs("archive.service", level="WARNING") as logs:
+            await self.feed(1, "business_message", first)
+            await self.feed(4, "edited_business_message", first | {"text": DENIED_TEXT, "edit_date": NOW + 4})
+            await self.feed(5, "business_message", self.message(20, DENIED_TEXT, message_id=23, date=NOW + 3))
+        self.assertEqual("\n".join(logs.output).count("result=denied"), 3)
+        self.assertEqual(self.private_payloads(), [])
+        await self.feed(6, "business_message", self.message(20, VAULT_TEXT, message_id=24, date=NOW + 4))
+        self.assertEqual([item["payload"]["body"] for item in self.private_payloads()], [VAULT_TEXT])
+        self.assert_no_legacy_vault_writes()
+        self.assert_no_plaintext(VAULT_TEXT, VAULT_EDIT, DENIED_TEXT)
+
     async def test_old_binding_stays_fenced_after_resume_and_cannot_replay_preconsent_edits(self):
         await self.connect(20)
         service = VaultEnrollment(self.store, self.sealer)
@@ -381,7 +418,7 @@ class ArchiveIngressTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.clock = NOW + 3
         with self.assertLogs("archive.service", level="WARNING") as logs:
             await self.feed(1, "business_message", self.message(20, DENIED_TEXT, date=NOW + 1))
-            self.bindings[20] = VaultIntakeBinding("conn-20", frozenset({120}), NOW + 2, resumed.consent_epoch)
+            self.bindings[20] = VaultIntakeBinding("conn-20", frozenset({120}), resumed.consent_epoch)
             self.adapter = self.build_adapter()
             await self.feed(2, "edited_business_message", self.message(20, DENIED_TEXT, edit_date=NOW + 3))
             await self.feed(3, "business_message", self.message(20, DENIED_TEXT, date=NOW + 2))

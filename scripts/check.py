@@ -10,11 +10,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def python_checks(executable: str, platform: str) -> list[list[str]]:
+def python_checks(
+    executable: str, platform: str, *, record_coverage: bool = False, diagnose_hangs: bool = False
+) -> list[list[str]]:
+    runner = [executable, "-m"]
+    if record_coverage:
+        runner.extend(["coverage", "run", "--source=archive,services,storage,handlers,core,worker", "-m"])
+    module = "scripts.unittest_trace" if diagnose_hangs else "unittest"
+    discovery = [*runner, module, "discover", "-s", "tests"]
+    if diagnose_hangs:
+        discovery.append("-v")
     commands = [
         [executable, "-m", "ruff", "check", "."],
         [executable, "-m", "ruff", "format", "--check", "."],
-        [executable, "-m", "unittest", "discover", "-s", "tests"],
+        discovery,
     ]
     if platform == "linux":
         # These exercise Linux-specific VPS behavior, not the bot's platform support.
@@ -25,6 +34,8 @@ def python_checks(executable: str, platform: str) -> list[list[str]]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--full", action="store_true", help="require media, Deno and browser checks")
+    parser.add_argument("--record-coverage", action="store_true", help="record coverage from the Python test suite")
+    parser.add_argument("--diagnose-hangs", action="store_true", help="show test names and dump stacks after 5 minutes")
     arguments = parser.parse_args()
     os.chdir(ROOT)
     required = ["ffmpeg", "ffprobe", "yt-dlp", "gallery-dl", "deno", "node"] if arguments.full else []
@@ -32,7 +43,12 @@ def main() -> int:
     if missing:
         print("Missing integration tools: " + ", ".join(missing), file=sys.stderr)
         return 1
-    commands = python_checks(sys.executable, sys.platform)
+    commands = python_checks(
+        sys.executable,
+        sys.platform,
+        record_coverage=arguments.record_coverage,
+        diagnose_hangs=arguments.diagnose_hangs,
+    )
     if arguments.full:
         commands.extend(
             [

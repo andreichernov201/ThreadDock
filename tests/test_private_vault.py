@@ -46,6 +46,7 @@ class PrivateVaultWriterTests(TestCase):
     def test_prepare_seals_every_field_and_retry_reuses_one_envelope(self):
         record = self.writer.prepare(self.recipient, self.ref, self.capture, now=101)
         recipient, plaintext = self.sealer.seal.call_args.args
+        self.assertEqual(self.sealer.seal.call_args.kwargs, {"info": self.ref.seal_info(self.recipient.owner_id)})
         self.assertEqual(recipient, self.recipient.public_key)
         self.assertEqual(
             json.loads(plaintext),

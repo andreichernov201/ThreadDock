@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Literal, Protocol
 from uuid import uuid4
 
-from archive.private_vault import OPAQUE_ID, RecordSealer, positive_integer, valid_public_key
+from archive.private_vault import OPAQUE_ID, RecordSealer, positive_integer, seal_info, valid_public_key
 
 CHALLENGE_FORMAT = "threaddock.private-vault.key-proof.v1"
 CHALLENGE_TTL = 120
@@ -51,6 +51,7 @@ class VaultState:
     public_key: str | None = field(repr=False)
     capture_enabled: bool
     retention_seconds: int | None
+    capture_after: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +63,20 @@ class ChallengeRef:
     key_epoch: int
     consent_epoch: int
     expires_at: int
+
+    def seal_info(self) -> bytes:
+        return seal_info(
+            CHALLENGE_FORMAT,
+            (
+                self.challenge_id,
+                self.owner_id,
+                self.vault_id,
+                self.purpose,
+                self.key_epoch,
+                self.consent_epoch,
+                self.expires_at,
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,7 +159,7 @@ class VaultEnrollment:
         clear = json.dumps(
             {"format": CHALLENGE_FORMAT, "ref": asdict(ref), "answer": answer}, separators=(",", ":"), allow_nan=False
         ).encode("ascii")
-        ciphertext = self._sealer.seal(public_key, clear)
+        ciphertext = self._sealer.seal(public_key, clear, info=ref.seal_info())
         self._store.issue(actor, ref, public_key, answer_digest(answer), now=now)
         return KeyChallenge(ref, ciphertext)
 

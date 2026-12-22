@@ -33,7 +33,7 @@ class FixtureSealer:
     def __init__(self):
         self.payloads = {}
 
-    def seal(self, public_key, plaintext):
+    def seal(self, public_key, plaintext, *, info=b""):
         ciphertext = uuid.uuid4().bytes
         self.payloads[ciphertext] = json.loads(plaintext)
         return ciphertext

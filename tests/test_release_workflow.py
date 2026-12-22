@@ -182,3 +182,37 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 commands = python_checks("python", platform)
                 self.assertIn(portable, commands)
                 self.assertEqual(vps in commands, platform == "linux")
+
+    def test_coverage_wraps_the_portable_suite_once_and_keeps_vps_checks(self):
+        portable = ["python", "-m", "unittest", "discover", "-s", "tests"]
+        measured = [
+            "python",
+            "-m",
+            "coverage",
+            "run",
+            "--source=archive,services,storage,handlers,core,worker",
+            "-m",
+            *portable[2:],
+        ]
+        for platform in ("linux", "darwin", "win32"):
+            with self.subTest(platform=platform):
+                default = python_checks("python", platform)
+                commands = python_checks("python", platform, record_coverage=True)
+                self.assertEqual(commands, [measured if cmd == portable else cmd for cmd in default])
+                self.assertEqual(commands.count(measured), 1)
+
+    def test_macos_diagnostics_keep_discovery_and_the_job_cap(self):
+        compatibility = WORKFLOW.read_text(encoding="utf-8").split("\n  compatibility:\n", 1)[1]
+        compatibility = compatibility.split("\n  test:\n", 1)[0]
+        self.assertIn("timeout-minutes: 15", compatibility)
+        self.assertIn(
+            "if: runner.os == 'macOS'\n        run: uv run --locked python scripts/check.py --diagnose-hangs",
+            compatibility,
+        )
+        self.assertIn("if: runner.os != 'macOS'\n        run: uv run --locked python scripts/check.py\n", compatibility)
+        normal = python_checks("python", "darwin")
+        diagnosed = python_checks("python", "darwin", diagnose_hangs=True)
+        self.assertEqual(normal[:2], diagnosed[:2])
+        self.assertEqual(normal[2], ["python", "-m", "unittest", "discover", "-s", "tests"])
+        self.assertEqual(diagnosed[2], ["python", "-m", "scripts.unittest_trace", "discover", "-s", "tests", "-v"])
+        self.assertEqual(len(normal), len(diagnosed))

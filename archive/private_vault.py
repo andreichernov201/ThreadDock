@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 RECORD_FORMAT = "threaddock.private-record.v2"
 MAX_RECORD_BYTES = 64 * 1024
 MAX_ENVELOPE_BYTES = MAX_RECORD_BYTES + 4096
+HPKE_INFO = b"ThreadDock vault HPKE v1\0"
 KEY_FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 OPAQUE_ID = re.compile(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}")
 
@@ -28,6 +29,11 @@ def valid_public_key(value: str) -> bool:
 
 def key_fingerprint(public_key: str) -> str:
     return hashlib.sha256(public_key.encode("ascii")).hexdigest()
+
+
+def seal_info(domain: str, fields: tuple[int | str | None, ...]) -> bytes:
+    # The Web Crypto client supplies the same ordered ASCII values independently.
+    return HPKE_INFO + json.dumps((domain, *fields), separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +58,20 @@ class RecordRef:
             or (self.expires_at is not None and not positive_integer(self.expires_at))
         ):
             raise ValueError("Invalid private record context")
+
+    def seal_info(self, owner_id: int) -> bytes:
+        return seal_info(
+            RECORD_FORMAT,
+            (
+                owner_id,
+                self.vault_id,
+                self.record_id,
+                self.key_epoch,
+                self.consent_epoch,
+                self.recipient_fingerprint,
+                self.expires_at,
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,12 +106,36 @@ class SealedRecord:
             raise ValueError("Invalid private record envelope")
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class AuthorWritePermit:
+    """Internal write fence, not part of the stored envelope or the client API."""
+
+    ref: RecordRef
+    policy_tag: bytes
+    vault_tag: bytes
+    revision: int
+    sent_at: int
+    mac: bytes
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.ref, RecordRef)
+            or type(self.revision) is not int
+            or not 0 <= self.revision < 2**53
+            or not positive_integer(self.sent_at)
+            or not all(
+                isinstance(part, bytes) and len(part) == 32 for part in (self.policy_tag, self.vault_tag, self.mac)
+            )
+        ):
+            raise ValueError("Invalid private author permit")
+
+
 class RecordSealer(Protocol):
-    def seal(self, public_key: str, plaintext: bytes) -> bytes: ...
+    def seal(self, public_key: str, plaintext: bytes, *, info: bytes = b"") -> bytes: ...
 
 
 class CiphertextWriter(Protocol):
-    def append(self, record: SealedRecord, *, now: int) -> bool: ...
+    def append(self, record: SealedRecord, *, now: int, author: AuthorWritePermit | None = None) -> bool: ...
 
 
 class MissingVaultRecipient(RuntimeError):
@@ -133,10 +177,12 @@ class PrivateVaultWriter:
         ).encode("utf-8")
         if len(plaintext) > MAX_RECORD_BYTES:
             raise ValueError("Private record exceeds the size limit")
-        return SealedRecord(ref, self._sealer.seal(recipient.public_key, plaintext))
+        return SealedRecord(
+            ref, self._sealer.seal(recipient.public_key, plaintext, info=ref.seal_info(recipient.owner_id))
+        )
 
-    def publish(self, record: SealedRecord, *, now: int) -> bool:
+    def publish(self, record: SealedRecord, *, now: int, author: AuthorWritePermit | None = None) -> bool:
         """Retry publication with the same record, not another call to prepare."""
         if not isinstance(record, SealedRecord):
             raise TypeError("Expected a sealed private record")
-        return self._store.append(record, now=now)
+        return self._store.append(record, now=now, author=author)

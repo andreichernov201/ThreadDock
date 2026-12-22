@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from uuid import uuid4
 
-from archive.private_vault import RecordRef, SealedRecord, VaultRecipient, key_fingerprint
+from archive.private_vault import AuthorWritePermit, RecordRef, SealedRecord, VaultRecipient, key_fingerprint
 from archive.private_vault_enrollment import (
     ChallengeRef,
     KeyProof,
@@ -17,8 +17,16 @@ from archive.private_vault_enrollment import (
 )
 from archive.private_vault_media import CiphertextFile
 from prototypes.private_vault.attachment_store import CiphertextFiles, StagedAttachment, StoredAttachment
+from prototypes.private_vault.author_policy import (
+    AUTHOR_POLICY_SCHEMA,
+    AuthorCheckpoint,
+    AuthorDecision,
+    AuthorLedger,
+    AuthorPolicyReceipt,
+)
 
-EXPERIMENT_SCHEMA = """
+EXPERIMENT_SCHEMA = (
+    """
 CREATE TABLE private_vaults (
  owner_id INTEGER PRIMARY KEY,
  vault_id TEXT NOT NULL UNIQUE,
@@ -27,6 +35,7 @@ CREATE TABLE private_vaults (
  consent_epoch INTEGER NOT NULL DEFAULT 0,
  capture_enabled INTEGER NOT NULL DEFAULT 0 CHECK(capture_enabled IN (0,1)),
  retention_seconds INTEGER,
+ capture_after INTEGER NOT NULL DEFAULT 0,
  CHECK((public_key IS NULL AND key_epoch=0 AND capture_enabled=0)
        OR (public_key IS NOT NULL AND key_epoch>0))
 ) STRICT;
@@ -53,9 +62,11 @@ CREATE TABLE private_vault_records_v2 (
  recipient_fingerprint TEXT NOT NULL,
  expires_at INTEGER,
  ciphertext BLOB NOT NULL,
+ author_tag BLOB CHECK(author_tag IS NULL OR length(author_tag)=32),
  PRIMARY KEY (vault_id, record_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX private_vault_expiry_v2 ON private_vault_records_v2(expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX private_vault_record_author ON private_vault_records_v2(vault_id,author_tag) WHERE author_tag IS NOT NULL;
 CREATE TABLE private_vault_attachments (
  vault_id TEXT NOT NULL,
  record_id TEXT NOT NULL,
@@ -71,6 +82,8 @@ CREATE TABLE private_vault_attachments (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX private_vault_attachment_parent ON private_vault_attachments(vault_id,parent_id);
 """
+    + AUTHOR_POLICY_SCHEMA
+)
 
 
 class RecordConflict(ValueError):
@@ -78,10 +91,11 @@ class RecordConflict(ValueError):
 
 
 class SQLiteVaultStore:
-    def __init__(self, database: sqlite3.Connection):
+    def __init__(self, database: sqlite3.Connection, *, author_key: bytes | None = None):
         self._db = database
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys=ON")
+        self._authors = AuthorLedger(self._db, author_key)
 
     @contextmanager
     def _write(self):
@@ -89,6 +103,29 @@ class SQLiteVaultStore:
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             yield
+
+    def initialize_author_policy(self) -> None:
+        with self._write():
+            self._authors.initialize()
+
+    def author_status(self, sender_id: int) -> AuthorDecision:
+        return self._authors.status(sender_id)
+
+    def change_author_policy(
+        self, sender_id: int, *, excluded: bool, expected_revision: int, now: int
+    ) -> AuthorPolicyReceipt:
+        """Change policy for a trusted sender and delete its rows in the same commit."""
+        with self._write():
+            return self._authors.change(sender_id, excluded=excluded, expected_revision=expected_revision, now=now)
+
+    def prepare_author(self, ref: RecordRef, sender_id: int, sent_at: int) -> AuthorWritePermit:
+        return self._authors.permit(ref, sender_id, sent_at)
+
+    def author_checkpoint(self) -> AuthorCheckpoint:
+        return self._authors.checkpoint()
+
+    def verify_author_checkpoint(self, expected: AuthorCheckpoint) -> None:
+        self._authors.verify_checkpoint(expected)
 
     def _state(self, column: str, identifier: int | str) -> VaultState | None:
         query = {
@@ -236,15 +273,17 @@ class SQLiteVaultStore:
                 retention_seconds = state.retention_seconds
             if enabled and (state.capture_enabled, state.retention_seconds) == (enabled, retention_seconds):
                 return state
+            capture_after = max(state.capture_after, now)
             self._db.execute(
-                """UPDATE private_vaults
-                SET capture_enabled=?,retention_seconds=?,consent_epoch=consent_epoch+1 WHERE owner_id=?""",
-                (enabled, retention_seconds, actor.owner_id),
+                """UPDATE private_vaults SET capture_enabled=?,retention_seconds=?,capture_after=?,
+                   consent_epoch=consent_epoch+1 WHERE owner_id=?""",
+                (enabled, retention_seconds, capture_after, actor.owner_id),
             )
             return replace(
                 state,
                 capture_enabled=enabled,
                 retention_seconds=retention_seconds,
+                capture_after=capture_after,
                 consent_epoch=state.consent_epoch + 1,
             )
 
@@ -265,22 +304,29 @@ class SQLiteVaultStore:
         ):
             raise VaultAccessDenied("Private vault write no longer authorized")
         if ref.expires_at is not None and ref.expires_at <= now:
-            raise ValueError("Private record already expired")
+            raise VaultAccessDenied("Private record already expired")
         if state.retention_seconds is not None and (
             ref.expires_at is None or ref.expires_at > now + state.retention_seconds
         ):
             raise VaultAccessDenied("Private record exceeds the authorized retention")
         return state
 
-    def append(self, record: SealedRecord, *, now: int) -> bool:
-        """Check consent and key generation before any write, even on retry."""
+    def append(self, record: SealedRecord, *, now: int, author: AuthorWritePermit | None = None) -> bool:
+        """Check current consent, key and author policy at the commit boundary."""
         ref = record.ref
         with self._write():
             state = self._authorize_write(ref, now)
+            author_tag = self._authors.authorize_record(ref, author)
+            if author is not None:
+                if not state.capture_after < author.sent_at <= now:
+                    raise VaultAccessDenied("Private record is outside the authorized intake period")
+                duration = state.retention_seconds
+                if ref.expires_at != (None if duration is None else author.sent_at + duration):
+                    raise VaultAccessDenied("Private record has a different retention deadline")
             inserted = self._db.execute(
                 """INSERT INTO private_vault_records_v2(
-                     vault_id,record_id,key_epoch,consent_epoch,recipient_fingerprint,expires_at,ciphertext
-                ) VALUES (?,?,?,?,?,?,?) ON CONFLICT(vault_id,record_id) DO NOTHING""",
+                     vault_id,record_id,key_epoch,consent_epoch,recipient_fingerprint,expires_at,ciphertext,author_tag
+                ) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(vault_id,record_id) DO NOTHING""",
                 (
                     ref.vault_id,
                     ref.record_id,
@@ -289,10 +335,16 @@ class SQLiteVaultStore:
                     ref.recipient_fingerprint,
                     ref.expires_at,
                     record.ciphertext,
+                    author_tag,
                 ),
             ).rowcount
-            if not inserted and self.get(state.owner_id, ref.record_id, now=now) != record:
-                raise RecordConflict("Private record identity is already in use")
+            if not inserted:
+                row = self._db.execute(
+                    "SELECT author_tag FROM private_vault_records_v2 WHERE vault_id=? AND record_id=?",
+                    (ref.vault_id, ref.record_id),
+                ).fetchone()
+                if row["author_tag"] != author_tag or self.get(state.owner_id, ref.record_id, now=now) != record:
+                    raise RecordConflict("Private record identity is already in use")
             return bool(inserted)
 
     def get(self, owner_id: int, record_id: str, *, now: int) -> SealedRecord | None:
@@ -337,6 +389,7 @@ class SQLiteVaultStore:
         attachment = staged.attachment
         ref = attachment.ref
         with self._write():
+            self._authors.authorize_writer()
             state = self._authorize_write(ref, now)
             parent = self.get(state.owner_id, attachment.parent_id, now=now)
             if (
@@ -375,6 +428,7 @@ class SQLiteVaultStore:
         # while reading a potentially large object.
         files.verify(attachment)
         with self._write():
+            self._authors.authorize_writer()
             state = self._authorize_write(ref, now)
             if self.get_attachment(state.owner_id, ref.record_id, now=now) != attachment:
                 raise VaultAccessDenied("Private attachment changed during verification")

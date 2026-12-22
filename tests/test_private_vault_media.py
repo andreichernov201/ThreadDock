@@ -22,7 +22,7 @@ class FixtureSealer:
     def __init__(self):
         self.counter = 0
 
-    def seal(self, public_key, plaintext):
+    def seal(self, public_key, plaintext, *, info=b""):
         return b"fixture-record"
 
     async def seal_stream(self, public_key, chunks, output, *, output_limit, timeout):

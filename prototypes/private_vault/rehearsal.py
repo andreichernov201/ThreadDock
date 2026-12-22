@@ -5,35 +5,48 @@ import asyncio
 import base64
 import hashlib
 import json
-import shutil
+import secrets
 import sqlite3
 import sys
 import tempfile
 import tracemalloc
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 
 from aiogram.types import Message
 
-from archive.intake import captured_messages
-from archive.private_vault import PrivateVaultWriter, SealedRecord
+from archive.intake import CapturedMessage, captured_messages
+from archive.private_vault import AuthorWritePermit, PrivateVaultWriter, SealedRecord
 from archive.private_vault_enrollment import KeyChallenge, VaultEnrollment, VerifiedVaultSession
 from archive.private_vault_media import CHUNK_BYTES, Attachment
 from prototypes.private_vault.age_sealer import AgeSealer
 from prototypes.private_vault.attachment_store import CiphertextFiles, StoredAttachment
+from prototypes.private_vault.author_policy import AuthorCheckpoint
+from prototypes.private_vault.backup import (
+    DATABASE,
+    OBJECTS,
+    ErasureCheckpoint,
+    VaultBackupError,
+    backup_stopped,
+    restore_paused,
+)
 from prototypes.private_vault.sqlite_store import EXPERIMENT_SCHEMA, RecordConflict, SQLiteVaultStore
 
 NOW = 1760000000
 RETAIN_SECONDS = 60
+CAPTURED_AT = NOW + 1
+EXPIRES = CAPTURED_AT + RETAIN_SECONDS
+ERASURE_SENDER = 777
+ERASURE_BODY = "Synthetic erasure fixture, never restore this event after opt-out."
 
 
-def fixture(owner_id: int) -> Message:
+def fixture(owner_id: int, *, sent_at: int = NOW) -> Message:
     return Message.model_validate(
         {
             "message_id": owner_id + 4,
-            "date": NOW,
+            "date": sent_at,
             "chat": {
                 "id": owner_id + 100,
                 "type": "private",
@@ -112,24 +125,58 @@ def enroll(store: SQLiteVaultStore, enrollment: VaultEnrollment, public_keys: li
     return [text.encode("ascii") for text in [*answers, answer]]
 
 
-def write_fixtures(store: SQLiteVaultStore, writer: PrivateVaultWriter) -> tuple[list, list[bytes]]:
+def source_author_permit(store: SQLiteVaultStore, record: SealedRecord, capture: CapturedMessage) -> AuthorWritePermit:
+    sender = capture["sender_id"]
+    if sender is None:
+        raise RuntimeError("Missing synthetic sender")
+    return store.prepare_author(record.ref, sender, CAPTURED_AT)
+
+
+def write_erasure_probe(store: SQLiteVaultStore, writer: PrivateVaultWriter) -> SealedRecord:
+    """An unrelated author whose historical record must stay erased after recovery."""
+    message = fixture(1, sent_at=CAPTURED_AT)
+    sender = message.from_user
+    if sender is None:
+        raise RuntimeError("Missing synthetic sender")
+    message = message.model_copy(
+        update={
+            "message_id": 88,
+            "caption": ERASURE_BODY,
+            "from_user": sender.model_copy(update={"id": ERASURE_SENDER}),
+        }
+    )
+    (capture,) = captured_messages(message, owner_id=1, edited=False, update_id=88, author_excluded=lambda _: False)
+    recipient = store.recipient_for_capture(1)
+    if recipient is None:
+        raise RuntimeError("Missing synthetic vault for the erasure fixture")
+    ref = recipient.record_ref(uuid.uuid4().hex, EXPIRES)
+    record = writer.prepare(recipient, ref, capture, now=CAPTURED_AT)
+    require(
+        writer.publish(record, now=CAPTURED_AT, author=source_author_permit(store, record, capture)),
+        "Erasure fixture was not inserted",
+    )
+    return record
+
+
+def write_fixtures(store: SQLiteVaultStore, writer: PrivateVaultWriter) -> tuple[list[SealedRecord], list[bytes]]:
     sealed, markers = [], []
     for owner_id in (1, 2):
-        message = fixture(owner_id)
+        message = fixture(owner_id, sent_at=CAPTURED_AT)
         (capture,) = captured_messages(
             message, owner_id=owner_id, edited=False, update_id=owner_id + 50, author_excluded=lambda _: False
         )
         recipient = store.recipient_for_capture(owner_id)
         if recipient is None:
             raise RuntimeError("Missing authorized test vault")
-        ref = recipient.record_ref(uuid.uuid4().hex, NOW + RETAIN_SECONDS)
-        record = writer.prepare(recipient, ref, capture, now=NOW)
-        require(writer.publish(record, now=NOW), "First private record was not inserted")
-        require(not writer.publish(record, now=NOW), "Write retry created a duplicate")
-        other_ciphertext = writer.prepare(recipient, ref, capture, now=NOW).ciphertext
+        ref = recipient.record_ref(uuid.uuid4().hex, EXPIRES)
+        record = writer.prepare(recipient, ref, capture, now=CAPTURED_AT)
+        author = source_author_permit(store, record, capture)
+        require(writer.publish(record, now=CAPTURED_AT, author=author), "First private record was not inserted")
+        require(not writer.publish(record, now=CAPTURED_AT, author=author), "Write retry created a duplicate")
+        other_ciphertext = writer.prepare(recipient, ref, capture, now=CAPTURED_AT).ciphertext
         require(other_ciphertext != record.ciphertext, "Encryption reused the same envelope")
         try:
-            writer.publish(replace(record, ciphertext=other_ciphertext), now=NOW)
+            writer.publish(replace(record, ciphertext=other_ciphertext), now=CAPTURED_AT, author=author)
         except RecordConflict:
             pass
         else:
@@ -156,12 +203,14 @@ async def media_fixture(
     sealer: AgeSealer,
     parent: SealedRecord,
     size: int,
+    owner_id: int,
 ) -> tuple[StoredAttachment, str, dict]:
-    recipient = store.recipient_for_capture(1)
+    existing = set(files.root.iterdir())
+    recipient = store.recipient_for_capture(owner_id)
     if recipient is None:
         raise RuntimeError("Missing authorized test vault")
-    media = Attachment(1, parent.ref.record_id, "fixture-private-video.mp4", "video/mp4", size, protected=True)
-    ref = recipient.record_ref(uuid.uuid4().hex, NOW + RETAIN_SECONDS)
+    media = Attachment(owner_id, parent.ref.record_id, "fixture-private-video.mp4", "video/mp4", size, protected=True)
+    ref = recipient.record_ref(uuid.uuid4().hex, EXPIRES)
     marker = b"synthetic streaming private fixture: "
     block = (marker * (CHUNK_BYTES // len(marker) + 1))[:CHUNK_BYTES]
     digest = hashlib.sha256()
@@ -176,9 +225,11 @@ async def media_fixture(
 
     tracemalloc.start()
     try:
-        async with files.stage(recipient, ref, media, source(), sealer, now=NOW, max_bytes=size, timeout=30) as staged:
+        async with files.stage(
+            recipient, ref, media, source(), sealer, now=CAPTURED_AT, max_bytes=size, timeout=30
+        ) as staged:
             _, peak = tracemalloc.get_traced_memory()
-            store.append_attachment(staged, files, now=NOW)
+            store.append_attachment(staged, files, now=CAPTURED_AT)
             attachment = staged.attachment
     finally:
         tracemalloc.stop()
@@ -189,7 +240,9 @@ async def media_fixture(
         joined = carry + ciphertext
         require(marker not in joined and b"fixture-private-video.mp4" not in joined, "Plaintext in attachment object")
         carry = joined[-len(marker) :]
-    require(store.get_attachment(2, ref.record_id, now=NOW) is None, "Private attachment leaked across vaults")
+    require(
+        store.get_attachment(3 - owner_id, ref.record_id, now=NOW) is None, "Private attachment leaked across vaults"
+    )
 
     waiting, closed = asyncio.Event(), asyncio.Event()
 
@@ -204,11 +257,11 @@ async def media_fixture(
     async def encrypt_interrupted():
         async with files.stage(
             recipient,
-            recipient.record_ref(uuid.uuid4().hex, NOW + RETAIN_SECONDS),
+            recipient.record_ref(uuid.uuid4().hex, EXPIRES),
             media,
             interrupted(),
             sealer,
-            now=NOW,
+            now=CAPTURED_AT,
             max_bytes=size,
             timeout=30,
         ):
@@ -221,7 +274,7 @@ async def media_fixture(
         job.cancel()
         results = await asyncio.gather(job, return_exceptions=True)
     require(isinstance(results[0], asyncio.CancelledError) and closed.is_set(), "age cancellation did not close input")
-    require(list(files.root.iterdir()) == [files.path(attachment)], "age cancellation left a staged file")
+    require(set(files.root.iterdir()) == existing | {files.path(attachment)}, "age cancellation left a staged file")
 
     stats = {"python_peak_allocated": peak, "ciphertext_bytes": attachment.receipt.size}
     if sys.platform.startswith("linux"):
@@ -234,17 +287,20 @@ async def media_fixture(
 
 def send_restored_media(
     store: SQLiteVaultStore,
-    files: CiphertextFiles,
     restored_files: CiphertextFiles,
     attachment: StoredAttachment,
     clear_digest: str,
     size: int,
     stats: dict,
+    owner_id: int,
 ) -> None:
-    restored = store.get_attachment(1, attachment.ref.record_id, now=NOW)
+    restored = store.get_attachment(owner_id, attachment.ref.record_id, now=NOW)
     if restored != attachment:
         raise RuntimeError("Attachment index changed in the restored store")
-    shutil.copyfile(files.path(attachment), restored_files.path(restored))
+    require(
+        store.get_attachment(3 - owner_id, attachment.ref.record_id, now=NOW) is None,
+        "Restored attachment became visible to a different owner",
+    )
     restored_files.verify(restored)
     send(
         "attachment",
@@ -259,40 +315,138 @@ def send_restored_media(
     )
 
 
+class FixtureAuthorWitness:
+    """Independent test-side receipt. Not a deployed ledger or a backup artifact."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.lineage = uuid.uuid4().hex
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TABLE witness (id INTEGER PRIMARY KEY CHECK(id=1), revision, head)")
+
+    def record(self, checkpoint: AuthorCheckpoint) -> ErasureCheckpoint:
+        head = ErasureCheckpoint(self.lineage, checkpoint.revision, checkpoint.mac.hex(), authority="author-v1")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("SELECT revision,head FROM witness WHERE id=1").fetchone()
+            if prior is not None and head.sequence <= prior[0]:
+                raise RuntimeError("Fixture author witness may only advance")
+            db.execute("INSERT OR REPLACE INTO witness VALUES (1,?,?)", (head.sequence, head.head_digest))
+        return head
+
+    @contextmanager
+    def fence(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT revision,head FROM witness WHERE id=1").fetchone()
+            if row is None:
+                raise RuntimeError("Fixture author witness is unavailable")
+            yield ErasureCheckpoint(self.lineage, row[0], row[1], authority="author-v1")
+
+
+def snapshot_after_erasure(
+    db: sqlite3.Connection,
+    store: SQLiteVaultStore,
+    files: CiphertextFiles,
+    root: Path,
+    witness: FixtureAuthorWitness,
+    author_key: bytes,
+    erase_attachment: StoredAttachment | None,
+) -> tuple[str, ErasureCheckpoint]:
+    """The fixture has stopped all ingress jobs; keep the witness outside both snapshots."""
+    initial = witness.record(store.author_checkpoint())
+    older, refused = root / "before-erasure", root / "refused-restore"
+    older_digest = backup_stopped(
+        db, files, older, applied_erasure=initial, erasure_fence=witness.fence, author_key=author_key
+    )
+    optout = store.change_author_policy(ERASURE_SENDER, excluded=True, expected_revision=0, now=NOW + 2)
+    require(optout.removed_records == 1, "Author opt-out did not erase exactly one fixture record")
+    if erase_attachment is not None:
+        require(
+            store.get_attachment(1, erase_attachment.ref.record_id, now=NOW + 2) is None,
+            "Opted-out fixture attachment stayed readable",
+        )
+        require(store.reconcile_attachments_stopped(files) == 1, "Erased ciphertext was not cleaned up")
+    latest = witness.record(store.author_checkpoint())
+    try:
+        restore_paused(older, refused, trusted_digest=older_digest, erasure_fence=witness.fence, author_key=author_key)
+    except VaultBackupError as error:
+        require("Erasure ledger" in str(error), "Old backup was refused for the wrong reason")
+    else:
+        raise RuntimeError("A pre-opt-out backup was restored")
+    require(not refused.exists(), "A refused restore left a publishable directory")
+    digest = backup_stopped(
+        db, files, root / "sealed-backup", applied_erasure=latest, erasure_fence=witness.fence, author_key=author_key
+    )
+    return digest, latest
+
+
 def rehearse(public_keys: list[str], sealer: AgeSealer, *, attachment_size: int | None) -> None:
     with tempfile.TemporaryDirectory(prefix="threaddock-vault-fixture-") as directory:
-        root = Path(directory)
-        primary, backup = root / "synthetic.sqlite3", root / "synthetic-backup.sqlite3"
+        root = Path(directory).resolve()
+        primary, backup, restored = root / "synthetic.sqlite3", root / "sealed-backup", root / "restored-copy"
+        files = CiphertextFiles(root / "media")
+        witness = FixtureAuthorWitness(root / "external-author-witness.sqlite3")
+        # Access to author policy is separate from the two client-held decryption keys.
+        author_key = secrets.token_bytes(32)
+        attachments = []
         with closing(sqlite3.connect(primary)) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(EXPERIMENT_SCHEMA)
-            store = SQLiteVaultStore(db)
+            store = SQLiteVaultStore(db, author_key=author_key)
+            store.initialize_author_policy()
+            writer = PrivateVaultWriter(sealer, store)
             proof_markers = enroll(store, VaultEnrollment(store, sealer), public_keys)
-            sealed, markers = write_fixtures(store, PrivateVaultWriter(sealer, store))
+            sealed, markers = write_fixtures(store, writer)
+            erased = write_erasure_probe(store, writer)
             require(store.get(1, sealed[1].ref.record_id, now=NOW) is None, "Private record leaked across vaults")
+            erase_attachment = None
             if attachment_size is not None:
-                files = CiphertextFiles(root / "media")
-                attachment, clear_digest, stats = asyncio.run(
-                    media_fixture(store, files, sealer, sealed[0], attachment_size)
+                for owner, size in enumerate((attachment_size, min(attachment_size, 2 * CHUNK_BYTES + 79)), 1):
+                    media = asyncio.run(media_fixture(store, files, sealer, sealed[owner - 1], size, owner))
+                    attachments.append((owner, size, media))
+                erase_attachment, _, _ = asyncio.run(
+                    media_fixture(store, files, sealer, erased, min(attachment_size, CHUNK_BYTES + 71), 1)
                 )
-
-            with closing(sqlite3.connect(backup)) as snapshot:
-                db.backup(snapshot)
-            for path in root.glob("synthetic*"):
+            digest, latest = snapshot_after_erasure(db, store, files, root, witness, author_key, erase_attachment)
+            forbidden = [*markers, *proof_markers, b"AGE-SECRET-KEY-", ERASURE_BODY.encode()]
+            for path in [*root.glob("synthetic*"), root / "before-erasure" / DATABASE, backup / DATABASE]:
                 raw = path.read_bytes()
                 require(
-                    not any(marker in raw for marker in [*markers, *proof_markers, b"AGE-SECRET-KEY-"]),
+                    not any(marker in raw for marker in forbidden),
                     "Found plaintext or a proof secret in the store or backup",
                 )
 
-        with closing(sqlite3.connect(backup)) as restored:
-            reopened = SQLiteVaultStore(restored)
+        inventory = restore_paused(
+            backup, restored, trusted_digest=digest, erasure_fence=witness.fence, author_key=author_key
+        )
+        require(len(inventory.attachments) == len(attachments), "Attachment count changed during restore")
+        with closing(sqlite3.connect(restored / DATABASE)) as db:
+            reopened = SQLiteVaultStore(db, author_key=author_key)
             require(
                 all(
                     reopened.get(owner, record.ref.record_id, now=NOW) == record
+                    and reopened.get(3 - owner, record.ref.record_id, now=NOW) is None
+                    and reopened.recipient_for_capture(owner) is None
                     for owner, record in enumerate(sealed, 1)
                 ),
-                "Ciphertext changed in the restored store",
+                "Restored records changed, crossed owner scope or re-enabled capture",
+            )
+            require(
+                reopened.get(1, erased.ref.record_id, now=NOW) is None, "Fresh restore resurrected an erased record"
+            )
+            require(
+                db.execute("SELECT count(*) FROM private_vault_challenges").fetchone()[0] == 0,
+                "Restore kept old proof grants",
+            )
+            send(
+                "backup",
+                {
+                    "author_revision": latest.sequence,
+                    "stale_refused": True,
+                    "records": sum(records for _, records, _ in inventory.counts),
+                    "attachments": len(inventory.attachments),
+                },
             )
             send(
                 "records",
@@ -301,20 +455,22 @@ def rehearse(public_keys: list[str], sealer: AgeSealer, *, attachment_size: int 
                     for record in sealed
                 ],
             )
-            if attachment_size is not None:
-                restored_files = CiphertextFiles(root / "restored-media")
-                send_restored_media(reopened, files, restored_files, attachment, clear_digest, attachment_size, stats)
+            restored_files = CiphertextFiles(restored / OBJECTS)
+            for owner, size, (attachment, clear_digest, stats) in attachments:
+                send_restored_media(reopened, restored_files, attachment, clear_digest, size, stats, owner)
+            if attachments:
                 require(receive() is True, "Fixture client did not finish")
-            expired = NOW + RETAIN_SECONDS
             require(
                 all(
-                    reopened.get(owner, item.ref.record_id, now=expired) is None for owner, item in enumerate(sealed, 1)
+                    reopened.get(owner, item.ref.record_id, now=EXPIRES) is None for owner, item in enumerate(sealed, 1)
                 ),
                 "Expired private record still readable",
             )
-            require(reopened.purge_expired(now=expired) == 2, "Expiry did not remove both records")
-            if attachment_size is not None:
-                require(reopened.reconcile_attachments_stopped(restored_files) == 1, "Expired attachment was retained")
+            require(reopened.purge_expired(now=EXPIRES) == 2, "Expiry did not remove both records")
+            require(
+                reopened.reconcile_attachments_stopped(restored_files) == len(attachments),
+                "Expired attachments were retained",
+            )
 
 
 def main() -> None:

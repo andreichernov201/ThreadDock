@@ -18,7 +18,6 @@ from prototypes.private_vault.sqlite_store import RecordConflict, SQLiteVaultSto
 class VaultIntakeBinding:
     connection_id: str
     chat_ids: frozenset[int]
-    capture_since: int
     consent_epoch: int
 
 
@@ -64,7 +63,6 @@ class VaultTextIntake:
             binding is None
             or binding.connection_id != item["connection_id"]
             or item["source_chat_id"] not in binding.chat_ids
-            or item["sent_at"] <= binding.capture_since
         ):
             raise VaultCaptureDenied("Private intake is not authorized for this connection")
 
@@ -83,20 +81,23 @@ class VaultTextIntake:
         sent_at, changed_at = item["sent_at"], item["changed_at"]
         if not 0 < sent_at <= min(changed_at, now) or changed_at > now + 30:
             return VaultCaptureResult.UNSUPPORTED
+        if sent_at <= state.capture_after or item["sender_id"] is None:
+            return VaultCaptureResult.DENIED
         record_id = self._record_id(item, recipient.vault_id)
-        existing = self._store.get(owner_id, record_id, now=now)
-        if existing is not None:
-            return VaultCaptureResult.REPEATED
 
         # A replay does not extend an original message's retention period.
-        expires_at = None if state.retention_seconds is None else int(sent_at) + state.retention_seconds
+        original = int(sent_at)
+        expires_at = None if state.retention_seconds is None else original + state.retention_seconds
         if expires_at is not None and expires_at <= now:
             return VaultCaptureResult.DENIED
         ref = recipient.record_ref(record_id, expires_at)
         try:
+            author = self._store.prepare_author(ref, item["sender_id"], original)
+            if self._store.get(owner_id, record_id, now=now) is not None:
+                return VaultCaptureResult.REPEATED
             sealed = await asyncio.to_thread(self._writer.prepare, recipient, ref, item, now=now)
             authorize()
-            inserted = self._writer.publish(sealed, now=self._clock())
+            inserted = self._writer.publish(sealed, now=self._clock(), author=author)
         except (MissingVaultRecipient, VaultAccessDenied):
             raise VaultCaptureDenied("Private vault authorization changed") from None
         except RecordConflict:

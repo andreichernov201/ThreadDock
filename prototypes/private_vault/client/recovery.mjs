@@ -1,58 +1,55 @@
-import { identityToRecipient } from "age-encryption";
-import { ciphertextBytes, decodeEnvelope, sameFields } from "./envelope.mjs";
+import { ciphertextBytes, decodeEnvelope } from "./envelope.mjs";
+import {
+  ageRecoveryRecipient,
+  matchesRecoveryContext,
+  openRecoveryFile,
+  recoveryContext,
+  sealRecoveryFile,
+} from "./recovery_file.mjs";
+import { challengeAnswer, challengeRef } from "./vault_format.mjs";
+import { hasFields } from "./vault_wire.mjs";
 
-const proofFormat = "threaddock.private-vault.key-proof.v1";
-const recoveryFormat = "threaddock.private-vault.recovery.v1";
-const keyContextFields = ["owner_id", "vault_id", "key_epoch"];
-const refFields = ["challenge_id", ...keyContextFields, "purpose", "consent_epoch", "expires_at"];
-const maxKeyFileBytes = 8192;
+const ageOnlyFormat = "threaddock.private-vault.recovery.v2";
+const maxChallengeBytes = 8192;
 
 export async function openKeyChallenge({ identity, wire, expected, now }) {
   try {
-    const ref = wire.ref;
-    if (
-      Object.entries(expected).some(([field, value]) => ref[field] !== value) ||
-      !(ref.expires_at > now)
-    ) {
-      throw new Error();
-    }
-    const value = await decodeEnvelope(identity, ciphertextBytes(wire, maxKeyFileBytes), maxKeyFileBytes);
-    if (
-      value.format !== proofFormat ||
-      !sameFields(value.ref, ref, refFields) ||
-      typeof value.answer !== "string" ||
-      !/^[0-9A-Za-z_-]{43}$/.test(value.answer)
-    ) {
-      throw new Error();
-    }
-    return value.answer;
+    const ref = challengeRef(wire, expected, now);
+    const value = await decodeEnvelope(
+      identity,
+      ciphertextBytes(wire, maxChallengeBytes),
+      maxChallengeBytes,
+    );
+    return challengeAnswer(value, ref);
   } catch {
     throw new Error("Cannot confirm private vault key");
   }
 }
 
-// The returned bytes contain a private key. Only the owner can save or transfer
-// them; they are never sent to the server by these functions.
+// Age-only helpers remain for the original Node rehearsal. The bundle never
+// calls these functions or imports an age-only file.
 export async function exportRecovery(identity, context) {
-  const publicKey = await identityToRecipient(identity);
-  return new TextEncoder().encode(JSON.stringify({
-    format: recoveryFormat,
-    context,
+  const scope = recoveryContext(context);
+  const recipient = await ageRecoveryRecipient(identity);
+  const sealed = await sealRecoveryFile({
+    format: ageOnlyFormat,
+    context: scope,
     identity,
-    recipient: publicKey,
-  }));
+    recipient,
+  });
+  return { ...sealed, recipient };
 }
 
-export async function importRecovery(bytes, expected) {
+export async function importRecovery({ backup, code, context, recipient }) {
   try {
-    if (!(bytes instanceof Uint8Array) || bytes.length > maxKeyFileBytes) {
-      throw new Error();
-    }
-    const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    const scope = recoveryContext(context);
+    const value = await openRecoveryFile(backup, code);
     if (
-      value.format !== recoveryFormat ||
-      !sameFields(value.context, expected, keyContextFields) ||
-      await identityToRecipient(value.identity) !== value.recipient
+      !hasFields(value, ["format", "context", "identity", "recipient"]) ||
+      value.format !== ageOnlyFormat ||
+      !matchesRecoveryContext(value.context, scope) ||
+      value.recipient !== recipient ||
+      await ageRecoveryRecipient(value.identity) !== recipient
     ) {
       throw new Error();
     }

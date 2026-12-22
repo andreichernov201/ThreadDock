@@ -62,7 +62,8 @@ class AgeSealer:
             raise SealFailed("Invalid private vault encryption configuration")
         return [str(self.executable), "--encrypt", "--recipient", public_key]
 
-    def seal(self, public_key: str, plaintext: bytes) -> bytes:
+    def seal(self, public_key: str, plaintext: bytes, *, info: bytes = b"") -> bytes:
+        # The age reader checks the context inside the authenticated plaintext.
         if not isinstance(plaintext, bytes) or len(plaintext) > MAX_RECORD_BYTES:
             raise SealFailed("Invalid private vault encryption input")
         try:

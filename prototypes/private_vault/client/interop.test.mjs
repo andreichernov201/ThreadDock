@@ -16,7 +16,7 @@ import { exportRecovery, importRecovery, openKeyChallenge } from "./recovery.mjs
 
 const root = fileURLToPath(new URL("../../..", import.meta.url));
 const now = 1760000000;
-let identities, records, recovered, attachment, fixture, fixtureExit;
+let identities, records, recovered, restoredInventory, attachment, otherAttachment, fixture, fixtureExit;
 let fixtureStderr = "";
 
 async function readStage(lines, kind) {
@@ -66,15 +66,17 @@ before(async () => {
 
     const challenge = await readStage(lines, "recover");
     const vault = { owner_id: 1, vault_id: challenges[0].ref.vault_id, key_epoch: 1 };
-    const backup = await exportRecovery(identities[0], vault);
-    await assert.rejects(importRecovery(backup, { ...vault, owner_id: 2 }), /Cannot import/);
+    const recovery = await exportRecovery(identities[0], vault);
+    await assert.rejects(importRecovery({ ...recovery, context: { ...vault, owner_id: 2 } }), /Cannot import/);
     recovered = new Worker(new URL("./recovery_device.mjs", import.meta.url), {
-      workerData: { backup, vault, challenge, now },
+      workerData: { ...recovery, vault, challenge, now },
     });
     const [proof] = await once(recovered, "message");
     send(proof.answer);
+    restoredInventory = await readStage(lines, "backup");
     records = await readStage(lines, "records");
     attachment = await readStage(lines, "attachment");
+    otherAttachment = await readStage(lines, "attachment");
     if (process.env.VAULT_ATTACHMENT_REPORT === "1") {
       console.info(JSON.stringify({ plaintext_bytes: attachment.size, ...attachment.stats }));
     }
@@ -104,6 +106,10 @@ function input(index) {
     identity: identities[index],
   };
 }
+
+test("the separate author witness refuses the stale backup, without losing the two other owners", () => {
+  assert.deepEqual(restoredInventory, { author_revision: 1, stale_refused: true, records: 2, attachments: 2 });
+});
 
 test("official age CLI -> SQLite snapshot restore -> client-held identity", async () => {
   for (const index of [0, 1]) {
@@ -199,6 +205,26 @@ test("streamed attachment is released only after age verifies final block and si
   assert.equal(result.complete, true);
   assert.ok(result.largest <= 65536);
   assert.ok(attachment.stats.python_peak_allocated < 8 * 1024 * 1024);
+});
+
+test("the other restored owner can open their own attachment and not the first owner's", async () => {
+  const sink = stagedSink();
+  const options = {
+    identity: identities[1],
+    ciphertext: Readable.toWeb(createReadStream(otherAttachment.path, { highWaterMark: 65536 })),
+    ciphertextSize: otherAttachment.stats.ciphertext_bytes,
+    expected: otherAttachment.ref,
+    ownerId: 2,
+    parentId: otherAttachment.parent_id,
+    maxBytes: otherAttachment.size,
+    staging: sink.stream,
+  };
+  const result = await readAttachment(options);
+  assert.equal(result.size, otherAttachment.size);
+  assert.equal(sink.stats().sha256, otherAttachment.sha256);
+  const wrong = stagedSink();
+  await assert.rejects(readAttachment(attachmentInput(wrong.stream, { identity: identities[1] })), /Cannot verify/);
+  assert.equal(wrong.stats().complete, false);
 });
 
 test("wrong attachment owner, recipient or parent cannot commit a staged result", async () => {
