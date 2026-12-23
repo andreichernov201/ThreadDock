@@ -657,11 +657,7 @@ function eventRow(item) {
     reply_media: "file",
     protected_media: "file",
   })[kind] || eventGlyph[category] || "chats";
-  const chat = S.chats.find(({ id }) => id === item.chat_id);
-  const name = chatLabel(
-    item.chat_title || chat?.title || COPY.CONVERSATION,
-    item.username ?? chat?.username,
-  );
+  const name = chatLabel(item.chat_title || COPY.CONVERSATION, item.username);
   const attachments = (item.media_kinds ?? []).map(attachmentName).join(" · ");
   const excerpt = item.match_text || item.body || item.match_filenames ||
     (kind === "unknown_deleted"

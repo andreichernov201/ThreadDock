@@ -51,6 +51,20 @@ class TimelineHttpTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(invalid.status, 400)
         self.reader.events.assert_called_once()
 
+    async def test_timeline_and_search_return_the_session_chat_label_including_empty_username(self):
+        self.ingest(body="Shared phrase", title="My conversation", archived=True)
+        self.ingest(owner=20, body="Shared phrase", title="Other conversation", archived=True)
+        # Same Telegram peer and matching text in both owners' archives.
+        self.repo.db.execute("UPDATE archive_chats SET username='foreign' WHERE owner_id=20")
+        for username in ("own_handle", ""):
+            self.repo.db.execute("UPDATE archive_chats SET username=? WHERE owner_id=10", (username,))
+            for path in ("/api/events", "/api/search"):
+                with self.subTest(path=path, username=username):
+                    page = await self.get_page(path, owner_id=20, q="shared")
+                    self.assertEqual(
+                        [(i["chat_title"], i["username"]) for i in page["items"]], [("My conversation", username)]
+                    )
+
     async def test_dense_timeline_and_search_keep_limits_and_tie_order(self):
         occurred = int(time.time()) - 10
         with patch("archive.repository.time.time", return_value=occurred):

@@ -94,6 +94,10 @@ export function createArchiveFixture() {
         muted: 1,
         excluded: 0,
     }];
+    function timelineLabel(item) {
+        const chat = chats.find((chat) => chat.id === item.chat_id);
+        return { chat_title: chat.title, username: chat.username };
+    }
     const messages = [{
         id: 1,
         chat_id: 1,
@@ -381,6 +385,7 @@ export function createArchiveFixture() {
                 return {
                     items: items.map((item) => ({
                         ...item,
+                        ...timelineLabel(item),
                         category: item.kind,
                         sender_role: "contact",
                         preview_media: media.filter((file) =>
@@ -430,7 +435,11 @@ export function createArchiveFixture() {
                         (url.searchParams.get("kind") !== "favorites" ||
                             item.favorite)
                     )
-                        .map((item) => ({ ...item, match_text: item.body })),
+                        .map((item) => ({
+                            ...item,
+                            ...timelineLabel(item),
+                            match_text: item.body,
+                        })),
                     next_cursor: null,
                 };
             }

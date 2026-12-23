@@ -52,7 +52,7 @@ const { startHttpFixture } = require("./support_private_vault_http.cjs");
         const fixture = createArchiveFixture();
         await fixture.request("/api/settings", { body: { timezone_auto: true, enabled: false } });
         const requests = [];
-        let failActivation = true;
+        let failActivation = true, chatsGate;
         await page.addInitScript(() => {
             window.Telegram = { WebApp: { initData: "fixture", ready() {}, expand() {}, onEvent() {} } };
         });
@@ -60,6 +60,7 @@ const { startHttpFixture } = require("./support_private_vault_http.cjs");
             const req = route.request();
             const pathname = new URL(req.url()).pathname;
             requests.push(pathname);
+            if (pathname === "/api/chats" && chatsGate) await chatsGate;
             if (pathname === "/api/settings" && req.postDataJSON()?.enabled === true &&
                 req.postDataJSON()?.consent) {
                 if (failActivation) {
@@ -113,6 +114,10 @@ const { startHttpFixture } = require("./support_private_vault_http.cjs");
         await page.locator("#archive-chat").waitFor();
         assert.equal(await page.locator("#archive-chat").inputValue(), "1");
         assert.match(await page.locator("#archive-chat option:checked").innerText(), /@anna_demo/);
+        // A selected conversation is resolved by the directory before its timeline is fetched.
+        const photoEvent = page.locator('.event-row[data-id="8"]');
+        const photoLabel = photoEvent.locator(".event-line strong");
+        assert.equal(await photoLabel.textContent(), "Анна К. · @anna_demo");
         await page.goto(url + "?demo=1");
         await page.locator(".event-row").first().waitFor();
         assert.equal(await activation.count(), 0);
@@ -122,7 +127,16 @@ const { startHttpFixture } = require("./support_private_vault_http.cjs");
         await storage.getByRole("button", { name: "Сохранить" }).click();
         await activation.waitFor();
         await page.reload();
+        // The unfiltered feed is independent: its first row must already contain the handle.
+        const pendingChats = Promise.withResolvers();
+        chatsGate = pendingChats.promise;
         await activate.click();
+        try {
+            assert.equal(await photoLabel.textContent(), "Анна К. · @anna_demo");
+        } finally {
+            pendingChats.resolve();
+            chatsGate = undefined;
+        }
         await page.locator(".event-row").first().waitFor();
         assert(await page.locator(".feed-day").count() > 0);
         assert.equal(await page.locator(".sidebar").isVisible(), false);
@@ -130,7 +144,6 @@ const { startHttpFixture } = require("./support_private_vault_http.cjs");
         await screenshot("mobile-feed");
         assert.equal(await page.locator(".archive-feed [data-action='delete-event']").count(), 0);
         assert.equal(await page.locator(".archive-feed .media-attachment, .archive-feed img").count(), 0);
-        const photoEvent = page.locator('.event-row[data-id="8"]');
         assert(await photoEvent.locator(".event-avatar .event-mark.edited").isVisible());
         assert.match(await photoEvent.locator(".event-line strong").innerText(), /@anna_demo/);
         const preview = photoEvent.locator(".event-text");
@@ -972,7 +985,7 @@ const { startHttpFixture } = require("./support_private_vault_http.cjs");
         let releaseAuth, failAuth = true, failFeed = true, failSave = true, profileDeleted = false;
         const authGate = new Promise((resolve) => { releaseAuth = resolve; });
         const profile = {
-            id: 76, kind: "profile", category: "profile", chat_id: 1, chat_title: "Анна",
+            id: 76, kind: "profile", category: "profile", chat_id: 1, chat_title: "Анна", username: "",
             occurred_at: Math.floor(Date.now() / 1000), payload: { before: { title: "Анна" }, after: { title: "Анна С." } },
         };
         await states.route("**/api/**", async (route) => {
@@ -1025,6 +1038,7 @@ const { startHttpFixture } = require("./support_private_vault_http.cjs");
         await screenshot("mobile-no-results", states);
         await states.locator('[data-action="clear-search"]').click();
         const profileRow = states.locator('.event-row[data-id="76"]');
+        assert.equal(await profileRow.locator(".event-line strong").textContent(), "Анна");
         await profileRow.click();
         await states.locator("dialog[open]").getByText("Анна С.", { exact: true }).waitFor();
         const removeProfile = states.locator('dialog[open] [data-action="delete-event"]');
