@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 BLOB = re.compile(r"archive/blobs/[0-9]+/[0-9a-f]{32}")
@@ -123,7 +123,8 @@ def estimate_stream_bytes(source: Path) -> int:
     return size + size // 100
 
 
-def _pending_files(source: Path):
+@contextmanager
+def _stopped_index(source: Path):
     # The volume is stopped. Without a WAL, immutable prevents SQLite creating
     # sidecars. With a WAL, use a private in-memory WAL index, never ignore commits.
     journal = source / (DATABASE + "-journal")
@@ -138,28 +139,64 @@ def _pending_files(source: Path):
         db.execute("PRAGMA locking_mode=EXCLUSIVE")
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA query_only=ON")
-        for name, size in pinned_media(db):
-            target = source / name
-            cached = source / name.replace("archive/blobs/", "archive/cache/", 1)
-            if any(p.is_symlink() or p.is_junction() for p in (cached.parent.parent, cached.parent, cached)):
-                raise ValueError("Invalid pinned attachment path")
-            if target.exists():
-                # The rename completed before the SQLite transaction. The blob
-                # was already included by _persistent_files above.
-                if cached.exists() or target.stat().st_size != size:
-                    raise ValueError("Inconsistent pinned attachment")
-                continue
-            info = cached.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
-                raise ValueError("Invalid pinned attachment")
-            yield cached, name
+        yield db
+
+
+def _pending_files(source: Path, db: sqlite3.Connection):
+    for name, size in pinned_media(db):
+        target = source / name
+        cached = source / name.replace("archive/blobs/", "archive/cache/", 1)
+        if any(p.is_symlink() or p.is_junction() for p in (cached.parent.parent, cached.parent, cached)):
+            raise ValueError("Invalid pinned attachment path")
+        if target.exists():
+            # The rename completed before the SQLite transaction. The blob
+            # was already included by _persistent_files above.
+            if cached.exists() or target.stat().st_size != size:
+                raise ValueError("Inconsistent pinned attachment")
+            continue
+        info = cached.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+            raise ValueError("Invalid pinned attachment")
+        yield cached, name
+
+
+def _check_erasure_aware_blobs(source: Path, db: sqlite3.Connection) -> None:
+    """Refuse an unindexed local object before writing any member of a new full backup."""
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive_media_removals'").fetchone():
+        return  # Historical layouts predate attachment erasure; preserve their backup contract.
+    # Check every canonical path against its owning row using the ID index. The last owner's erase
+    # receipts may themselves have been removed; an empty receipt table must not disable this check.
+    for path in _persistent_files(source, False):
+        name = path.relative_to(source).as_posix()
+        if not BLOB.fullmatch(name):
+            continue
+        row = db.execute(
+            """SELECT a.local_path,p.pinned,p.size FROM archive_media a
+            LEFT JOIN archive_media_cache p ON p.media_id=a.id WHERE a.id=? AND a.owner_id=?""",
+            (path.name, path.parent.name),
+        ).fetchone()
+        if row is not None and (
+            row[0] == name.removeprefix("archive/")
+            or (row[0] is None and row[1] == 1 and row[2] == path.stat().st_size)
+        ):
+            continue
+        raise ValueError("Unindexed archive attachment; finish archive maintenance before taking a full backup")
 
 
 def _members(source: Path, database_only: bool):
-    for path in _persistent_files(source, database_only):
-        yield path, path.relative_to(source).as_posix()
-    if not database_only:
-        yield from _pending_files(source)
+    # Validate the database and every sidecar before opening SQLite, including on the full path.
+    database_files = tuple(_persistent_files(source, True))
+    if database_only:
+        for path in database_files:
+            yield path, path.relative_to(source).as_posix()
+        return
+    if not database_files:
+        raise FileNotFoundError(source / DATABASE)
+    with _stopped_index(source) as db:
+        _check_erasure_aware_blobs(source, db)
+        for path in _persistent_files(source, False):
+            yield path, path.relative_to(source).as_posix()
+        yield from _pending_files(source, db)
 
 
 def _write_member(archive: tarfile.TarFile, path: Path, name: str, *, database_only: bool) -> None:

@@ -145,6 +145,16 @@ class LegacyArchive:
             raise MigrationRefused("The synthetic source has invalid relationships")
 
     def inventory(self, owner_id: int) -> ScopeInventory:
+        has_removals = self._source.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='archive_media_removals'"
+        ).fetchone()
+        if (
+            has_removals
+            and self._source.execute(
+                "SELECT 1 FROM archive_media_removals WHERE owner_id=? LIMIT 1", (owner_id,)
+            ).fetchone()
+        ):
+            raise MigrationRefused("The selected owner has attachment erasures that this Vault cannot preserve")
         for reason, query in _UNSUPPORTED:
             if self._source.execute(query + " LIMIT 1", (owner_id,)).fetchone() is not None:
                 raise MigrationRefused(f"The selected owner has unsupported {reason}")

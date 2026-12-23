@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
 const os = require("node:os");
 const { startHttpFixture } = require("./support_private_vault_http.cjs");
+const { mediaDeletionSmoke } = require("./archive_media_delete_ui.cjs");
 
 (async () => {
     const { createArchiveFixture } = await import("./archive_fixture.mjs");
@@ -1092,8 +1093,9 @@ const { startHttpFixture } = require("./support_private_vault_http.cjs");
         }));
         await screenshot("mobile-calendar-keyboard", states);
         await states.close();
+        await mediaDeletionSmoke(browser, url, samples[1], screenshot, errors);
         assert.deepEqual(errors, []);
-        console.log("UI_CHECK_PASSED 320–1200px, keyboard and contrast, event details, media playback, recovery states, session isolation");
+        console.log("UI_CHECK_PASSED 320–1200px, keyboard and contrast, event details, media playback and deletion, recovery states, session isolation");
     } finally {
         try {
             await browser?.close();

@@ -1179,6 +1179,66 @@ class ArchiveService:
             for path, owner, identifier, size in rows
         }
 
+    def cleanup_deleted_media(self, owner_id: int, media: dict) -> None:
+        """Remove only unreferenced files from a committed attachment deletion."""
+        db = self.repository.db
+        identifier = media.get("id")
+        if db.in_transaction or media.get("owner_id") != owner_id or not isinstance(identifier, str):
+            return
+        try:
+            ref = BlobRef(owner_id, identifier, 0)
+        except (TypeError, ValueError):
+            return
+        if (
+            identifier in self._media_in_flight
+            or db.execute("SELECT 1 FROM archive_media WHERE id=?", (identifier,)).fetchone()
+        ):
+            return
+
+        # A pinned promotion can leave a canonical blob before local_path is committed.
+        for parent in (self.blobs, self.prefetch_cache):
+            try:
+                path = self._media_path(media, parent)
+            except (OSError, ValueError):
+                logger.warning("archive_cleanup deferred_local_file")
+                continue
+            self._cleanup_deleted_path(owner_id, path, parent)
+
+        legacy = media.get("local_path")
+        if self.protected is None and isinstance(legacy, str) and legacy != ref.relative:
+            try:
+                path = self.safe_path(legacy, self.blobs / str(owner_id))
+            except (OSError, ValueError):
+                logger.warning("archive_cleanup deferred_local_file")
+                return
+            self._cleanup_deleted_path(owner_id, path, self.blobs)
+
+    def _cleanup_deleted_path(self, owner_id: int, path: Path, parent: Path) -> None:
+        directory = parent / str(owner_id)
+        if path.parent != directory:
+            return
+        identifier = path.name.split(".", 1)[0]
+        if identifier in self._media_in_flight:
+            return
+        relative = path.relative_to(self.root).as_posix()
+        # Older rows can share a local filename; preserve a live canonical location as well.
+        if self.repository.db.execute(
+            "SELECT 1 FROM archive_media WHERE local_path=? OR (owner_id=? AND id=?) LIMIT 1",
+            (relative, owner_id, identifier),
+        ).fetchone():
+            return
+        if self._unlink_orphan(path, directory):
+            self.previews.forget(path)
+
+    def _unlink_orphan(self, path: Path, parent: Path) -> bool:
+        try:
+            self.safe_path(path.relative_to(self.root), parent).unlink(missing_ok=True)
+        except (OSError, ValueError):
+            # Leave it unindexed for the same maintenance sweep, without exposing a path.
+            logger.warning("archive_cleanup deferred_local_file")
+            return False
+        return True
+
     def cleanup_owner_blobs(self, owner_id: int):
         folder = self.blobs / str(owner_id)
         known = self._retained_blob_paths(owner_id)
@@ -1205,7 +1265,7 @@ class ArchiveService:
                 and path.name.split(".", 1)[0] not in self._media_in_flight
                 and (path.parent.name, path.name) not in known
             ):
-                self.safe_path(path.relative_to(self.root), self.prefetch_cache).unlink(missing_ok=True)
+                self._unlink_orphan(path, self.prefetch_cache)
 
     def _maintain_prefetch_cache(self, now: float, *, reconcile: bool = False) -> None:
         rows = self.repository.db.execute(
@@ -1334,14 +1394,17 @@ class ArchiveService:
         self._maintain_prefetch_cache(now)
         known = self._retained_blob_paths()
         for path in self.blobs.glob("*/*"):
-            if (
-                path.is_file()
-                and not path.is_symlink()
-                and path.relative_to(self.root).as_posix() not in known
-                and path.name.split(".", 1)[0] not in self._media_in_flight
-                and path.stat().st_mtime < now - 3600
-            ):
-                self.safe_path(path.relative_to(self.root), self.blobs).unlink()
+            try:
+                if (
+                    path.is_file()
+                    and not path.is_symlink()
+                    and path.relative_to(self.root).as_posix() not in known
+                    and path.name.split(".", 1)[0] not in self._media_in_flight
+                    and path.stat().st_mtime < now - 3600
+                ):
+                    self._unlink_orphan(path, self.blobs)
+            except OSError:
+                continue
         self.previews.forget_missing()
         for parent in (self.exports, self.uploads):
             for path in parent.glob("*/*"):

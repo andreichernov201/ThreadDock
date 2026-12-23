@@ -91,7 +91,7 @@ TABLES = frozenset(
         "telegram_files",
     ]
 )
-OPTIONAL = frozenset({"archive_vault_topic_attempts"})
+OPTIONAL = frozenset({"archive_vault_topic_attempts", "archive_media_removals"})
 # Before export permissions and durable replies landed, none of these tables existed.
 EARLY_V2_MISSING = frozenset({"archive_export_grants", "inline_tickets", "reply_jobs"})
 

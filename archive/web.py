@@ -668,6 +668,18 @@ def create_web_app(
             return web.Response(status=204)
         return web.Response(body=preview, content_type="image/webp")
 
+    @routes.post("/api/media/{id:[a-f0-9]{32}}/delete")
+    async def delete_media(request):
+        body = await body_json(request, repository)
+        if body != {"confirmation": "delete_media"}:
+            raise ValueError(T.ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED)
+        owner = request["owner"]["owner_id"]
+        async with service.owner_lock(owner):
+            current_owner(request, repository)
+            media, events_removed = repository.purge_media(owner, request.match_info["id"])
+            service.cleanup_deleted_media(owner, media)
+        return web.json_response({"ok": True, "events_removed": events_removed})
+
     @routes.post("/api/media/{id:[a-f0-9]{32}}/send")
     async def send_media(request):
         return queue_media_send(request)

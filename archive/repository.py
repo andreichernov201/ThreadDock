@@ -10,7 +10,7 @@ from typing import NamedTuple
 from archive.auth import new_token, token_hash
 from archive.categories import FEED_KINDS, RECORD_KINDS, RETAINED_MESSAGE
 from archive.config import PREFETCH_TTL
-from archive.content import keyword_matches, visible_content
+from archive.content import keyword_matches, version_search_text, visible_content
 from archive.detail import (
     GALLERY_PAGE_SIZE,
     HISTORY_PAGE_SIZE,
@@ -20,6 +20,7 @@ from archive.detail import (
     MessageDetail,
     MessagePage,
 )
+from archive.media_erasure import MediaErasure, without_removed_media
 from archive.outbox import ArchiveOutbox
 from archive.reconnect import LATEST_VERSION, resolve_chat_id, resolve_message_id, version_order, version_position
 from archive.schema import DEFAULT_MEDIA_TYPES, DEFAULT_MEDIA_TYPES_JSON, migrate
@@ -437,16 +438,22 @@ class ArchiveRepository(ArchiveOutbox):
         owner = self.owner(owner_id)
         if not owner or not owner["enabled"] or owner["paused"] or self.author_excluded(sender_id):
             return None
-        body = payload["body"]
-        edited_update = changed_at > sent_at if edited_update is None else edited_update
-        payload = payload | {"archive_edit": int(edited_update), "archive_from_reply": captured_from_reply}
-        snapshot = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        content = visible_content(payload)
-        digest = hashlib.sha256(
-            json.dumps((content, update_id, edited_update), ensure_ascii=False).encode()
-        ).hexdigest()
-        now = time.time()
         with self.db:
+            # Serialize replay filtering with a simultaneous attachment erasure on another connection.
+            if payload["media"] and not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            payload = without_removed_media(self.db, owner_id, source_chat_id, telegram_id, payload)
+            if payload is None:
+                return None
+            body = payload["body"]
+            edited_update = changed_at > sent_at if edited_update is None else edited_update
+            payload = payload | {"archive_edit": int(edited_update), "archive_from_reply": captured_from_reply}
+            snapshot = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            content = visible_content(payload)
+            digest = hashlib.sha256(
+                json.dumps((content, update_id, edited_update), ensure_ascii=False).encode()
+            ).hexdigest()
+            now = time.time()
             chat = self._capture_chat(owner_id, connection_id, source_chat_id, title, username, sent_at)
             if chat["excluded"]:
                 return None
@@ -686,7 +693,7 @@ class ArchiveRepository(ArchiveOutbox):
         if not cursor.rowcount:
             return None
         version_id = cursor.lastrowid
-        searchable = body + " " + " ".join(item["filename"] for item in json.loads(snapshot)["media"])
+        searchable = version_search_text(json.loads(snapshot))
         self.db.execute(
             "INSERT INTO archive_search(rowid,owner_id,message_id,body) VALUES (?,?,?,?)",
             (version_id, owner_id, message_id, searchable),
@@ -1016,6 +1023,9 @@ class ArchiveRepository(ArchiveOutbox):
                 self._clear_messages(owner_id, "m.id=?", (event["message_id"],))
             else:
                 self._clear_chat_events(owner_id, "e.id=?", (identifier,))
+
+    def purge_media(self, owner_id: int, identifier: str) -> tuple[dict, int]:
+        return MediaErasure(self).remove(owner_id, identifier)
 
     def media(self, owner_id: int, identifier: str) -> dict | None:
         return _dict(
