@@ -32,6 +32,7 @@ class PairedPrivateVaultWeb:
     """Trusted rehearsal wiring, never inferred from a single-key store or runtime settings."""
 
     enrollment: PairedVaultEnrollment
+    admit: Callable[[int], None] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.enrollment, PairedVaultEnrollment):
@@ -109,6 +110,7 @@ class PairedPrivateVaultHTTP:
             if transport is None or transport.is_closing():
                 raise web.HTTPServiceUnavailable()
             now = self._access.recheck(request, actor)
+            self._access.admit_owner(actor.owner_id)
             challenge = sealed.challenge
             scope = challenge.ref.scope
             if scope.owner_id != actor.owner_id or scope.expires_at <= now:

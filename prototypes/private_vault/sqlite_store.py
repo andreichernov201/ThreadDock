@@ -52,7 +52,13 @@ from prototypes.private_vault.author_policy import (
     AuthorPolicyReceipt,
 )
 from prototypes.private_vault.durable_sqlite import has_durable_writes
-from prototypes.private_vault.erasure_types import CLEAR_FROZEN, ERASURE_APPLIED_SCHEMA, OWNER_CLEAR_SCHEMA
+from prototypes.private_vault.erasure_types import (
+    CLEAR_FROZEN,
+    ERASURE_APPLIED_SCHEMA,
+    OWNER_CLEAR_SCHEMA,
+    RECORD_ERASED,
+    RECORD_ERASURE_SCHEMA,
+)
 
 EXPERIMENT_SCHEMA = (
     f"""
@@ -153,6 +159,7 @@ CREATE TABLE private_vault_ordinary_captures (
     + AUTHOR_POLICY_SCHEMA
     + ERASURE_APPLIED_SCHEMA
     + OWNER_CLEAR_SCHEMA
+    + RECORD_ERASURE_SCHEMA
 )
 
 
@@ -193,8 +200,11 @@ class SQLiteVaultStore:
                 self._db.execute("BEGIN IMMEDIATE")
                 yield
         except sqlite3.IntegrityError as error:
-            if error.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_TRIGGER and str(error) == CLEAR_FROZEN:
-                raise VaultAccessDenied(CLEAR_FROZEN) from None
+            if error.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_TRIGGER and str(error) in (
+                CLEAR_FROZEN,
+                RECORD_ERASED,
+            ):
+                raise VaultAccessDenied(str(error)) from None
             raise
 
     def initialize_author_policy(self) -> None:
@@ -542,6 +552,11 @@ class SQLiteVaultStore:
             or (state.key_epoch, state.consent_epoch) != (ref.key_epoch, ref.consent_epoch)
         ):
             raise VaultAccessDenied("Private vault write no longer authorized")
+        if self._db.execute(
+            "SELECT 1 FROM private_vault_record_exclusions WHERE (vault_id,kind,identity)=(?,?,?)",
+            (ref.vault_id, role, ref.record_id),
+        ).fetchone():
+            raise VaultAccessDenied(RECORD_ERASED)
         key = state.key_pair.attachment_key if state.key_pair is not None and role == "attachment" else state.public_key
         if key_fingerprint(key) != ref.recipient_fingerprint:
             raise VaultAccessDenied("Private vault recipient role does not match")
@@ -750,6 +765,11 @@ class SQLiteVaultStore:
             return self._stored_capture(ref, state, now=now, author_tag=author_tag)
 
     def _history_head(self, ref: RecordRef, route_id: str, *, now: int) -> CaptureHistoryHead | None:
+        if self._db.execute(
+            "SELECT 1 FROM private_vault_record_exclusions WHERE (vault_id,kind,identity)=(?,'route',?)",
+            (ref.vault_id, route_id),
+        ).fetchone():
+            raise VaultAccessDenied(RECORD_ERASED)
         row = self._db.execute(
             """SELECT r.record_id,r.expires_at,r.author_tag,h.sent_at,h.changed_at,h.kind,h.position
                FROM private_vault_live_history h JOIN private_vault_records_v2 r

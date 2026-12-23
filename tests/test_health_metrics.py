@@ -31,7 +31,7 @@ class MetricsTest(unittest.TestCase):
               CREATE TABLE state(key,value);
               INSERT INTO state VALUES('heartbeat',0);
               CREATE TABLE jobs(id,status,created_at);
-              INSERT INTO jobs VALUES(1,'queued',1),(2,'private_marker',2);
+              INSERT INTO jobs VALUES(1,'queued',1),(2,'private_marker',2),(3,'failed',3);
             """)
             self.assertFalse(inspect(path)[0])
             db.execute("UPDATE state SET value=?", (time.time(),))
@@ -41,3 +41,4 @@ class MetricsTest(unittest.TestCase):
             self.assertTrue(ready)
             self.assertNotIn("private_marker", "".join(lines))
             self.assertIn('threaddock_jobs{queue="jobs",state="queued"} 1', lines)
+            self.assertIn('threaddock_jobs{queue="jobs",state="failed"} 1', lines)

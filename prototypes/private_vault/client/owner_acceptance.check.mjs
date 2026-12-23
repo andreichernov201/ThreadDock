@@ -50,6 +50,7 @@ test("actual archive Dispatcher to paired proof, ciphertext read, erasure and pa
     const legacy = await login(fixture.legacy);
     const client = pairedHttp(owner);
     assert.equal((await client.status()).vault, null);
+    await assert.rejects(pairedHttp(legacy).status(), { status: 403 });
     await assert.rejects(pairedHttp({ ...legacy, init_data: fixture.owner }).status(), { status: 401 });
     const keys = { recordKeyPair: await generateRecordKey(), attachmentIdentity: await generateIdentity() };
     const recipients = await recoveryRecipients(keys);

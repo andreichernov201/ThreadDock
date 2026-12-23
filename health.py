@@ -14,9 +14,9 @@ from storage.cipher import SqlCipher
 from storage.keys import CoreKeys, FileKeyProvider, KeyID
 
 STATES = {
-    "jobs": ("queued", "running", "ready", "sending", "uncertain"),
-    "archive_tasks": ("pending", "running", "sending", "uncertain"),
-    "reply_jobs": ("queued", "uploading", "sending", "uncertain"),
+    "jobs": ("queued", "running", "ready", "sending", "failed", "uncertain"),
+    "archive_tasks": ("pending", "running", "sending", "failed", "uncertain"),
+    "reply_jobs": ("queued", "uploading", "sending", "failed", "uncertain"),
 }
 
 

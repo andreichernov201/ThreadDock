@@ -49,3 +49,34 @@ OWNER_CLEAR_SCHEMA = _CLEAR_FENCE + "".join(
     )
     for action in actions
 )
+
+RECORD_ERASED = "Private archive entry was erased"
+
+
+def _exclude_trigger(table: str, action: str, kind: str, column: str) -> str:
+    return f"""
+CREATE TRIGGER {table}_record_erasure_{action.lower()} BEFORE {action} ON {table}
+WHEN EXISTS(SELECT 1 FROM private_vault_record_exclusions
+            WHERE (vault_id,kind,identity)=(NEW.vault_id,'{kind}',NEW.{column}))
+BEGIN
+ SELECT RAISE(ABORT, '{RECORD_ERASED}');
+END;
+"""
+
+
+RECORD_ERASURE_SCHEMA = """
+CREATE TABLE private_vault_record_exclusions (
+ vault_id TEXT NOT NULL REFERENCES private_vaults(vault_id),
+ kind TEXT NOT NULL CHECK(kind IN ('record','route','attachment')),
+ identity TEXT NOT NULL CHECK(length(identity)=32 AND identity NOT GLOB '*[^0-9a-f]*'),
+ PRIMARY KEY(vault_id,kind,identity)
+) STRICT, WITHOUT ROWID;
+""" + "".join(
+    _exclude_trigger(table, action, kind, column)
+    for table, kind, column in (
+        ("private_vault_records_v2", "record", "record_id"),
+        ("private_vault_live_history", "route", "route_id"),
+        ("private_vault_attachments", "attachment", "record_id"),
+    )
+    for action in ("INSERT", "UPDATE")
+)

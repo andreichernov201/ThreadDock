@@ -223,6 +223,33 @@ class CiphertextFiles:
             sync_directory(self.root)
         return removed
 
+    def selected_stopped(self, vault_id: str, receipts: Iterable[tuple[str, CiphertextFile]], *, unlink: bool) -> None:
+        """Verify the exact signed selection; only replay may accept an already missing file."""
+        selected = []
+        for record_id, receipt in receipts:
+            path = local_path(self.root, _object_name(vault_id, record_id))
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            try:
+                fd = os.open(path, flags)
+            except FileNotFoundError:
+                if unlink:
+                    continue
+                raise ValueError("Selected private attachment is missing") from None
+            with os.fdopen(fd, "rb") as stream:
+                file = PinnedCiphertextFile(path, stream, receipt.size)
+                digest = hashlib.sha256()
+                while block := file.read(CHUNK_BYTES):
+                    digest.update(block)
+                if digest.hexdigest() != receipt.sha256:
+                    raise ValueError("Selected private attachment differs from its erasure receipt")
+                selected.append((path, _file_stamp(os.fstat(stream.fileno()))))
+        if unlink:
+            for path, stamp in selected:
+                if _file_stamp(path.lstat()) != stamp:
+                    raise ValueError("Selected private attachment changed before erasure")
+                path.unlink()
+            sync_directory(self.root)
+
     def require_no_unowned_stages(self) -> None:
         if any(PART_NAME.fullmatch(path.name) for path in self.root.iterdir()):
             raise ValueError("An unassigned staged attachment must be reconciled before a vault clear")

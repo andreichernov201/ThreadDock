@@ -15,6 +15,7 @@ from scripts.release_images import (
     WORKFLOW,
     compose_environment,
     manifest,
+    promotion_record,
     verify_isolated,
 )
 
@@ -48,13 +49,41 @@ class ReleaseImageManifestTests(unittest.TestCase):
             compose_environment({"schema": 1, "profile": "legacy", "commit": COMMIT, "images": self.refs}, COMMIT)
         self.assertNotEqual(PLANS["legacy"]["worker"][3], PLANS["isolated"]["minimal_worker"][3])
 
+    def test_signed_manifest_validates_the_preserved_ci_source_coordinates(self):
+        evidence = promotion_record("123", "456", "sha256:" + "b" * 64)
+        model = manifest("isolated", COMMIT, self.refs, promotion=evidence)
+        self.assertEqual(model["promotion"], evidence)
+        self.assertEqual(
+            compose_environment(model, COMMIT), compose_environment(manifest("isolated", COMMIT, self.refs), COMMIT)
+        )
+        for invalid in (
+            None,
+            {},
+            evidence | {"run_attempt": True},
+            evidence | {"run_attempt": 2},
+            evidence | {"artifact_id": "456/zip"},
+            evidence | {"artifact_digest": "wrong"},
+        ):
+            with self.subTest(evidence=invalid), self.assertRaises(ValueError):
+                compose_environment(model | {"promotion": invalid}, COMMIT)
+        legacy = {role: REGISTRY + spec[3] + "@sha256:" + "a" * 64 for role, spec in PLANS["legacy"].items()}
+        with self.assertRaises(ValueError):
+            manifest("legacy", COMMIT, legacy, promotion=evidence)
+
     def test_verifier_checks_blob_then_every_image_and_attestation(self):
         with tempfile.TemporaryDirectory() as work:
             doc = Path(work) / "manifest.json"
             bundle = Path(work) / "signature.json"
-            doc.write_text(json.dumps(manifest("isolated", COMMIT, self.refs)))
+            source = promotion_record("123", "456", "sha256:" + "b" * 64)
+            doc.write_text(json.dumps(manifest("isolated", COMMIT, self.refs, promotion=source)))
             bundle.write_text("{}")
-            with patch("scripts.release_images.subprocess.run") as cosign:
+
+            def verify_exact_release_blob(args, **_kwargs):
+                if args[:2] == ["cosign", "verify-blob"]:
+                    self.assertEqual(Path(args[2]).read_bytes(), doc.read_bytes())
+                    self.assertEqual(json.loads(Path(args[2]).read_bytes())["promotion"], source)
+
+            with patch("scripts.release_images.subprocess.run", side_effect=verify_exact_release_blob) as cosign:
                 configured = verify_isolated(doc, bundle, COMMIT)
             calls = [call.args[0] for call in cosign.call_args_list]
             self.assertEqual(calls[0][:2], ["cosign", "verify-blob"])

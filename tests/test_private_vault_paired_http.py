@@ -425,6 +425,35 @@ class SignedPairedHTTPTests(PairedHttpFixture):
         signature = base64.urlsafe_b64encode(self.keys[env].sign(message.encode())).decode().rstrip("=")
         return urlencode({"signature": signature} | fields)
 
+    async def test_pilot_rejects_a_valid_signed_unselected_owner_before_pairing(self):
+        def selected(owner):
+            if owner != OWNER:
+                raise access.VaultAccessDenied("Outside the synthetic cohort")
+
+        client = await self.pair_client(
+            paired.PairedPrivateVaultWeb(self.pair_enrollment, selected), include_single=False
+        )
+        await self.pair_request("status", client=client)
+        await self.pair_request("status", owner=OTHER, client=client, status=403)
+        await self.pair_request("enrollment/begin", owner=OTHER, client=client, recipients=OTHER_KEYS, status=403)
+        self.assertIsNone(self.store.paired_status(OTHER))
+
+    async def test_pilot_rechecks_admission_before_publishing_a_sealed_challenge(self):
+        calls = []
+
+        def stopped_before_publish(owner):
+            calls.append(owner)
+            if len(calls) == 2:
+                raise access.VaultAccessDenied("The pilot checkpoint changed")
+
+        client = await self.pair_client(
+            paired.PairedPrivateVaultWeb(self.pair_enrollment, stopped_before_publish), include_single=False
+        )
+        result = await self.pair_request("enrollment/begin", client=client, recipients=KEYS, status=403)
+        self.assertNotIn("ciphertexts", result)
+        self.assertEqual(calls, [OWNER, OWNER])
+        self.assert_unbound()
+
     async def test_real_signatures_allow_each_owner_only_their_own_key_pair(self):
         for raw in (
             v1.signed_data(self.settings.token, OWNER),

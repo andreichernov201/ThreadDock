@@ -7,6 +7,7 @@
 | Пользоваться ботом | [Команды, режимы, источники и параметры](usage.md) |
 | Подключить архив | [Telegram Business и Mini App](archive.md), [данные и удаление](privacy.md) |
 | Развернуть стандартную установку | [VPS и HTTPS](vps.md), [обновление и откат](deployment.md), [лимиты HTTP](http-limits.md) |
+| Следить за работой бота | [Локальные метрики и оповещения](monitoring.md) |
 | Сделать и проверить копию | [Хранение файлов](file-storage.md), [бэкап и восстановление](backups.md), [отдельное хранение копий](offsite-backups.md) |
 | Понять код или начать разработку | [Архитектура](architecture.md), [контракты загрузчика](ports.md), [вклад и тесты](../CONTRIBUTING.md), [политика CI](security-ci.md) |
 | Проверить установку вживую | [Список приёмки](release-checklist.md), [Mini App](mini-app-verification.md) |

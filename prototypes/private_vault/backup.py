@@ -32,6 +32,7 @@ from archive.private_vault_media import CHUNK_BYTES, CiphertextFile
 from prototypes.private_vault.attachment_store import CiphertextFiles, StoredAttachment
 from prototypes.private_vault.author_policy import AuthorCheckpoint, AuthorExclusion, AuthorLedger
 from prototypes.private_vault.owner_erasure import AppliedVaultReset, has_owner_reset_reservation, require_vault_floor
+from prototypes.private_vault.record_erasure import OwnerRecordErasure, require_record_erasures
 from prototypes.private_vault.sqlite_store import EXPERIMENT_SCHEMA
 
 FORMAT = "threaddock.private-vault.snapshot.v1"
@@ -75,9 +76,13 @@ class AuthoritativeErasureHead:
     exclusions: tuple[AuthorExclusion, ...]
     root: Path
     vault_resets: tuple[AppliedVaultReset, ...] = ()
+    record_erasures: tuple[OwnerRecordErasure, ...] = ()
 
     def reset_for(self, vault_id: str) -> AppliedVaultReset | None:
         return next((reset for reset in self.vault_resets if reset.selection.vault_id == vault_id), None)
+
+    def erasures_for(self, vault_id: str) -> tuple[OwnerRecordErasure, ...]:
+        return tuple(item for item in self.record_erasures if item.vault_id == vault_id)
 
     def require_marker(self, db: sqlite3.Connection) -> None:
         applied = db.execute("SELECT lineage,sequence,intent_mac FROM private_vault_erasure_applied").fetchall()
@@ -373,6 +378,10 @@ def _verify_author_history(db: sqlite3.Connection, evidence: ErasureEvidence, au
         raise VaultBackupError("Private author history requires its verified checkpoint and routing key")
     if witness:
         evidence.require_marker(db)
+        try:
+            require_record_erasures(db, evidence.record_erasures)
+        except ValueError:
+            raise VaultBackupError("Private record erasure differs from the independent witness") from None
         try:
             for reset in evidence.vault_resets:
                 require_vault_floor(db, reset, author_key=author_key, verify_rows=True)

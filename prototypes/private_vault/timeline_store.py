@@ -44,6 +44,7 @@ class ReadErasureScope:
     vault_id: str
     blocked: frozenset[bytes] = field(init=False, repr=False)
     floor: int = field(init=False)
+    blocked_entries: frozenset[tuple[str, str]] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         reset = self.head.reset_for(self.vault_id)
@@ -59,11 +60,28 @@ class ReadErasureScope:
             ),
         )
 
-    def require_row(self, tag: object, expires_at: int | None, consent_epoch: int) -> None:
+        object.__setattr__(
+            self,
+            "blocked_entries",
+            frozenset(scope for item in self.head.erasures_for(self.vault_id) for scope in item.exclusions()),
+        )
+
+    def require_row(
+        self,
+        tag: object,
+        expires_at: int | None,
+        consent_epoch: int,
+        identity: str,
+        route: str | None,
+        *,
+        kind: str = "record",
+    ) -> None:
         if (
             not isinstance(tag, bytes)
             or len(tag) != 32
             or tag in self.blocked
+            or (kind, identity) in self.blocked_entries
+            or ("route", route) in self.blocked_entries
             or consent_epoch < self.floor
             or (expires_at is not None and expires_at <= self.head.expiry_through)
         ):
@@ -163,17 +181,30 @@ class SQLiteCiphertextHistory:
             ):
                 raise VaultAccessDenied("Private attachment is not available")
             eligible = self._db.execute(
-                """SELECT r.author_tag FROM private_vault_ordinary_captures c
+                """SELECT r.author_tag,h.route_id FROM private_vault_ordinary_captures c
                    JOIN private_vault_records_v2 r ON (r.vault_id,r.record_id)=(c.vault_id,?)
+                   LEFT JOIN private_vault_live_history h ON (h.vault_id,h.record_id)=(r.vault_id,r.record_id)
                    WHERE (c.vault_id,c.record_id)=(?,?) AND r.author_tag IS NOT NULL
-                   AND NOT EXISTS (SELECT 1 FROM private_vault_live_history h
-                       WHERE (h.vault_id,h.record_id)=(r.vault_id,r.record_id) AND h.retained=0)""",
+                   AND (h.retained IS NULL OR h.retained=1)""",
                 (parent_ref.record_id, scope.vault_id, child_ref.record_id),
             ).fetchone()
             if eligible is None:
                 raise VaultAccessDenied("Private attachment is outside the author erasure policy")
-            erasure_scope.require_row(eligible["author_tag"], parent_ref.expires_at, parent_ref.consent_epoch)
-            erasure_scope.require_row(eligible["author_tag"], child_ref.expires_at, child_ref.consent_epoch)
+            erasure_scope.require_row(
+                eligible["author_tag"],
+                parent_ref.expires_at,
+                parent_ref.consent_epoch,
+                parent_ref.record_id,
+                eligible["route_id"],
+            )
+            erasure_scope.require_row(
+                eligible["author_tag"],
+                child_ref.expires_at,
+                child_ref.consent_epoch,
+                child_ref.record_id,
+                eligible["route_id"],
+                kind="attachment",
+            )
             record = self._vault.get(owner_id, parent_ref.record_id, now=now)
             child = self._vault.get_attachment(owner_id, child_ref.record_id, now=now)
             if (
@@ -219,14 +250,14 @@ class SQLiteCiphertextHistory:
         if (after and not OPAQUE_ID.fullmatch(after)) or not 1 <= limit <= PAGE_RECORDS:
             raise VaultAccessDenied("Invalid private timeline selection")
         rows = self._db.execute(
-            """SELECT r.record_id,r.consent_epoch,r.expires_at,r.author_tag,
+            """SELECT r.record_id,r.consent_epoch,r.expires_at,r.author_tag,h.route_id,
                       CASE WHEN length(r.ciphertext)<=? THEN r.ciphertext END AS ciphertext
                FROM private_vault_records_v2 r JOIN private_vaults v ON v.vault_id=r.vault_id
+               LEFT JOIN private_vault_live_history h ON (h.vault_id,h.record_id)=(r.vault_id,r.record_id)
                WHERE v.owner_id=? AND r.vault_id=? AND v.key_epoch=r.key_epoch AND r.key_epoch=?
                AND r.recipient_fingerprint=? AND r.record_id>? AND r.author_tag IS NOT NULL
                AND (r.expires_at IS NULL OR r.expires_at>?)
-               AND NOT EXISTS (SELECT 1 FROM private_vault_live_history h
-                   WHERE (h.vault_id,h.record_id)=(r.vault_id,r.record_id) AND h.retained=0)
+               AND (h.retained IS NULL OR h.retained=1)
                ORDER BY r.record_id LIMIT ?""",
             (
                 MAX_RECORD_BYTES + HPKE_OVERHEAD,
@@ -242,7 +273,9 @@ class SQLiteCiphertextHistory:
         records = []
         for row in rows:
             if erasure_scope is not None:
-                erasure_scope.require_row(row["author_tag"], row["expires_at"], row["consent_epoch"])
+                erasure_scope.require_row(
+                    row["author_tag"], row["expires_at"], row["consent_epoch"], row["record_id"], row["route_id"]
+                )
             ciphertext = row["ciphertext"]
             if not _is_hpke(ciphertext):
                 raise VaultAccessDenied("Unsupported private timeline record format")

@@ -5,7 +5,7 @@ import base64
 import json
 import secrets
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -105,14 +105,20 @@ async def _read_body(request: web.Request, *, protocol: str, fields: set[str]) -
 class PrivateVaultHTTPAccess:
     """One limit and proof-scope authority for the application's private routes."""
 
-    def __init__(self, repository: "ArchiveRepository", *, bot_id: int):
+    def __init__(self, repository: "ArchiveRepository", *, bot_id: int, admit: Callable[[int], None] | None = None):
         if type(bot_id) is not int or not 0 < bot_id < 2**52:
             raise ValueError("A trusted Telegram bot ID is required")
         self._repository = repository
         self._bot_id = bot_id
+        self._admit = admit
         self._all_requests = RequestLimits(capacity=30, per_minute=90, max_keys=1)
         self._owner_requests = RequestLimits(capacity=OWNER_BURST, per_minute=12)
         self._scopes = _SessionScopes()
+
+    def admit_owner(self, owner_id: int) -> None:
+        if self._admit is not None:
+            with vault_operation():
+                self._admit(owner_id)
 
     def revoke(self, token_hash: str) -> None:
         self._scopes.drop(token_hash)
@@ -151,6 +157,7 @@ class PrivateVaultHTTPAccess:
             expires_at = min(expires_at, int(session["unlocked_until"]))
         if expires_at <= now:
             raise web.HTTPUnauthorized()
+        self.admit_owner(owner_id)
         scope = self._scopes.get(session["token_hash"], int(session["expires_at"]), now)
         return VerifiedVaultSession(owner_id, scope, expires_at), now, body
 

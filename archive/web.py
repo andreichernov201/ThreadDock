@@ -145,7 +145,7 @@ def create_web_app(
         raise ValueError("The Vault candidate needs paired enrollment")
     repository, config = service.repository, service.config
     vault_access = (
-        PrivateVaultHTTPAccess(repository, bot_id=service.bot.id)
+        PrivateVaultHTTPAccess(repository, bot_id=service.bot.id, admit=paired_vault.admit if paired_vault else None)
         if private_vault is not None or paired_vault is not None
         else None
     )

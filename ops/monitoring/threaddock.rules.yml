@@ -1,0 +1,65 @@
+groups:
+  - name: threaddock
+    rules:
+      - record: threaddock:monitor_fresh
+        expr: time() - threaddock_monitor_collected_timestamp_seconds <= 180
+      - alert: ThreadDockMetricsStale
+        expr: absent(threaddock_monitor_collected_timestamp_seconds) or time() - threaddock_monitor_collected_timestamp_seconds > 180
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: ThreadDock metrics stopped updating
+      - alert: ThreadDockCoreUnready
+        expr: threaddock_ready == 0 and on(job, instance) threaddock:monitor_fresh
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: ThreadDock Core is not ready
+      - alert: ThreadDockWorkerUnready
+        expr: threaddock_monitor_workers_ready == 0 and on(job, instance) threaddock:monitor_fresh
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: A required ThreadDock worker is not healthy
+      - alert: ThreadDockQueueWaiting
+        expr: threaddock_oldest_queued_seconds > 120 and on(job, instance) threaddock:monitor_fresh
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: The oldest downloader job has been waiting over two minutes
+      - alert: ThreadDockJobsFailed
+        expr: delta(threaddock_jobs{queue="jobs",state="failed"}[15m]) >= 5 and on(job, instance) threaddock:monitor_fresh
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: The number of retained failed downloads increased
+      - alert: ThreadDockDeliveryUncertain
+        expr: threaddock_jobs{state="uncertain"} > 0 and on(job, instance) threaddock:monitor_fresh
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: A Telegram delivery needs review; do not resend automatically
+      - alert: ThreadDockHostMemoryLow
+        expr: threaddock_monitor_host_memory_available_bytes < 256 * 1024 * 1024 and on(job, instance) threaddock:monitor_fresh
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: Host available memory is under 256 MiB
+      - alert: ThreadDockDataDiskLow
+        expr: threaddock_disk_free_bytes < 2 * 1024 * 1024 * 1024 and on(job, instance) threaddock:monitor_fresh
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: ThreadDock data filesystem has less than 2 GiB free
+      - alert: ThreadDockOffsiteBackupOld
+        expr: (threaddock_monitor_backup_snapshot_timestamp_seconds == 0 or time() - threaddock_monitor_backup_snapshot_timestamp_seconds > 93600) and on(job, instance) threaddock:monitor_fresh
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: No confirmed offsite snapshot within the last 26 hours
+      - alert: ThreadDockRestoreDrillOld
+        expr: (threaddock_monitor_restore_verified_timestamp_seconds == 0 or time() - threaddock_monitor_restore_verified_timestamp_seconds > 2678400) and on(job, instance) threaddock:monitor_fresh
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: No successful independent restore rehearsal within the last 31 days

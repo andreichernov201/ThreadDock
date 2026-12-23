@@ -30,24 +30,19 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from archive import telegram_identity as telegram
 from archive.config import ArchiveSettings
-from archive.intake import ArchiveIngressRouting, ArchiveWriteMode
+from archive.private_vault_candidate import CandidateAssets
 from archive.private_vault_http_access import PRIVATE_VAULT_HTTP_ACCESS
-from archive.private_vault_paired_http import PairedPrivateVaultWeb
-from archive.private_vault_pairs import PairedVaultEnrollment
-from archive.private_vault_read_http import private_vault_timeline_routes
 from archive.web import create_web_app
 from config import Settings
 from handlers import archive, business, links
-from prototypes.private_vault.age_sealer import AgeSealer
 from prototypes.private_vault.attachment_store import CiphertextFiles
 from prototypes.private_vault.author_policy import AuthorLedger
 from prototypes.private_vault.backup import DATABASE, VaultBackupError, backup_stopped, restore_paused
 from prototypes.private_vault.erasure_authority import ErasureIntent, SQLiteErasureWitness
-from prototypes.private_vault.hpke_sealer import HpkeSealer
-from prototypes.private_vault.intake_adapter import PairedVaultIntake, VaultIntakeBinding
+from prototypes.private_vault.intake_adapter import VaultIntakeBinding
+from prototypes.private_vault.pilot_composition import PairedVaultPilot, PilotCohort
 from prototypes.private_vault.rehearsal import require
 from prototypes.private_vault.sqlite_store import EXPERIMENT_SCHEMA, SQLiteVaultStore
-from prototypes.private_vault.timeline_store import SQLiteCiphertextHistory
 from services.application import Application
 from storage.database import Database
 from tests.private_vault_pilot import PREPARE_READY, PREPARE_RECEIPT, SOURCE_URL, pilot_transport
@@ -204,12 +199,11 @@ class OwnerAcceptance:
         self.files = CiphertextFiles(restorable / "objects")
         self.witness = SQLiteErasureWitness(authority, restorable, lineage=uuid4().hex, authority_key=token_bytes(32))
         self.witness.bootstrap_stopped(self.vault_db, author_key=self.author_key)
+        checkpoints = root / "operator-checkpoints"
+        checkpoints.mkdir(mode=0o700)
+        self.checkpoint = checkpoints / "latest.json"
         with self.witness.fence() as genesis:
-            self.head, self.authority = genesis.checkpoint, genesis.author_checkpoint
-        self.sealer = HpkeSealer()
-        self.age = AgeSealer(age)
-        self.enrollment = PairedVaultEnrollment(self.vault, self.sealer, self.age)
-        self.history = SQLiteCiphertextHistory(self.vault_db, author_key=self.author_key, trusted_head=self.author_head)
+            self.pin_head(genesis.checkpoint)
         data = b""
         if self.with_attachments:
             from tests.private_vault_attachment_fixture import fixture_audio
@@ -217,28 +211,22 @@ class OwnerAcceptance:
             data = accepted_sample(fixture_audio(), audio_seconds)
         self.media = FixtureMedia(data, on_open=self.pilot_legacy if pilot_root else None)
         self.now = int(time.time())
-        intake = PairedVaultIntake(
-            self.vault,
-            self.sealer,
-            {OWNER: VaultIntakeBinding(f"acceptance-{OWNER}", frozenset({CHAT, MEDIA_AUTHOR, KEPT_AUTHOR}), 1)},
-            token_bytes(32),
-            source=self.media,
+        self.pilot = PairedVaultPilot(
+            cohort=PilotCohort(
+                {OWNER: VaultIntakeBinding(f"acceptance-{OWNER}", frozenset({CHAT, MEDIA_AUTHOR, KEPT_AUTHOR}), 1)},
+                legacy=frozenset({LEGACY}),
+            ),
+            database=self.vault_db,
             files=self.files,
-            attachment_sealer=self.age,
+            witness=self.witness,
+            checkpoint=self.checkpoint,
+            author_key=self.author_key,
+            routing_key=token_bytes(32),
+            age=age,
+            source=self.media,
             max_bytes=6 * 1024**2,
             quota_bytes=8 * 1024**2,
             clock=lambda: self.now,
-        )
-        self.intake = intake
-        self.retained = callable(getattr(intake, "delete", None))
-        lifecycle = (
-            {
-                "delete_vault": intake.delete,
-                "invalidate_vault_author": intake.author_policy_changed,
-                "invalidate_vault_connection": intake.connection_changed,
-            }
-            if self.retained
-            else {}
         )
         media_settings = (
             {
@@ -260,12 +248,7 @@ class OwnerAcceptance:
                 self.archive_db,
                 self.bot,
                 None,
-                archive_ingress=ArchiveIngressRouting(
-                    {OWNER: ArchiveWriteMode.VAULT, LEGACY: ArchiveWriteMode.LEGACY}.get,
-                    intake,
-                    write_vault_media=intake.capture_media if self.with_attachments else None,
-                    **lifecycle,
-                ),
+                archive_ingress=self.pilot.ingress,
             )
         self.archive = application.archive
         self.queue = application.queue
@@ -293,57 +276,31 @@ class OwnerAcceptance:
         with self.witness.fence(expected=self.head) as head:
             yield head
 
-    def author_head(self):
-        with self.pinned_witness() as head:
-            head.require_applied(self.vault_db, self.author_key)
-            return head.author_checkpoint
-
-    def _attachment_routes(self):
-        from prototypes.private_vault.attachment_read_adapter import SQLiteCiphertextAttachments
-
-        # The file adapter checks its own short witness snapshots while
-        # serving the file. Do not nest the timeline's witness transaction.
-        history = SQLiteCiphertextHistory(
-            self.vault_db, author_key=self.author_key, trusted_head=lambda: self.authority
-        )
-        return SQLiteCiphertextAttachments(
-            history, self.files, witness=self.witness, expected_erasure=lambda: self.head
-        )
+    def pin_head(self, checkpoint):
+        # The synthetic test operator publishes the independently verified
+        # result only after the stopped maintenance transaction finishes.
+        pending = self.checkpoint.with_suffix(".pending")
+        with open(os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+            stream.write(json.dumps(asdict(checkpoint)).encode("ascii"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        pending.replace(self.checkpoint)
+        self.head = checkpoint
 
     def web_app(self, candidate=None) -> web.Application:
-        paired = PairedPrivateVaultWeb(self.enrollment)
         if candidate:
-            from archive.private_vault_candidate import CandidateAssets, PrivateVaultCandidateWeb
-            from prototypes.private_vault.timeline_read_adapter import SQLiteManagedCiphertextHistory
-
             require(self.with_attachments, "The browser case needs the complete witnessed ciphertext routes")
             assets = CandidateAssets.load(Path(candidate["directory"]), manifest_sha256=candidate["manifest_sha256"])
-            history = SQLiteCiphertextHistory(
-                self.vault_db, author_key=self.author_key, trusted_head=lambda: self.authority
-            )
-            views = SQLiteManagedCiphertextHistory(history, witness=self.witness, expected_erasure=lambda: self.head)
-            return create_web_app(
-                self.archive,
-                paired_vault=paired,
-                vault_candidate=PrivateVaultCandidateWeb(assets, views, self._attachment_routes()),
-            )
-        app = create_web_app(self.archive, paired_vault=paired)
+            return self.pilot.web_app(self.archive, assets=assets)
+        # Protocol-only fixtures skip the browser bundle, not its privacy policy.
+        from archive.private_vault_attachment_http import private_vault_attachment_routes
+        from archive.private_vault_read_http import private_vault_managed_timeline_routes
+
+        app = create_web_app(self.archive, paired_vault=self.pilot.pairing)
         access = app[PRIVATE_VAULT_HTTP_ACCESS]
-        if self.retained:
-            from archive.private_vault_read_http import private_vault_managed_timeline_routes
-            from prototypes.private_vault.timeline_read_adapter import SQLiteManagedCiphertextHistory
-
-            history = SQLiteCiphertextHistory(
-                self.vault_db, author_key=self.author_key, trusted_head=lambda: self.authority
-            )
-            views = SQLiteManagedCiphertextHistory(history, witness=self.witness, expected_erasure=lambda: self.head)
-            app.add_routes(private_vault_managed_timeline_routes(access, views))
-        else:
-            app.add_routes(private_vault_timeline_routes(access, self.history))
+        app.add_routes(private_vault_managed_timeline_routes(access, self.pilot.views))
         if self.with_attachments:
-            from archive.private_vault_attachment_http import private_vault_attachment_routes
-
-            app.add_routes(private_vault_attachment_routes(access, self._attachment_routes()))
+            app.add_routes(private_vault_attachment_routes(access, self.pilot.attachments))
         return app
 
     def assertion(self, owner: int) -> str:
@@ -463,7 +420,7 @@ class OwnerAcceptance:
         await self.feed("business_message", self.initial)
         require(self.counts() == (1, 0), "Initial context is not bounded to one version")
         self.no_legacy_fallback()
-        return {"retained_policy": self.retained}
+        return {"retained_policy": True}
 
     async def pilot_start(self):
         require(self.pilot_root is not None and not self.pilot_times, "Invalid pilot start")
@@ -531,10 +488,9 @@ class OwnerAcceptance:
         require(self.initial is not None, "Start with an actual initial context update")
         if self.pilot_root is not None:
             await self.pilot_start()
-        if self.retained:
-            self.now += 1
-            await self.feed("edited_business_message", self.initial | {"edit_date": self.now})
-            require(self.counts() == (1, 0), "An unchanged edit appeared as a new event")
+        self.now += 1
+        await self.feed("edited_business_message", self.initial | {"edit_date": self.now})
+        require(self.counts() == (1, 0), "An unchanged edit appeared as a new event")
         self.now += 1
         await self.feed("edited_business_message", self.initial | {"text": EDIT_BODY, "edit_date": self.now})
         if self.with_attachments:
@@ -555,16 +511,15 @@ class OwnerAcceptance:
             require(self.media.opens == 0, "A protected update opened the ordinary file source")
             update_id = await self.feed("business_message", example)
             await self.feed("business_message", example, update_id=update_id)
-            if self.retained:
-                self.now += 1
-                await self.feed(
-                    "deleted_business_messages",
-                    {
-                        "business_connection_id": example["business_connection_id"],
-                        "chat": example["chat"],
-                        "message_ids": [example["message_id"]],
-                    },
-                )
+            self.now += 1
+            await self.feed(
+                "deleted_business_messages",
+                {
+                    "business_connection_id": example["business_connection_id"],
+                    "chat": example["chat"],
+                    "message_ids": [example["message_id"]],
+                },
+            )
             (child_id,) = self.vault_db.execute("SELECT record_id FROM private_vault_attachments").fetchone()
             media_ref = self.vault.get_attachment(OWNER, child_id, now=self.now)
             self.media_ref = media_ref.ref
@@ -572,14 +527,10 @@ class OwnerAcceptance:
             require(self.media.opens == 1, "The fixture media was fetched more than once")
         self.now += 2
         later = self.message(OWNER, 4, KEPT_AUTHOR, KEPT_BODY)
-        if self.retained:
-            await self.feed("business_message", later | {"text": "Acceptance earlier survivor"})
-            self.now += 1
-            await self.feed("edited_business_message", later | {"edit_date": self.now})
-        else:
-            await self.feed("business_message", later)
-        versions = 2 if self.retained else 1
-        expected = 2 + versions + (versions if self.with_attachments else 0)
+        await self.feed("business_message", later | {"text": "Acceptance earlier survivor"})
+        self.now += 1
+        await self.feed("edited_business_message", later | {"edit_date": self.now})
+        expected = 4 + 2 * self.with_attachments
         require(
             self.counts() == (expected, int(self.with_attachments)),
             "Dispatcher did not produce the supported vault events",
@@ -626,11 +577,9 @@ class OwnerAcceptance:
             author_key=self.author_key,
             now=self.now,
         )
-        self.head = erase.checkpoint
-        self.authority = self.author_head()
-        if self.retained:
-            self.intake.author_policy_changed(REMOVED_AUTHOR)
-        survivors = (2 if self.retained else 1) * (2 if self.with_attachments else 1)
+        self.pin_head(erase.checkpoint)
+        self.pilot.ingress.invalidate_vault_author(REMOVED_AUTHOR)
+        survivors = 2 + 2 * self.with_attachments
         require(self.counts() == (survivors, int(self.with_attachments)), "Author erasure changed another author")
         return {"records": self.counts()[0]}
 
@@ -646,9 +595,8 @@ class OwnerAcceptance:
             author_key=self.author_key,
             now=self.now,
         )
-        self.head = erase.checkpoint
-        self.authority = self.author_head()
-        require(self.counts() == (2 if self.retained else 1, 0), "Expiry removed unrelated records or retained media")
+        self.pin_head(erase.checkpoint)
+        require(self.counts() == (2, 0), "Expiry removed unrelated records or retained media")
         require(not tuple(self.files.root.iterdir()), "Expired ciphertext file not swept")
         return {"supported": True, "records": self.counts()[0]}
 

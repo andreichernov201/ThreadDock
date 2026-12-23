@@ -15,12 +15,17 @@ on:
         type: choice
         default: isolated
         options: [isolated, legacy]
+      isolated_ci_run:
+        description: 'Optional successful main push CI run ID to publish without rebuilding (isolated only)'
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 jobs:
   security:
+    if: inputs.isolated_ci_run == ''
     name: Gitleaks and pip-audit
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -49,6 +54,7 @@ jobs:
           uv export --locked --no-dev --group crypto-lab --no-emit-project --no-hashes -o "$RUNNER_TEMP/core-crypto.txt" >/dev/null
           uvx --python 3.13 --from pip-audit==2.10.1 pip-audit --disable-pip --no-deps -r "$RUNNER_TEMP/core-crypto.txt"
   codeql:
+    if: inputs.isolated_ci_run == ''
     name: CodeQL / ${{ matrix.language }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -72,6 +78,7 @@ jobs:
         with:
           category: /language:${{ matrix.language }}
   compatibility:
+    if: inputs.isolated_ci_run == ''
     name: Python ${{ matrix.python }} / ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -104,6 +111,7 @@ jobs:
       - if: runner.os == 'macOS'
         run: uv run --locked python scripts/check.py --diagnose-hangs
   test:
+    if: inputs.isolated_ci_run == ''
     name: Media and web integration
     concurrency:
       group: test-${{ github.ref }}
@@ -193,11 +201,11 @@ jobs:
                   prototypes.crypto_lab.test_protected_migrate tests.test_storage_keys
                   tests.test_telegram_identity tests.test_private_vault_http.SignedPrivateVaultTests
                   tests.test_private_vault_migration_rehearsal
-                  tests.test_private_vault_paired_http.SignedPairedHTTPTests.test_real_signatures_allow_each_owner_only_their_own_key_pair
+                  tests.test_private_vault_paired_http.SignedPairedHTTPTests tests.test_private_vault_pilot_composition
                   tests.test_private_vault_read_http.CiphertextReadHTTPTests
                   tests.test_private_vault_attachment_http tests.test_private_vault_managed_timeline
                   tests.test_private_vault_saved_migration tests.test_private_vault_migration_import
-                  tests.test_private_vault_owner_erasure)
+                  tests.test_private_vault_owner_erasure tests.test_private_vault_record_erasure)
           for version in 3.13 3.15; do
             export UV_PROJECT_ENVIRONMENT="$vault/python-$version"
             uv run --locked --python "$version" --group crypto-lab python -m unittest -v "${suites[@]}"
@@ -241,6 +249,7 @@ jobs:
       - run: THREDDOCK_IMAGE=threaddock:ci docker compose -f compose.production.yaml config --quiet
       - run: ARCHIVE_DOMAIN=archive.example.org THREDDOCK_IMAGE=threaddock:ci docker compose -f compose.production.yaml --profile web config --quiet
   image:
+    if: inputs.isolated_ci_run == ''
     # Produce image evidence even if a separate compatibility job fails.
     # Publication still depends on this job and all independent checks.
     concurrency:
@@ -302,6 +311,8 @@ jobs:
         id: isolated_pin
         if: >-
           github.event_name == 'pull_request' ||
+          (github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          github.repository == 'andreichernov201/ThreadDock' && github.run_attempt == '1') ||
           (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_profile == 'isolated')
         run: |
           pin=$(python3 -B -m scripts.isolated_transfer pin)
@@ -313,9 +324,7 @@ jobs:
         env:
           RELEASE_PROFILE: ${{ github.event_name == 'push' && 'isolated' || inputs.release_profile || 'legacy' }}
         run: |
-          curl -fsSL --retry 3 https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz -o trivy.tgz
-          echo 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tgz' | sha256sum -c -
-          tar xzf trivy.tgz trivy
+          bash "$GITHUB_WORKSPACE/scripts/release-trivy.sh" fetch "$RUNNER_TEMP"
           plan=$(python "$GITHUB_WORKSPACE/scripts/release_images.py" plan "$RELEASE_PROFILE")
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             isolated=$(python "$GITHUB_WORKSPACE/scripts/release_images.py" plan isolated)
@@ -468,22 +477,42 @@ jobs:
         working-directory: ${{ runner.temp }}
         env:
           RELEASE_PROFILE: ${{ github.event_name == 'push' && 'isolated' || inputs.release_profile || 'legacy' }}
-        run: |
-          plan=$(python "$GITHUB_WORKSPACE/scripts/release_images.py" plan "$RELEASE_PROFILE")
-          while read -r role target _; do
-            ./trivy image --image-src docker --scanners vuln --severity CRITICAL --exit-code 1 --no-progress "threaddock:$target"
-            ./trivy image --image-src docker --scanners vuln --severity HIGH --ignore-unfixed --exit-code 1 --no-progress "threaddock:$target"
-          done <<< "$plan"
+        run: bash "$GITHUB_WORKSPACE/scripts/release-trivy.sh" strict "$RELEASE_PROFILE" "$RUNNER_TEMP/trivy"
       - name: Seal the isolated image and SBOM transfer
         id: isolated_export
         if: >-
           github.event_name == 'pull_request' ||
+          (github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          github.repository == 'andreichernov201/ThreadDock' && github.run_attempt == '1') ||
           (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_profile == 'isolated')
         env:
           IMAGE_PIN: ${{ steps.isolated_pin.outputs.pin }}
         run: |
           proof=$(python3 -B -m scripts.isolated_transfer seal "$IMAGE_PIN")
           printf 'proof=%s\n' "$proof" >> "$GITHUB_OUTPUT"
+      - name: Retain the scanned set for a main-only promotion
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          github.repository == 'andreichernov201/ThreadDock' && github.run_attempt == '1'
+        env:
+          TRANSFER: ${{ steps.isolated_export.outputs.proof }}
+        run: |
+          [[ "$TRANSFER" =~ ^[0-9a-f]{64}:[0-9a-f]{64}$ ]]
+          printf '%s\n' "$TRANSFER" > "$RUNNER_TEMP/runtime-proof.txt"
+      - name: Upload the immutable main CI image set
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          github.repository == 'andreichernov201/ThreadDock' && github.run_attempt == '1'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: isolated-ci-image-set
+          path: |
+            ${{ runner.temp }}/runtime.tar
+            ${{ runner.temp }}/runtime-proof.txt
+            ${{ runner.temp }}/*.cdx.json
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
       - name: Rehearse the isolated transfer without registry access
         if: github.event_name == 'pull_request'
         env:
@@ -505,9 +534,41 @@ jobs:
           path: ${{ runner.temp }}/runtime.tar
           retention-days: 1
           if-no-files-found: error
+  accept-iso-ci:
+    name: Select a verified main CI artifact
+    if: github.event_name == 'workflow_dispatch' && inputs.isolated_ci_run != ''
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      artifact_id: ${{ steps.select.outputs.artifact_id }}
+      artifact_digest: ${{ steps.select.outputs.artifact_digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Require this commit, every mandatory job, and an unexpired artifact
+        id: select
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.isolated_ci_run }}
+          ACCEPTED_SHA: ${{ inputs.production_sha }}
+          PROFILE: ${{ inputs.release_profile }}
+          RELEASE_ENABLED: ${{ vars.RELEASE_IMAGES_ENABLED }}
+        run: |
+          set -euo pipefail
+          test "$PROFILE" = isolated
+          test "$RELEASE_ENABLED" = true
+          python3 -B -m scripts.accept_isolated_ci "$ACCEPTED_SHA" "$SOURCE_RUN"
   cobalt-build:
     name: Build and scan the isolated release Cobalt
+    needs: accept-iso-ci
     if: >-
+      !cancelled() && ((inputs.isolated_ci_run == '' && needs.accept-iso-ci.result == 'skipped') ||
+      needs.accept-iso-ci.result == 'success') &&
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
       github.repository == 'andreichernov201/ThreadDock' &&
       github.event.sender.id == 109844848 && github.actor == 'andreichernov201' && github.triggering_actor == 'andreichernov201' &&
@@ -538,14 +599,22 @@ jobs:
           retention-days: 1
           if-no-files-found: error
   release:
-    needs: [security, codeql, compatibility, test, development, image]
+    needs: [security, codeql, compatibility, test, development, image, accept-iso-ci]
     if: >-
+      !cancelled() && (
+        (inputs.isolated_ci_run == '' && needs.accept-iso-ci.result == 'skipped' &&
+          needs.security.result == 'success' && needs.codeql.result == 'success' &&
+          needs.compatibility.result == 'success' && needs.test.result == 'success' &&
+          needs.development.result == 'success' && needs.image.result == 'success') ||
+        (inputs.isolated_ci_run != '' && inputs.release_profile == 'isolated' && needs.accept-iso-ci.result == 'success')
+      ) &&
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
       github.repository == 'andreichernov201/ThreadDock' &&
       github.event.sender.id == 109844848 && github.actor == 'andreichernov201' && github.triggering_actor == 'andreichernov201' &&
       github.run_attempt == '1' && inputs.production_sha == github.sha && vars.RELEASE_IMAGES_ENABLED == 'true'
     permissions:
       contents: read
+      actions: read
       packages: write
       security-events: read
       id-token: write
@@ -560,16 +629,42 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Download the exact accepted main CI image set
+        if: inputs.isolated_ci_run != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.isolated_ci_run }}
+          artifact-ids: ${{ needs.accept-iso-ci.outputs.artifact_id }}
+          digest-mismatch: error
+          path: ${{ runner.temp }}
+      - name: Verify the accepted image IDs and SBOM before registry login
+        if: inputs.isolated_ci_run != ''
+        env:
+          SOURCE_RUN: ${{ inputs.isolated_ci_run }}
+        run: |
+          set -euo pipefail
+          python3 -B -m scripts.isolated_transfer load-main-ci "$SOURCE_RUN"
+      - name: Repeat the strict release scan on the imported image set
+        if: inputs.isolated_ci_run != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/release-trivy.sh fetch "$RUNNER_TEMP"
+          bash scripts/release-trivy.sh strict isolated "$RUNNER_TEMP/trivy"
+          test "$(python3 -B -m scripts.isolated_transfer pin)" = "$(cut -d : -f1 "$RUNNER_TEMP/runtime-proof.txt")"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.isolated_ci_run == ''
         with:
           name: scanned-runtime
           path: ${{ runner.temp }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: inputs.isolated_ci_run == ''
         with:
           name: image-sbom
           path: ${{ runner.temp }}
       - name: Verify the isolated transfer before registry login
-        if: inputs.release_profile == 'isolated'
+        if: inputs.release_profile == 'isolated' && inputs.isolated_ci_run == ''
         env:
           TRANSFER: ${{ needs.image.outputs.isolated_proof }}
         run: python3 -B -m scripts.isolated_transfer load "$TRANSFER"
@@ -604,8 +699,17 @@ jobs:
         shell: bash
         env:
           RELEASE_PROFILE: ${{ inputs.release_profile || 'legacy' }}
+          SOURCE_RUN: ${{ inputs.isolated_ci_run }}
+          SOURCE_ARTIFACT_ID: ${{ needs.accept-iso-ci.outputs.artifact_id }}
+          SOURCE_ARTIFACT_DIGEST: ${{ needs.accept-iso-ci.outputs.artifact_digest }}
         run: |
           set -euo pipefail
+          promotion=()
+          if [[ -n "$SOURCE_RUN" ]]; then
+            [[ "$SOURCE_RUN" =~ ^[1-9][0-9]{0,19}$ && "$SOURCE_ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+            [[ "$SOURCE_ARTIFACT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+            promotion=(--promotion "$SOURCE_RUN" "$SOURCE_ARTIFACT_ID" "$SOURCE_ARTIFACT_DIGEST")
+          fi
           plan=$(python "$GITHUB_WORKSPACE/scripts/release_images.py" plan "$RELEASE_PROFILE")
           verified="$RUNNER_TEMP/verified-images.txt"
           : > "$verified"
@@ -628,11 +732,11 @@ jobs:
             printf '%s=%s\n' "$key" "$reference" >> "$verified"
             printf '%s  %s\n' "${reference##*:}" "$repository" >> "$subjects"
           done <<< "$plan"
-          python "$GITHUB_WORKSPACE/scripts/release_images.py" manifest "$RELEASE_PROFILE" "$GITHUB_SHA" \
+          python "$GITHUB_WORKSPACE/scripts/release_images.py" manifest "$RELEASE_PROFILE" "$GITHUB_SHA" "${promotion[@]}" \
             < "$verified" > "$RUNNER_TEMP/release-images.json"
           cosign sign-blob --yes --bundle "$RUNNER_TEMP/release-images.sigstore.json" "$RUNNER_TEMP/release-images.json"
           cosign verify-blob "$RUNNER_TEMP/release-images.json" --bundle "$RUNNER_TEMP/release-images.sigstore.json" "${verify[@]}" >/dev/null
-      - name: Attest the isolated image set to the build commit
+      - name: Attest the isolated image publication to the source commit
         if: inputs.release_profile == 'isolated'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -741,6 +845,7 @@ jobs:
           path: ${{ runner.temp }}/cobalt-reference.txt
           if-no-files-found: error
   development:
+    if: inputs.isolated_ci_run == ''
     name: Development container
     concurrency:
       group: development-${{ github.ref }}
@@ -775,7 +880,7 @@ jobs:
       github.repository == 'andreichernov201/ThreadDock' &&
       github.event.sender.id == 109844848 && github.actor == 'andreichernov201' && github.triggering_actor == 'andreichernov201' &&
       github.run_attempt == '1' && inputs.production_sha == github.sha && vars.DEPLOY_ENABLED == 'true'
-      && inputs.release_profile == 'legacy'
+      && inputs.release_profile == 'legacy' && inputs.isolated_ci_run == ''
     environment: production
     permissions:
       contents: read

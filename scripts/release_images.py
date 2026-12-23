@@ -35,14 +35,34 @@ WORKFLOW = f"{REPOSITORY}/.github/workflows/pipeline.yml"
 IDENTITY = f"https://github.com/{WORKFLOW}@refs/heads/main"
 
 
-def manifest(profile: str, commit: str, refs: dict[str, str]) -> dict:
+def promotion_record(run_id: str, artifact_id: str, artifact_digest: str) -> dict:
+    if (
+        not all(isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,19}", value) for value in (run_id, artifact_id))
+        or not isinstance(artifact_digest, str)
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", artifact_digest) is None
+    ):
+        raise ValueError("Invalid source CI run, artifact ID or artifact digest")
+    return {"run_id": run_id, "run_attempt": 1, "artifact_id": artifact_id, "artifact_digest": artifact_digest}
+
+
+def manifest(profile: str, commit: str, refs: dict[str, str], *, promotion: dict | None = None) -> dict:
     if not re.fullmatch(r"[a-f0-9]{40}", commit) or profile not in PLANS or refs.keys() != PLANS[profile].keys():
         raise ValueError("Invalid commit, profile or incomplete set of image roles")
     for role, reference in refs.items():
         repository = REGISTRY + PLANS[profile][role][3]
         if not re.fullmatch(re.escape(repository) + r"@sha256:[a-f0-9]{64}", reference):
             raise ValueError(f"Incorrect repository or immutable digest for {role}")
-    return {"schema": 1, "commit": commit, "profile": profile, "images": refs}
+    document = {"schema": 1, "commit": commit, "profile": profile, "images": refs}
+    if promotion is not None:
+        if profile != "isolated" or not isinstance(promotion, dict) or type(promotion.get("run_attempt")) is not int:
+            raise ValueError("Expected first-attempt isolated promotion evidence")
+        expected = promotion_record(
+            promotion.get("run_id"), promotion.get("artifact_id"), promotion.get("artifact_digest")
+        )
+        if promotion != expected:
+            raise ValueError("Incomplete or unexpected isolated promotion evidence")
+        document["promotion"] = expected
+    return document
 
 
 def compose_environment(document: dict, expected_commit: str) -> dict[str, str]:
@@ -52,7 +72,9 @@ def compose_environment(document: dict, expected_commit: str) -> dict[str, str]:
         or document.get("commit") != expected_commit
     ):
         raise ValueError("Expected the pinned isolated manifest")
-    verified = manifest("isolated", expected_commit, document["images"])
+    if "promotion" in document and document["promotion"] is None:
+        raise ValueError("Missing isolated promotion evidence")
+    verified = manifest("isolated", expected_commit, document["images"], promotion=document.get("promotion"))
     return {name: verified["images"][role].rsplit(":", 1)[1] for role, name in COMPOSE_ENV.items()}
 
 
@@ -118,6 +140,7 @@ def main() -> None:
         command.add_argument("profile", choices=PLANS)
         if action == "manifest":
             command.add_argument("commit")
+            command.add_argument("--promotion", nargs=3, metavar=("RUN_ID", "ARTIFACT_ID", "ARTIFACT_DIGEST"))
     env = group.add_parser("verify-isolated")
     env.add_argument("commit")
     env.add_argument("document", type=Path)
@@ -132,7 +155,9 @@ def main() -> None:
             entries = [line.rstrip("\n").split("=", 1) for line in sys.stdin if line.strip()]
             if any(len(entry) != 2 for entry in entries) or len(dict(entries)) != len(entries):
                 raise ValueError("Malformed or duplicate image role")
-            print(json.dumps(manifest(args.profile, args.commit, dict(entries)), indent=2, sort_keys=True))
+            promotion = promotion_record(*args.promotion) if args.promotion else None
+            document = manifest(args.profile, args.commit, dict(entries), promotion=promotion)
+            print(json.dumps(document, indent=2, sort_keys=True))
         else:
             for key, value in verify_isolated(args.document, args.bundle, args.commit).items():
                 print(f"{key}={value}")
