@@ -13,6 +13,26 @@ CONFIG_ID_LIST_REQUIRED = "{name}: нужны числовые ID через з�
 CONFIG_POSITIVE_SETTINGS_REQUIRED = "Настройки времени, размера и параллелизма должны быть положительными."
 CONFIG_LOCAL_API_REQUIRED = "Для загрузки более 50 МБ нужен собственный BOT_API_BASE_URL."
 CONFIG_VIDEO_ENCODER_REQUIRED = "FFMPEG_VIDEO_ENCODER принимает libx264 или h264_nvenc."
+CHAT_MEDIA_ATTACH = "Ответь командой на сообщение с обычным файлом или приложи его к команде."
+CHAT_MEDIA_PROTECTED = "Защищённые, одноразовые и исчезающие вложения здесь не обрабатываются."
+CHAT_MEDIA_FETCH = "Telegram не отдал файл. Попробуй с доступной копией."
+CHAT_MEDIA_ROUND_LIMIT = "Telegram принимает кружки до 60 секунд. Выбери фрагмент, например {prefix}round 0:05 0:55."
+CHAT_MEDIA_RANGE = "Выбранное время за пределами файла."
+CHAT_MEDIA_DURATION_LIMIT = "Результат превышает настроенную длительность. Выбери фрагмент."
+CHAT_MEDIA_TIMEOUT = "Обработка не уложилась в отведённое время. Попробуй с фрагментом."
+CHAT_MEDIA_WORKER = "Обработка медиа сейчас недоступна на этом сервере."
+CHAT_MEDIA_INPUT_LIMIT = "Исходник превышает лимит загрузки. Выбери меньший файл."
+CHAT_MEDIA_BYTE_LIMIT = "Файл не помещается в доступный лимит. Попробуй {prefix}compress или выбери фрагмент."
+CHAT_MEDIA_STORAGE = "Недостаточно временного места для файла."
+CHAT_MEDIA_BAD_INPUT = "Не удалось прочитать этот формат медиа."
+CHAT_MEDIA_NO_AUDIO = "В файле нет аудиодорожки."
+CHAT_MEDIA_NO_VIDEO = "В файле нет видеодорожки или изображения."
+CHAT_MEDIA_PERMISSION = "Подключение больше не разрешает выполнить команду."
+CHAT_MEDIA_ARGUMENTS = "Проверь параметры в справке: {prefix}help."
+CHAT_MEDIA_PUBLIC_LINK = "Укажи одну поддерживаемую публичную ссылку."
+CHAT_MEDIA_NOT_QUEUED = "Не удалось поставить ссылку в очередь."
+CHAT_MEDIA_FAILED = "Не удалось обработать файл."
+CHAT_MEDIA_INFO = "Формат: {format}\nРазмер: {size} МБ · {duration} с\nИзображение: {width}×{height} · {fps} кадр/с\nБитрейт: {bitrate} кбит/с\nКодеки: {video} / {audio}"
 CONFIG_TOKEN_REQUIRED = "Укажите BOT_TOKEN в .env или переменных окружения."
 DOWNLOAD_VIDEO_PATH = "Видео: {value1}"
 DOWNLOAD_PHOTO_SUMMARY = "Фото: {value1}; аудио: {value2}"
@@ -136,6 +156,14 @@ HANDLERS_CALLBACKS_JOB_EXPIRED = "Срок действия запроса ис�
 HANDLERS_CALLBACKS_SENDER_ONLY = "Эта кнопка доступна отправителю ссылки."
 HANDLERS_CALLBACKS_DELIVERY_UNAVAILABLE = "Отправка сейчас недоступна."
 HANDLERS_CALLBACKS_QUEUED = "Загрузка…"
+HANDLERS_APIFY_HELP = "Apify получает ссылку и может сохранить её в истории запуска. Используй только общедоступные материалы, которые тебе разрешено сохранять: /apify public <ссылка Instagram>. Обычная ссылка идёт стандартным путём."
+HANDLERS_APIFY_DISABLED = "Сравнение с Apify не включено для этого чата."
+HANDLERS_APIFY_UNVERIFIED = "Не удалось подтвердить, что публикация доступна без входа. Ссылка не отправлена в Apify."
+HANDLERS_APIFY_BUDGET = "Достигнут лимит пробных запусков Apify."
+HANDLERS_APIFY_RATE_LIMITED = "Apify временно ограничил запросы. Автоматического повтора не будет."
+HANDLERS_APIFY_LOST = "Результат Apify недоступен. Повторный платный запуск для этого задания отключён."
+HANDLERS_APIFY_FAILED = "Apify не вернул подходящий файл. Автоматического повтора не будет."
+HANDLERS_APIFY_QUEUED = "Проверка Apify в очереди."
 HANDLERS_COMMANDS_HELP = "Отправь ссылку в личный чат с ботом. В /settings можно выбрать формат фото, а в /status проверить загрузки.\n\nВ группе администратор включает загрузки командой /enable и отключает их командой /disable. Для фото можно выбрать альбомы (/photos) или слайдшоу с музыкой (/slideshow).\n\nЧтобы отправить публикацию через инлайн, введи в поле сообщения имя бота с @ и ссылку.\n\nВ Telegram Business бот обрабатывает ссылки, пока может отвечать в чате. Если его подключили оба собеседника, результат придёт один раз.\n\nОткрой /archive в личном чате с ботом. Сохранение переписок включается в настройках архива. Команда /optout запрещает сохранять твои сообщения во всех архивах, /optin снова разрешает сохранять новые.\n\nПоддерживаются TikTok, Instagram, YouTube, VK, X, Reddit, Pinterest и Vimeo. Фото и аудио зависят от публикации."
 HANDLERS_COMMANDS_GROUP_ONLY = "Эту команду может отправить администратор в чате группы."
 HANDLERS_COMMANDS_GROUP_ADMIN_ONLY = "Изменить эту настройку может администратор группы."
@@ -390,7 +418,82 @@ ARCHIVE_API_ERRORS_EN = {
 }
 
 
+CHAT_TOOLS_EXTRA_REPLY = "Ответь на обычное сообщение с текстом или нужным вложением."
+CHAT_TOOLS_EXTRA_QUOTE_LENGTH = "В стикер помещается до {maximum} символов. Выбери цитату покороче."
+CHAT_TOOLS_EXTRA_SPEECH_LENGTH = "Для одного голосового нужно не больше {maximum} символов."
+CHAT_TOOLS_EXTRA_PHOTO = "Пришли JPG, PNG или WebP либо ответь на изображение."
+CHAT_TOOLS_EXTRA_OCR_USAGE = "Для OCR укажи en, ru или en+ru."
+CHAT_TOOLS_EXTRA_OCR_RESULT = "Распознанный текст:\n{text}"
+CHAT_TOOLS_EXTRA_QUOTE_LAYOUT = "Цитата не помещается в стикер. Попробуй более короткое сообщение."
+CHAT_TOOLS_EXTRA_OCR_EMPTY = "На изображении не удалось распознать текст."
+CHAT_TOOLS_EXTRA_ENGINE = "Этот инструмент сейчас недоступен. Попробуй позже."
+CHAT_TOOLS_EXTRA_SIZE = "Файл не помещается в доступный размер. Попробуй файл поменьше."
+CHAT_TOOLS_EXTRA_BAD_IMAGE = "Не получилось обработать изображение. Попробуй JPG, PNG или WebP."
+CHAT_TOOLS_EXTRA_BAD_MEDIA = "Не получилось обработать этот файл."
+CHAT_TOOLS_EXTRA_NO_AUDIO = "Не удалось извлечь звук из файла."
+CHAT_TOOLS_EXTRA_STICKER_SOURCE = "Приложи фото или видео либо ответь на него командой."
+CHAT_TOOLS_EXTRA_SOUND_STORAGE = "Личная коллекция доступна только в режиме защищённого хранения."
+CHAT_TOOLS_EXTRA_SOUND_USAGE = "Ответь командой на свой аудио- или видеофайл. Добавь название до 64 символов."
+CHAT_TOOLS_EXTRA_SOUND_OWNER = (
+    "Для личной коллекции используй свой файл, отправленный напрямую, не пересланное сообщение."
+)
+CHAT_TOOLS_EXTRA_SOUND_FULL = "В коллекции нет места. Удали ненужный звук и повтори."
+CHAT_TOOLS_EXTRA_SOUND_DM = (
+    "{title} · до 15 секунд\nКод звука: {clip}\nЧтобы найти звук в инлайне, набери sounds и его название."
+)
+CHAT_TOOLS_EXTRA_SOUND_BOT_CHAT = "Сначала нажми «Старт» в личном чате с ботом. Клипы приходят только туда."
+CHAT_TOOLS_EXTRA_SOUND_SAVED = "Звук сохранён. Клип и его код отправлены в личный чат с ботом."
+CHAT_TOOLS_EXTRA_SOUND_SAVE_FAILED = "Клип отправлен, но не попал в коллекцию."
+CHAT_TOOLS_EXTRA_SOUND_DELETE_USAGE = "Добавь после delete код из личного сообщения с клипом."
+CHAT_TOOLS_EXTRA_SOUND_DELETED = "Звук удалён из коллекции. Ранее отправленные копии остаются в Telegram."
+CHAT_TOOLS_EXTRA_SOUND_MISSING = "Такого звука нет в твоей коллекции."
+
 TELEGRAM_EN = {
+    "CHAT_TOOLS_EXTRA_REPLY": "Reply to an ordinary message with text or the right attachment.",
+    "CHAT_TOOLS_EXTRA_QUOTE_LENGTH": "A quote sticker fits up to {maximum} characters. Pick a shorter message.",
+    "CHAT_TOOLS_EXTRA_SPEECH_LENGTH": "Use at most {maximum} characters for one voice message.",
+    "CHAT_TOOLS_EXTRA_PHOTO": "Send a JPG, PNG or WebP, or reply to an image.",
+    "CHAT_TOOLS_EXTRA_OCR_USAGE": "For OCR, choose en, ru or en+ru.",
+    "CHAT_TOOLS_EXTRA_OCR_RESULT": "Recognized text:\n{text}",
+    "CHAT_TOOLS_EXTRA_QUOTE_LAYOUT": "This quote does not fit on a sticker. Try a shorter message.",
+    "CHAT_TOOLS_EXTRA_OCR_EMPTY": "No text could be read from this image.",
+    "CHAT_TOOLS_EXTRA_ENGINE": "This tool is currently unavailable. Try again later.",
+    "CHAT_TOOLS_EXTRA_SIZE": "This file is larger than the available size limit. Try a smaller one.",
+    "CHAT_TOOLS_EXTRA_BAD_IMAGE": "Could not process this image. Try a JPG, PNG or WebP.",
+    "CHAT_TOOLS_EXTRA_BAD_MEDIA": "Could not process this file.",
+    "CHAT_TOOLS_EXTRA_NO_AUDIO": "Could not extract audio from this file.",
+    "CHAT_TOOLS_EXTRA_STICKER_SOURCE": "Attach a photo or video, or reply to it with the command.",
+    "CHAT_TOOLS_EXTRA_SOUND_STORAGE": "The personal collection is available only in protected storage mode.",
+    "CHAT_TOOLS_EXTRA_SOUND_USAGE": "Reply to your own audio or video with the command and a title up to 64 characters.",
+    "CHAT_TOOLS_EXTRA_SOUND_OWNER": "Use a file you sent directly, not a forwarded message, for your personal collection.",
+    "CHAT_TOOLS_EXTRA_SOUND_FULL": "There is no room in the collection. Remove a clip and try again.",
+    "CHAT_TOOLS_EXTRA_SOUND_DM": "{title} · up to 15 seconds\nSound ID: {clip}\nType sounds and its title in inline search to find the clip.",
+    "CHAT_TOOLS_EXTRA_SOUND_BOT_CHAT": "Start the bot in its private chat first. Clips arrive only there.",
+    "CHAT_TOOLS_EXTRA_SOUND_SAVED": "Sound saved. The clip and its ID are in your private chat with the bot.",
+    "CHAT_TOOLS_EXTRA_SOUND_SAVE_FAILED": "The clip was sent, but it was not added to the collection.",
+    "CHAT_TOOLS_EXTRA_SOUND_DELETE_USAGE": "Add the clip ID from your private bot chat after delete.",
+    "CHAT_TOOLS_EXTRA_SOUND_DELETED": "Sound removed from the collection. Previously sent copies remain in Telegram.",
+    "CHAT_TOOLS_EXTRA_SOUND_MISSING": "That sound is not in your collection.",
+    "CHAT_MEDIA_ATTACH": "Reply to a regular attachment or attach a file to the command.",
+    "CHAT_MEDIA_PROTECTED": "Protected, view-once and disappearing attachments are not processed here.",
+    "CHAT_MEDIA_FETCH": "Telegram did not provide the file. Try an available copy.",
+    "CHAT_MEDIA_ROUND_LIMIT": "Telegram video notes are limited to 60 seconds. Choose a clip, e.g. {prefix}round 0:05 0:55.",
+    "CHAT_MEDIA_RANGE": "The selected time is outside the file.",
+    "CHAT_MEDIA_DURATION_LIMIT": "The result exceeds the configured duration. Choose a clip.",
+    "CHAT_MEDIA_TIMEOUT": "Processing exceeded its time budget. Try a clip.",
+    "CHAT_MEDIA_WORKER": "Media processing is currently unavailable on this server.",
+    "CHAT_MEDIA_INPUT_LIMIT": "The original exceeds the download size limit. Choose a smaller file.",
+    "CHAT_MEDIA_BYTE_LIMIT": "The file exceeds the available size limit. Try {prefix}compress or choose a clip.",
+    "CHAT_MEDIA_STORAGE": "Not enough temporary space for the file.",
+    "CHAT_MEDIA_BAD_INPUT": "This media format could not be read.",
+    "CHAT_MEDIA_NO_AUDIO": "The file has no audio track.",
+    "CHAT_MEDIA_NO_VIDEO": "The file has no video track or image.",
+    "CHAT_MEDIA_PERMISSION": "This connection no longer permits the command.",
+    "CHAT_MEDIA_ARGUMENTS": "Check the arguments in {prefix}help.",
+    "CHAT_MEDIA_PUBLIC_LINK": "Provide one supported public link.",
+    "CHAT_MEDIA_NOT_QUEUED": "The link could not be queued.",
+    "CHAT_MEDIA_FAILED": "The file could not be processed.",
+    "CHAT_MEDIA_INFO": "Format: {format}\nSize: {size} MB · {duration} s\nImage: {width}×{height} · {fps} FPS\nBitrate: {bitrate} kb/s\nCodecs: {video} / {audio}",
     "ARCHIVE_EXPORTS_TITLE": "ThreadDock archive",
     "ARCHIVE_EXPORTS_DELETED": "Deleted",
     "HANDLERS_ARCHIVE_DELETE_NO_WEB": "Open the ThreadDock app to delete your archive. The app is currently unavailable.",
@@ -489,6 +592,14 @@ TELEGRAM_EN = {
     "HANDLERS_COMMANDS_GROUP_DISABLED": "Automatic downloads are off in this group.",
     "HANDLERS_COMMANDS_GROUP_ENABLED": "Automatic downloads are on in this group.",
     "HANDLERS_COMMANDS_GROUP_ONLY": "Only group admins can use this command in a group.",
+    "HANDLERS_APIFY_HELP": "Apify receives the link and may keep it in its run history. Use only public media you have permission to save: /apify public <Instagram link>. A plain link uses the normal route.",
+    "HANDLERS_APIFY_DISABLED": "The Apify comparison is not enabled for this chat.",
+    "HANDLERS_APIFY_UNVERIFIED": "Could not verify access without signing in. The link was not sent to Apify.",
+    "HANDLERS_APIFY_BUDGET": "The Apify trial run limit has been reached.",
+    "HANDLERS_APIFY_RATE_LIMITED": "Apify is temporarily limiting requests. This run will not be retried automatically.",
+    "HANDLERS_APIFY_LOST": "The Apify result is unavailable. A second paid run is disabled for this job.",
+    "HANDLERS_APIFY_FAILED": "Apify did not return a usable file. This run will not be retried automatically.",
+    "HANDLERS_APIFY_QUEUED": "Apify comparison queued.",
     "HANDLERS_COMMANDS_HELP": "Send a link in a private chat with the bot. Choose a photo format in /settings and check your downloads with /status.\n\nGroup admins can turn downloads on with /enable or off with /disable. Use /photos for albums or /slideshow for slideshows with music.\n\nTo send a post inline, type the bot’s @username followed by the link in the message field.\n\nIn Telegram Business chats, the bot handles links while it can reply. If both people connect the bot, the result is sent only once.\n\nOpen /archive in your private chat with the bot and turn on archiving in the app settings. Use /optout to exclude your messages from all archives. Use /optin to allow new messages again.\n\nSupported sites: TikTok, Instagram, YouTube, VK, X, Reddit, Pinterest and Vimeo. Photos and audio depend on the post.",
     "HANDLERS_COMMANDS_NO_JOBS": "No downloads.",
     "HANDLERS_COMMANDS_STATUS_DONE": "Complete",
@@ -567,6 +678,76 @@ TELEGRAM_EN = {
     "SERVICES_TELEGRAM_SETUP_MENU_ARCHIVE": "Archive",
     "SERVICES_TELEGRAM_SETUP_SHORT_DESCRIPTION": "Download videos and photos from links. The Telegram Business archive is optional.",
 }
+
+CONFIG_CHAT_TOOLS = "Проверь CHAT_TOOLS_OWNER_IDS, тестовый список и префикс (., !, ~, ;)."
+CHAT_TOOLS_HELP = "Команды ThreadDock\n\n{prefix}status: режимы и задачи этого чата.\n{prefix}mute 30m / {prefix}unmute: пауза автоответов.\n{prefix}stop: отменить текущие команды.\n{prefix}undo: отменить последнее обратимое действие.\n{prefix}random 1 100: случайное число.\n{prefix}ascii Привет: надпись из символов.\n{prefix}echo on / {prefix}spam 3 Тест: только в разрешённом личном чате с ботом.\n\nМедиа: напиши команду в подписи или ответом на сообщение.\n{commands}"
+CHAT_TOOLS_SOURCE_RESTRICTED = "Эту команду нельзя применить к защищённому, исчезающему или внешнему вложению."
+CHAT_TOOLS_HELP_UNKNOWN = "Команда не найдена. Напиши {prefix}help."
+CHAT_TOOLS_HELP_EXAMPLE = "Пример: {example}"
+CHAT_TOOLS_NO_ARGUMENTS = "Напиши {prefix}{command} без аргументов."
+CHAT_TOOLS_TEST_CHAT = "Этот тест доступен только в разрешённом личном чате с ботом."
+CHAT_TOOLS_TEST_SOURCE = "Для серии используй своё обычное сообщение из этого чата."
+CHAT_TOOLS_TEST_MUTED = "Тестовые ответы на паузе. Напиши {prefix}unmute."
+CHAT_TOOLS_ECHO_ON = "Эхо включено. Бот повторит обычные сообщения в этом личном чате."
+CHAT_TOOLS_ECHO_OFF = "Эхо выключено."
+CHAT_TOOLS_ECHO_USAGE = "Напиши {prefix}echo on или {prefix}echo off."
+CHAT_TOOLS_MUTE_USAGE = "Укажи время до 24 часов, например {prefix}mute 30m."
+CHAT_TOOLS_MUTED = "Автоответы в этом чате на паузе: {seconds} с. Ручные команды работают."
+CHAT_TOOLS_UNMUTED = "Автоответы в этом чате снова разрешены."
+CHAT_TOOLS_STATUS = "Эхо: {echo}. Пауза: {muted} с. В очереди: {waiting}. Выполняется: {active}."
+CHAT_TOOLS_ON = "включено"
+CHAT_TOOLS_OFF = "выключено"
+CHAT_TOOLS_STOPPED = "Эхо выключено. Отменено задач в этом чате: {count}. Уже начатая отправка может завершиться."
+CHAT_TOOLS_UNDO_EMPTY = "Нет недавнего действия, которое можно отменить."
+CHAT_TOOLS_UNDO_RIGHT = "Telegram не разрешает боту удалять свои сообщения в этой переписке."
+CHAT_TOOLS_UNDONE = "Последнее действие отменено."
+CHAT_TOOLS_SPAM_USAGE = (
+    "Для теста напиши {prefix}spam 3 Тест или ответь на своё вложение командой {prefix}spam 3. От 2 до 5 повторов."
+)
+CHAT_TOOLS_SPAM_WAIT = "Следующий тест можно запустить через {seconds} с."
+CHAT_TOOLS_RANDOM_USAGE = "Дай два целых числа от меньшего к большему: {prefix}random 1 100."
+CHAT_TOOLS_ASCII_USAGE = "Дай короткий текст: {prefix}ascii Привет или {prefix}ascii --style dots Привет."
+CHAT_TOOLS_BUSY = "Слишком много активных команд. Подожди или напиши {prefix}stop."
+CHAT_TOOLS_TIMEOUT = "Команда не успела начаться. Попробуй ещё раз."
+CHAT_TOOLS_UNCONFIRMED = "Нет подтверждения результата. Проверь чат перед повтором."
+CHAT_TOOLS_TELEGRAM_REJECTED = "Telegram не принял это действие."
+CHAT_TOOLS_FAILED = "Не удалось выполнить команду."
+
+TELEGRAM_EN.update(
+    {
+        "CONFIG_CHAT_TOOLS": "Check CHAT_TOOLS_OWNER_IDS, the test allowlist and the prefix (., !, ~, ;).",
+        "CHAT_TOOLS_HELP": "ThreadDock Chat Tools\n\n{prefix}status: modes and jobs in this chat.\n{prefix}mute 30m / {prefix}unmute: pause or resume automatic replies.\n{prefix}stop: cancel current tools.\n{prefix}undo: undo the last reversible action.\n{prefix}random 1 100: pick a number.\n{prefix}ascii Hello: build text art.\n{prefix}echo on / {prefix}spam 3 Test: only in the enabled private bot chat.\n\nMedia: put the command in a caption or reply to a message.\n{commands}",
+        "CHAT_TOOLS_SOURCE_RESTRICTED": "This tool cannot use protected, disappearing, or external attachments.",
+        "CHAT_TOOLS_HELP_UNKNOWN": "Unknown command. Use {prefix}help.",
+        "CHAT_TOOLS_HELP_EXAMPLE": "Example: {example}",
+        "CHAT_TOOLS_NO_ARGUMENTS": "Use {prefix}{command} without arguments.",
+        "CHAT_TOOLS_TEST_CHAT": "This test is only available in the enabled private bot chat.",
+        "CHAT_TOOLS_TEST_SOURCE": "Use your own ordinary message from this chat for the test.",
+        "CHAT_TOOLS_TEST_MUTED": "Test replies are paused. Use {prefix}unmute.",
+        "CHAT_TOOLS_ECHO_ON": "Echo is on. The bot will repeat ordinary messages in this private chat.",
+        "CHAT_TOOLS_ECHO_OFF": "Echo is off.",
+        "CHAT_TOOLS_ECHO_USAGE": "Use {prefix}echo on or {prefix}echo off.",
+        "CHAT_TOOLS_MUTE_USAGE": "Specify up to 24 hours, for example {prefix}mute 30m.",
+        "CHAT_TOOLS_MUTED": "Automatic replies in this chat are paused for {seconds}s. Manual commands still work.",
+        "CHAT_TOOLS_UNMUTED": "Automatic replies can resume in this chat.",
+        "CHAT_TOOLS_STATUS": "Echo: {echo}. Pause: {muted}s. Waiting: {waiting}. Running: {active}.",
+        "CHAT_TOOLS_ON": "on",
+        "CHAT_TOOLS_OFF": "off",
+        "CHAT_TOOLS_STOPPED": "Echo is off. Tasks cancelled in this chat: {count}. A send already in progress may still finish.",
+        "CHAT_TOOLS_UNDO_EMPTY": "There is no recent action to undo.",
+        "CHAT_TOOLS_UNDO_RIGHT": "Telegram does not let the bot delete its own messages in this chat.",
+        "CHAT_TOOLS_UNDONE": "The last action was undone.",
+        "CHAT_TOOLS_SPAM_USAGE": "Run {prefix}spam 3 Test or reply to your own attachment with {prefix}spam 3. Choose 2 to 5 repeats.",
+        "CHAT_TOOLS_SPAM_WAIT": "You can start another test in {seconds}s.",
+        "CHAT_TOOLS_RANDOM_USAGE": "Give two integers, from low to high: {prefix}random 1 100.",
+        "CHAT_TOOLS_ASCII_USAGE": "Give a short text: {prefix}ascii Hello or {prefix}ascii --style dots Hello.",
+        "CHAT_TOOLS_BUSY": "Too many active tools. Wait or use {prefix}stop.",
+        "CHAT_TOOLS_TIMEOUT": "The tool did not start in time. Try again.",
+        "CHAT_TOOLS_UNCONFIRMED": "The result was not confirmed. Check this chat before retrying.",
+        "CHAT_TOOLS_TELEGRAM_REJECTED": "Telegram rejected this action.",
+        "CHAT_TOOLS_FAILED": "Couldn’t complete the command.",
+    }
+)
 
 _telegram_language = ContextVar("telegram_language", default="ru")
 

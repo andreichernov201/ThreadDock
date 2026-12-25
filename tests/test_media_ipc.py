@@ -528,9 +528,10 @@ class MediaIpcTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         image.mkdir()
         root = Path(__file__).resolve().parents[1]
         for name in ("services", "core", "worker"):
-            (image / name).mkdir()
-            for file in (root / name).glob("*.py"):
-                shutil.copyfile(file, image / name / file.name)
+            for file in (root / name).rglob("*.py"):
+                destination = image / file.relative_to(root)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(file, destination)
         shutil.copyfile(root / "config.py", image / "config.py")
         path = str(self.root / "child.sock")
         env = {"PATH": os.environ["PATH"], "TMPDIR": str(self.root), "HOME": str(image)}

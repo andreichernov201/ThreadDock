@@ -18,6 +18,8 @@ media = [
     "yt-dlp[default,curl-cffi]==2026.11.23",
 ]
 
+chat-tools = ["Pillow==13.0.0"]
+
 [project.urls]
 Repository = "https://github.com/andreichernov201/ThreadDock"
 Issues = "https://github.com/andreichernov201/ThreadDock/issues"

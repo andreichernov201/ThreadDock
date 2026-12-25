@@ -12,6 +12,7 @@ from core import texts as T
 from core.errors import MediaError
 from core.models import RenderOptions
 from services import media_wire as wire
+from services.apify import Apify
 from services.cobalt import Cobalt
 from services.cookies import local_scope
 from services.http import PublicHttp
@@ -24,7 +25,29 @@ from services.resources import Governor
 from worker.settings import WorkerSettings
 
 
+def require_chat_worker(settings: WorkerSettings) -> None:
+    if settings.profile != wire.OFFLINE_CHAT:
+        raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="worker_unavailable")
+
+
 async def execute(settings: WorkerSettings, op: str, params: dict, directory: Path):
+    if op in wire.CHAT_OPERATIONS:
+        require_chat_worker(settings)
+        if op == "chat_transform":
+            from services.chat_tools import conversion_wire
+            from services.chat_tools.media_processor import ChatMediaProcessor
+
+            request = conversion_wire.decode_request(params)
+            result = await ChatMediaProcessor(settings).process(request, directory / "input", directory)
+            return conversion_wire.encode_result(result, settings.max_upload_bytes)
+        from services.chat_tools import extra_wire
+        from services.chat_tools.extras_processor import process_extra
+
+        request = extra_wire.decode_request(params)
+        result = await process_extra(
+            settings, request, directory / "input" if request.needs_source else None, directory
+        )
+        return extra_wire.encode_result(request, result, directory, settings.max_upload_bytes)
     if op == "preview":
         result = await run_process(
             preview_command(settings.ffmpeg, directory / "input", params["mime"]),
@@ -58,7 +81,14 @@ async def execute(settings: WorkerSettings, op: str, params: dict, directory: Pa
             wire.fields(params, "url")
             wire.check(link.is_short)
             return {"url": (await media.resolve(link)).url}, []
-        wire.fields(params, "url", "photo_seconds", "live_limit", "prefer_tiktok_page")
+        keys = ("url", "photo_seconds", "live_limit", "prefer_tiktok_page")
+        if "apify" in params:
+            wire.fields(params, *keys, "apify")
+            wire.check(wire.flag(params["apify"]) and settings.apify_enabled and not settings.profile)
+            render = RenderOptions(wire.integer(params["photo_seconds"], 10), wire.integer(params["live_limit"], 10))
+            wire.check(not wire.flag(params["prefer_tiktok_page"]))
+            return wire.encode_bundle(await Apify(http, settings).prepare(link, directory, render), settings)
+        wire.fields(params, *keys)
         render = RenderOptions(wire.integer(params["photo_seconds"], 10), wire.integer(params["live_limit"], 10))
         prefer = wire.flag(params["prefer_tiktok_page"])
         scope = local_scope(settings, use_cookies=bool(settings.profile))
@@ -124,6 +154,7 @@ class Server:
             await wire.send(writer, attempt, "ready", hello)
             _, op, request = await wire.receive(reader, attempt)
             wire.check(self.settings.profile != wire.OFFLINE or op == "preview")
+            wire.check((self.settings.profile == wire.OFFLINE_CHAT) == (op in wire.CHAT_OPERATIONS))
             wire.check(attempt not in self.active)
             self.active.add(attempt)
             try:
@@ -191,13 +222,35 @@ class Server:
                 settings = replace(settings, threads=1)
             with tempfile.TemporaryDirectory(prefix="media-") as tmp:
                 directory = Path(tmp)
-                if op in {"audio", "preview"}:
+                needs_source = op in {"audio", "preview"}
+                if op in wire.CHAT_OPERATIONS:
+                    require_chat_worker(settings)
+                    params = params.copy()
+                    size = params.pop("size", None)
+                    if op == "chat_transform":
+                        from services.chat_tools import conversion_wire
+
+                        conversion_wire.decode_request(params)
+                        needs_source = True
+                    else:
+                        from services.chat_tools import extra_wire
+
+                        needs_source = extra_wire.decode_request(params).needs_source
+                    wire.check(needs_source == (size is not None))
+                else:
+                    size = params.get("size")
+                if needs_source:
                     if op == "preview":
                         wire.fields(params, "size", "mime")
                         wire.check(settings.profile in {"", wire.OFFLINE} and params["mime"] in VIDEO_FORMATS)
-                    else:
+                    elif op == "audio":
                         wire.fields(params, "size")
-                    size = wire.integer(params["size"], settings.max_download_bytes, 1)
+                    if op in wire.CHAT_OPERATIONS:
+                        size = wire.integer(size, wire.LIMITS["max_download_bytes"], 1)
+                        if size > settings.max_download_bytes:
+                            raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="input_file_too_large")
+                    else:
+                        size = wire.integer(size, settings.max_download_bytes, 1)
                     if shutil.disk_usage(directory).free < size + 16 * 1024**2:
                         raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full")
                     await wire.send(writer, attempt, "upload", {})
@@ -217,6 +270,9 @@ class Server:
                     await writer.drain()
                 elif op == "audio":
                     await wire.send_file(writer, files[0], body["size"])
+                elif op in wire.CHAT_OPERATIONS and files:
+                    size = body["details"]["size"] if op == "chat_transform" else body["size"]
+                    await wire.send_file(writer, files[0], size, private=True)
                 elif op == "prepare":
                     for path, (_, size) in zip(files, body["files"], strict=True):
                         await wire.send_file(writer, path, size)

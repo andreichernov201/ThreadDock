@@ -61,7 +61,7 @@ RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv uv sync --locked --no-de
 FROM runtime AS egress
 WORKDIR /app
 COPY core/ core/
-COPY services/__init__.py services/network.py services/egress.py services/cobalt_wire.py services/
+COPY services/__init__.py services/network.py services/egress.py services/cobalt_wire.py services/apify_gateway.py services/
 RUN install -d -o 10003 -g 10001 -m 0750 /run/egress /run/egress-auth /run/cobalt /run/egress-cobalt
 USER 10003:10001
 CMD ["python", "-B", "-m", "services.egress"]
@@ -75,6 +75,20 @@ RUN install -d -o 10002 -g 10001 -m 0750 /run/media /run/media-auth /run/preview
 ENV HOME=/tmp
 USER 10002:10001
 ENTRYPOINT ["python", "-m", "worker"]
+
+# Opt-in offline transformations. Keep OCR, fonts and speech off the regular
+# bot, public extractor and archive preview images.
+FROM media-worker AS chat-tools-worker
+USER root
+RUN install -d -o 10002 -g 10001 -m 0750 /run/chat-tools
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends fonts-dejavu-core tesseract-ocr-eng tesseract-ocr-rus tesseract-ocr espeak-ng \
+    && rm -rf /var/lib/apt/lists/*
+RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv uv sync --locked --no-dev --extra media --extra chat-tools
+RUN --network=none tesseract --list-langs | grep -Fx rus \
+    && espeak-ng --version \
+    && python -B -c "from PIL import features; assert features.check('webp')"
+USER 10002:10001
 
 # Candidate only: the existing bot target remains the default for local mode.
 # Never deploy this target with the single-container backup/deploy scripts.

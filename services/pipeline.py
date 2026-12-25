@@ -18,6 +18,7 @@ from core import texts as T
 from core.errors import MediaError
 from core.models import CacheScope, MediaBundle, RenderOptions
 from core.paths import local_path
+from services.apify_requests import apify_link
 from services.cookies import cookie_path
 from services.links import VideoLink, normalize_url
 from services.media_ipc import RemoteMedia
@@ -167,16 +168,26 @@ class MediaPipeline:
         force: bool = False,
         render: RenderOptions = RenderOptions(),
         audio: bool = False,
+        allow_apify_source: bool = False,
     ) -> MediaBundle:
         cookie_path(self.settings, scope)
         link = normalize_url(url)
+        if scope.apify and (
+            self.settings.media_mode != "isolated"
+            or scope.kind != "user"
+            or scope.subject not in self.settings.apify_allowed_user_ids
+            or scope.cookie_profile
+            or apify_link(url) != link
+            or link.url != url
+        ):
+            raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="permission_revoked")
         if link.is_live:
             raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
         cache_key = scope.key(render.cache_key(link.cache_key))
         prefer_tiktok_page = link.is_short_tiktok or bool(link.comment_id)
         try:
             async with AsyncExitStack() as locks:
-                if link.is_short:
+                if link.is_short and not scope.apify:
                     await locks.enter_async_context(self.locks.hold("alias:" + cache_key))
                     alias = self.database.get_cache_alias(cache_key)
                     if alias:
@@ -197,7 +208,14 @@ class MediaPipeline:
                 await locks.enter_async_context(self.locks.hold(cache_key))
                 cookie_path(self.settings, scope)
                 result = await self._fetch(
-                    link, cache_key, prefer_tiktok_page, scope=scope, force=force, render=render, audio=audio
+                    link,
+                    cache_key,
+                    prefer_tiktok_page,
+                    scope=scope,
+                    force=force,
+                    render=render,
+                    audio=audio,
+                    allow_apify_source=allow_apify_source,
                 )
                 cookie_path(self.settings, scope)
                 return result
@@ -240,6 +258,7 @@ class MediaPipeline:
         force: bool,
         render: RenderOptions,
         audio: bool,
+        allow_apify_source: bool,
     ) -> MediaBundle:
         isolated = self.local is None
         executor = self._remote(scope) if isolated else (None if scope.cookie_profile else self.executor)
@@ -249,6 +268,8 @@ class MediaPipeline:
             if self._usable_cache(cached, audio):
                 logger.info("media_cache hit=disk platform=%s", link.platform)
                 return await self._audio(cached, cache_key, executor) if audio else cached
+        if scope.apify and (force or not allow_apify_source):
+            raise MediaError(T.text("HANDLERS_APIFY_LOST"), code="apify_uncertain")
         comment_link = link if link.comment_id and not isolated else None
         if comment_link:
             link = link.without_comment
@@ -263,8 +284,16 @@ class MediaPipeline:
         comment_task = asyncio.create_task(self._local().comments.text(comment_link)) if comment_link else None
         try:
             async with asyncio.timeout(self.settings.download_timeout + self.settings.process_timeout * 2):
-                async with self._source_request(link):
-                    if executor is None:
+                async with self._source_request(link, confirm_probe=not scope.apify):
+                    if scope.apify:
+                        if not isinstance(executor, RemoteMedia):
+                            raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="permission_revoked")
+                        if not self.database.reserve_apify_run(self.settings.apify_daily_runs):
+                            raise MediaError(T.text("HANDLERS_APIFY_BUDGET"), code="apify_budget")
+                        bundle = await executor.prepare(
+                            link, directory, render=render, prefer_tiktok_page=False, apify=True
+                        )
+                    elif executor is None:
                         bundle = await self._local().prepare(link, directory, render, prefer_tiktok_page, scope)
                     else:
                         bundle = await executor.prepare(

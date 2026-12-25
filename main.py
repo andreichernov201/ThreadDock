@@ -13,12 +13,12 @@ from archive.web import start_web_server
 from config import load_settings
 from core import texts as T
 from core.logging import configure_logging
-from handlers import archive, business, callbacks, commands, inline_video, links, preferences, start
+from handlers import archive, business, callbacks, chat_tools, commands, inline_video, links, preferences, start
 from services.application import Application
 from services.http import PublicHttp
 from services.processes import process_limits
 from services.runtime import check_configuration, validate_runtime
-from services.telegram_setup import configure_telegram, localize_update
+from services.telegram_setup import configure_telegram, localize_update, verify_bot_username
 from storage.lock import InstanceLock
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,7 @@ async def main() -> None:
         bot = Bot(settings.token, session=session)
         try:
             identity = await bot.get_me()
+            verify_bot_username(settings.expected_bot_username, identity.username)
             database.bind_bot(identity.id)
             webhook = await bot.get_webhook_info()
             if webhook.url:
@@ -66,6 +67,7 @@ async def main() -> None:
                     commands.router,
                     callbacks.router,
                     business.router,
+                    chat_tools.router,
                     links.router,
                 )
 
@@ -122,6 +124,8 @@ async def main() -> None:
                     polling.cancel()
                     ingestion_failed.cancel()
                     await asyncio.gather(polling, return_exceptions=True)
+                    if app.chat_tools is not None:
+                        await app.chat_tools.close()
                     await app.inline_videos.close()
                     await app.queue.close()
                     await app.archive.close()

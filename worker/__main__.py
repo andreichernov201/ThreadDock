@@ -12,7 +12,7 @@ from pathlib import Path
 
 from core.logging import SafeFormatter
 from services.media_ipc import connect
-from services.media_wire import OFFLINE
+from services.media_wire import OFFLINE, OFFLINE_CHAT
 from services.processes import process_limits
 from services.runtime import validate_tools
 from worker.settings import load_worker
@@ -62,10 +62,13 @@ def bind(path: Path):
 
 async def main(args, *, diagnostics=False):
     settings = load_worker(args.authorized)
+    chat_tools = getattr(args, "chat_tools", False)
+    if chat_tools and not args.offline:
+        raise ValueError("Chat tools require the offline profile")
     if args.offline:
-        if args.authorized or os.getenv("MEDIA_EGRESS_SOCKET") or settings.cobalt_socket:
+        if args.authorized or os.getenv("MEDIA_EGRESS_SOCKET") or settings.cobalt_socket or settings.apify_enabled:
             raise ValueError("Invalid offline profile")
-        settings = replace(settings, profile=OFFLINE)
+        settings = replace(settings, profile=OFFLINE_CHAT if chat_tools else OFFLINE)
     if args.check:
         _, writer = await connect(str(args.socket), uuid.uuid4().hex, settings.profile)
         writer.close()
@@ -80,7 +83,7 @@ async def main(args, *, diagnostics=False):
     else:
         import shutil
 
-        if not shutil.which(settings.ffmpeg):
+        if not shutil.which(settings.ffmpeg) or (chat_tools and not shutil.which(settings.ffprobe)):
             raise ValueError("Missing FFmpeg")
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
@@ -106,6 +109,9 @@ if __name__ == "__main__":
     parser.add_argument("--socket", type=Path, required=True)
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--authorized", action="store_true")
+    parser.add_argument(
+        "--chat-tools", action="store_true", help="Enable chat conversion on a networkless offline worker"
+    )
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--diagnostics", action="store_true", help="Log public media stages without source links")
     try:

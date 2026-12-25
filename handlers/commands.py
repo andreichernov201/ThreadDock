@@ -1,8 +1,11 @@
-from aiogram import Router
-from aiogram.filters import Command
+from aiogram import F, Router
+from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
 
 from core import texts as T
+from core.errors import MediaError
+from core.models import CacheScope, RenderOptions
+from services.apify_requests import apify_allowed, apify_link
 from services.application import Application
 
 router = Router()
@@ -11,6 +14,50 @@ router = Router()
 @router.message(Command("help"))
 async def help_command(message: Message) -> None:
     await message.answer(T.text("HANDLERS_COMMANDS_HELP"))
+
+
+@router.message(F.chat.type == "private", Command("apify"))
+async def apify_command(message: Message, command: CommandObject, app: Application) -> None:
+    if (
+        message.business_connection_id
+        or message.forward_origin
+        or message.sender_business_bot
+        or message.has_protected_content
+        or not message.text
+    ):
+        return
+    destination = await app.destination(message)
+    if destination is None:
+        return
+    if not apify_allowed(app.settings, destination):
+        await message.answer(T.text("HANDLERS_APIFY_DISABLED"))
+        return
+    parts = (command.args or "").split()
+    if len(parts) != 2 or parts[0] != "public" or not (link := apify_link(parts[1])):
+        await message.answer(T.text("HANDLERS_APIFY_HELP"))
+        return
+    if not app.accepting:
+        await message.answer(T.text("SERVICES_APPLICATION_RESTARTING"))
+        return
+    prefs = app.database.preferences("user", destination.requester_id)
+    render = RenderOptions(prefs["photo_seconds"], prefs["live_limit"])
+    scope = CacheScope("user", destination.requester_id, apify=True)
+    key = f"apify:{destination.requester_id}:{destination.message_id}"
+    try:
+        count = app.database.enqueue(
+            [(key, link.url, scope.media_key(render.cache_key(link.cache_key)))],
+            destination,
+            "album" if prefs["mode"] == "photos" else "video",
+            app.settings.queue_capacity,
+            render,
+            user_capacity=app.settings.queue_user_capacity,
+        )
+    except MediaError as error:
+        await message.answer(str(error))
+        return
+    if count:
+        app.queue.wake()
+        await message.answer(T.text("HANDLERS_APIFY_QUEUED"))
 
 
 @router.message(Command("enable", "disable"))

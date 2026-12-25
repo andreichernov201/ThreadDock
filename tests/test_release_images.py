@@ -13,9 +13,11 @@ from scripts.release_images import (
     REGISTRY,
     REPOSITORY,
     WORKFLOW,
+    chat_tools_manifest,
     compose_environment,
     manifest,
     promotion_record,
+    verify_chat_tools,
     verify_isolated,
 )
 
@@ -120,3 +122,53 @@ class ReleaseImageManifestTests(unittest.TestCase):
             with patch("scripts.release_images.subprocess.run", side_effect=no_provenance):
                 with self.assertRaises(subprocess.CalledProcessError):
                     verify_isolated(doc, bundle, COMMIT)
+
+    def test_optional_chat_tools_supplement_does_not_change_base_and_checks_all_proofs(self):
+        base = json.dumps(manifest("isolated", COMMIT, self.refs)).encode()
+        image = REGISTRY + "/chat-tools-worker@sha256:" + "5" * 64
+        companion = chat_tools_manifest(COMMIT, base, image)
+        self.assertNotIn("CHAT_TOOLS_SHA256", compose_environment(json.loads(base), COMMIT))
+        self.assertEqual(companion["image"], image)
+        with tempfile.TemporaryDirectory() as work:
+            for filename, raw in (
+                ("base.json", base),
+                ("base.sigstore.json", b"{}"),
+                ("worker.json", json.dumps(companion).encode()),
+                ("worker.sigstore.json", b"{}"),
+            ):
+                (Path(work) / filename).write_bytes(raw)
+            paths = tuple(
+                Path(work) / name for name in ("base.json", "base.sigstore.json", "worker.json", "worker.sigstore.json")
+            )
+            with patch("scripts.release_images.subprocess.run") as verify:
+                configured = verify_chat_tools(*paths, COMMIT)
+            self.assertEqual(configured, {"CHAT_TOOLS_SHA256": "5" * 64})
+            calls = [call.args[0] for call in verify.call_args_list]
+            self.assertEqual(
+                [args[1] for args in calls],
+                [
+                    "verify-blob",
+                    "verify-blob",
+                    "verify",
+                    "verify-attestation",
+                    "attestation",
+                ],
+            )
+            self.assertEqual(calls[-1][3], f"oci://{image}")
+            self.assertIn(COMMIT, calls[-1])
+            for candidate in (
+                json.dumps(companion | {"base_manifest_sha256": "0" * 64}),
+                json.dumps(companion | {"commit": "b" * 40}),
+                json.dumps(companion | {"image": REGISTRY + "/chat-tools-worker:latest"}),
+                json.dumps(companion | {"image": self.refs["backup"]}),
+                json.dumps(companion | {"extra": True}),
+                json.dumps(companion)[:-1] + ', "commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}',
+            ):
+                paths[2].write_text(candidate)
+                with patch("scripts.release_images.subprocess.run") as mocked, self.assertRaises(ValueError):
+                    verify_chat_tools(*paths, COMMIT)
+                self.assertEqual(mocked.call_count, 2)
+            paths[2].write_text(json.dumps(companion))
+            paths[0].write_bytes(base + b"\n")
+            with patch("scripts.release_images.subprocess.run"), self.assertRaises(ValueError):
+                verify_chat_tools(*paths, COMMIT)

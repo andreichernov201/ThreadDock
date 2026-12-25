@@ -246,7 +246,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             env = os.environ | {"OUTPUT": str(output), "BLOCK": "never-matches"}
             cmd = ["bash", str(scanner), "strict", "isolated", str(fake)]
             subprocess.run(cmd, check=True, env=env, timeout=15)
-            images = ("core-isolated", "media-worker-minimal", "egress", "backup")
+            images = ("core-isolated", "media-worker-minimal", "egress", "backup", "chat-tools-worker")
             prefix = "image --image-src docker --scanners vuln --severity "
             suffix = "--exit-code 1 --no-progress threaddock:"
             self.assertEqual(

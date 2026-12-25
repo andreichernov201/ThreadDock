@@ -13,7 +13,7 @@ from pathlib import Path
 
 from core.errors import InvalidInlineTicket, QueueFull
 from core.fairness import RequesterRotation
-from core.models import CacheScope, Destination, Job, MediaBundle, RenderOptions
+from core.models import CHAT_TOOL_DOWNLOAD_PREFIX, CacheScope, Destination, Job, MediaBundle, RenderOptions
 from core.scheduling import DEFAULT_REQUEST_TIMEOUT, Candidate, Estimate
 from storage.business import BUSINESS_READY, BUSINESS_SCHEMA, BusinessDedup
 from storage.cipher import SqlCipher
@@ -176,6 +176,26 @@ class Database(BusinessDedup, ReplyStore):
         with self.connection:
             self.connection.execute("INSERT OR REPLACE INTO state VALUES (?, ?)", (key, value))
 
+    def reserve_apify_run(self, limit: int) -> bool:
+        """Charge a potential dispatch before IPC, even if its outcome is lost."""
+        day = int(time.time() // 86400)
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            row = self.connection.execute("SELECT value FROM state WHERE key='apify-budget-v1'").fetchone()
+            count = 0
+            if row is not None:
+                saved_day, count = map(int, row[0].split(":"))
+                if saved_day > day or count < 0:
+                    return False
+                if saved_day < day:
+                    count = 0
+            if count >= limit:
+                return False
+            self.connection.execute(
+                "INSERT OR REPLACE INTO state VALUES ('apify-budget-v1', ?)", (f"{day}:{count + 1}",)
+            )
+        return True
+
     def recover(self) -> int:
         with self.connection:
             heartbeat = self.connection.execute("SELECT value FROM state WHERE key='heartbeat'").fetchone()
@@ -337,7 +357,10 @@ class Database(BusinessDedup, ReplyStore):
                     (now, now, row["id"]),
                 )
             else:
-                key = f"media:{source['business_id']}:{source['chat_id']}:{source['message_id']}:{source['cache_key']}:{mode}"
+                prefix = (
+                    CHAT_TOOL_DOWNLOAD_PREFIX if source["request_key"].startswith(CHAT_TOOL_DOWNLOAD_PREFIX) else ""
+                )
+                key = f"{prefix}media:{source['business_id']}:{source['chat_id']}:{source['message_id']}:{source['cache_key']}:{mode}"
                 self.connection.execute(
                     """INSERT INTO jobs(request_key,url,cache_key,chat_id,message_id,requester_id,
                     thread_id,business_id,mode,created_at,updated_at,requested_at,render_options,language) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -378,6 +401,7 @@ class Database(BusinessDedup, ReplyStore):
             row["attempts"],
             row["progress"],
             RenderOptions(**json.loads(row["render_options"])),
+            from_chat_tool=row["request_key"].startswith(CHAT_TOOL_DOWNLOAD_PREFIX),
         )
 
     def _prepare_turn(self, requester: int, now: float) -> int:
@@ -506,6 +530,42 @@ class Database(BusinessDedup, ReplyStore):
                 (status, code, time.time() + delay, time.time(), job_id),
             )
             self._business_transition(job_id, status)
+
+    @staticmethod
+    def _chat_tool_download_scope(requester_id: int, chat_id: int, business_id: str) -> tuple:
+        return requester_id, chat_id, business_id, CHAT_TOOL_DOWNLOAD_PREFIX + "*"
+
+    def chat_tool_download_counts(self, requester_id: int, chat_id: int, business_id: str) -> tuple[int, int]:
+        ready = self.connection.execute(
+            """SELECT status,count(*) FROM jobs
+            WHERE requester_id=? AND chat_id=? AND business_id=? AND request_key GLOB ?
+            AND status IN ('queued','ready','running','sending') GROUP BY status""",
+            self._chat_tool_download_scope(requester_id, chat_id, business_id),
+        )
+        counts = dict(ready)
+        return counts.get("queued", 0) + counts.get("ready", 0), counts.get("running", 0) + counts.get("sending", 0)
+
+    def cancel_chat_tool_downloads(self, requester_id: int, chat_id: int, business_id: str) -> list[int]:
+        """Cancel only this recipient's explicit tool requests before Telegram delivery starts."""
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            rows = self.connection.execute(
+                """SELECT id FROM jobs
+                WHERE requester_id=? AND chat_id=? AND business_id=? AND request_key GLOB ? AND progress=0
+                AND (status IN ('queued','ready') OR (status='running' AND phase='prepare'))""",
+                self._chat_tool_download_scope(requester_id, chat_id, business_id),
+            ).fetchall()
+            now = time.time()
+            ids = [row["id"] for row in rows]
+            for identifier in ids:
+                self._pause(identifier, now)
+                self.connection.execute(
+                    """UPDATE jobs SET status='cancelled', retryable=0, error_code='chat_tool_stopped',
+                    updated_at=? WHERE id=?""",
+                    (now, identifier),
+                )
+                self._business_transition(identifier, "cancelled")
+        return ids
 
     def delivered_piece(self, job_id: int, piece: int, message_ids: list[int]) -> None:
         with self.connection:

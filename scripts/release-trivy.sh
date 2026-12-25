@@ -13,7 +13,11 @@ case "${1:-}" in
     ;;
   strict)
     [[ $# == 3 ]]
-    plan=$(python3 "$(dirname -- "$0")/release_images.py" plan "$2")
+    extra=()
+    if [[ "$2" == isolated ]]; then
+      extra+=(--with-chat-tools)
+    fi
+    plan=$(python3 "$(dirname -- "$0")/release_images.py" plan "$2" "${extra[@]}")
     while read -r _role target _rest; do
       "$3" image --image-src docker --scanners vuln --severity CRITICAL --exit-code 1 --no-progress "threaddock:$target"
       "$3" image --image-src docker --scanners vuln --severity HIGH --ignore-unfixed --exit-code 1 --no-progress "threaddock:$target"

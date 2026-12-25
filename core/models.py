@@ -6,9 +6,11 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
 
+from core.instagram_apify import APIFY_PREFIX
 from core.paths import local_path
 
 DeliveryMode = Literal["video", "album", "photos", "audio"]
+CHAT_TOOL_DOWNLOAD_PREFIX = "chat-tool:download:"
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,7 @@ class CacheScope:
     subject: int = 0
     business_id: str = ""
     cookie_profile: str = ""
+    apify: bool = False
 
     @classmethod
     def user(cls, user_id: int) -> CacheScope:
@@ -50,9 +53,13 @@ class CacheScope:
     def media_key(self, base: str) -> str:
         # Only explicitly authenticated jobs carry a profile. Existing jobs and
         # callbacks never gain privileges when an operator expands the allowlist.
+        if self.apify:
+            return f"{APIFY_PREFIX}{base}"
         return f"cookies-v1:{self.cookie_profile}:{base}" if self.cookie_profile else base
 
     def for_job(self, media_key: str) -> CacheScope:
+        if media_key.startswith(APIFY_PREFIX):
+            return replace(self, apify=True)
         if media_key.startswith("cookies-v1:"):
             return replace(self, cookie_profile=media_key.split(":", 2)[1])
         return self
@@ -87,6 +94,7 @@ class Job:
     attempts: int
     progress: int = 0
     render: RenderOptions = RenderOptions()
+    from_chat_tool: bool = False
 
     @property
     def cache_scope(self) -> CacheScope:

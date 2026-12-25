@@ -15,10 +15,10 @@ import sys
 from pathlib import Path
 from typing import BinaryIO
 
-from scripts.release_images import PLANS
+from scripts.release_images import ISOLATED_CI_PLAN
 from scripts.staging_local import DOCKER, ENV
 
-PLAN = PLANS["isolated"]
+PLAN = ISOLATED_CI_PLAN
 TAGS = [f"threaddock:{spec[0]}" for spec in PLAN.values()]
 
 
@@ -63,7 +63,7 @@ def receipt(root: Path, commit: str, pin: str, stream: BinaryIO, run: str, attem
     checksum = hashlib.file_digest(stream, "sha256").hexdigest()
     return fingerprint(
         {
-            "schema": "threaddock.isolated-transfer.v1",
+            "schema": "threaddock.isolated-transfer.v2",
             "commit": commit,
             "run": run,
             "attempt": attempt,
@@ -125,7 +125,7 @@ def main() -> int:
             with archive.open("rb") as stream:
                 require(receipt(root, commit, pin, stream, run, attempt) == expected)
                 if args.action == "rehearse":
-                    # The PR producer already has all four tags. Discard only
+                    # The PR producer already has all isolated tags. Discard only
                     # those proven temporary tags on its own hosted runner;
                     # otherwise the import check could see the original tags.
                     require(os.environ["GITHUB_EVENT_NAME"] == "pull_request" and image_pin() == pin)
@@ -134,7 +134,7 @@ def main() -> int:
                 stream.seek(0)
                 subprocess.run([*DOCKER, "load"], env=ENV, stdin=stream, timeout=180, check=True)
             require(image_pin() == pin)
-            print("Isolated transfer verified: four local image IDs, CycloneDX files, archive and checkout.")
+            print(f"Isolated transfer verified: {len(PLAN)} local image IDs, CycloneDX files, archive and checkout.")
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
         print("Isolated image transfer not verified. Do not publish.", file=sys.stderr)
         return 1

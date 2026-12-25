@@ -21,6 +21,7 @@ from core import texts as T
 from core.errors import MediaError, MissingAsset
 from core.logging import log_context
 from core.models import Job, RenderOptions
+from services.access import job_origin_permitted
 from services.cookies import job_permitted
 from services.delivery import TelegramDelivery
 from services.links import LinkError, normalize_url
@@ -72,6 +73,16 @@ class JobQueue:
         for task in pending:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
+
+    def stop_chat_tool_downloads(self, requester_id: int, chat_id: int, business_id: str) -> int:
+        identifiers = self.database.cancel_chat_tool_downloads(requester_id, chat_id, business_id)
+        for identifier in identifiers:
+            self.prepared.pop(identifier, None)
+            if task := self.processing.get(identifier):
+                task.cancel()
+        if identifiers:
+            self.wake()
+        return len(identifiers)
 
     async def _idle(self, seconds: float) -> None:
         try:
@@ -150,7 +161,7 @@ class JobQueue:
                 if row["status"] == "cancelled":
                     self.prepared.pop(job.id, None)
                     return
-                if not job_permitted(self.settings, job):
+                if not job_permitted(self.settings, job) or not job_origin_permitted(self.settings, self.database, job):
                     self.prepared.pop(job.id, None)
                     self.database.status(job.id, "cancelled", "permission_revoked")
                     return
@@ -183,6 +194,16 @@ class JobQueue:
                 await self._process(job, bundle=bundle)
 
     def _failure_text(self, code: str, retryable: bool) -> str:
+        if code == "apify_public_unverified":
+            return T.text("HANDLERS_APIFY_UNVERIFIED")
+        if code == "apify_budget":
+            return T.text("HANDLERS_APIFY_BUDGET")
+        if code == "apify_rate_limited":
+            return T.text("HANDLERS_APIFY_RATE_LIMITED")
+        if code == "apify_uncertain":
+            return T.text("HANDLERS_APIFY_LOST")
+        if code in {"apify_invalid_response", "apify_unavailable"}:
+            return T.text("HANDLERS_APIFY_FAILED")
         if code == "no_photos":
             return T.text("DOWNLOAD_NO_PHOTOS")
         if code == "no_audio":
@@ -230,7 +251,11 @@ class JobQueue:
                 await self._expire(job, defer=prepare_only)
                 return
             async with media_budget(remaining):
-                if not job_permitted(self.settings, job) or not self.delivery.permitted(job.destination):
+                if (
+                    not job_permitted(self.settings, job)
+                    or not job_origin_permitted(self.settings, self.database, job)
+                    or not self.delivery.permitted(job.destination)
+                ):
                     raise MediaError(T.text("SERVICES_JOBS_CHAT_DISABLED"), code="permission_revoked")
                 bundle = bundle or self.delivery.cached(job)
                 if prepare_only:
@@ -243,6 +268,8 @@ class JobQueue:
                     bundle = await self._fetch(job)
                 if self._active_job(job.id)["status"] == "cancelled":
                     return
+                if not job_origin_permitted(self.settings, self.database, job):
+                    raise MediaError(T.text("SERVICES_JOBS_CHAT_DISABLED"), code="permission_revoked")
                 if prepare_only:
                     self.prepared[job.id] = bundle
                     self.database.status(job.id, "ready")
@@ -317,6 +344,8 @@ class JobQueue:
             if not isinstance(error, TelegramForbiddenError):
                 await self._notify(job, T.text("SERVICES_JOBS_FILE_REJECTED"))
         except MediaError as error:
+            if stage == "download" and job.cache_scope.apify:
+                error.retryable = False
             if error.code == "business_standby":
                 self.database.status(job.id, "ready")
                 return
@@ -371,6 +400,10 @@ class JobQueue:
 
     async def _fetch(self, job: Job, *, force=False):
         options = {"force": True} if force else {}
+        if job.cache_scope.apify:
+            options["allow_apify_source"] = (
+                not force and job.attempts == 1 and self._active_job(job.id)["request_key"].startswith("apify:")
+            )
         if job.mode == "audio":
             options["audio"] = True
         if job.render != RenderOptions():
@@ -404,16 +437,21 @@ class JobQueue:
             await self._notify(job, T.text("SERVICES_JOBS_SEND_UNCERTAIN"))
         else:
             self.database.status(job.id, "failed", "request_expired")
-            self.database.offer_retry(job.id)
+            if not job.cache_scope.apify:
+                self.database.offer_retry(job.id)
             if defer:
                 self.database.status(job.id, "ready", "request_expired")
             else:
                 await self._notify(
-                    job, T.text("DOWNLOAD_TIME_LIMIT").format(seconds=int(self.settings.request_timeout)), retry=True
+                    job,
+                    T.text("DOWNLOAD_TIME_LIMIT").format(seconds=int(self.settings.request_timeout)),
+                    retry=not job.cache_scope.apify,
                 )
         logger.info("download_deadline progress=%s", row["progress"])
 
     async def _notify(self, job: Job, message: str, *, retry: bool = False) -> None:
+        if not job_origin_permitted(self.settings, self.database, job):
+            return
         if not self.delivery.permitted(job.destination) or not self.database.business_notify(job.id):
             return
         markup = None

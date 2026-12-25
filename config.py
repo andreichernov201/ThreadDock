@@ -4,13 +4,15 @@ import math
 import os
 import re
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from dotenv import load_dotenv
 
 from core import image_policy
 from core import texts as T
+from core.instagram_apify import APIFY_DAILY_MAX
 from core.scheduling import DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT
+from services.chat_tools.commands import PREFIXES
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 PUBLIC_PREPARE_SOURCE_MAX_BYTES = 256 * 1024**2
@@ -110,8 +112,40 @@ class Settings:
     database_key_version: int | None = None
     attachment_key_version: int | None = None
     public_prepare_source_bytes: int = 0
+    apify_allowed_user_ids: frozenset[int] = frozenset()
+    apify_daily_runs: int = 10
+    chat_tools_enabled: bool = False
+    chat_tools_owner_ids: frozenset[int] = frozenset()
+    chat_tools_test_owner_ids: frozenset[int] = frozenset()
+    chat_tools_prefix: str = "."
+    chat_tools_socket: str = "/run/chat-tools/offline.sock"
+    expected_bot_username: str = ""
 
     def __post_init__(self) -> None:
+        if (
+            type(self.chat_tools_enabled) is not bool
+            or type(self.chat_tools_prefix) is not str
+            or self.chat_tools_prefix not in PREFIXES
+            or any(type(value) is not int or not 1 <= value < 2**52 for value in self.chat_tools_owner_ids)
+            or not self.chat_tools_test_owner_ids <= self.chat_tools_owner_ids
+            or (self.chat_tools_enabled and not self.chat_tools_owner_ids)
+        ):
+            raise ValueError(T.CONFIG_CHAT_TOOLS)
+        tool_socket = PurePosixPath(self.chat_tools_socket)
+        if (
+            not tool_socket.is_absolute()
+            or ".." in tool_socket.parts
+            or tool_socket.as_posix() != self.chat_tools_socket
+            or tool_socket.name in {"", "."}
+            or tool_socket
+            in map(
+                PurePosixPath,
+                (self.media_socket, self.media_auth_socket, self.preview_socket, *self.extra_media_sockets),
+            )
+        ):
+            raise ValueError("MEDIA_CHAT_TOOLS_SOCKET requires a distinct absolute path")
+        if self.expected_bot_username and not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{4,31}", self.expected_bot_username):
+            raise ValueError("BOT_EXPECTED_USERNAME requires a Telegram username")
         if (
             type(self.public_prepare_source_bytes) is not int
             or not 0 <= self.public_prepare_source_bytes <= PUBLIC_PREPARE_SOURCE_MAX_BYTES
@@ -147,6 +181,12 @@ class Settings:
             or versions != (None, None)
         ):
             raise ValueError("Key settings require explicit STORAGE_MODE=sqlcipher")
+        if any(user_id <= 0 for user_id in self.apify_allowed_user_ids) or (
+            self.apify_allowed_user_ids and self.media_mode != "isolated"
+        ):
+            raise ValueError("APIFY_ALLOWED_USER_IDS requires isolated media and positive user IDs")
+        if type(self.apify_daily_runs) is not int or not 1 <= self.apify_daily_runs <= APIFY_DAILY_MAX:
+            raise ValueError("Invalid APIFY_DAILY_RUNS")
         if self.media_mode not in {"local", "isolated"}:
             raise ValueError("Invalid MEDIA_MODE")
         if type(self.media_shared_slots) is not int or not 0 <= self.media_shared_slots <= 16:
@@ -273,10 +313,18 @@ def load_settings(*, require_token: bool = True) -> Settings:
         deno=os.getenv("DENO_EXECUTABLE", "deno"),
         cookies_file=(PROJECT_ROOT / cookies).resolve() if cookies else None,
         cookies_allowed_user_ids=_ids("COOKIES_ALLOWED_USER_IDS"),
+        apify_allowed_user_ids=_ids("APIFY_ALLOWED_USER_IDS"),
+        apify_daily_runs=_integer("APIFY_DAILY_RUNS", 10, maximum=APIFY_DAILY_MAX),
         tiktok_live_photos=_boolean("TIKTOK_LIVE_PHOTOS", True),
         groups_enabled=_ids("ALLOWED_GROUP_IDS"),
         business_enabled=_boolean("ENABLE_BUSINESS", True),
         business_chats=_ids("BUSINESS_ALLOWED_CHAT_IDS"),
+        chat_tools_enabled=_boolean("ENABLE_CHAT_TOOLS", False),
+        chat_tools_owner_ids=_ids("CHAT_TOOLS_OWNER_IDS"),
+        chat_tools_test_owner_ids=_ids("CHAT_TOOLS_TEST_OWNER_IDS"),
+        chat_tools_prefix=os.getenv("CHAT_TOOLS_PREFIX", ".").strip(),
+        chat_tools_socket=os.getenv("MEDIA_CHAT_TOOLS_SOCKET", "/run/chat-tools/offline.sock"),
+        expected_bot_username=os.getenv("BOT_EXPECTED_USERNAME", "").strip().removeprefix("@"),
         api_base=os.getenv("BOT_API_BASE_URL", "").strip().rstrip("/"),
         inline_cache_chat_id=_integer("INLINE_CACHE_CHAT_ID", 0, minimum=-(10**15), maximum=0),
         network_processes=_integer("DOWNLOAD_NETWORK_PROCESSES", 2, maximum=16),

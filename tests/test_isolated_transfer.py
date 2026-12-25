@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.release_images import PLANS
+from scripts.release_images import ISOLATED_CI_PLAN
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMIT = "a" * 40
@@ -53,7 +53,7 @@ class TransferTests(unittest.TestCase):
         self.tool("git", 'test "$*" = "rev-parse HEAD"\necho "$CHECKOUT"\n')
         mappings = []
         self.sbom = []
-        for index, (role, (target, *_)) in enumerate(PLANS["isolated"].items(), 1):
+        for index, (role, (target, *_)) in enumerate(ISOLATED_CI_PLAN.items(), 1):
             mappings.append(f"threaddock:{target}) id={str(index) * 64} ;;")
             path = self.root / f"{target}.cdx.json"
             path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [{"name": role}]}))
@@ -100,7 +100,7 @@ class TransferTests(unittest.TestCase):
     def test_export_and_reload_same_set(self):
         proof = self.invoke("seal", self.pin)
         self.assertEqual(
-            self.archive.read_text().splitlines(), ["threaddock:" + spec[0] for spec in PLANS["isolated"].values()]
+            self.archive.read_text().splitlines(), ["threaddock:" + spec[0] for spec in ISOLATED_CI_PLAN.values()]
         )
         self.assertIn("transfer verified", self.invoke("load", proof))
         self.assertTrue(self.loaded.exists())

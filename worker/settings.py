@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from config import _boolean, _integer, _public_prepare_source_bytes
+from core.instagram_apify import APIFY_SOCKET
 from core.scheduling import DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT
 from services.cobalt_wire import COBALT_RELAY_SOCKET, COBALT_SOCKET
 from services.cookies import remote_profile
@@ -39,6 +40,7 @@ class WorkerSettings:
     slideshow_seconds: int = 3
     media_mode: str = "local"
     public_prepare_source_bytes: int = 0
+    apify_enabled: bool = False
 
 
 def load_worker(authorized: bool) -> WorkerSettings:
@@ -54,6 +56,11 @@ def load_worker(authorized: bool) -> WorkerSettings:
     cobalt = os.getenv("MEDIA_COBALT_SOCKET", "")
     if cobalt and (authorized or cobalt not in {str(COBALT_SOCKET), str(COBALT_RELAY_SOCKET)}):
         raise ValueError("Invalid public Cobalt socket")
+    apify = os.getenv("MEDIA_APIFY_SOCKET", "")
+    if apify and (authorized or apify != str(APIFY_SOCKET) or not os.getenv("MEDIA_EGRESS_SOCKET")):
+        raise ValueError("Invalid public Apify socket")
+    if os.getenv("APIFY_API_TOKEN_FILE"):
+        raise ValueError("Apify credentials belong in egress only")
     encoder = os.getenv("FFMPEG_VIDEO_ENCODER", "libx264")
     if encoder not in {"libx264", "h264_nvenc"}:
         raise ValueError("Invalid encoder")
@@ -77,4 +84,5 @@ def load_worker(authorized: bool) -> WorkerSettings:
         cookies_file=Path(path) if path else None,
         profile=remote_profile(epoch),
         cobalt_socket=Path(cobalt) if cobalt else None,
+        apify_enabled=bool(apify),
     )
