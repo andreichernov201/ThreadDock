@@ -895,7 +895,14 @@ class Database(BusinessDedup, ReplyStore):
             )
 
     def save_connection(self, identifier: str, owner_id: int, enabled: bool, can_reply: bool) -> None:
+        from core.private_vault_scope import approval_key
+
         with self.connection:
+            old = self.connection_info(identifier)
+            self.connection.execute("DELETE FROM state WHERE key=?", (approval_key(owner_id),))
+            if old is not None and old["owner_id"] != owner_id:
+                self.connection.execute("DELETE FROM state WHERE key=?", (approval_key(old["owner_id"]),))
+                self.connection.execute("DELETE FROM business_chats WHERE connection_id=?", (identifier,))
             self.connection.execute(
                 "INSERT OR REPLACE INTO connections VALUES (?,?,?,?)", (identifier, owner_id, enabled, can_reply)
             )
