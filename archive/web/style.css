@@ -2752,3 +2752,159 @@ dialog[open] {
     min-block-size: 44px;
   }
 }
+
+/* The account archive uses the whole Telegram viewport, without the desktop sidebar. */
+.main[data-account] {
+  margin: 0 auto;
+  max-width: 720px;
+  padding-top: calc(var(--safe-top) + 24px);
+  overflow-wrap: anywhere;
+}
+[data-account] .topbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 12px;
+}
+.vault-symbol {
+  color: var(--accent);
+}
+[data-account] .panel {
+  margin: 16px 0;
+  padding: 20px;
+}
+[data-account] .panel h2 {
+  font-size: 17px;
+  margin: 0 0 12px;
+}
+[data-account] #vault-status {
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.55;
+}
+[data-account] #vault-status:is([data-result=ready],[data-result=capture-on],[data-result=capture-paused]) {
+  display: none;
+}
+[data-account] #vault-status[data-result=failed] {
+  color: var(--red);
+}
+[data-account] :is(input,select) {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 46px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  padding: 10px 12px;
+  color: var(--ink);
+  font: inherit;
+  font-size: 16px;
+  margin: 8px 0 16px;
+  border-radius: 12px;
+}
+[data-account] label,
+[data-account] time {
+  color: var(--muted);
+  font-size: 13px;
+}
+[data-account] .button {
+  min-height: 44px;
+  padding: 10px 15px;
+  font-size: 14px;
+}
+[data-account] .panel .primary {
+  width: 100%;
+}
+[data-account] #vault-settings[data-active=yes] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+[data-account] #vault-settings[data-active=yes] h2 {
+  display: none;
+}
+[data-account] #vault-settings[data-active=yes] p {
+  color: var(--green);
+}
+[data-account] #vault-settings[data-active=yes] p::before {
+  content: "";
+  display: inline-block;
+  background: currentColor;
+  margin-right: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+[data-account] #vault-settings p {
+  margin: 0;
+}
+[data-account] #vault-settings[data-active=no] p {
+  margin-bottom: 16px;
+}
+[data-account] #timeline > p {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+[data-account] #timeline-list {
+  list-style: none;
+  margin: 14px 0 0;
+  padding: 0;
+}
+[data-account] #timeline-list li {
+  border-top: 1px solid var(--line);
+  padding: 16px 0 8px;
+}
+[data-account] #timeline-list li > div {
+  display: flex;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  color: var(--accent);
+  font-weight: 600;
+}
+[data-account] #timeline-list li button {
+  display: block;
+  text-align: left;
+  width: 100%;
+  padding: 8px 0;
+  font: inherit;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+[data-account] #timeline-list li button:hover {
+  color: var(--accent);
+}
+[data-account] #timeline-details article {
+  border-radius: 14px;
+  padding: 16px;
+  margin-top: 12px;
+  background: var(--soft);
+}
+[data-account] #timeline-details article p {
+  white-space: pre-wrap;
+}
+[data-account] :is(#vault-approve,#vault-erase) {
+  color: var(--red);
+}
+[data-account] #vault-confirm p {
+  margin: 14px 0;
+}
+[data-account] :is(#vault-media,#vault-confirm) {
+  width: min(94vw,640px);
+  max-height: 90dvh;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+}
+[data-account] #vault-media::backdrop {
+  background: #000b;
+}
+[data-account] #vault-media :is(audio,video,img) {
+  width: 100%;
+  max-height: 68dvh;
+  object-fit: contain;
+}

@@ -143,6 +143,7 @@ class PairedVaultPilot:
         source: VaultAttachmentSource,
         max_bytes: int,
         quota_bytes: int,
+        permits: Callable[[int, str, int], bool] | None = None,
         clock: Callable[[], int] = lambda: int(time.time()),
     ):
         from prototypes.private_vault.hpke_sealer import HpkeSealer
@@ -176,6 +177,8 @@ class PairedVaultPilot:
             quota_bytes=quota_bytes,
             clock=clock,
         )
+
+        intake.permits = permits
 
         def mode_for(owner_id: int) -> ArchiveWriteMode | None:
             mode = cohort.mode_for(owner_id)

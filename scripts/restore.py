@@ -10,7 +10,7 @@ import tarfile
 from contextlib import closing
 from pathlib import Path
 
-from scripts.backup import BLOB, DATABASE, DATABASE_FILES, age_environment, pinned_media
+from scripts.backup import BLOB, DATABASE, DATABASE_FILES, VAULT_FILE, age_environment, pinned_media, vault_files
 
 MAX_BYTES = 32 * 1024**3
 
@@ -24,7 +24,11 @@ def _unpack(stream, destination: Path, max_bytes: int) -> None:
                 or entry.sparse is not None
                 or entry.pax_headers.get("ThreadDock.scope") != "full"
                 or not 0 <= entry.size <= max_bytes
-                or (entry.name not in DATABASE_FILES and not BLOB.fullmatch(entry.name))
+                or (
+                    entry.name not in DATABASE_FILES
+                    and not BLOB.fullmatch(entry.name)
+                    and not VAULT_FILE.fullmatch(entry.name)
+                )
             ):
                 raise ValueError("Invalid full backup member")
             max_bytes -= entry.size
@@ -42,6 +46,11 @@ def _unpack(stream, destination: Path, max_bytes: int) -> None:
 
 def _verify(destination: Path) -> int:
     # Open only the recovered copy. Never start the application or run migrations.
+    if list(vault_files(destination)):
+        for directory in ("", "control", "witness", "archive", "archive/objects"):
+            folder = destination / "private-vault" / directory
+            folder.mkdir(mode=0o700, exist_ok=True)
+            folder.chmod(0o700)
     uri = (destination / DATABASE).resolve().as_uri() + "?mode=rw"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")

@@ -178,6 +178,17 @@ class AuthorLedger:
             raise VaultAccessDenied("Private author erasure scope changed")
         return self._change(scope.policy_tag, True, expected_revision, now, scope.targets)
 
+    def replay_optin(self, scope: AuthorExclusion, *, expected_revision: int, now: int):
+        self._require_enabled()
+        self.verify_erased(scope)
+        return self._change(scope.policy_tag, False, expected_revision, now, ())
+
+    def verify_optin(self, scope: AuthorExclusion):
+        decision = self._current(scope.policy_tag)
+        if decision.excluded:
+            raise VaultAccessDenied("Author opted out")
+        return decision
+
     def verify_erased(self, scope: AuthorExclusion) -> AuthorDecision:
         self._require_enabled()
         decision = self._current(scope.policy_tag)

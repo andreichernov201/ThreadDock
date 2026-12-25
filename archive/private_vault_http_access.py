@@ -105,7 +105,14 @@ async def _read_body(request: web.Request, *, protocol: str, fields: set[str]) -
 class PrivateVaultHTTPAccess:
     """One limit and proof-scope authority for the application's private routes."""
 
-    def __init__(self, repository: "ArchiveRepository", *, bot_id: int, admit: Callable[[int], None] | None = None):
+    def __init__(
+        self,
+        repository: "ArchiveRepository",
+        *,
+        bot_id: int,
+        account_mode: bool = False,
+        admit: Callable[[int], None] | None = None,
+    ):
         if type(bot_id) is not int or not 0 < bot_id < 2**52:
             raise ValueError("A trusted Telegram bot ID is required")
         self._repository = repository
@@ -113,6 +120,8 @@ class PrivateVaultHTTPAccess:
         self._admit = admit
         self._all_requests = RequestLimits(capacity=30, per_minute=90, max_keys=1)
         self._owner_requests = RequestLimits(capacity=OWNER_BURST, per_minute=12)
+        self._view_requests = RequestLimits(capacity=16, per_minute=30) if account_mode else None
+        self._account_requests = RequestLimits(capacity=6, per_minute=12)
         self._scopes = _SessionScopes()
 
     def admit_owner(self, owner_id: int) -> None:
@@ -128,7 +137,13 @@ class PrivateVaultHTTPAccess:
     ) -> tuple[VerifiedVaultSession, int, dict]:
         initial = current_owner(request, self._repository)
         owner_id = initial["owner_id"]
-        delay = self._all_requests.retry_after(0) or self._owner_requests.retry_after(owner_id)
+        limits = self._account_requests if protocol == "threaddock.account.v1" else self._owner_requests
+        if self._view_requests and protocol in {
+            "threaddock.private-vault.timeline-page.v1",
+            "threaddock.private-vault.attachment-stream.v1",
+        }:
+            limits = self._view_requests
+        delay = self._all_requests.retry_after(0) or limits.retry_after(owner_id)
         if delay:
             raise web.HTTPTooManyRequests(headers={"Retry-After": str(delay)})
         body = await _read_body(request, protocol=protocol, fields=fields)

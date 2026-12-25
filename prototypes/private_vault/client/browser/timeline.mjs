@@ -1,5 +1,7 @@
 const words = {
   ru: {
+    empty: "Здесь появятся сохранённые сообщения.",
+    noMatches: "В загруженных записях совпадений нет.",
     protected: "Защищённое",
     once: "Одноразовое",
     disappearing: "Исчезающее",
@@ -17,6 +19,8 @@ const words = {
     unavailable: "Не удалось открыть страницу.",
   },
   en: {
+    empty: "Saved messages will appear here.",
+    noMatches: "No matches in loaded entries.",
     protected: "Protected",
     once: "View once",
     disappearing: "Disappearing",
@@ -71,6 +75,7 @@ export function timelinePanel(root, accessLost, { media, locale = () => "ru", lo
 
   function buttons() {
     next.disabled = !model || Boolean(pending) || !more;
+    if (root.closest("[data-account]")) next.hidden = !more;
     next.textContent = t(full ? "part" : "next");
   }
 
@@ -112,6 +117,7 @@ export function timelinePanel(root, accessLost, { media, locale = () => "ru", lo
     list.replaceChildren();
     for (const row of model?.search(search.value) ?? []) {
       const li = element("li", "");
+      const account = root.closest("[data-account]");
       const label = row.latest.kind === "deleted" ? t("deleted") : row.latest.body || row.latest.title;
       const button = element("button", label.slice(0, 160));
       button.type = "button";
@@ -120,10 +126,21 @@ export function timelinePanel(root, accessLost, { media, locale = () => "ru", lo
         selected = row.id;
         showDetails();
       });
-      li.append(button, element("span", " " + row.latest.title));
+      if (account) {
+        const heading = element("div", row.latest.title);
+        const date = new Date(row.latest.changed_at * 1000);
+        if (Number.isFinite(date.getTime())) heading.append(element("time", displayTime[locale()].format(date)));
+        li.append(heading, button);
+        button.addEventListener("click", () => {
+          details.scrollIntoView({ block: "nearest" });
+        });
+      } else li.append(button, element("span", " " + row.latest.title));
       list.append(li);
     }
     showDetails();
+    if (root.closest("[data-account]") && !list.children.length && !pending && !more) {
+      list.append(element("li", search.value ? t("noMatches") : t("empty")));
+    }
     clearTimeout(expiry);
     const expires = model?.expiresSoonest();
     if (media && Number.isFinite(expires)) {

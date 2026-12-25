@@ -83,6 +83,7 @@ class VaultTextIntake:
             raise ValueError("Invalid private intake routing key")
         self._store, self._writer = store, writer
         self._bindings = dict(bindings)
+        self.permits: Callable[[int, str, int], bool] | None = None
         self._routing_key, self._clock = routing_key, clock
 
     def _record_id(self, item: CapturedMessage, vault_id: str) -> str:
@@ -111,14 +112,17 @@ class VaultTextIntake:
         self, owner_id: int, connection_id: str, source_chat_id: int
     ) -> tuple[VaultState, VaultRecipient, VaultRecipient | None]:
         binding = self._bindings.get(owner_id)
-        if binding is None or binding.connection_id != connection_id or source_chat_id not in binding.chat_ids:
+        if self.permits is not None:
+            if not self.permits(owner_id, connection_id, source_chat_id):
+                raise VaultCaptureDenied("Inactive connection")
+        elif binding is None or binding.connection_id != connection_id or source_chat_id not in binding.chat_ids:
             raise VaultCaptureDenied("Private intake is not authorized for this connection")
         state, recipient, attachment = self._active(owner_id)
         if (
             state is None
             or recipient is None
             or state.consent_epoch != recipient.consent_epoch
-            or binding.consent_epoch != recipient.consent_epoch
+            or (self.permits is None and (binding is None or binding.consent_epoch != recipient.consent_epoch))
         ):
             raise VaultCaptureDenied("Private intake has no active consent")
         return state, recipient, attachment
@@ -300,12 +304,17 @@ class PairedVaultIntake(VaultTextIntake):
     async def capture_media(self, item: CapturedMessage, authorize: Callable[[], None]) -> VaultCaptureResult:
         payload = item["payload"]
         if (
-            payload["ephemeral"]
-            or payload["protected"]
-            or len(payload["media"]) != 1
+            len(payload["media"]) != 1
             or item["captured_from_reply"]
-            or payload["reply_to"] is not None
-            or item["media_group"] is not None
+            or (
+                self.permits is None
+                and (
+                    payload["ephemeral"]
+                    or payload["protected"]
+                    or payload["reply_to"] is not None
+                    or item["media_group"] is not None
+                )
+            )
         ):
             return VaultCaptureResult.UNSUPPORTED
         (metadata,) = payload["media"]
@@ -325,10 +334,18 @@ class PairedVaultIntake(VaultTextIntake):
             recipient = plan.attachment
             if recipient is None:
                 raise VaultCaptureDenied("No paired attachment recipient")
-            if self._admission.locked():
+            if self._admission.locked() and self.permits is None:
                 return VaultCaptureResult.FAILED
             ref = recipient.record_ref(uuid4().hex, plan.ref.expires_at)
-            media = Attachment(item["owner_id"], plan.ref.record_id, metadata["filename"], metadata["mime_type"], size)
+            media = Attachment(
+                item["owner_id"],
+                plan.ref.record_id,
+                metadata["filename"],
+                metadata["mime_type"],
+                size,
+                payload["protected"],
+                payload["ephemeral"],
+            )
             capture = item | {
                 "payload": payload
                 | {

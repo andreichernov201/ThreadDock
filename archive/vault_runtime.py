@@ -1,0 +1,256 @@
+"""One private archive per bot. Open only under the application's instance lock."""
+
+import asyncio
+import hmac
+import json
+import os
+import sqlite3
+import time
+from contextlib import aclosing
+from dataclasses import asdict
+from pathlib import Path
+from secrets import token_bytes
+from uuid import uuid4
+
+from archive.blobs import sync_directory
+from archive.intake import ArchiveWriteMode
+from archive.private_vault_candidate import CandidateAssets
+from archive.private_vault_enrollment import VaultAccessDenied
+from archive.private_vault_media import CHUNK_BYTES
+from prototypes.private_vault.attachment_store import CiphertextFiles
+from prototypes.private_vault.author_policy import AuthorLedger
+from prototypes.private_vault.backup import DATABASE, _private_directory
+from prototypes.private_vault.erasure_authority import ErasureIntent, SQLiteErasureWitness
+from prototypes.private_vault.hidden_context_sweep import HiddenContextSweeper
+from prototypes.private_vault.owner_erasure_requests import StoppedOwnerErasureRequests
+from prototypes.private_vault.pilot_composition import PairedVaultPilot, PinnedPilotHead
+from prototypes.private_vault.sqlite_store import EXPERIMENT_SCHEMA, SQLiteVaultStore
+
+
+class TelegramFiles:
+    def __init__(self, bot):
+        self.bot = bot
+
+    async def stream(self, file_id, *, size):
+        file = await self.bot.get_file(file_id)
+        if not file.file_path or file.file_size != size:
+            raise ValueError("Attachment unavailable")
+        session = self.bot.session
+        if session.api.is_local:
+            # Local Bot API already owns this file. Never copy it to a scratch file.
+            path = session.api.wrap_local_file.to_local(file.file_path)
+            with Path(path).open("rb") as source:
+                while block := await asyncio.to_thread(source.read, CHUNK_BYTES):
+                    yield block
+            return
+        url = session.api.file_url(self.bot.token, file.file_path)
+        async with aclosing(
+            session.stream_content(url=url, timeout=30, chunk_size=CHUNK_BYTES, raise_for_status=True)
+        ) as stream:
+            async for block in stream:
+                yield block
+
+
+class ConnectedOwners:
+    """ArchiveService checks the live connection, chat allowlist and opt-outs on every write."""
+
+    bindings = {}
+
+    def __init__(self, database):
+        self.database = database
+
+    def mode_for(self, owner_id):
+        if type(owner_id) is int and 0 < owner_id < 2**52:
+            return ArchiveWriteMode.VAULT
+        return None
+
+    def permits(self, owner, connection, chat):
+        info = self.database.connection_info(connection)
+        return bool(
+            info
+            and info["enabled"]
+            and info["owner_id"] == owner
+            and 0 < chat < 2**52
+            and not self.database.connection.execute(
+                "SELECT 1 FROM archive_chats WHERE owner_id=? AND telegram_id=? AND excluded=1 LIMIT 1",
+                (owner, chat),
+            ).fetchone()
+            and not self.database.has_other_enabled_connection(owner, connection)
+        )
+
+
+def _publish(path, content):
+    pending = path.with_name(uuid4().hex)
+    with os.fdopen(os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    pending.replace(path)
+    sync_directory(path.parent)
+
+
+class OwnerClear(StoppedOwnerErasureRequests):
+    def __init__(self, runtime):
+        super().__init__(
+            runtime.db, runtime.files, runtime.witness, author_key=runtime.author_key, expected_erasure=runtime.head
+        )
+        self.runtime = runtime
+
+    def confirm(self, actor, confirmation, *, now):
+        runtime = self.runtime
+        if runtime.service._vault_connections_in_flight:
+            raise VaultAccessDenied("Wait for capture completion")
+        operation = super().confirm(actor, confirmation, now=now)
+        receipt = runtime.witness.replay_stopped(
+            runtime.db, runtime.files, author_key=runtime.author_key, now=now, expected_request_id=operation
+        )
+        if receipt is None:
+            raise VaultAccessDenied("Missing erasure receipt")
+        runtime.pin(receipt.checkpoint)
+        runtime.service._ingress.invalidate_vault_connection(actor.owner_id)
+        return operation
+
+
+class VaultRuntime:
+    def __init__(self, service, *, age=Path("/opt/vault/age"), assets=Path("/opt/vault/client")):
+        if not age.is_file() or not os.access(age, os.X_OK):
+            raise RuntimeError("Missing Vault attachment sealer")
+        self.assets = CandidateAssets.load(assets, manifest_sha256=(assets / "manifest.sha256").read_text().strip())
+        self.service = service
+        base = service.settings.data_dir.resolve() / "private-vault"
+        fresh = not base.exists()
+        binding = None
+        if service.database is not None:
+            binding = service.database.connection.execute(
+                "SELECT value FROM state WHERE key='private_vault_lineage'"
+            ).fetchone()
+        if fresh and binding:
+            raise RuntimeError("Restore the missing Private Vault before starting")
+        if fresh:
+            base.mkdir(mode=0o700)
+        _private_directory(base)
+        root, authority, control = (base / name for name in ("archive", "witness", "control"))
+        keys = control / "routing.bin"
+        self.checkpoint = control / "latest.json"
+        if fresh:
+            for path in (root, authority, control):
+                path.mkdir(mode=0o700)
+            _publish(keys, token_bytes(96) + uuid4().bytes)
+            _publish(control / "account.bin", token_bytes(32))
+            _publish(control / "bot", str(service.bot.id).encode())
+            (root / DATABASE).touch(mode=0o600, exist_ok=False)
+        for directory in (root, authority, control):
+            _private_directory(directory)
+        material = keys.read_bytes()
+        if len(material) != 112 or (control / "bot").read_text() != str(service.bot.id):
+            raise RuntimeError("Wrong Vault identity")
+        if binding and binding[0] != material[96:].hex():
+            raise RuntimeError("Unexpected Vault lineage")
+        self._account_secret = (control / "account.bin").read_bytes()
+        if len(self._account_secret) != 32:
+            raise RuntimeError("Missing Telegram account wrapping secret")
+        self.author_key = material[:32]
+        self.db = sqlite3.connect((root / DATABASE).as_uri() + "?mode=rw", uri=True)
+        try:
+            self.db.executescript("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY; PRAGMA synchronous=FULL;")
+            if fresh:
+                self.db.executescript(EXPERIMENT_SCHEMA)
+            self.store = SQLiteVaultStore(self.db, author_key=self.author_key)
+            if fresh:
+                self.store.initialize_author_policy()
+            elif not (root / "objects").is_dir():
+                raise RuntimeError("Missing Vault objects")
+            self.files = CiphertextFiles(root / "objects")
+            self.witness = SQLiteErasureWitness(
+                authority, root, lineage=material[96:].hex(), authority_key=material[32:64]
+            )
+            if fresh:
+                self.witness.bootstrap_stopped(self.db, author_key=self.author_key)
+                with self.witness.fence() as genesis:
+                    self.pin(genesis.checkpoint)
+                sync_directory(base)
+                sync_directory(base.parent)
+            self.head = PinnedPilotHead(self.checkpoint, self.witness)
+
+            cohort = ConnectedOwners(service.database)
+            self.stack = PairedVaultPilot(
+                cohort=cohort,
+                database=self.db,
+                files=self.files,
+                witness=self.witness,
+                checkpoint=self.checkpoint,
+                author_key=self.author_key,
+                routing_key=material[64:96],
+                age=age,
+                source=TelegramFiles(service.bot),
+                max_bytes=service.config.media_download_bytes,
+                quota_bytes=service.config.storage_bytes,
+                permits=cohort.permits,
+            )
+            self.store.reconcile_attachments_stopped(self.files)
+            self.clear = OwnerClear(self)
+            if service.database is not None and not binding:
+                db = service.database.connection
+                db.execute("PRAGMA secure_delete=ON")
+                db.execute("PRAGMA temp_store=MEMORY")
+                with db:
+                    # Only the derived search index is discarded. Source versions remain available for import.
+                    db.execute("DELETE FROM archive_search")
+                    db.execute("INSERT INTO state(key,value) VALUES('private_vault_lineage',?)", (material[96:].hex(),))
+        except BaseException:
+            self.db.close()
+            raise
+
+    def account_wrap(self, owner):
+        scope = f"ThreadDock/account/v1/{self.service.bot.id}/{owner}".encode("ascii")
+        return hmac.digest(self._account_secret, scope, "sha256").hex()
+
+    def pause(self, owner):
+        with self.db:
+            self.db.execute(
+                """UPDATE private_vaults SET capture_enabled=0,consent_epoch=consent_epoch+1
+                        WHERE owner_id=? AND capture_enabled=1""",
+                (owner,),
+            )
+            self.db.execute("DELETE FROM private_vault_challenges WHERE owner_id=?", (owner,))
+        self.stack.ingress.invalidate_vault_connection(owner)
+
+    def pin(self, head):
+        _publish(self.checkpoint, json.dumps(asdict(head)).encode())
+
+    def erase(self, kind, sender=None):
+        now = int(time.time())
+        with self.witness.fence(expected=self.head()) as head:
+            args = (
+                ()
+                if sender is None
+                else (
+                    AuthorLedger(self.db, self.author_key).exclusion(sender),
+                    self.store.author_status(sender).revision,
+                )
+            )
+            intent = ErasureIntent(uuid4().hex, head.checkpoint.sequence, kind, now, *args)
+        receipt = self.witness.apply_stopped(
+            self.witness.sign(intent), self.db, self.files, author_key=self.author_key, now=now
+        )
+        self.pin(receipt.checkpoint)
+
+    def author_policy(self, sender, excluded):
+        state = self.store.author_status(sender)
+        if state.excluded != excluded:
+            self.erase("author-optout" if excluded else "author-optin", sender)
+
+    async def maintain(self):
+        stop = self.service.stopping
+        last_expiry = 0
+        while not stop.is_set():
+            now = int(time.time())
+            with self.db:
+                self.db.execute("DELETE FROM private_vault_challenges WHERE expires_at<=?", (now,))
+            for owner, vault in self.db.execute("SELECT owner_id,vault_id FROM private_vaults").fetchall():
+                await HiddenContextSweeper(self.store, self.files, owner_id=owner, vault_id=vault).sweep_once()
+            if self.db.execute("SELECT 1 FROM private_vault_records_v2 WHERE expires_at<=? LIMIT 1", (now,)).fetchone():
+                if not self.service._vault_connections_in_flight and now - last_expiry >= 86400:
+                    last_expiry = now
+                    self.erase("expiry-through")
+            await self.service._idle(60)

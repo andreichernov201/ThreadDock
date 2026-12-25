@@ -92,6 +92,17 @@ USER 10002:10001
 
 # Candidate only: the existing bot target remains the default for local mode.
 # Never deploy this target with the single-container backup/deploy scripts.
+FROM node:24-bookworm-slim AS vault-client
+WORKDIR /src
+COPY LICENSE ./
+COPY prototypes/private_vault/client/ prototypes/private_vault/client/
+WORKDIR /src/prototypes/private_vault/client
+RUN mkdir /vault && npm ci --ignore-scripts --no-audit --no-fund && npm run build:candidate -- /vault/client \
+    && cd /vault/client && sha256sum manifest.json | cut -d' ' -f1 > manifest.sha256 \
+    && chmod 755 /vault/client
+ADD --checksum=sha256:63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz /tmp/age.tar.gz
+RUN tar -C /vault --strip-components=1 -xzf /tmp/age.tar.gz age/age && chmod 755 /vault/age && /vault/age --version
+
 FROM runtime AS core-isolated
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
@@ -101,6 +112,8 @@ COPY pyproject.toml uv.lock ./
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
     uv sync --locked --no-dev --no-install-project --group crypto-lab
 RUN --network=none python -c "import sqlcipher3; from cryptography.hazmat.primitives.ciphers.aead import AESGCM; db=sqlcipher3.connect(':memory:'); assert db.execute('PRAGMA cipher_version').fetchone()[0]; db.execute('CREATE VIRTUAL TABLE probe USING fts5(body)'); db.close()"
+COPY --from=vault-client /vault/ /opt/vault/
+COPY prototypes/private_vault/*.py prototypes/private_vault/
 COPY main.py config.py health.py ./
 COPY archive/ archive/
 COPY core/ core/
@@ -144,6 +157,9 @@ RUN --network=none age --version \
 CMD ["python", "-B", "-m", "scripts.backup", "--help"]
 
 FROM media-base AS bot
+RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv uv sync --locked --no-dev --extra media --group crypto-lab
+COPY --from=vault-client /vault/ /opt/vault/
+COPY prototypes/private_vault/*.py prototypes/private_vault/
 ENV DATA_DIR=/app/data
 COPY *.py ./
 COPY archive/ archive/

@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import io
 import os
 import unittest
@@ -44,6 +46,39 @@ class PublicationTests(unittest.TestCase):
     def test_public_check_requires_assets_and_private_api(self):
         with patch("scripts.check_web.urlopen", side_effect=public_response):
             check_public_app(ORIGIN)
+
+    def test_vault_checks_integrity_and_authentication(self):
+        def respond(url, timeout):
+            if not isinstance(url, str):
+                self.assertEqual(url.get_method(), "POST")
+                self.assertEqual(url.full_url, ORIGIN + "/api/private-vault/v2/account")
+                raise HTTPError(url.full_url, 401, "Unauthorized", {}, None)
+            if url.endswith("/healthz"):
+                return public_response(url, timeout)
+            module = b"module"
+            digest = base64.b64encode(hashlib.sha256(module).digest())
+            body, mime = {
+                "/": (
+                    b'<main data-account><script src="/private-vault/assets/vault-client.mjs" integrity="sha256-'
+                    + digest
+                    + b'">',
+                    "text/html",
+                ),
+                "/private-vault/assets/vault-client.mjs": (module if valid else b"wrong", "text/javascript"),
+                "/assets/style.css": (b"body{}", "text/css"),
+            }[url.removeprefix(ORIGIN)]
+            response = io.BytesIO(body)
+            response.url = url
+            response.headers = Message()
+            response.headers["Content-Type"] = mime
+            return response
+
+        with patch("scripts.check_web.urlopen", side_effect=respond):
+            valid = True
+            check_public_app(ORIGIN)
+            valid = False
+            with self.assertRaises(ValueError):
+                check_public_app(ORIGIN)
 
     def test_api_module_must_load_as_javascript(self):
         for failure, expected in (

@@ -32,6 +32,7 @@ const CSP =
     "default-src 'none'; script-src 'self'; connect-src 'self'; object-src 'none'; " +
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const MODULES = [
+    "account_keys.mjs",
     "attachment_http.mjs",
     "browser/candidate.mjs",
     "browser/candidate_launch.mjs",

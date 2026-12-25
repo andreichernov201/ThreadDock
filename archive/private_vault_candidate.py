@@ -77,18 +77,24 @@ class PrivateVaultCandidateWeb:
     views: VaultCiphertextViews
     attachments: VaultAttachmentCiphertext
 
-    def routes(self, access: PrivateVaultHTTPAccess) -> list[web.RouteDef]:
+    def index(self, *, account=False) -> web.Response:
         assets = self.assets
         template = _PAGE.read_text(encoding="utf-8")
         if template.count(_INTEGRITY_MARKER) != 1:
             raise ValueError("Candidate page is missing its module integrity tag")
         page = template.replace(_INTEGRITY_MARKER, assets.integrity)
+        if account:
+            page = page.replace("data-private-vault-candidate", "data-private-vault-candidate data-account")
         csp = (
             f"default-src 'none'; script-src '{assets.integrity}'; "
             "style-src 'self'; font-src 'self'; img-src 'self' blob:; media-src blob:; "
             "connect-src 'self'; worker-src 'none'; object-src 'none'; base-uri 'none'; "
             "form-action 'none'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org"
         )
+        return web.Response(text=page, content_type="text/html", headers={"Content-Security-Policy": csp})
+
+    def routes(self, access: PrivateVaultHTTPAccess) -> list[web.RouteDef]:
+        assets = self.assets
         files = {
             MODULE: (assets.module, "text/javascript"),
             MANIFEST: (assets.manifest, "application/json"),
@@ -98,7 +104,7 @@ class PrivateVaultCandidateWeb:
         async def index(request: web.Request) -> web.Response:
             if request.query_string:
                 raise web.HTTPNotFound()
-            return web.Response(text=page, content_type="text/html", headers={"Content-Security-Policy": csp})
+            return self.index()
 
         async def asset(request: web.Request) -> web.Response:
             entry = files.get(request.match_info["name"])

@@ -111,6 +111,17 @@ export async function openPrivateTimeline(
           if (!current()) return { status: "cancelled" };
           const version = timelineVersion(row.ref, capture);
           version.mediaLinks = mediaAdapter ? ordinaryLinks(row.ref, capture.payload, mediaAdapter.accepts) : [];
+          if (mediaAdapter?.account) {
+            const saved = version.view.saved_attachments;
+            const source = saved ?? capture.payload.media;
+            if (saved?.length) version.view = Object.freeze({ ...version.view, media: saved });
+            version.mediaLinks = source.map((item) => {
+              const attachmentId = saved ? item.id : item.attachment_id;
+              const { protected: protectedMedia, ephemeral } = saved ? item : capture.payload;
+              if (!isOpaqueId(attachmentId) || !mediaAdapter.accepts(item.mime_type)) return null;
+              return { parentRef: row.ref, attachmentId, disposition: { protected: protectedMedia, ephemeral } };
+            });
+          }
           staged.push(version);
         } catch {
           omitted++;

@@ -137,7 +137,13 @@ class IntakeHistory:
                 self._seen[route] = replace(entry, update_id=update_id, changed_at=changed_at)
                 return VaultCaptureResult.UNCHANGED
         change = CaptureHistoryChange(
-            route, sent_at, changed_at, until, "edit" if item["edited_update"] else "initial", previous
+            route,
+            sent_at,
+            changed_at,
+            until,
+            "edit" if item["edited_update"] else "initial",
+            previous,
+            bool(item["payload"]["protected"] or item["payload"]["ephemeral"]),
         )
         return ObservedCapture(change, update_id, author_id, digest)
 

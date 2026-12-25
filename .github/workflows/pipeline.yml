@@ -202,7 +202,7 @@ jobs:
                   prototypes.crypto_lab.test_protected_migrate tests.test_storage_keys
                   tests.test_telegram_identity tests.test_private_vault_http.SignedPrivateVaultTests
                   tests.test_private_vault_migration_rehearsal
-                  tests.test_private_vault_paired_http.SignedPairedHTTPTests tests.test_private_vault_pilot_composition
+                  tests.test_private_vault_paired_http.SignedPairedHTTPTests tests.test_private_vault_pilot_composition tests.test_vault_runtime
                   tests.test_private_vault_read_http.CiphertextReadHTTPTests
                   tests.test_private_vault_attachment_http tests.test_private_vault_managed_timeline
                   tests.test_private_vault_saved_migration tests.test_private_vault_migration_import
@@ -227,7 +227,7 @@ jobs:
           VAULT_CHROMIUM="$(node -p 'require("playwright").chromium.executablePath()')"
           export VAULT_CANDIDATE_SHA256 VAULT_CHROMIUM PLAYWRIGHT_CHROMIUM_EXECUTABLE="$VAULT_CHROMIUM"
           test -x "$VAULT_CHROMIUM"
-          node --test tests/private_vault_candidate_browser.cjs
+          node --test tests/private_vault_candidate_browser.cjs tests/private_vault_account_browser.cjs
           cpu="$("$VAULT_PYTHON" -B -c 'import os; print(min(os.sched_getaffinity(0)))')"
           taskset -c "$cpu" "$VAULT_PYTHON" -B -m tests.private_vault_pilot \
             --age-archive "$VAULT_AGE_ARCHIVE" --candidate-dir "$VAULT_CANDIDATE_DIR" \
@@ -998,11 +998,11 @@ jobs:
           [[ "$archive_url" =~ ^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(:443)?$ ]] || fail 'Invalid archive HTTPS origin.'
           curl --fail --silent --show-error --max-time 20 --retry 3 --retry-delay 3 "$archive_url/healthz" -o /dev/null
           curl --fail --silent --show-error --max-time 20 "$archive_url/" -o "$RUNNER_TEMP/archive.html"
-          grep -q '/assets/app.js' "$RUNNER_TEMP/archive.html" || fail 'Archive HTML did not load.'
-          for asset in app.js style.css texts.js; do
-            curl --fail --silent --show-error --max-time 20 "$archive_url/assets/$asset" -o /dev/null
+          grep -q 'data-account' "$RUNNER_TEMP/archive.html" || fail 'Archive HTML did not load.'
+          for asset in private-vault/assets/vault-client.mjs assets/style.css; do
+            curl --fail --silent --show-error --max-time 20 "$archive_url/$asset" -o /dev/null
           done
-          auth_status=$(curl --silent --show-error --max-time 20 -o /dev/null -w '%{http_code}' "$archive_url/api/session")
+          auth_status=$(curl --silent --show-error --max-time 20 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' --data '{}' "$archive_url/api/private-vault/v2/account" )
           [[ "$auth_status" == 401 ]] || fail 'Archive API must require Telegram authentication.'
           printf '\nExternal archive checks passed: HTML, assets, HTTPS and API authentication.\n'
           printf 'Deployed commit `%s` to production.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

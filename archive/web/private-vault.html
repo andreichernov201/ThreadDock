@@ -14,6 +14,12 @@
   <body>
     <main class="main" data-private-vault-candidate>
       <header class="topbar">
+        <svg class="vault-symbol" viewBox="0 0 32 32" width="32" height="32"
+          fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M16 3 27 7v8c0 7-5 11-11 14C10 26 5 22 5 15V7Z" />
+          <path d="m11 15 3.5 3.5L21 12" stroke-linecap="round"
+            stroke-linejoin="round" />
+        </svg>
         <h1>Private Vault</h1>
       </header>
       <p id="vault-status" role="status" aria-live="polite"
@@ -30,6 +36,7 @@
           <button class="button primary" type="submit"
             data-copy="OPEN">Открыть архив</button>
         </form>
+        <div id="vault-options"></div>
         <button id="vault-create" class="button primary" type="button"
           data-copy="CREATE" hidden>Создать ключи</button>
         <form id="vault-restore" hidden>
@@ -76,6 +83,7 @@
         <label for="timeline-search"
           data-copy="SEARCH">Поиск по загруженным записям</label>
         <input id="timeline-search" type="search" autocomplete="off"
+          spellcheck="false" autocorrect="off"
           maxlength="200">
         <p>
           <button id="timeline-next" class="button" type="button"></button>
@@ -89,6 +97,17 @@
         <section id="timeline-details" aria-label="Версии сообщения"
           data-label="VERSIONS"></section>
       </section>
+      <button id="vault-erase" type="button" class="button subtle"
+        data-copy="ERASE" hidden>Удалить записи Vault</button>
+      <dialog id="vault-confirm">
+        <h2 data-copy="ERASE">Удалить записи Vault</h2>
+        <p
+          data-copy="ERASE_WARNING">Все записи и вложения Vault будут удалены. Сохранение остановится.</p>
+        <button type="button" id="vault-cancel" class="button"
+          data-copy="CANCEL">Отмена</button>
+        <button type="button" id="vault-approve" class="button"
+          data-copy="APPROVE">Удалить всё</button>
+      </dialog>
       <dialog id="vault-media">
         <form
           method="dialog"><button class="button" type="submit" data-copy="CLOSE">Закрыть</button></form>

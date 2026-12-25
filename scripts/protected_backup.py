@@ -22,7 +22,14 @@ from archive.blobs import BlobRef, new_blob, sync_directory
 from archive.categories import RETAINED_MESSAGE
 from archive.encrypted_blobs import EncryptedBlobs
 from core.paths import local_path
-from scripts.backup import DATABASE, age_environment, disposable_download_cache
+from scripts.backup import (
+    DATABASE,
+    VAULT_DIRECTORY,
+    VAULT_FILE,
+    age_environment,
+    disposable_download_cache,
+    vault_files,
+)
 from scripts.backup import fingerprint as fingerprint
 from scripts.restore import MAX_BYTES
 from storage.keys import CoreKeys, FileKeyProvider, KeyID, _private_directory
@@ -125,6 +132,7 @@ def _inventory(
                 if child.is_dir(follow_symlinks=False):
                     require(
                         DIRECTORY.fullmatch(name)
+                        or (not plaintext and VAULT_DIRECTORY.fullmatch(name))
                         or (working and WORKING_DIR.fullmatch(name))
                         or (plaintext and disposable_download_cache(name, directory=True))
                     )
@@ -134,7 +142,12 @@ def _inventory(
                     regular(path, MAX_BYTES)  # Check the entry without reading it.
                     continue
                 require(len(files) < MAX_FILES)
-                require(name == DATABASE or BLOB.fullmatch(name) or (working and WORKING_CACHE.fullmatch(name)))
+                require(
+                    name == DATABASE
+                    or BLOB.fullmatch(name)
+                    or (not plaintext and VAULT_FILE.fullmatch(name))
+                    or (working and WORKING_CACHE.fullmatch(name))
+                )
                 size = regular(path, MAX_BYTES - total)
                 total += size
                 with path.open("rb") as stream:
@@ -240,7 +253,7 @@ def unpack(stream, root: Path) -> None:
             return
         entry = tarfile.TarInfo.frombuf(block, "ascii", "strict")
         name, size = entry.name, entry.size
-        require(name == DATABASE or BLOB.fullmatch(name))
+        require(name == DATABASE or BLOB.fullmatch(name) or VAULT_FILE.fullmatch(name))
         require(0 < size <= remaining and block == header(name, size))
         remaining -= size
         path = root / name
@@ -317,8 +330,14 @@ def check_contents(root: Path, keys: CoreKeys, files, *, retained: bool = False)
         if retained:
             require_retained_media(db)
         require(not db.execute("SELECT 1 FROM archive_media_cache").fetchone())
-        require(store.verify_existing(db) == len(files) - 1)
-        remaining = set(files) - {DATABASE}
+        vault = {path.relative_to(root).as_posix() for path in vault_files(root)}
+        if vault:
+            for directory in ("", "control", "witness", "archive", "archive/objects"):
+                folder = root / "private-vault" / directory
+                folder.mkdir(mode=0o700, exist_ok=True)
+                folder.chmod(0o700)
+        remaining = set(files) - {DATABASE} - vault
+        require(store.verify_existing(db) == len(remaining))
         for owner, identifier, size in db.execute(
             "SELECT owner_id,id,size FROM archive_media WHERE local_path IS NOT NULL"
         ):
@@ -356,6 +375,9 @@ def _prepare_copy(source: Path, root: Path, files: dict, keys: CoreKeys) -> int:
             require(transfer(stream, output, size) == expected and not stream.read(1))
 
     copy(DATABASE, DATABASE)
+    for path in vault_files(source):
+        name = path.relative_to(source).as_posix()
+        copy(name, name)
     promoted = 0
     with closing(keys.open_existing(root / DATABASE)) as db:
         _check_database(db)

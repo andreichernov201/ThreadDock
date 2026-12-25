@@ -26,6 +26,8 @@ async def author_policy(message: Message, app: Application):
     if not message.from_user or message.from_user.is_bot:
         return
     excluded = (message.text or "").split()[0].split("@")[0] == "/optout"
+    if vault := getattr(app.archive, "vault_runtime", None):
+        vault.author_policy(message.from_user.id, excluded)
     owners = app.archive.repository.set_author_optout(message.from_user.id, excluded)
     app.archive.author_policy_changed(message.from_user.id)
     for owner_id in owners:
@@ -62,6 +64,25 @@ async def archive_command(message: Message, app: Application):
     owner = repository.ensure_owner(message.from_user.id, message.from_user.language_code or "ru")
     arguments = (message.text or "").split()
     command = arguments[0].split("@")[0]
+    if vault := getattr(app.archive, "vault_runtime", None):
+        state = vault.store.paired_status(owner["owner_id"])
+        if command == "/delete_me":
+            key = "ARCHIVE_VAULT_ERASE"
+        elif command in {"/export", "/stats", "/mute"}:
+            key = "ARCHIVE_VAULT_LOCAL"
+        elif command == "/pause" and owner["pin_hash"]:
+            key = "HANDLERS_ARCHIVE_PIN_REQUIRED"
+        elif command == "/pause":
+            vault.pause(owner["owner_id"])
+            key = "ARCHIVE_VAULT_PAUSED"
+        elif not app.archive.config.public_url:
+            key = "HANDLERS_ARCHIVE_ARCHIVE_NO_WEB"
+        elif state is None or not state.key_pair:
+            key = "ARCHIVE_VAULT_SETUP"
+        else:
+            key = "ARCHIVE_VAULT_ON" if state.capture_enabled else "ARCHIVE_VAULT_PAUSED"
+        await message.answer(T.text(key), reply_markup=app.archive.web_button())
+        return
     if owner["pin_hash"] and command != "/archive":
         await message.answer(T.text("HANDLERS_ARCHIVE_PIN_REQUIRED"), reply_markup=app.archive.web_button())
         return
@@ -147,6 +168,9 @@ async def archive_command(message: Message, app: Application):
 
 @router.callback_query(F.data.startswith("ac:"))
 async def archive_consent(query: CallbackQuery, app: Application):
+    if getattr(app.archive, "vault_runtime", None):
+        await query.answer(T.text("HANDLERS_ARCHIVE_CONSENT_EXPIRED"), show_alert=True)
+        return
     user = query.from_user
     if (
         user.is_bot
@@ -176,6 +200,9 @@ async def archive_consent(query: CallbackQuery, app: Application):
 
 @router.message(F.chat.type == "private", F.chat_shared)
 async def vault_selected(message: Message, app: Application):
+    if getattr(app.archive, "vault_runtime", None):
+        await message.answer(T.text("ARCHIVE_VAULT_SETUP"), reply_markup=ReplyKeyboardRemove())
+        return
     if not message.from_user or message.chat_shared.request_id != 8142:
         return UNHANDLED
     app.archive.repository.ensure_owner(message.from_user.id)

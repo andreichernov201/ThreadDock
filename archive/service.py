@@ -109,6 +109,7 @@ class ArchiveService:
         self.config = config or ArchiveSettings.from_environment()
         self.repository = ArchiveRepository(database)
         self._notifications = ArchiveNotifications(self.repository, bot)
+        self.vault_runtime = None
         self._ingress = ingress
         self._vault_connections_in_flight: dict[int, set[asyncio.Event]] = {}
         self._vault_authors_in_flight: dict[int, set[asyncio.Event]] = {}
@@ -281,9 +282,13 @@ class ArchiveService:
             (not media and message.content_type != ContentType.TEXT)
             or (
                 media
-                and (routing.write_vault_media is None or message.media_group_id is not None or message.paid_media)
+                and (
+                    routing.write_vault_media is None
+                    or (message.media_group_id is not None and self.vault_runtime is None)
+                    or message.paid_media
+                )
             )
-            or message.reply_to_message is not None
+            or (message.reply_to_message is not None and self.vault_runtime is None)
             or message.from_user is None
             or (edited and message.edit_date is None)
             or type(update_id) is not int
@@ -305,10 +310,12 @@ class ArchiveService:
                 ),
                 None,
             )
-            if item is None:
+            if item is None or item["captured_from_reply"]:
                 return VaultCaptureResult.EXCLUDED
             payload = item["payload"]
-            if len(payload["media"]) != int(media) or payload["ephemeral"] or payload["protected"]:
+            if len(payload["media"]) != int(media) or (
+                (payload["ephemeral"] or payload["protected"]) and (not media or self.vault_runtime is None)
+            ):
                 return VaultCaptureResult.UNSUPPORTED
 
             connection_id, sender_id = item["connection_id"], item["sender_id"]
@@ -446,7 +453,14 @@ class ArchiveService:
             self.config.public_url, text, chat_id=chat_id if chat_id or message_id else None, message_id=message_id
         )
 
+    def use_vault(self, runtime):
+        self.vault_runtime = runtime
+        self._ingress = runtime.stack.ingress
+
     def start(self) -> None:
+        if self.vault_runtime is not None:
+            self.task = asyncio.create_task(self.vault_runtime.maintain(), name="vault-maintenance")
+            return
         removed = self.repository.stage_untriggered_media()
         for relative_path in removed:
             self.safe_path(relative_path, self.blobs).unlink(missing_ok=True)

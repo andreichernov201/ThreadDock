@@ -1,11 +1,13 @@
 """Verify the public Mini App separately from the bot/container health check."""
 
+import base64
+import hashlib
 import json
 import os
 import sys
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 JAVASCRIPT_TYPES = {"text/javascript", "application/javascript"}
 
@@ -27,7 +29,24 @@ def check_public_app(origin: str) -> None:
 
     if json.loads(read("/healthz")).get("ok") is not True:
         raise ValueError("Public archive health check failed")
-    if b"/assets/app.js" not in read("/"):
+    page = read("/")
+    if b"data-account" in page:
+        path = "/private-vault/assets/vault-client.mjs"
+        entry = read(path, JAVASCRIPT_TYPES)
+        digest = base64.b64encode(hashlib.sha256(entry).digest())
+        if path.encode() not in page or b'integrity="sha256-' + digest + b'"' not in page:
+            raise ValueError("Invalid Vault module integrity")
+        read("/assets/style.css", {"text/css"})
+        url = origin + "/api/private-vault/v2/account"
+        try:
+            with urlopen(Request(url, data=b"{}", headers={"Content-Type": "application/json"}), timeout=15):
+                raise ValueError("Vault accessible without authentication")
+        except HTTPError as error:
+            with error:
+                if error.code != 401 or error.url != url:
+                    raise ValueError("Vault authentication check failed") from error
+        return
+    if b"/assets/app.js" not in page:
         raise ValueError("Mini App HTML is unavailable")
     entry = read("/assets/app.js", JAVASCRIPT_TYPES)
     if b"/api/events" not in entry or b'"./archive-api.js"' not in entry:

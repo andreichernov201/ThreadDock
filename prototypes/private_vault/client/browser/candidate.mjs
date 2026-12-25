@@ -1,7 +1,8 @@
+import { startTelegram, telegramAccount } from "../account_keys.mjs";
 import { openPrivateAttachment, playableAttachmentKind } from "../attachment_http.mjs";
 import { createPairedVaultSession } from "../paired_session.mjs";
 import { MAX_RECOVERY_FILE_BYTES } from "../recovery_file.mjs";
-import { VaultHTTPError } from "../vault_http.mjs";
+import { postVaultJSON, VaultHTTPError } from "../vault_http.mjs";
 import { archiveLogin, telegramLaunch, unlockArchive } from "./candidate_launch.mjs";
 import { candidateMedia } from "./candidate_media.mjs";
 import { candidateText } from "./candidate_text.mjs";
@@ -12,8 +13,10 @@ function mountCandidate(root) {
   const el = (id) => elements.get(id);
   const fields = ["vault-pin", "vault-backup", "vault-code"];
   const launch = telegramLaunch();
+  const account = root.hasAttribute("data-account");
   let locale = (globalThis.navigator.language || "").startsWith("ru") ? "ru" : "en";
   let login, vault, operation, recoveryURL, expiry;
+  let confirmation;
   let pin = false, ended = false;
   const text = (key) => candidateText(locale, key);
   const media = candidateMedia(el("vault-media"), text, accessLost);
@@ -41,10 +44,31 @@ function mountCandidate(root) {
     el("vault-unlock").hidden = !available || !pin;
     el("vault-create").hidden = !available || pin || phase !== "empty";
     el("vault-restore").hidden = !available || pin || phase !== "recover";
-    el("vault-signout").hidden = !available;
+    el("vault-signout").hidden = account || !available;
+    el("vault-access").hidden ||= account && phase === "ready" && !pin;
+    if (account) {
+      el("vault-create").textContent = text("START_CAPTURE");
+      el("vault-restore").hidden = true;
+      const options = el("vault-options");
+      const setup = phase === "empty" && !pin;
+      if (setup && !options.children.length) {
+        options.append(el("vault-retention-label"), el("vault-retention"));
+      } else if (!setup && options.children.length) {
+        el("vault-capture").before(el("vault-retention-label"), el("vault-retention"));
+      }
+      el("vault-retention").disabled = busy;
+      el("vault-capture").classList.toggle("primary", !state?.capture);
+      el("vault-settings").dataset.active = state?.capture ? "yes" : "no";
+      el("vault-access").querySelector("h2").hidden = setup;
+      if (state?.capture) el("vault-retention").value = String(state.retention);
+    }
+    el("vault-erase").hidden = !account || !available || pin || phase !== "ready";
+    el("vault-erase").disabled = busy;
     el("vault-settings").hidden = !available || pin || phase !== "ready";
     el("vault-retention").hidden = el("vault-retention-label").hidden = Boolean(state?.capture);
-    el("vault-capture-status").textContent = text(state?.capture ? "CAPTURING" : "PAUSED");
+    const choice = el("vault-retention").selectedOptions[0];
+    const duration = state?.capture && account && choice ? " · " + choice.textContent : "";
+    el("vault-capture-status").textContent = text(state?.capture ? "CAPTURING" : "PAUSED") + duration;
     el("vault-capture").textContent = text(state?.capture ? "PAUSE" : "ENABLE");
     el("vault-copy-saved").hidden = phase !== "backup_required";
     el("vault-copy-hide").disabled = busy || phase === "backup_required";
@@ -76,6 +100,8 @@ function mountCandidate(root) {
     const pending = operation;
     operation = undefined;
     pending?.abort();
+    confirmation = undefined;
+    el("vault-confirm").close();
     vault?.closeView();
     timeline.hide();
     media.close();
@@ -128,6 +154,7 @@ function mountCandidate(root) {
     }
     if (!view) throw new Error();
     timeline.show(view);
+    if (account) el("timeline-next").click();
   }
 
   async function openDevice(signal, interactive = false) {
@@ -139,7 +166,7 @@ function mountCandidate(root) {
       report("ready", state.remembered ? "READY" : "DEVICE_ONLY");
     } else {
       const mode = {
-        empty: ["empty", "KEY_SETUP"],
+        empty: ["empty", account ? "ACCOUNT_SETUP" : "KEY_SETUP"],
         recover: ["recover", "KEY_RESTORE"],
         device_locked: ["device-locked", "OPEN_DEVICE"],
       }[state.phase];
@@ -198,7 +225,19 @@ function mountCandidate(root) {
 
   el("vault-create").addEventListener(
     "click",
-    () => run(async (signal) => enrollment(await vault.enroll(), signal), "COPY_FAILED"),
+    () => run(async (signal) => {
+      const result = await vault.enroll();
+      signal.throwIfAborted();
+      if (!account) return enrollment(result, signal);
+      if (result.phase !== "ready") {
+        report("pending", "ACCOUNT_RETRY");
+        return;
+      }
+      await vault.changeCapture(true, Number(el("vault-retention").value));
+      signal.throwIfAborted();
+      await showTimeline(signal);
+      report("ready", "READY");
+    }, account ? "ACCOUNT_FAILED" : "COPY_FAILED"),
   );
   el("vault-copy-saved").addEventListener(
     "click",
@@ -232,6 +271,41 @@ function mountCandidate(root) {
       signal.throwIfAborted();
       report(state.capture ? "capture-on" : "capture-paused", state.capture ? "CAPTURING" : "PAUSED");
     }, "CAPTURE_FAILED"));
+  function eraseRequest(step, fields, signal) {
+    const session = login.session;
+    return postVaultJSON("/api/private-vault/v2/clear-entire-vault/" + step, {
+      session, signal, data: {
+        protocol: "threaddock.private-vault.clear-entire-vault.v1", init_data: session.init_data, ...fields,
+      },
+    });
+  }
+
+  el("vault-erase").addEventListener("click", () => run(async (signal) => {
+    const { context, consent } = vault.status();
+    const plan = await eraseRequest("prepare", {
+      vault_id: context.vault_id, key_epoch: context.key_epoch, consent_epoch: consent,
+    }, signal);
+    signal.throwIfAborted();
+    if (plan.action !== "erase-all-saved-data-and-pause" || plan.vault_id !== context.vault_id ||
+        plan.key_epoch !== context.key_epoch || plan.consent_epoch !== consent) throw new Error();
+    confirmation = { action: plan.action, confirmation: plan.confirmation };
+    report("ready", "READY");
+    el("vault-confirm").showModal();
+  }, "ERASE_FAILED"));
+  el("vault-cancel").addEventListener("click", () => el("vault-confirm").close());
+  el("vault-confirm").addEventListener("close", () => { confirmation = undefined; });
+  el("vault-approve").addEventListener("click", () => run(async (signal) => {
+    const plan = confirmation;
+    el("vault-confirm").close();
+    if (!plan) throw new Error();
+    timeline.hide();
+    media.close();
+    await eraseRequest("confirm", plan, signal);
+    signal.throwIfAborted();
+    await openDevice(signal, true);
+    report("erased", "ERASED");
+  }, "ERASE_FAILED"));
+
   el("vault-signout").addEventListener("click", () => {
     if (!vault || operation) return;
     clearView();
@@ -280,13 +354,15 @@ function mountCandidate(root) {
       locale = login.locale;
       translate();
       pin = login.locked;
+      if (account) startTelegram();
       vault = createPairedVaultSession({
+        ...(account ? { account, device: telegramAccount(login.session) } : {}),
         ...login,
         attachment: { open: openPrivateAttachment, accepts: playableAttachmentKind },
       });
       if (pin) report("pin", "PIN_NEEDED");
       else await openDevice(signal);
-    });
+    }, account ? "ACCOUNT_FAILED" : "FAILED");
   }
 }
 

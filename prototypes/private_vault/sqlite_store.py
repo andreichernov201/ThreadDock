@@ -819,7 +819,7 @@ class SQLiteVaultStore:
     def _require_hidden_room(
         self, record: SealedRecord, change: CaptureHistoryChange, attachment_bytes: int = 0
     ) -> None:
-        if change.kind != "initial":
+        if change.kind != "initial" or change.retain_initial:
             return
         vault_id = record.ref.vault_id
         usage = self._db.execute(
@@ -869,7 +869,7 @@ class SQLiteVaultStore:
         self, record: SealedRecord, change: CaptureHistoryChange, author_tag: bytes, *, attachment_bytes: int = 0
     ) -> None:
         ref = record.ref
-        retained = change.kind != "initial"
+        retained = change.kind != "initial" or change.retain_initial
         self._db.execute(
             """INSERT INTO private_vault_live_history
                (vault_id,record_id,route_id,sent_at,changed_at,context_until,kind,position,retained,objects,ciphertext_bytes)

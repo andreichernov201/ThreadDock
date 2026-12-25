@@ -19,6 +19,64 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 BLOB = re.compile(r"archive/blobs/[0-9]+/[0-9a-f]{32}")
+VAULT_DIRECTORY = re.compile(r"private-vault(?:/archive(?:/objects)?|/witness|/control)?")
+VAULT_FILE = re.compile(
+    r"private-vault/(?:archive/(?:sealed\.sqlite3|objects/[0-9a-f]{32}-[0-9a-f]{32}\.age)"
+    r"|witness/erasure\.sqlite3|control/(?:routing\.bin|account\.bin|bot|latest\.json|import-[0-9a-f]{32}))"
+)
+
+
+def vault_files(source):
+    root = source / "private-vault"
+    if root.is_symlink() or root.is_junction():
+        raise ValueError("Invalid Vault directory")
+    if not root.exists():
+        return
+
+    def visit(folder):
+        for path in folder.iterdir():
+            name = path.relative_to(source).as_posix()
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode) and not path.is_junction() and VAULT_DIRECTORY.fullmatch(name):
+                yield from visit(path)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and VAULT_FILE.fullmatch(name):
+                yield path
+            else:
+                raise ValueError("Unexpected Vault file or incomplete operation")
+
+    paths = list(visit(root))
+    required = (
+        "archive/sealed.sqlite3",
+        "witness/erasure.sqlite3",
+        "control/routing.bin",
+        "control/account.bin",
+        "control/bot",
+        "control/latest.json",
+    )
+    if not set(root / name for name in required).issubset(paths):
+        raise ValueError("Incomplete Vault")
+    for name in required[:2]:
+        with closing(sqlite3.connect((root / name).resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA temp_store=MEMORY")
+            if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                raise ValueError("Damaged Vault")
+            if name == required[0]:
+                objects = {p.name for p in paths if p.suffix == ".age"}
+                for vault, record, size, digest in db.execute(
+                    "SELECT vault_id,record_id,ciphertext_size,ciphertext_sha256 FROM private_vault_attachments"
+                ):
+                    filename = f"{vault}-{record}.age"
+                    objects.remove(filename)
+                    item = root / "archive" / "objects" / filename
+                    with item.open("rb") as stream:
+                        if item.stat().st_size != size or hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                            raise ValueError("Damaged Vault object")
+                if objects:
+                    raise ValueError("Unindexed Vault objects")
+    yield from paths
+
+
 PARTIAL = re.compile(r"[0-9a-f]{32}(?:\.[0-9a-f]{32})?\.part")
 DATABASE = "threaddock.sqlite3"
 DATABASE_FILES = {DATABASE + suffix for suffix in ("", "-wal", "-shm", "-journal")}
@@ -74,6 +132,7 @@ def _persistent_files(source: Path, database_only: bool):
         yield path
     if database_only:
         return
+    yield from vault_files(source)
     blobs = source / "archive" / "blobs"
     if any(p.is_symlink() or p.is_junction() for p in (blobs.parent, blobs)):
         raise ValueError("Invalid blob directory")

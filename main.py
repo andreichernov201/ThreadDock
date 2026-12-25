@@ -38,6 +38,7 @@ async def main() -> None:
             if settings.api_base
             else AiohttpSession()
         )
+        vault = None
         bot = Bot(settings.token, session=session)
         try:
             identity = await bot.get_me()
@@ -54,6 +55,10 @@ async def main() -> None:
                 app = Application(
                     settings, database, bot, http, blob_store=storage.blobs, media_root=storage.media_root
                 )
+                from archive.vault_runtime import VaultRuntime
+
+                vault = VaultRuntime(app.archive)
+                app.archive.use_vault(vault)
                 app.archive.bot_username = identity.username or ""
                 dispatcher = Dispatcher(app=app)
 
@@ -131,6 +136,8 @@ async def main() -> None:
                     await app.archive.close()
                     await web_runner.cleanup()
         finally:
+            if vault is not None:
+                vault.db.close()
             await bot.session.close()
             database.close()
 

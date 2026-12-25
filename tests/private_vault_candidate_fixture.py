@@ -88,6 +88,23 @@ async def serve(setup: dict, directory: Path) -> None:
             paired = PairedPrivateVaultWeb(fx.enrollment)
             default = create_web_app(fx.service)
             assert all(not resource.canonical.startswith("/private-vault") for resource in default.router.resources())
+            if setup.get("account"):
+                from types import SimpleNamespace
+
+                from archive.vault_runtime import OwnerClear
+
+                fx.service._ingress = SimpleNamespace(invalidate_vault_connection=lambda owner: None)
+                fx.service.vault_runtime = SimpleNamespace(
+                    service=fx.service,
+                    db=fx.vault_db,
+                    files=fx.files,
+                    witness=fx.witness,
+                    author_key=fx.author_key,
+                    head=lambda: fx.erasure_checkpoint,
+                    pin=lambda head: setattr(fx, "erasure_checkpoint", head),
+                    account_wrap=lambda owner: hashlib.sha256(str(owner).encode()).hexdigest(),
+                )
+                fx.service.vault_runtime.clear = OwnerClear(fx.service.vault_runtime)
             app = create_web_app(
                 fx.service,
                 paired_vault=paired,

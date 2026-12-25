@@ -52,6 +52,7 @@ class CaptureHistoryChange:
     context_until: int
     kind: HistoryKind
     previous: CaptureHistoryHead | None
+    retain_initial: bool = False
 
     @property
     def position(self) -> int:

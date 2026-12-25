@@ -68,7 +68,7 @@ function requireKeyset(state, context, recipients) {
 }
 
 export function createPairedVaultSession(
-  { ownerId, session, device = createDeviceKeyStore(), attachment, now = unixSeconds },
+  { ownerId, session, device = createDeviceKeyStore(), account = false, attachment, now = unixSeconds },
 ) {
   if (!count(ownerId, 1)) throw new Error("Invalid private vault account");
   let credentials = { ...session };
@@ -83,6 +83,7 @@ export function createPairedVaultSession(
       remembered,
       context: state?.context ? { ...state.context } : null,
       recipients: state?.recipients ? { ...state.recipients } : null,
+      consent: state?.consent_epoch,
       capture: state?.capture_enabled ?? false,
       retention: state?.retention_seconds ?? null,
     };
@@ -271,7 +272,7 @@ export function createPairedVaultSession(
           vault_id: owned.ref.vault_id,
           key_epoch: owned.ref.key_epoch + 1,
         };
-        const recovery = await exportRecoveryBundle({
+        const recovery = account ? null : await exportRecoveryBundle({
           keys: candidate,
           context,
         });
@@ -291,6 +292,7 @@ export function createPairedVaultSession(
           candidate,
           saved,
         };
+        if (account && !saved) throw new Error("Telegram storage unavailable");
         if (saved) return bindEnrollment(plan, server, signal);
         // Binding is irreversible for this key generation. If the device
         // cannot keep its keys, wait for the owner to keep the recovery copy.
@@ -404,10 +406,12 @@ export function createPairedVaultSession(
         }),
         readMedia: attachment && {
           accepts: attachment.accepts,
-          open: ({ parentRef, attachmentId }, signal) =>
+          account,
+          open: ({ parentRef, attachmentId, disposition }, signal) =>
             attachment.open({
               ownerId,
               identity: activeKeys.attachmentIdentity,
+              disposition,
               parentRef,
               attachmentRef: {
                 ...parentRef,

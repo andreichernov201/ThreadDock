@@ -145,7 +145,12 @@ def create_web_app(
         raise ValueError("The Vault candidate needs paired enrollment")
     repository, config = service.repository, service.config
     vault_access = (
-        PrivateVaultHTTPAccess(repository, bot_id=service.bot.id, admit=paired_vault.admit if paired_vault else None)
+        PrivateVaultHTTPAccess(
+            repository,
+            bot_id=service.bot.id,
+            account_mode=getattr(service, "vault_runtime", None) is not None,
+            admit=paired_vault.admit if paired_vault else None,
+        )
         if private_vault is not None or paired_vault is not None
         else None
     )
@@ -170,6 +175,21 @@ def create_web_app(
         operation = uuid.uuid4().hex
         request[OPERATION] = operation
         try:
+            if getattr(service, "vault_runtime", None) is not None:
+                if (
+                    request.path.startswith("/api/")
+                    and request.path not in {"/api/auth", "/api/unlock", "/api/lock", "/api/logout"}
+                    and not request.path.startswith("/api/private-vault/v2/")
+                ):
+                    raise web.HTTPNotFound()
+                if request.path == "/private-vault" and request.method in {"GET", "HEAD"}:
+                    if request.query_string:
+                        raise web.HTTPNotFound()
+                    response = vault_candidate.index(account=True)
+                    response_headers(request, response)
+                    return response
+                if request.path.startswith("/assets/") and request.path.endswith(".js"):
+                    raise web.HTTPNotFound()
             if request.path.startswith("/api/"):
                 if request.path not in {"/api/lock", "/api/logout"}:
                     admit(ingress)
@@ -283,6 +303,8 @@ def create_web_app(
 
     @routes.get("/")
     async def index(request):
+        if getattr(service, "vault_runtime", None) is not None:
+            return vault_candidate.index(account=True)
         return web.FileResponse(ASSETS / "index.html")
 
     @routes.get("/assets/{name}")
@@ -874,6 +896,20 @@ def create_web_app(
             }
         )
 
+    runtime = getattr(service, "vault_runtime", None)
+    if runtime is not None:
+        if vault_access is None or vault_candidate is None:
+            raise RuntimeError("Private Vault routes missing")
+
+        from archive.private_vault_owner_erasure_http import private_vault_clear_routes
+
+        app.add_routes(private_vault_clear_routes(vault_access, runtime.clear))
+
+        @routes.post("/api/private-vault/v2/account")
+        async def account(request):
+            actor, _, _ = await vault_access.authorize(request, protocol="threaddock.account.v1", fields=set())
+            return web.json_response({"owner": actor.owner_id, "wrap": runtime.account_wrap(actor.owner_id)})
+
     app.add_routes(routes)
     app.add_routes(timeline_routes(repository.timeline))
     app.add_routes(detail_routes(repository.detail))
@@ -889,7 +925,9 @@ def create_web_app(
 
 
 async def start_web_server(service):
-    runner = web.AppRunner(create_web_app(service), access_log=None)
+    vault = service.vault_runtime
+    app = vault.stack.web_app(service, assets=vault.assets)
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
         await web.TCPSite(runner, service.config.host, service.config.port).start()

@@ -46,10 +46,11 @@ from prototypes.private_vault.record_erasure import (
 
 FORMAT = "threaddock.private-vault.erasure-intent.v1"
 WITNESS_FILE = "erasure.sqlite3"
-MAX_EVENTS = 513
+MAX_EVENTS = 32769
 MAX_EVENT_BYTES = 96 * 1024
 KINDS = {
     "author-optout",
+    "author-optin",
     "expiry-through",
     "owner-delete",
     "account-delete",
@@ -59,7 +60,7 @@ KINDS = {
     OWNER_RESET,
     OWNER_RECORD_ERASURE,
 }
-APPLIED_KINDS = {"author-optout", "expiry-through", OWNER_RESET, OWNER_RECORD_ERASURE}
+APPLIED_KINDS = {"author-optin", "author-optout", "expiry-through", OWNER_RESET, OWNER_RECORD_ERASURE}
 EVENTS_SCHEMA = """
 CREATE TABLE events (
  number INTEGER PRIMARY KEY CHECK(number>=0),
@@ -108,7 +109,7 @@ class ErasureIntent:
                 raise ErasureAuthorityError("A selected owner erasure is required")
         elif self.owner_records is not None:
             raise ErasureAuthorityError("Unexpected selected owner erasure")
-        if self.kind == "author-optout":
+        if self.kind in {"author-optout", "author-optin"}:
             if (
                 not isinstance(self.author, AuthorExclusion)
                 or type(self.author_revision) is not int
@@ -471,6 +472,11 @@ class SQLiteErasureWitness:
             if author != head.author_checkpoint or intent.effective_at < head.expiry_through:
                 raise ErasureAuthorityError("Erasure expiry would move backward or change author history")
             return replace(head, expiry_through=intent.effective_at)
+        if intent.kind == "author-optin" and intent.author is not None:
+            remaining = tuple(s for s in head.exclusions if s.policy_tag != intent.author.policy_tag)
+            if len(remaining) == len(head.exclusions) or author.revision != head.author_checkpoint.revision + 1:
+                raise ErasureAuthorityError("Missing witnessed author exclusion")
+            return replace(head, author_checkpoint=author, exclusions=remaining)
         if intent.kind == "author-optout" and intent.author is not None:
             if author != head.author_checkpoint and author.revision != head.author_checkpoint.revision + 1:
                 raise ErasureAuthorityError("Author erasure did not produce the next authenticated decision")
@@ -952,14 +958,14 @@ class SQLiteErasureWitness:
                         reservation.install(source)
                     else:
                         with self._authors(source, author_key) as ledger:
-                            ledger.replay_exclusion(
-                                intent.author, expected_revision=intent.author_revision, now=intent.effective_at
-                            )
+                            replay = ledger.replay_optin if intent.kind == "author-optin" else ledger.replay_exclusion
+                            replay(intent.author, expected_revision=intent.author_revision, now=intent.effective_at)
                     source.execute("UPDATE private_vault_erasure_applied SET lineage=?,sequence=?,intent_mac=?", marker)
                 with self._authors(source, author_key) as ledger:
                     author = ledger.checkpoint()
                     if intent.author is not None and author != state.head.author_checkpoint:
-                        if ledger.verify_erased(intent.author).revision != author.revision:
+                        verify = ledger.verify_optin if intent.kind == "author-optin" else ledger.verify_erased
+                        if verify(intent.author).revision != author.revision:
                             raise ErasureAuthorityError("The latest author decision is not the pending exclusion")
                 evidence = self._advance(state.head, pending, author, pending.stamp)
                 _verify_author_history(source, evidence, author_key)

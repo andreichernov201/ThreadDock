@@ -48,6 +48,7 @@ export async function openPrivateAttachment({
     identity,
     parentRef,
     attachmentRef,
+    disposition,
     session,
     signal,
 }) {
@@ -106,7 +107,8 @@ export async function openPrivateAttachment({
         });
         signal?.throwIfAborted();
         if (
-            media.ephemeral || media.protected ||
+            media.ephemeral !== (disposition?.ephemeral ?? false) ||
+            media.protected !== (disposition?.protected ?? false) ||
             !playableAttachmentKind(media.mime_type)
         ) throw new Error();
         return new Blob(chunks, { type: media.mime_type });
