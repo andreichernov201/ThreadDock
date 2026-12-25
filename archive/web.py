@@ -145,7 +145,12 @@ def create_web_app(
         raise ValueError("The Vault candidate needs paired enrollment")
     repository, config = service.repository, service.config
     vault_access = (
-        PrivateVaultHTTPAccess(repository, bot_id=service.bot.id, admit=paired_vault.admit if paired_vault else None)
+        PrivateVaultHTTPAccess(
+            repository,
+            bot_id=service.bot.id,
+            admit=paired_vault.admit if paired_vault else None,
+            recheck=paired_vault.recheck if paired_vault else None,
+        )
         if private_vault is not None or paired_vault is not None
         else None
     )
@@ -347,8 +352,16 @@ def create_web_app(
             "auto_lock": owner["auto_lock"],
         }
         if not locked:
+            public_owner = repository.public_owner(owner["owner_id"])
+            if public_owner.get("private_archive_pending") and paired_vault is not None and vault_candidate is not None:
+                try:
+                    vault_access.admit_owner(owner["owner_id"])
+                except web.HTTPException:
+                    pass
+                else:
+                    public_owner["private_archive_entry"] = True
             result.update(
-                owner=repository.public_owner(owner["owner_id"]),
+                owner=public_owner,
                 connections=repository.connections(owner["owner_id"]),
                 bot_username=getattr(service, "bot_username", ""),
                 operator=owner["owner_id"] in config.operators,
@@ -888,8 +901,13 @@ def create_web_app(
     return app
 
 
-async def start_web_server(service):
-    runner = web.AppRunner(create_web_app(service), access_log=None)
+async def start_web_server(service, *, vault=None):
+    app = (
+        create_web_app(service, paired_vault=vault.pairing, vault_candidate=vault.candidate)
+        if vault is not None
+        else create_web_app(service)
+    )
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
         await web.TCPSite(runner, service.config.host, service.config.port).start()

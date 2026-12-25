@@ -357,6 +357,15 @@ async function bootstrap(meta) {
   S.locked = false;
   S.owner = S.meta.owner;
   setLanguage(S.owner.language);
+  if (S.owner.private_archive_entry) {
+    location.replace(`/private-vault${location.hash}`);
+    return;
+  }
+  if (S.owner.private_archive_pending) {
+    tg?.BackButton?.hide();
+    root.innerHTML = `<div class="boot"><section class="activation"><h1>Private Vault</h1><p>${e(COPY.PRIVATE_ARCHIVE_PENDING)}</p></section></div>`;
+    return;
+  }
   if (!S.owner.enabled) {
     showActivation();
     return;

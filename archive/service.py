@@ -43,6 +43,7 @@ from archive.intake import (
     VaultCaptureDenied,
     VaultCaptureResult,
     captured_messages,
+    private_source_is_ordinary,
 )
 from archive.notifications import ArchiveNotifications, archive_button
 from archive.outbox import VaultTopicBusy, VaultTopicUncertain
@@ -162,9 +163,11 @@ class ArchiveService:
         return self._locks.setdefault(owner_id, asyncio.Lock())
 
     def _ingress_mode(self, owner_id: int) -> ArchiveWriteMode | None:
-        if self._ingress is None:
-            return ArchiveWriteMode.LEGACY
         try:
+            if self._ingress is None:
+                from archive.private_vault_default import permits_legacy
+
+                return ArchiveWriteMode.LEGACY if permits_legacy(self.repository.db, owner_id) else None
             mode = self._ingress.mode_for(owner_id)
         except Exception:
             return None
@@ -234,6 +237,7 @@ class ArchiveService:
             if (
                 changed.is_set()
                 or self._ingress_mode(owner_id) is not ArchiveWriteMode.VAULT
+                or self.repository.private_erasure_pending()
                 or info is None
                 or not info["enabled"]
                 or info["owner_id"] != owner_id
@@ -276,6 +280,8 @@ class ArchiveService:
         routing = self._ingress
         if routing is None:
             return VaultCaptureResult.DENIED
+        if not private_source_is_ordinary(message):
+            return VaultCaptureResult.UNSUPPORTED
         media = message.content_type in VAULT_MEDIA_TYPES
         if (
             (not media and message.content_type != ContentType.TEXT)
@@ -352,6 +358,11 @@ class ArchiveService:
         owner_id = route.owner_id
         operation = "edit" if edited else "message"
         if route.mode is ArchiveWriteMode.VAULT:
+            # Observe only the actual private participant, not arbitrary replied/forwarded authors.
+            if message.from_user and not message.from_user.is_bot and message.from_user.id == message.chat.id:
+                self.database.touch_business_chat(
+                    message.business_connection_id, message.chat.id, message.date.timestamp()
+                )
             result = await self._capture_vault(message, owner_id=owner_id, edited=edited, update_id=update_id)
             return self._report_vault_capture(result, operation)
         if route.mode is not ArchiveWriteMode.LEGACY:

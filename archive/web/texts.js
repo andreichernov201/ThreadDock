@@ -1,6 +1,7 @@
 // User-facing Mini App copy and HTML templates.
 // {{0}}, {{1}}, ... are already escaped values supplied by the rendering code.
 const RU = {
+  "PRIVATE_ARCHIVE_PENDING": "Запись выключена до настройки личного ключа и подтверждения переписок. Обычный архив не включится автоматически.",
   "LOAD_FAILED_TITLE": "Не удалось загрузить",
   "LOAD_FAILED_HELP": "Проверьте подключение и попробуйте ещё раз.",
   "SAVE_FAILED_HELP":
@@ -443,6 +444,7 @@ const RU = {
 };
 
 const EN = {
+  "PRIVATE_ARCHIVE_PENDING": "Capture is paused until your personal key and selected chats are confirmed. Legacy archiving will not start automatically.",
   "LOAD_FAILED_TITLE": "Could not load",
   "LOAD_FAILED_HELP": "Check your connection and try again.",
   "SAVE_FAILED_HELP":
