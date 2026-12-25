@@ -33,7 +33,7 @@ Architecture: $(dpkg --print-architecture)
 Section: video
 Priority: optional
 Maintainer: ThreadDock local build <build@threaddock.invalid>
-Depends: libc6, libdav1d7, libopus0, libvpx9, libwebp7, libx264-164, libzimg2, zlib1g
+Depends: libc6, libdav1d7, libmp3lame0, libopus0, libvpx9, libwebp7, libx264-164, libzimg2, zlib1g
 Conflicts: ffmpeg
 Homepage: https://ffmpeg.org/
 Description: ThreadDock local-only FFmpeg and ffprobe (custom Debian source rebuild)

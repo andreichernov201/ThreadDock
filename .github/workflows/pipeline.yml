@@ -316,7 +316,7 @@ jobs:
         run: docker build --target backup -t threaddock:backup .
       - name: Build the opt-in Chat Tools worker
         if: '!cancelled() && (github.event_name == ''pull_request'' || github.event_name == ''push'' || inputs.release_profile == ''isolated'')'
-        run: docker build --build-arg MEDIA_VARIANT=debian --target chat-tools-worker -t threaddock:chat-tools-worker .
+        run: docker build --build-arg MEDIA_VARIANT=minimal --target chat-tools-worker -t threaddock:chat-tools-worker .
       - name: Pin isolated image IDs before scanning
         id: isolated_pin
         if: >-

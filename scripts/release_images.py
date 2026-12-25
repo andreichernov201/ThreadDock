@@ -27,7 +27,7 @@ PLANS = {
 }
 CHAT_TOOLS_ROLE = "chat_tools_worker"
 ISOLATED_CI_PLAN = PLANS["isolated"] | {
-    CHAT_TOOLS_ROLE: ("chat-tools-worker", "chat-tools-worker", "debian", "/chat-tools-worker")
+    CHAT_TOOLS_ROLE: ("chat-tools-worker", "chat-tools-worker", "minimal", "/chat-tools-worker")
 }
 CHAT_TOOLS_ENV = "CHAT_TOOLS_SHA256"
 CHAT_TOOLS_SCHEMA = "threaddock.isolated-chat-tools.v1"

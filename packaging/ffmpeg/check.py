@@ -2,6 +2,7 @@
 
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -25,13 +26,66 @@ def binaries() -> None:
         for forbidden in ("not found", "libxml2", "libmbed", "librist"):
             require(forbidden not in libraries, libraries)
     for option, required in {
-        "-encoders": {"libx264", "h264_nvenc", "aac", "libwebp", "mjpeg", "png", "libvpx-vp9", "libopus"},
+        "-encoders": {
+            "libx264",
+            "h264_nvenc",
+            "aac",
+            "libwebp",
+            "mjpeg",
+            "png",
+            "libvpx-vp9",
+            "libopus",
+            "libmp3lame",
+            "flac",
+            "gif",
+        },
         "-decoders": {"h264", "hevc", "vp9", "libdav1d", "aac", "opus", "webp", "png", "mjpeg"},
-        "-filters": {"scale", "zscale", "tonemap", "fps", "pad", "setsar", "format"},
+        "-filters": {"scale", "zscale", "tonemap", "fps", "pad", "setsar", "format", "palettegen", "paletteuse"},
     }.items():
         table = run("ffmpeg", "-hide_banner", option)
         available = {line.split()[1] for line in table.splitlines() if len(line.split()) >= 2}
         require(required <= available, f"{option} missing {required - available}")
+
+
+def conversion_smoke() -> None:
+    # Exercise the extra local-only Chat Tools encoders; no user input, music
+    # source or network. A generated silent audio track and solid video suffice.
+    with tempfile.TemporaryDirectory() as work:
+        fixtures = (
+            ("silent.mp3", "anullsrc=r=44100:cl=mono", "libmp3lame", "mp3"),
+            ("silent.flac", "anullsrc=r=44100:cl=mono", "flac", "flac"),
+            ("solid.gif", "color=c=black:s=32x32:r=5", "gif", "gif"),
+        )
+        for name, source, encoder, codec in fixtures:
+            target = str(Path(work) / name)
+            stream = "-c:v" if codec == "gif" else "-c:a"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    source,
+                    "-t",
+                    "0.4",
+                    stream,
+                    encoder,
+                    "-threads",
+                    "1",
+                    target,
+                ],
+                check=True,
+                timeout=30,
+            )
+            require(
+                run("ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", target).strip()
+                == codec,
+                f"Unexpected synthetic conversion output for {encoder}",
+            )
 
 
 def packages() -> None:
@@ -48,3 +102,4 @@ def packages() -> None:
 if __name__ == "__main__":
     packages()
     binaries()
+    conversion_smoke()

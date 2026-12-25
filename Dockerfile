@@ -1,4 +1,4 @@
-# Optional local verification only: --build-arg MEDIA_VARIANT=minimal
+# Local legacy mode uses Debian FFmpeg; signed isolated workers use MEDIA_VARIANT=minimal.
 ARG MEDIA_VARIANT=debian
 FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
 FROM denoland/deno:bin-2.9.8@sha256:b507583d3c68ba69f3ed2ce5969ae5b8b70f43421c781279c7aea06435263543 AS deno
@@ -28,7 +28,7 @@ RUN test "$(dpkg --print-architecture)" = amd64 \
     && sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
     && apt-get install -y --no-install-recommends build-essential nasm pkg-config \
-        libdav1d-dev libffmpeg-nvenc-dev libopus-dev libvpx-dev libwebp-dev libx264-dev libzimg-dev zlib1g-dev \
+        libdav1d-dev libffmpeg-nvenc-dev libmp3lame-dev libopus-dev libvpx-dev libwebp-dev libx264-dev libzimg-dev zlib1g-dev \
     && test "$(LC_ALL=C apt-cache policy ffmpeg | awk '/Candidate:/ {print $2}')" = '7:7.1.6-0+deb13u1' \
     && apt-get source --download-only ffmpeg=7:7.1.6-0+deb13u1 \
     && sha256sum --check /recipe/SHA256SUMS
@@ -76,19 +76,34 @@ ENV HOME=/tmp
 USER 10002:10001
 ENTRYPOINT ["python", "-m", "worker"]
 
+# Tesseract 5.5.4 fixes the OCR security issues still open in stable 5.5.0.
+# Only fetch source from the signed Debian sid Sources index. Build and link
+# against stable dependencies; no sid binary repositories are configured.
+FROM runtime AS tesseract-builder
+WORKDIR /build
+COPY packaging/tesseract/ /recipe/
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential cmake pkg-config libleptonica-dev \
+    && printf '%s\n' 'deb-src [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian sid main' \
+        > /etc/apt/sources.list.d/tesseract-source.list \
+    && apt-get update \
+    && apt-get source --download-only tesseract=5.5.4-1 \
+    && sha256sum --strict --check /recipe/SHA256SUMS
+RUN --network=none dpkg-source -x tesseract_5.5.4-1.dsc source \
+    && cd source && sh /recipe/build.sh
+
 # Opt-in offline transformations. Keep OCR, fonts and speech off the regular
 # bot, public extractor and archive preview images.
 FROM media-worker AS chat-tools-worker
 USER root
 RUN install -d -o 10002 -g 10001 -m 0750 /run/chat-tools
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends fonts-dejavu-core tesseract-ocr-eng tesseract-ocr-rus tesseract-ocr espeak-ng \
+RUN --mount=from=tesseract-builder,source=/build/threaddock-tesseract.deb,target=/tmp/threaddock-tesseract.deb \
+    apt-get update \
+    && apt-get install -y --no-install-recommends /tmp/threaddock-tesseract.deb fonts-dejavu-core espeak-ng \
     && rm -rf /var/lib/apt/lists/*
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv uv sync --locked --no-dev --extra media --extra chat-tools
-RUN --network=none tesseract --list-langs | grep -Fx rus \
-    && espeak-ng --version \
-    && python -B -c "from PIL import features; assert features.check('webp')"
 USER 10002:10001
+RUN --network=none PYTHONPATH=/app python -B /usr/share/threaddock-tesseract/check.py
 
 # Candidate only: the existing bot target remains the default for local mode.
 # Never deploy this target with the single-container backup/deploy scripts.
