@@ -38,7 +38,7 @@ from prototypes.private_vault.sqlite_store import RecordConflict, SQLiteVaultSto
 class VaultIntakeBinding:
     connection_id: str
     chat_ids: frozenset[int]
-    consent_epoch: int
+    consent_epoch: int | None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -78,11 +78,13 @@ class VaultTextIntake:
         routing_key: bytes,
         *,
         clock: Callable[[], int] = lambda: int(time.time()),
+        scope_guard: Callable[[object], None] | None = None,
     ):
         if not isinstance(routing_key, bytes) or len(routing_key) != 32:
             raise ValueError("Invalid private intake routing key")
         self._store, self._writer = store, writer
         self._bindings = dict(bindings)
+        self._scope_guard = scope_guard
         self._routing_key, self._clock = routing_key, clock
 
     def _record_id(self, item: CapturedMessage, vault_id: str) -> str:
@@ -118,9 +120,14 @@ class VaultTextIntake:
             state is None
             or recipient is None
             or state.consent_epoch != recipient.consent_epoch
-            or binding.consent_epoch != recipient.consent_epoch
+            or (
+                binding.consent_epoch != recipient.consent_epoch
+                and not (binding.consent_epoch is None and self._scope_guard is not None)
+            )
         ):
             raise VaultCaptureDenied("Private intake has no active consent")
+        if self._scope_guard is not None:
+            self._scope_guard({"owner_id": owner_id, "connection_id": connection_id, "source_chat_id": source_chat_id})
         return state, recipient, attachment
 
     def _plan(self, item: CapturedMessage, authorize: Callable[[], None]) -> _CapturePlan | VaultCaptureResult:
@@ -187,6 +194,7 @@ class PairedVaultIntake(VaultTextIntake):
         quota_bytes: int,
         timeout: float = 30,
         clock: Callable[[], int] = lambda: int(time.time()),
+        scope_guard: Callable[[object], None] | None = None,
     ):
         if (
             not positive_integer(max_bytes)
@@ -196,7 +204,14 @@ class PairedVaultIntake(VaultTextIntake):
         ):
             raise ValueError("Invalid private attachment budget")
         self._paired = store.paired_writes()
-        super().__init__(store, PrivateVaultWriter(record_sealer, self._paired), bindings, routing_key, clock=clock)
+        super().__init__(
+            store,
+            PrivateVaultWriter(record_sealer, self._paired),
+            bindings,
+            routing_key,
+            clock=clock,
+            scope_guard=scope_guard,
+        )
         self._source, self._files, self._attachment_sealer = source, files, attachment_sealer
         self._max_bytes, self._quota_bytes, self._timeout = max_bytes, quota_bytes, timeout
         self._admission = asyncio.BoundedSemaphore(1)

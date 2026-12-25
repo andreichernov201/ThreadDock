@@ -73,9 +73,31 @@ export function createPairedVaultSession(
   if (!count(ownerId, 1)) throw new Error("Invalid private vault account");
   let credentials = { ...session };
   let api = pairedHttp(credentials);
-  let state, keys, proof, viewer, active, unbound, closing;
+  let state, keys, proof, viewer, active, unbound, closing, scope;
+  let reviewRequired = false, captureApproved = false;
   let phase = "closed";
   let remembered = false, requireInteraction = false;
+
+  function receive(reply) {
+    reviewRequired = Object.hasOwn(reply, "scope");
+    const value = reply.scope;
+    if (reviewRequired && value !== null && (
+      !hasFields(value, ["scope_digest", "chat_ids"]) ||
+      !/^[0-9a-f]{64}$/.test(value.scope_digest) || !Array.isArray(value.chat_ids) ||
+      !value.chat_ids.length || !value.chat_ids.every((id, i, all) => count(id, 1) && (i === 0 || all[i - 1] < id))
+    )) throw new Error("Invalid private scope");
+    if (reviewRequired && typeof reply.scope_capture_approved !== "boolean") throw new Error("Invalid private approval");
+    scope = value ? { scope_digest: value.scope_digest, chat_ids: [...value.chat_ids] } : null;
+    captureApproved = reviewRequired ? reply.scope_capture_approved : true;
+    return readVault(ownerId, reply);
+  }
+
+  async function confirmScope(server, approved, purpose, epoch, retention, signal) {
+    if (!reviewRequired) return;
+    if (!scope || approved !== scope.scope_digest) throw new Error("Review the current private chat scope");
+    const reply = await server.confirmScope({ ...scope, purpose, expected_epoch: epoch, retention_seconds: retention }, signal);
+    if (reply.confirmed !== true) throw new Error("Private scope was not confirmed");
+  }
 
   function status() {
     return {
@@ -85,6 +107,9 @@ export function createPairedVaultSession(
       recipients: state?.recipients ? { ...state.recipients } : null,
       capture: state?.capture_enabled ?? false,
       retention: state?.retention_seconds ?? null,
+      reviewRequired,
+      scope: scope ? { ...scope, chat_ids: [...scope.chat_ids] } : null,
+      captureApproved,
     };
   }
 
@@ -156,7 +181,7 @@ export function createPairedVaultSession(
   async function bindEnrollment(plan, server, signal) {
     try {
       const receipt = await confirm(plan.owned, server, signal);
-      const current = readVault(ownerId, await server.status(signal));
+      const current = receive(await server.status(signal));
       requireKeyset(current, plan.context, plan.recipients);
       signal.throwIfAborted();
       state = current;
@@ -205,7 +230,7 @@ export function createPairedVaultSession(
       if (closing) throw new Error("Private vault session is closing");
       discard();
       return run(async (signal) => {
-        const current = readVault(ownerId, await api.status(signal));
+        const current = receive(await api.status(signal));
         signal.throwIfAborted();
         state = current;
         remembered = false;
@@ -238,7 +263,7 @@ export function createPairedVaultSession(
       });
     },
 
-    enroll() {
+    enroll(approvedScope) {
       if (phase !== "empty") {
         throw new Error("Private vault already has keys");
       }
@@ -252,6 +277,7 @@ export function createPairedVaultSession(
         const candidate = { attachmentIdentity, recordKeyPair };
         const recipients = await recoveryRecipients(candidate);
         signal.throwIfAborted();
+        await confirmScope(server, approvedScope, "enrollment", null, null, signal);
         const wire = await server.enroll(recipients, signal);
         const expected = {
           owner_id: ownerId,
@@ -350,7 +376,7 @@ export function createPairedVaultSession(
       });
     },
 
-    changeCapture(enabled, retention) {
+    changeCapture(enabled, retention, approvedScope) {
       if (
         !state?.recipients || typeof enabled !== "boolean" ||
         (enabled &&
@@ -370,13 +396,14 @@ export function createPairedVaultSession(
         ) {
           receipt = await recoverProof(keys, current, server, signal);
         }
+        if (enabled) await confirmScope(server, approvedScope, "capture", current.consent_epoch, retention, signal);
         const reply = await server.consent({
           expected_epoch: current.consent_epoch,
           enabled,
           retention_seconds: enabled ? retention : null,
           proof_id: enabled ? receipt.challenge_id : null,
         }, signal);
-        const next = readVault(ownerId, reply);
+        const next = receive(reply);
         requireKeyset(next, current.context, current.recipients);
         if (next.capture_enabled !== enabled) {
           throw new Error("Private vault consent changed");
