@@ -125,3 +125,10 @@ class PreflightTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             host._publish(src, dst)
         self.assertTrue(src.exists())
+
+    def test_forward_evidence_cannot_be_supplied_by_source_archive(self):
+        sha = "d" * 40
+        forged = self.packet(self.source(sha, name="release-refresh-from.json"), sha)
+        with self.assertRaises(ValueError):
+            host.preflight(forged)
+        self.assertFalse((self.root / "releases" / sha).exists())

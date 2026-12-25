@@ -1,0 +1,708 @@
+"""Replace a healthy protected release in place using an independently verified image packet."""
+
+import argparse
+import hashlib
+import json
+import os
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from copy import deepcopy
+from pathlib import Path
+from urllib.error import URLError
+from urllib.request import urlopen
+
+from scripts import maintenance_snapshot
+from scripts.activate_protected_production import COMMIT_LABEL, MODEL_LABEL, _paths, compose_sha256
+from scripts.begin_protected_release import BASE, COMMIT, HEX, _directory, _file, _sync, _unique
+from scripts.check_web import check_public_app
+from scripts.prepare_protected_production import PROJECT, HostPins, prepare_model
+from scripts.protected_cutover_fence import WRITES_ALLOWED, locked_cutover
+from scripts.release_images import compose_environment
+from scripts.resume_protected_release import _authorization
+from scripts.verify_maintenance_receipt import RefreshPins, verify_refresh_receipt
+
+# This implementation was reviewed specifically for the active protected 0.4.5
+# schema. A future upgrade must name and test its exact current predecessor.
+REVIEWED_PREDECESSORS = frozenset({"2f99f4fa79a8b1c7b449608da7549879d8faf217"})
+
+WORKERS = ("egress", "media", "preview")
+RUNTIME = (*WORKERS, "bot")
+DOCKER = maintenance_snapshot.DOCKER
+CONTAINER = (
+    "[{{json .Id}},{{json .Image}},{{json .Config.Image}},{{json .State}},"
+    "{{json .HostConfig.RestartPolicy.Name}},{{json .Config.Labels}},{{json .Mounts}}]"
+)
+
+
+class RefreshInterrupted(RuntimeError):
+    """The operator requested controlled cancellation."""
+
+
+class PointerRecoveryError(RuntimeError):
+    """The runtime and release pointer need an operator check before a retry."""
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def docker(*args, data=None, timeout=30):
+    return maintenance_snapshot._local_run(
+        [*DOCKER, *args], input=data, capture_output=True, check=True, timeout=timeout
+    ).stdout
+
+
+def inspect(service):
+    return json.loads(docker("container", "inspect", "--format", CONTAINER, f"{PROJECT}-{service}-1"))
+
+
+def manifest(release):
+    raw = _file(release / "release-images.json", 16384, private=False)
+    document = json.loads(raw, object_pairs_hook=_unique)
+    return document, compose_environment(document, release.name), hashlib.sha256(raw).hexdigest()
+
+
+def image_ids(references):
+    result = {}
+    for reference in references:
+        image, repo_digests = json.loads(
+            docker("image", "inspect", "--format", "[{{json .Id}},{{json .RepoDigests}}]", reference)
+        )
+        require(
+            reference in repo_digests or reference.removeprefix("docker.io/library/") in repo_digests,
+            "A verified image digest is unavailable locally",
+        )
+        result[reference] = image
+    return result
+
+
+def topology(model, release):
+    comparable = deepcopy(model)
+    if "x-worker" in comparable:
+        require(
+            comparable["x-worker"].pop("image") == model["services"]["media"]["image"],
+            "Unexpected worker template image",
+        )
+    for service in comparable["services"].values():
+        del service["image"]
+    for mount in comparable["services"]["caddy"]["volumes"]:
+        if mount["target"] == "/etc/caddy/Caddyfile":
+            require(mount["source"] == str(release / "Caddyfile"), "Unexpected Caddy configuration source")
+            mount["source"] = "Caddyfile"
+    return comparable
+
+
+def running(release, model, images, volume, restart_policy="unless-stopped"):
+    ids = []
+    for service in RUNTIME:
+        container, image, reference, state, restart, labels, mounts = inspect(service)
+        expected = model["services"][service]["image"]
+        require(reference == expected and image == images[expected], f"Image mismatch for {service}")
+        require(
+            labels.get(COMMIT_LABEL) == release.name and labels.get(MODEL_LABEL) == compose_sha256(model),
+            f"Release labels differ for {service}",
+        )
+        require(
+            state["Running"] and state["Health"]["Status"] == "healthy" and restart == restart_policy,
+            f"Unhealthy or unfenced restart policy for {service}",
+        )
+        if service == "bot":
+            data = [mount for mount in mounts if mount["Destination"] == "/app/data"]
+            require(
+                len(data) == 1 and (data[0]["Type"], data[0].get("Name"), data[0]["RW"]) == ("volume", volume, True),
+                "Core is not using the active protected data volume",
+            )
+        ids.append(container)
+    return ids
+
+
+def start(release, model, restart_policy):
+    labeled = deepcopy(model)
+    for service in RUNTIME:
+        labeled["services"][service].setdefault("labels", {}).update(
+            {COMMIT_LABEL: release.name, MODEL_LABEL: compose_sha256(model)}
+        )
+        labeled["services"][service]["restart"] = restart_policy
+    payload = json.dumps(labeled).encode()
+    for services in (WORKERS, ("bot",)):
+        docker(
+            "compose",
+            "--project-directory",
+            str(release),
+            "--env-file",
+            os.devnull,
+            "-p",
+            PROJECT,
+            "-f",
+            "-",
+            "--profile",
+            "isolated",
+            "up",
+            "-d",
+            "--no-deps",
+            "--no-build",
+            "--pull",
+            "never",
+            "--wait",
+            "--wait-timeout",
+            "150",
+            *services,
+            data=payload,
+            timeout=180,
+        )
+
+
+def public_check(origin, release):
+    check_public_app(origin)
+    for name in ("app.js", "playback.js"):
+        url = f"{origin}/assets/{name}"
+        expected = (release / "archive/web" / name).read_bytes()
+        with urlopen(url, timeout=15) as response:
+            require(
+                response.url == url and response.read(len(expected) + 1) == expected,
+                f"Public asset differs from the release: {name}",
+            )
+
+
+def wait_for_public_app(origin, release):
+    deadline = time.monotonic() + 75
+    while True:
+        try:
+            public_check(origin, release)
+            return
+        except (URLError, TimeoutError, ValueError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(2)
+
+
+DORMANT_FLAGS = ("ENABLE_CHAT_TOOLS", "ENABLE_PRIVATE_VAULT")
+DORMANT_IDS = ("CHAT_TOOLS_OWNER_IDS", "CHAT_TOOLS_TEST_OWNER_IDS", "APIFY_ALLOWED_USER_IDS")
+DORMANT_VAULT = ("PRIVATE_VAULT_PROFILE", "PRIVATE_VAULT_PROFILE_SHA256")
+DORMANT_PROBE = """
+from dotenv import dotenv_values
+values = dotenv_values('/app/.env', interpolate=False)
+flags = ('ENABLE_CHAT_TOOLS', 'ENABLE_PRIVATE_VAULT')
+ids = ('CHAT_TOOLS_OWNER_IDS', 'CHAT_TOOLS_TEST_OWNER_IDS', 'APIFY_ALLOWED_USER_IDS')
+vault = ('PRIVATE_VAULT_PROFILE', 'PRIVATE_VAULT_PROFILE_SHA256')
+if any(values.get(key) is not None and values[key].strip().lower() not in ('0', 'false', 'no') for key in flags):
+    raise SystemExit(1)
+if any((values.get(key) or '').strip() for key in ids):
+    raise SystemExit(1)
+if any(values.get(key) not in (None, '') for key in vault):
+    raise SystemExit(1)
+print('protected-dormant-config-ok')
+"""
+
+
+def require_dormant(model):
+    env = model["services"]["bot"].get("environment", {})
+    require(
+        not any(env.get(key) not in (None, "0", "false", "no") for key in DORMANT_FLAGS)
+        and not any(env.get(key) not in (None, "") for key in DORMANT_IDS + DORMANT_VAULT),
+        "Optional profile activation requires separate verified rollout",
+    )
+
+
+def verify_dormant_config(model, core_env):
+    # The protected .env is a separate host bind, not Compose environment.
+    # Validate that source inside the already verified candidate image, with no
+    # network, DB/keys, writeable volume or log driver. The host sees only PASS.
+    require_dormant(model)
+    require("," not in str(core_env) and '"' not in str(core_env), "Unsupported core env bind path")
+    output = docker(
+        "run",
+        "--rm",
+        "--pull",
+        "never",
+        "--log-driver",
+        "none",
+        "--network",
+        "none",
+        "--read-only",
+        "--security-opt",
+        "no-new-privileges",
+        "--cap-drop",
+        "ALL",
+        "--pids-limit",
+        "32",
+        "--memory",
+        "128m",
+        "--memory-swap",
+        "128m",
+        "--user",
+        "10001:10001",
+        "--ulimit",
+        "core=0:0",
+        "--mount",
+        f"type=bind,source={core_env},target=/app/.env,readonly",
+        "--entrypoint",
+        "python",
+        model["services"]["bot"]["image"],
+        "-B",
+        "-c",
+        DORMANT_PROBE,
+        timeout=30,
+    )
+    require(output == b"protected-dormant-config-ok\n", "Protected dormant configuration probe failed")
+
+
+def update_attempt(marker, record):
+    """Durable state must precede every possible writer transition."""
+    fd, temporary = tempfile.mkstemp(prefix=".refresh-", dir=marker.parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(json.dumps(record, sort_keys=True).encode() + b"\n")
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, marker)
+        _sync(marker.parent)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def wait_for_offsite(receipt_dir, pins, seconds):
+    """Only a fresh independently signed ciphertext restore report admits writes."""
+    deadline = time.monotonic() + seconds
+    while True:
+        if all((receipt_dir / name).is_file() for name in ("receipt.json", "receipt.sig", "operator.der")):
+            _directory(receipt_dir)
+            return verify_refresh_receipt(
+                _file(receipt_dir / "receipt.json", 8192),
+                _file(receipt_dir / "receipt.sig", 64),
+                _file(receipt_dir / "operator.der", 44),
+                pins,
+                now=int(time.time()),
+            )
+        if time.monotonic() >= deadline:
+            raise ValueError("Fresh independently verified offsite snapshot not received")
+        time.sleep(2)
+
+
+def stop_writer(volume):
+    # Fence even an already stopped candidate: it may have a persistent
+    # restart policy and come back on daemon restart. No other volume holder
+    # is ever stopped or modified by this controller.
+    inventory = ("ps", "--all", "--no-trunc", "--quiet", "--filter", f"volume={volume}")
+    holders = docker(*inventory).decode().splitlines()
+    if holders:
+        bot, _, _, state, _, _, _ = inspect("bot")
+        require(holders == [bot], "Unexpected holder; no automatic recovery")
+        docker("container", "update", "--restart", "no", bot)
+        if state["Status"] in ("running", "restarting", "paused"):
+            docker("container", "stop", "--time", "45", bot, timeout=65)
+        observed, _, _, state, restart, _, _ = inspect("bot")
+        require(
+            observed == bot and restart == "no" and state["Status"] in ("created", "exited"),
+            "Protected writer fence was not established",
+        )
+    require(not docker("ps", "--quiet", "--filter", f"volume={volume}").strip(), "Protected writer remains active")
+
+
+def resume_original(release, model, images, volume, expected_bot, origin):
+    """Resume the still-present original container after a proven pre-write abort.
+
+    Never recreate it with Compose: interruption after recreation would lose
+    the container identity required to prove a later pre-write recovery safe.
+    Public workers were never replaced before candidate admission.
+    """
+    bot, image, reference, state, _, labels, mounts = inspect("bot")
+    expected = model["services"]["bot"]["image"]
+    require(
+        expected_bot == bot
+        and image == images[expected]
+        and reference == expected
+        and labels.get(COMMIT_LABEL) == release.name
+        and labels.get(MODEL_LABEL) == compose_sha256(model),
+        "Original protected Core identity was not preserved",
+    )
+    data = [mount for mount in mounts if mount["Destination"] == "/app/data"]
+    require(
+        len(data) == 1 and (data[0]["Type"], data[0].get("Name"), data[0]["RW"]) == ("volume", volume, True),
+        "Original protected data mount differs",
+    )
+    all_holders = docker("ps", "--all", "--no-trunc", "--quiet", "--filter", f"volume={volume}").decode().splitlines()
+    require(
+        all_holders == [bot] and state["Status"] in ("running", "exited"),
+        "Unexpected original Core or protected holder",
+    )
+    docker("container", "update", "--restart", "unless-stopped", bot)
+    observed, _, _, state, restart, _, _ = inspect("bot")
+    require(observed == bot and restart == "unless-stopped", "Original Core restart policy was not restored")
+    if state["Status"] == "exited":
+        docker("container", "start", bot, timeout=30)
+    else:
+        require(state["Status"] == "running", "Original Core state changed before resume")
+    deadline = time.monotonic() + 150
+    while True:
+        try:
+            ids = running(release, model, images, volume)
+            require(ids[-1] == bot, "Original Core was replaced during resume")
+            break
+        except (ValueError, KeyError, subprocess.SubprocessError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(2)
+    wait_for_public_app(origin, release)
+
+
+def require_reviewed_upgrade(previous, candidate):
+    require(previous.name in REVIEWED_PREDECESSORS, "No verified compatibility for the active predecessor")
+    require(
+        Path(__file__).resolve().parents[1] == candidate,
+        "Controller must run from the exact authenticated candidate checkout",
+    )
+
+
+def refresh_status(before, after, packet_hash):
+    # Read only trusted local marker, selector and minimal Docker state. No
+    # inspection of configuration values, tokens, database or user content.
+    current = BASE / "current"
+    protected = BASE / "shared/protected"
+    marker = protected / "refresh-inflight.json"
+    with locked_cutover(BASE):
+        _directory(protected)
+        if not os.path.lexists(marker):
+            print("protected-refresh-no-inflight")
+            return
+        attempt = json.loads(_file(marker, 8192), object_pairs_hook=_unique)
+        require(
+            (attempt.get("previous"), attempt.get("candidate"), attempt.get("manifest_sha256"))
+            == (before, after, packet_hash),
+            "Different refresh attempt is in progress",
+        )
+        phase = attempt.get("phase")
+        require(
+            phase in ("prewrite", "awaiting-offsite", "candidate-writes-possible", "completed"), "Unknown refresh phase"
+        )
+        try:
+            bot, _, _, state, restart, labels, _ = inspect("bot")
+            observed = {
+                "release": labels.get(COMMIT_LABEL),
+                "state": state.get("Status"),
+                "restart": restart,
+                "original_container": bot == attempt.get("old_bot"),
+            }
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            observed = {"state": "unknown"}
+        pointer = current.resolve(strict=True).name
+        require(pointer in (before, after), "Unexpected release pointer")
+        print(
+            json.dumps(
+                {
+                    "phase": phase,
+                    "current": pointer,
+                    "core": observed,
+                    "writer_fenced_at_last_attempt": attempt.get("writer_fenced")
+                    if type(attempt.get("writer_fenced")) is bool
+                    else None,
+                    "recovery": "prewrite-abort-eligible-for-verification"
+                    if phase in ("prewrite", "awaiting-offsite")
+                    else "forward-only",
+                },
+                sort_keys=True,
+            )
+        )
+
+
+def refresh(before, after, packet_hash, *, apply, offsite_timeout=1200, abort_before_write=False):
+    releases = BASE / "releases"
+    previous, candidate = releases / before, releases / after
+    current = BASE / "current"
+    require_reviewed_upgrade(previous, candidate)
+    with locked_cutover(BASE) as fence:
+        require(current.resolve(strict=True) == previous, "Active release changed")
+        record = fence._read()
+        require(record is not None and record[0] == WRITES_ALLOWED, "Protected cutover is not complete")
+        volume = record[1].candidate_volume
+        for release in (previous, candidate):
+            _directory(release, private=False)
+        old_packet, old_digests, _ = manifest(previous)
+        new_packet, new_digests, actual_hash = manifest(candidate)
+        require(actual_hash == packet_hash, "Staged manifest does not match the verified packet")
+        forward = json.loads(
+            _file(candidate / "release-refresh-from.json", 8192, private=False), object_pairs_hook=_unique
+        )
+        require(
+            forward
+            == {
+                "schema": "threaddock-protected-forward-v1",
+                "previous": before,
+                "candidate": after,
+                "manifest_sha256": packet_hash,
+            },
+            "Missing authenticated forward ancestry from the exact active release",
+        )
+        protected = BASE / "shared/protected"
+        _directory(protected)
+        marker = protected / "refresh-inflight.json"
+        if not abort_before_write:
+            require(
+                not os.path.lexists(marker),
+                "Previous refresh unresolved; inspect its durable write barrier before action",
+            )
+        else:
+            require(os.path.lexists(marker), "No unresolved refresh exists")
+        policy = json.loads(_file(protected / "runtime-policy.json", 8192), object_pairs_hook=_unique)
+        recipients = BASE / "shared/backup-age/recipients.txt"
+        public_recipients = _file(recipients, 8192, private=False)
+        origin = _file(BASE / "shared/web-origin", 1024, private=False).decode("ascii").strip()
+        require(origin.startswith("https://"), "Expected the established HTTPS origin")
+        maintenance = json.loads(_file(protected / "maintenance-policy.json", 8192), object_pairs_hook=_unique)
+        require(maintenance["candidate_volume"] == volume, "Protected volume differs from host policy")
+        require(HEX.fullmatch(maintenance["operator_key_sha256"]), "Missing pinned independent operator key")
+        require(
+            hashlib.sha256(public_recipients).hexdigest() == maintenance["recipient_sha256"],
+            "Public age recipients differ from host policy",
+        )
+        auth, _ = _authorization(policy["authorized"], protected)
+        host = HostPins(
+            volume,
+            policy["storage_generation"],
+            policy["database_version"],
+            policy["attachment_version"],
+            protected / "core.env",
+            protected / "keys",
+            recipients,
+            origin[8:],
+            policy["caddy_sha256"],
+        )
+        old = prepare_model(previous, old_digests, host, authorized=auth)
+        new = prepare_model(candidate, new_digests, host, authorized=auth)
+        _paths(old, previous)
+        _paths(new, candidate)
+        require(
+            set(old["services"]) == set(new["services"]) == {*RUNTIME, "caddy", "backup"},
+            "Refresh requires the supported public-worker layout",
+        )
+        require(topology(old, previous) == topology(new, candidate), "Runtime topology differs")
+        require_dormant(new)
+        caddy = inspect("caddy")
+        caddy_ref = old["services"]["caddy"]["image"]
+        images = image_ids({*old_packet["images"].values(), *new_packet["images"].values(), caddy_ref})
+        require(caddy[1] == images[caddy_ref] and caddy[3]["Running"], "Caddy identity differs")
+        configs = [m for m in caddy[6] if m["Destination"] == "/etc/caddy/Caddyfile"]
+        require(len(configs) == 1 and not configs[0]["RW"], "Unexpected live Caddy configuration mount")
+        require(
+            Path(configs[0]["Source"]).read_bytes() == (candidate / "Caddyfile").read_bytes(),
+            "Caddy configuration is changing",
+        )
+        if abort_before_write:
+            previous_attempt = json.loads(_file(marker, 8192), object_pairs_hook=_unique)
+            require(
+                previous_attempt.get("schema") == "threaddock-protected-refresh-attempt-v1"
+                and previous_attempt.get("phase") in ("prewrite", "awaiting-offsite")
+                and (
+                    previous_attempt.get("previous"),
+                    previous_attempt.get("candidate"),
+                    previous_attempt.get("manifest_sha256"),
+                    previous_attempt.get("volume"),
+                )
+                == (before, after, packet_hash, volume),
+                "Durable pre-write recovery is not proven",
+            )
+            resume_original(previous, old, images, volume, previous_attempt["old_bot"], origin)
+            marker.unlink()
+            _sync(marker.parent)
+            print("protected-refresh-aborted-before-writes", flush=True)
+            return
+        ids = running(previous, old, images, volume)
+        bot = ids[-1]
+        holders = docker("ps", "--no-trunc", "--quiet", "--filter", f"volume={volume}").decode().splitlines()
+        require(holders == [bot], "Unexpected live holder of the protected volume")
+        public_check(origin, previous)
+        print("protected-refresh-preflight-ok", flush=True)
+        if not apply:
+            return
+
+        def quiescent():
+            container, _, _, state, restart, _, _ = inspect("bot")
+            return (
+                container == bot
+                and restart == "no"
+                and state["Status"] == "exited"
+                and state["ExitCode"] == 0
+                and not state["OOMKilled"]
+                and not state["Error"]
+            )
+
+        nonce = secrets.token_hex(32)
+        backup = BASE / "backups/protected" / f"refresh-{before[:7]}-to-{after[:7]}-{nonce[:16]}.tar.age"
+        receipt_dir = protected / f"refresh-receipt-{nonce}"
+        record = {
+            "schema": "threaddock-protected-refresh-attempt-v1",
+            "previous": before,
+            "candidate": after,
+            "manifest_sha256": packet_hash,
+            "nonce": nonce,
+            "volume": volume,
+            "old_bot": bot,
+            "phase": "prewrite",
+            "snapshot": backup.name,
+        }
+        update_attempt(marker, record)
+        candidate_target = str(candidate.relative_to(BASE))
+        with tempfile.TemporaryDirectory(dir=BASE, ignore_cleanup_errors=True) as scratch:
+            candidate_link = Path(scratch) / "candidate"
+            candidate_link.symlink_to(candidate_target)
+            phase = "stop old Core"
+            writes_possible = False
+            try:
+                docker("container", "update", "--restart", "no", bot)
+                docker("container", "stop", "--time", "45", bot, timeout=65)
+                phase = "dormant candidate configuration preflight"
+                require(quiescent(), "Old Core did not stop cleanly")
+                verify_dormant_config(new, host.core_env)
+                require(quiescent(), "Old Core state changed during configuration verification")
+                phase = "snapshot protected volume"
+                digest = maintenance_snapshot.snapshot(
+                    volume=volume,
+                    verified_backup_image=new_packet["images"]["backup"],
+                    recipients=public_recipients,
+                    recipient_sha256=maintenance["recipient_sha256"],
+                    destination=backup,
+                    prove_quiescence=quiescent,
+                )
+                captured = int(time.time())
+                record.update(snapshot_sha256=digest, snapshot_created_at=captured, phase="awaiting-offsite")
+                update_attempt(marker, record)
+                print(f"protected-snapshot-saved {backup.name} {digest} {nonce} {captured}", flush=True)
+                phase = "offsite proof"
+                pins = RefreshPins(
+                    before,
+                    after,
+                    packet_hash,
+                    nonce,
+                    digest,
+                    captured,
+                    host.generation,
+                    host.database_version,
+                    host.attachment_version,
+                    maintenance["operator_key_sha256"],
+                )
+                receipt_hash = wait_for_offsite(receipt_dir, pins, offsite_timeout)
+                require(quiescent(), "Old Core state changed during offsite verification")
+                require(
+                    not docker("ps", "--quiet", "--filter", f"volume={volume}").strip(),
+                    "Unexpected writer after offsite verification",
+                )
+                phase = "dormant candidate configuration"
+                verify_dormant_config(new, host.core_env)
+                require(quiescent(), "Old Core state changed during configuration verification")
+                phase = "candidate write admission"
+                # Conservative barrier: a failed Compose start may nevertheless have
+                # executed initialization, accepted an update, or issued a Telegram send.
+                writes_possible = True
+                record.update(phase="candidate-writes-possible", receipt_sha256=receipt_hash)
+                update_attempt(marker, record)
+                phase = "start candidate and verify public Mini App"
+                start(candidate, new, "no")
+                verified = running(candidate, new, images, volume, "no")
+                require(inspect("caddy")[0] == caddy[0], "Caddy unexpectedly changed")
+                wait_for_public_app(origin, candidate)
+                require(
+                    running(candidate, new, images, volume, "no") == verified, "Candidate changed during acceptance"
+                )
+                phase = "publish current"
+                os.replace(candidate_link, current)
+                _sync(BASE)
+                phase = "enable candidate restart"
+                docker("container", "update", "--restart", "unless-stopped", *verified)
+                require(running(candidate, new, images, volume) == verified, "Candidate restart policy did not persist")
+                record.update(phase="completed")
+                update_attempt(marker, record)
+                marker.unlink()
+                _sync(marker.parent)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                print(f"protected-refresh-failed during {phase} ({type(error).__name__})", flush=True)
+                if writes_possible:
+                    fenced = False
+                    try:
+                        stop_writer(volume)
+                        fenced = True
+                    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+                        pass
+                    try:
+                        record.update(phase="candidate-writes-possible", writer_fenced=fenced)
+                        update_attempt(marker, record)
+                    except (OSError, ValueError, RuntimeError):
+                        raise PointerRecoveryError(
+                            "Candidate writes may exist and recovery marker update is uncertain; recover forward only"
+                        ) from error
+                    detail = "writer fenced" if fenced else "writer fence NOT proven"
+                    raise PointerRecoveryError(
+                        f"Candidate writes may exist; {detail}; reconcile and recover forward only"
+                    ) from error
+                require(current.resolve(strict=True) == previous, "Prior release pointer changed")
+                resume_original(previous, old, images, volume, bot, origin)
+                marker.unlink()
+                _sync(marker.parent)
+                print("protected-refresh-reverted-to-prior-images-before-writes", flush=True)
+                raise
+        print(f"protected-refresh-active {candidate.name}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("previous")
+    parser.add_argument("candidate")
+    parser.add_argument("verified_manifest_sha256")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument(
+        "--status", action="store_true", help="Inspect only the durable refresh state and candidate/old Core health"
+    )
+    mode.add_argument(
+        "--abort-before-write", action="store_true", help="Recover old runtime only if durable admission never occurred"
+    )
+    parser.add_argument(
+        "--offsite-timeout",
+        type=int,
+        default=1200,
+        help="Time to await freshly signed offsite restore receipt (60–1500 seconds)",
+    )
+    args = parser.parse_args()
+    require(
+        COMMIT.fullmatch(args.previous)
+        and COMMIT.fullmatch(args.candidate)
+        and args.previous != args.candidate
+        and HEX.fullmatch(args.verified_manifest_sha256)
+        and 60 <= args.offsite_timeout <= 1500,
+        "Invalid release pins",
+    )
+
+    def interrupted(*_):
+        raise RefreshInterrupted("Refresh interrupted")
+
+    try:
+        signal.signal(signal.SIGTERM, interrupted)
+        signal.signal(signal.SIGINT, interrupted)
+        if args.status:
+            refresh_status(args.previous, args.candidate, args.verified_manifest_sha256)
+            return
+        refresh(
+            args.previous,
+            args.candidate,
+            args.verified_manifest_sha256,
+            apply=args.apply,
+            offsite_timeout=args.offsite_timeout,
+            abort_before_write=args.abort_before_write,
+        )
+    except ValueError as error:
+        parser.exit(1, f"Protected refresh refused: {error}\n")
+    except PointerRecoveryError as error:
+        parser.exit(1, f"Protected refresh needs manual recovery: {error}. Verify host state before retrying.\n")
+    except (OSError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"Protected refresh could not complete ({type(error).__name__}). Check host state.\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
