@@ -105,12 +105,20 @@ async def _read_body(request: web.Request, *, protocol: str, fields: set[str]) -
 class PrivateVaultHTTPAccess:
     """One limit and proof-scope authority for the application's private routes."""
 
-    def __init__(self, repository: "ArchiveRepository", *, bot_id: int, admit: Callable[[int], None] | None = None):
+    def __init__(
+        self,
+        repository: "ArchiveRepository",
+        *,
+        bot_id: int,
+        admit: Callable[[int], None] | None = None,
+        recheck: Callable[[int], None] | None = None,
+    ):
         if type(bot_id) is not int or not 0 < bot_id < 2**52:
             raise ValueError("A trusted Telegram bot ID is required")
         self._repository = repository
         self._bot_id = bot_id
         self._admit = admit
+        self._recheck = recheck
         self._all_requests = RequestLimits(capacity=30, per_minute=90, max_keys=1)
         self._owner_requests = RequestLimits(capacity=OWNER_BURST, per_minute=12)
         self._scopes = _SessionScopes()
@@ -170,6 +178,9 @@ class PrivateVaultHTTPAccess:
             or not self._scopes.matches(request["session"]["token_hash"], actor.session_hash, now)
         ):
             raise web.HTTPUnauthorized()
+        if self._recheck is not None:
+            with vault_operation():
+                self._recheck(actor.owner_id)
         return now
 
 

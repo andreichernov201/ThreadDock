@@ -93,6 +93,8 @@ class ArchiveIngressRouting:
     delete_vault: VaultDeletion | None = None
     invalidate_vault_author: Callable[[int], None] | None = None
     invalidate_vault_connection: Callable[[int], None] | None = None
+    private_by_default: bool = False
+    request_vault_author_erasure: Callable[[int], None] | None = None
 
     def __post_init__(self) -> None:
         if any(
@@ -105,6 +107,46 @@ class ArchiveIngressRouting:
 class ArchiveIngressRoute:
     owner_id: int
     mode: ArchiveWriteMode | None
+
+
+def private_source_is_ordinary(message: Message) -> bool:
+    """Reject restricted or unverified provenance before any Vault file access."""
+    from core.messages import MEDIA_FIELDS, is_disappearing
+
+    if any(
+        getattr(message, field, None)
+        for field in (
+            "forward_origin",
+            "forward_from",
+            "forward_from_chat",
+            "forward_sender_name",
+            "forward_date",
+            "forward_signature",
+            "is_automatic_forward",
+            "external_reply",
+            "reply_to_story",
+            "story",
+            "sender_chat",
+        )
+    ) or is_disappearing(message):
+        return False
+    values = [message]
+    for field in MEDIA_FIELDS:
+        attachment = getattr(message, field, None)
+        values.extend(attachment if isinstance(attachment, list) else [attachment])
+    return not any(
+        getattr(item, field, None)
+        for item in values
+        if item is not None
+        for field in (
+            "has_protected_content",
+            "is_disappearing",
+            "ephemeral_message_id",
+            "is_view_once",
+            "ttl_seconds",
+            "paid_media",
+        )
+    )
 
 
 def captured_messages(

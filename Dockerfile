@@ -131,6 +131,25 @@ RUN python -c "import shutil; from importlib.util import find_spec; from core im
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD ["python", "health.py"]
 CMD ["python", "main.py"]
 
+# Separate rehearsal-only role. The ordinary Core remains unchanged and
+# must continue rejecting age and every local media tool.
+FROM core-isolated AS core-vault-candidate
+USER root
+ARG VAULT_CLIENT_MANIFEST_SHA256
+COPY --from=vault-age /age /opt/threaddock-vault/bin/age
+COPY --from=vault-age /LICENSE.age /opt/threaddock-vault/LICENSE.age
+COPY --from=vault-client /manifest.json /vault-client.mjs /licenses.txt /opt/threaddock-vault/client/
+COPY scripts/vault_candidate_inputs.py scripts/
+RUN --network=none --mount=type=bind,source=prototypes/private_vault,target=/tmp/vault-prototypes,readonly \
+    python -B -m scripts.vault_candidate_inputs install-runtime /tmp/vault-prototypes /app/prototypes/private_vault \
+    && python -B -m scripts.vault_candidate_inputs check-client /opt/threaddock-vault/client "$VAULT_CLIENT_MANIFEST_SHA256" /tmp/vault-prototypes/client \
+    && chmod -R go-w /opt/threaddock-vault \
+    && install -d -o 10001 -g 10001 -m 0700 /run/threaddock-vault /run/threaddock-vault/keys \
+    && touch /app/.private-vault-candidate
+USER 10001:10001
+RUN --network=none python -B -m scripts.vault_candidate_inputs verify-image "$VAULT_CLIENT_MANIFEST_SHA256" \
+    && python main.py --check --no-token
+
 # One-shot backup and offline restore tooling. No bot dependencies or credentials.
 # The separate Compose candidate selects the encrypted stream, never the legacy tar.
 FROM runtime AS backup
