@@ -14,7 +14,7 @@ function mountCandidate(root) {
   const launch = telegramLaunch();
   let locale = (globalThis.navigator.language || "").startsWith("ru") ? "ru" : "en";
   let login, vault, operation, recoveryURL, expiry;
-  let pin = false, ended = false;
+  let pin = false, ended = false, renderedScope;
   const text = (key) => candidateText(locale, key);
   const media = candidateMedia(el("vault-media"), text, accessLost);
   const timeline = timelinePanel(el("timeline"), accessLost, { media, locale: () => locale, lock: lockArchive });
@@ -36,6 +36,21 @@ function mountCandidate(root) {
     const phase = state?.phase;
     const available = Boolean(vault && !ended);
     const busy = Boolean(operation);
+    const review = Boolean(state?.reviewRequired && available && !pin && ["empty", "ready"].includes(phase) && !state?.capture);
+    const identity = review ? `${phase}:${state.scope?.scope_digest || ""}` : undefined;
+    if (identity !== renderedScope) {
+      el("vault-scope-confirm").checked = false;
+      renderedScope = identity;
+    }
+    el("vault-scope").hidden = !review;
+    el("vault-scope-unavailable").hidden = Boolean(state?.scope);
+    el("vault-scope-confirm").disabled = busy || !state?.scope;
+    el("vault-scope-chats").replaceChildren(...(state?.scope?.chat_ids || []).map((id) => {
+      const li = document.createElement("li");
+      li.textContent = String(id);
+      return li;
+    }));
+    const scopeReady = !state?.reviewRequired || Boolean(state.scope && el("vault-scope-confirm").checked);
     el("vault-access").hidden = !available;
     el("vault-open").hidden = !available || pin || !["closed", "device_locked", "pending"].includes(phase);
     el("vault-unlock").hidden = !available || !pin;
@@ -44,13 +59,15 @@ function mountCandidate(root) {
     el("vault-signout").hidden = !available;
     el("vault-settings").hidden = !available || pin || phase !== "ready";
     el("vault-retention").hidden = el("vault-retention-label").hidden = Boolean(state?.capture);
-    el("vault-capture-status").textContent = text(state?.capture ? "CAPTURING" : "PAUSED");
+    el("vault-capture-status").textContent = text(state?.capture ? state.captureApproved ? "CAPTURING" : "SCOPE_PAUSED" : "PAUSED");
     el("vault-capture").textContent = text(state?.capture ? "PAUSE" : "ENABLE");
     el("vault-copy-saved").hidden = phase !== "backup_required";
     el("vault-copy-hide").disabled = busy || phase === "backup_required";
     for (const id of ["vault-open", "vault-create", "vault-signout", "vault-capture", "vault-copy-saved"]) {
       el(id).disabled = busy;
     }
+    el("vault-create").disabled ||= !scopeReady;
+    el("vault-capture").disabled ||= !state?.capture && !scopeReady;
     for (const id of ["vault-unlock", "vault-restore"]) {
       el(id).querySelector('button[type="submit"]').disabled = busy;
     }
@@ -81,6 +98,8 @@ function mountCandidate(root) {
     media.close();
     clearCopy();
     for (const id of fields) el(id).value = "";
+    el("vault-scope-confirm").checked = false;
+    renderedScope = undefined;
   }
 
   function accessLost() {
@@ -196,9 +215,11 @@ function mountCandidate(root) {
     }
   }
 
+  el("vault-scope-confirm").addEventListener("change", render);
+  const approvedScope = () => el("vault-scope-confirm").checked ? vault.status().scope?.scope_digest : undefined;
   el("vault-create").addEventListener(
     "click",
-    () => run(async (signal) => enrollment(await vault.enroll(), signal), "COPY_FAILED"),
+    () => run(async (signal) => enrollment(await vault.enroll(approvedScope()), signal), "COPY_FAILED"),
   );
   el("vault-copy-saved").addEventListener(
     "click",
@@ -228,7 +249,7 @@ function mountCandidate(root) {
   el("vault-capture").addEventListener("click", () =>
     run(async (signal) => {
       const enabled = !vault.status().capture;
-      const state = await vault.changeCapture(enabled, Number(el("vault-retention").value));
+      const state = await vault.changeCapture(enabled, Number(el("vault-retention").value), approvedScope());
       signal.throwIfAborted();
       report(state.capture ? "capture-on" : "capture-paused", state.capture ? "CAPTURING" : "PAUSED");
     }, "CAPTURE_FAILED"));

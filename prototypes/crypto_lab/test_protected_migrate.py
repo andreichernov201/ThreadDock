@@ -17,6 +17,7 @@ from archive.repository import ArchiveRepository
 from core.models import Asset, Destination, MediaBundle
 from scripts import protected_backup as vault
 from scripts import protected_migrate as migration
+from storage.chat_sounds import Sound, SoundLibrary
 from storage.database import Database
 from storage.keys import CoreKeys, FileKeyProvider, KeyID
 from tests.test_archive import ArchiveFixture
@@ -204,6 +205,55 @@ class ProtectedMigration(ArchiveFixture, unittest.TestCase):
             row = db.execute("SELECT owner_id,task_id FROM archive_vault_topic_attempts").fetchone()
             self.assertEqual(tuple(row), (10, 500))
         self.assertEqual(self.pin(), digest)
+
+    def test_sound_library_roundtrip_keeps_only_owner_scoped_metadata(self):
+        path = self.root / self.database_name
+        with closing(sqlite3.connect(path)) as db:
+            library = SoundLibrary(db, 100)
+            self.assertTrue(library.save(10, Sound("a" * 20, "My fixture", "fixture-file-id")))
+            self.assertTrue(library.save(20, Sound("a" * 20, "Other owner", "other-fixture-id")))
+        digest = self.pin()
+        self.prepare(digest)
+        root = self.dest / "candidate"
+        keys = CoreKeys.load(
+            FileKeyProvider(self.pins, root), database_version=5, attachment_version=3, expected_generation=17
+        )
+        with closing(keys.open_existing(root / self.database_name, readonly=True)) as db:
+            library = SoundLibrary(db, 100)
+            self.assertEqual(library.search(10), (Sound("a" * 20, "My fixture", "fixture-file-id"),))
+            self.assertEqual(library.search(20), (Sound("a" * 20, "Other owner", "other-fixture-id"),))
+            self.assertEqual(library.search(30), ())
+            self.assertEqual(SoundLibrary(db, 200).search(10), ())
+            self.assertEqual(self.receipt_rows(db), self.receipts)
+        self.assertEqual(self.pin(), digest)
+
+    def test_sound_library_rejects_unknown_shapes_and_bad_references(self):
+        path = self.root / self.database_name
+        before = path.read_bytes()
+        for scenario in ("shape", "foreign", "identifier", "file_id", "scope"):
+            with self.subTest(scenario=scenario):
+                path.write_bytes(before)
+                with closing(sqlite3.connect(path)) as db, db:
+                    library = SoundLibrary(db, 100)
+                    self.assertTrue(library.save(10, Sound("a" * 20, "Fixture", "fixture-file-id")))
+                    if scenario == "shape":
+                        db.execute("ALTER TABLE chat_tool_sounds ADD COLUMN archive_reference TEXT")
+                    elif scenario == "foreign":
+                        db.execute("CREATE INDEX sound_extra ON chat_tool_sounds(title)")
+                    elif scenario == "identifier":
+                        db.execute("UPDATE chat_tool_sounds SET clip_id=?", ("x" * 20,))
+                    elif scenario == "file_id":
+                        db.execute("UPDATE chat_tool_sounds SET file_id=?", ("\x01",))
+                    else:
+                        db.executemany(
+                            "INSERT INTO chat_tool_sounds VALUES(100,10,?,'Fixture','fixture-id',1)",
+                            ((f"{index:020x}",) for index in range(50)),
+                        )
+                self.dest = self.dest.with_name("sound-" + scenario)
+                digest = self.pin()
+                self.prepare(digest, fail=True)
+                self.assertEqual(self.pin(), digest)
+                self.assertFalse(list(self.dest.iterdir()))
 
     def test_reject_other_shapes_orphan_objects_and_active_exports(self):
         path = self.root / self.database_name

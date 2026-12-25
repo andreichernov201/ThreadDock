@@ -10,9 +10,11 @@ from types import MappingProxyType
 
 from archive.intake import ArchiveIngressRouting, ArchiveWriteMode, VaultCaptureDenied
 from archive.private_vault_candidate import CandidateAssets, PrivateVaultCandidateWeb
+from archive.private_vault_default import author_erasure_pending, routing_policy_current
 from archive.private_vault_enrollment import VaultAccessDenied
 from archive.private_vault_paired_http import PairedPrivateVaultWeb
 from archive.private_vault_pairs import PairedVaultEnrollment
+from archive.private_vault_scope import PrivateScopeReview
 from archive.web import create_web_app
 from prototypes.private_vault.age_sealer import AgeSealer
 from prototypes.private_vault.attachment_read_adapter import SQLiteCiphertextAttachments
@@ -32,7 +34,9 @@ def _user_id(value: object) -> bool:
 class PilotCohort:
     """No implicit legacy cohort: an unknown account uses neither archive."""
 
-    def __init__(self, bindings: Mapping[int, VaultIntakeBinding], *, legacy: frozenset[int]):
+    def __init__(
+        self, bindings: Mapping[int, VaultIntakeBinding], *, legacy: frozenset[int], scope_review: bool = False
+    ):
         private = dict(bindings)
         if (
             not private
@@ -49,13 +53,17 @@ class PilotCohort:
                 or not isinstance(binding.chat_ids, frozenset)
                 or not binding.chat_ids
                 or not all(_user_id(chat) for chat in binding.chat_ids)
-                or type(binding.consent_epoch) is not int
-                or binding.consent_epoch < 1
+                or not (
+                    binding.consent_epoch is None
+                    if scope_review
+                    else type(binding.consent_epoch) is int and binding.consent_epoch >= 1
+                )
             ):
                 raise ValueError("The pilot needs a specific private chat, connection and consent generation")
         if len({binding.connection_id for binding in private.values()}) != len(private):
             raise ValueError("A pilot connection cannot belong to two owners")
         self.bindings = MappingProxyType(private)
+        self.scope_review = scope_review
         self._legacy = legacy
 
     def mode_for(self, owner_id: int) -> ArchiveWriteMode | None:
@@ -109,13 +117,15 @@ class _PilotAdmission:
                     self._verified = head.checkpoint
             yield guard
 
-    def guard_write(self, operation):
+    def guard_write(self, operation, scope=None):
         async def write(item, authorize):
             try:
                 with self.open() as guard:
 
                     def current(*args):
                         authorize(*args)
+                        if scope is not None:
+                            scope.require_capture(item)
                         with current_erasure(guard, self.expected) as head:
                             head.require_marker(self.db)
 
@@ -144,18 +154,28 @@ class PairedVaultPilot:
         max_bytes: int,
         quota_bytes: int,
         clock: Callable[[], int] = lambda: int(time.time()),
+        scope_repository=None,
     ):
         from prototypes.private_vault.hpke_sealer import HpkeSealer
 
+        if cohort.scope_review != (scope_repository is not None):
+            raise ValueError("Exact owner scope review is required for dynamic consent")
         witness.require_archive_storage(database, files, author_key=author_key)
         expected = PinnedPilotHead(checkpoint, witness)
         admission = _PilotAdmission(database, author_key, witness, expected)
         with admission.open():
             pass  # An unprepared, restored or stale database cannot start this composition.
 
-        def admit(owner_id: int) -> None:
+        def check_local(owner_id: int) -> None:
+            if scope_repository is not None:
+                policy_current = routing_policy_current(scope_repository.db, cohort._legacy)
+                if not policy_current or author_erasure_pending(scope_repository.db):
+                    raise VaultAccessDenied("Private routing policy or author erasure state is unavailable")
             if cohort.mode_for(owner_id) is not ArchiveWriteMode.VAULT:
                 raise VaultAccessDenied("This account is outside the private pilot")
+
+        def admit(owner_id: int) -> None:
+            check_local(owner_id)
             try:
                 with admission.open():
                     pass
@@ -164,6 +184,11 @@ class PairedVaultPilot:
 
         store = SQLiteVaultStore(database, author_key=author_key)
         record, attachment = HpkeSealer(), AgeSealer(age)
+        scope = (
+            PrivateScopeReview(scope_repository, cohort.bindings, routing_key, store)
+            if scope_repository is not None
+            else None
+        )
         intake = PairedVaultIntake(
             store,
             record,
@@ -175,6 +200,7 @@ class PairedVaultPilot:
             max_bytes=max_bytes,
             quota_bytes=quota_bytes,
             clock=clock,
+            scope_guard=scope.require_capture if scope is not None else None,
         )
 
         def mode_for(owner_id: int) -> ArchiveWriteMode | None:
@@ -183,15 +209,22 @@ class PairedVaultPilot:
                 return None  # A changed cohort cannot send an existing Vault owner to legacy storage.
             return mode
 
+        def connection_changed(owner_id):
+            intake.connection_changed(owner_id)
+            if scope is not None:
+                scope.invalidate(owner_id)
+
         self.ingress = ArchiveIngressRouting(
             mode_for,
-            admission.guard_write(intake),
-            write_vault_media=admission.guard_write(intake.capture_media),
-            delete_vault=admission.guard_write(intake.delete),
+            admission.guard_write(intake, scope),
+            write_vault_media=admission.guard_write(intake.capture_media, scope),
+            delete_vault=admission.guard_write(intake.delete, scope),
             invalidate_vault_author=intake.author_policy_changed,
-            invalidate_vault_connection=intake.connection_changed,
+            invalidate_vault_connection=connection_changed,
         )
-        self.pairing = PairedPrivateVaultWeb(PairedVaultEnrollment(store, record, attachment), admit=admit)
+        self.pairing = PairedPrivateVaultWeb(
+            PairedVaultEnrollment(store, record, attachment), admit=admit, scope_review=scope, recheck=check_local
+        )
         history = SQLiteCiphertextHistory(database, author_key=author_key)
         self.views = SQLiteManagedCiphertextHistory(history, witness=witness, expected_erasure=expected)
         self.attachments = SQLiteCiphertextAttachments(history, files, witness=witness, expected_erasure=expected)

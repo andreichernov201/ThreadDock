@@ -12,6 +12,12 @@ on:
         type: string
         required: true
 
+      refresh_from:
+        description: 'Current protected release SHA for a forward-only refresh; blank for initial cutover'
+        type: string
+        required: false
+        default: ''
+
       stage_source:
         description: 'Stage the verified packet on the VPS; do not start or stop services'
         type: boolean
@@ -118,6 +124,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           github-token: ${{ github.token }}
@@ -128,6 +135,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          REFRESH_FROM: ${{ inputs.refresh_from }}
           VERIFIED_MANIFEST_SHA256: ${{ needs.verify.outputs.manifest_sha256 }}
           VERIFIED_BUNDLE_SHA256: ${{ needs.verify.outputs.bundle_sha256 }}
           VPS_HOST: ${{ secrets.VPS_HOST }}
@@ -144,13 +152,13 @@ jobs:
           read -r hash _ < <(sha256sum -- "$bundle")
           test "$hash" = "$VERIFIED_BUNDLE_SHA256"
           bash scripts/ship_protected_source.sh \
-            "$GITHUB_SHA" "$VERIFIED_MANIFEST_SHA256" "$packet/release-images.json" "$bundle"
+            "$GITHUB_SHA" "$VERIFIED_MANIFEST_SHA256" "$packet/release-images.json" "$bundle" "${REFRESH_FROM:--}"
 
   begin:
     needs: verify
     if: >-
       needs.verify.result == 'success' && inputs.begin_maintenance == true &&
-      inputs.stage_source == false && inputs.finish_release == false && vars.DEPLOY_ENABLED == 'true'
+      inputs.stage_source == false && inputs.finish_release == false && inputs.refresh_from == '' && vars.DEPLOY_ENABLED == 'true'
     environment: production
     concurrency:
       group: production
@@ -186,7 +194,7 @@ jobs:
     needs: verify
     if: >-
       needs.verify.result == 'success' && inputs.finish_release == true &&
-      inputs.stage_source == false && inputs.begin_maintenance == false && vars.DEPLOY_ENABLED == 'true'
+      inputs.stage_source == false && inputs.begin_maintenance == false && inputs.refresh_from == '' && vars.DEPLOY_ENABLED == 'true'
     environment: production
     concurrency:
       group: production

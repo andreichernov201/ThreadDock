@@ -94,6 +94,10 @@ def check_overlay(base: dict, model: dict, digest: str, *, ci: bool = False) -> 
         "mem_limit": CAPPED_WORKER_MIB * MIB,
         "memswap_limit": CAPPED_WORKER_MIB * MIB,
     }
+    # Compose v5 represents an inherited image ENTRYPOINT as null. Only this
+    # exact default is equivalent to omission; empty/explicit overrides fail.
+    if worker.get("entrypoint") is None:
+        worker.pop("entrypoint", None)
     for key in ("mem_limit", "memswap_limit"):
         worker[key] = _bytes(worker[key])
     for mount in worker.get("volumes", []):

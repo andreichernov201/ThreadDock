@@ -26,12 +26,17 @@ class PacketPins:
     source_sha256: str
     manifest_sha256: str
     bundle_sha256: str
+    previous_commit: str = "-"
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[a-f0-9]{40}", self.commit) or not all(
             HEX.fullmatch(v) for v in (self.source_sha256, self.manifest_sha256, self.bundle_sha256)
         ):
             raise ValueError("Invalid trusted packet pins")
+        if self.previous_commit != "-" and (
+            not re.fullmatch(r"[a-f0-9]{40}", self.previous_commit) or self.previous_commit == self.commit
+        ):
+            raise ValueError("Invalid trusted forward predecessor")
 
 
 def _directory(path: Path, *, mode: int | None = None) -> None:
@@ -183,6 +188,22 @@ def preflight(pins: PacketPins) -> Path:
                 stream.flush()
                 os.fchmod(stream.fileno(), 0o400)
                 os.fsync(stream.fileno())
+            if os.path.lexists(checkout / "release-refresh-from.json"):
+                raise ValueError("Source archive cannot supply trusted forward evidence")
+            # This extra declaration is not read from the archive. It arrives
+            # as a strict-SSH runner pin, only after Git confirmed forward ancestry.
+            if pins.previous_commit != "-":
+                forward = {
+                    "schema": "threaddock-protected-forward-v1",
+                    "previous": pins.previous_commit,
+                    "candidate": pins.commit,
+                    "manifest_sha256": pins.manifest_sha256,
+                }
+                with (checkout / "release-refresh-from.json").open("xb") as stream:
+                    stream.write(json.dumps(forward, sort_keys=True).encode() + b"\n")
+                    stream.flush()
+                    os.fchmod(stream.fileno(), 0o400)
+                    os.fsync(stream.fileno())
             _sync_dir(checkout)
             _publish(checkout, dest)
             _sync_dir(releases)
@@ -195,6 +216,7 @@ def main() -> None:
     parser.add_argument("source_sha256")
     parser.add_argument("manifest_sha256")
     parser.add_argument("bundle_sha256")
+    parser.add_argument("previous_commit", nargs="?", default="-")
     args = parser.parse_args()
     try:
         preflight(PacketPins(**vars(args)))

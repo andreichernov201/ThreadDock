@@ -308,6 +308,15 @@ jobs:
             echo 'Core unexpectedly accepted local media mode' >&2
             exit 1
           fi
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: github.event_name == 'pull_request'
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: prototypes/private_vault/client/package-lock.json
+      - name: Check distinct Vault rehearsal image
+        if: github.event_name == 'pull_request'
+        run: bash scripts/check-vault-candidate-image.sh
       - name: Build opt-in media candidate
         if: '!cancelled() && (github.event_name == ''pull_request'' || github.event_name == ''push'' || inputs.release_profile == ''isolated'')'
         run: docker build --build-arg MEDIA_VARIANT=minimal --target media-worker -t threaddock:media-worker-minimal .
@@ -316,7 +325,7 @@ jobs:
         run: docker build --target backup -t threaddock:backup .
       - name: Build the opt-in Chat Tools worker
         if: '!cancelled() && (github.event_name == ''pull_request'' || github.event_name == ''push'' || inputs.release_profile == ''isolated'')'
-        run: docker build --build-arg MEDIA_VARIANT=debian --target chat-tools-worker -t threaddock:chat-tools-worker .
+        run: docker build --build-arg MEDIA_VARIANT=minimal --target chat-tools-worker -t threaddock:chat-tools-worker .
       - name: Pin isolated image IDs before scanning
         id: isolated_pin
         if: >-
@@ -375,6 +384,23 @@ jobs:
             ./trivy image --image-src docker --scanners vuln --severity HIGH --ignore-unfixed --exit-code 1 --no-progress "threaddock:$target" || failed=1
           done <<< "$plan"
           exit "$failed"
+      - name: Scan the distinct Vault rehearsal image
+        if: github.event_name == 'pull_request'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          image=$(python3 -c 'import json; print(json.load(open("vault-candidate-rehearsal/image.json"))["image_id"])')
+          test "$image" = "$(docker image inspect --format '{{.Id}}' threaddock:core-vault-candidate)"
+          ./trivy image --image-src docker --scanners vuln --severity CRITICAL --exit-code 1 --no-progress "$image"
+          ./trivy image --image-src docker --scanners vuln --severity HIGH --ignore-unfixed --exit-code 1 --no-progress "$image"
+          ./trivy image --image-src docker --format cyclonedx --output vault-candidate-rehearsal/image.cdx.json "$image"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: vault-candidate-rehearsal
+          path: ${{ runner.temp }}/vault-candidate-rehearsal/
+          if-no-files-found: error
+          retention-days: 7
       - name: Exercise isolation with the built candidate images
         if: '!cancelled() && (github.event_name == ''pull_request'' || github.event_name == ''push'' || inputs.release_profile == ''isolated'')'
         run: |

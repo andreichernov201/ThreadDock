@@ -1,4 +1,9 @@
 const ru = {
+  SCOPE: "Переписки для Private Vault",
+  SCOPE_HELP: "Проверьте точные ID переписок. Бот получает обычные сообщения до шифрования; временно сохраняет зашифрованный контекст для правок и удалений. Автор может запретить сохранение через /optout.",
+  SCOPE_UNAVAILABLE: "Не удалось подтвердить выбранные переписки.",
+  SCOPE_CONFIRM: "Подтверждаю перечисленные переписки",
+  SCOPE_PAUSED: "Сохранение остановлено: область изменилась. Приостановите прежнее согласие и подтвердите переписки заново.",
   ACCESS: "Доступ к архиву",
   OPEN: "Открыть архив",
   PIN: "PIN архива",
@@ -61,6 +66,11 @@ const ru = {
 };
 
 const en = {
+  SCOPE: "Chats for Private Vault",
+  SCOPE_HELP: "Review the exact chat IDs. The bot receives ordinary messages before encryption and retains encrypted context for edits and deletions. An author may exclude their messages using /optout.",
+  SCOPE_UNAVAILABLE: "The selected chats could not be verified.",
+  SCOPE_CONFIRM: "I confirm the listed chats",
+  SCOPE_PAUSED: "Capture is blocked: the scope changed. Pause the previous consent and confirm the chats again.",
   ACCESS: "Archive access",
   OPEN: "Open archive",
   PIN: "Archive PIN",

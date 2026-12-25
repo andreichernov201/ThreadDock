@@ -51,6 +51,7 @@ class Application:
         media_root: Path | None = None,
         blob_store: "ProtectedBlobStore | None" = None,
         archive_ingress: ArchiveIngressRouting | None = None,
+        private_archive_default: bool = False,
     ):
         if settings.storage_mode == "sqlcipher":
             from archive.encrypted_blobs import EncryptedBlobs
@@ -70,6 +71,12 @@ class Application:
             media_admission=self.pipeline.admission,
             ingress=archive_ingress,
         )
+        if private_archive_default:
+            from archive.private_vault_default import default_ingress
+
+            if archive_ingress is not None:
+                raise ValueError("Default private archive needs one trusted composition")
+            self.archive._ingress = default_ingress(self.archive.repository.db)
         self.accepting = True
         self.chat_tools = ChatTools(self) if settings.chat_tools_enabled else None
 

@@ -31,7 +31,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from archive import telegram_identity as telegram
 from archive.config import ArchiveSettings
 from archive.private_vault_candidate import CandidateAssets
+from archive.private_vault_default import VAULT_STARTED, initialize
 from archive.private_vault_http_access import PRIVATE_VAULT_HTTP_ACCESS
+from archive.private_vault_runtime import reconcile_author_exclusions_stopped
+from archive.repository import ArchiveRepository
 from archive.web import create_web_app
 from config import Settings
 from handlers import archive, business, links
@@ -175,8 +178,10 @@ class OwnerAcceptance:
         audio_seconds: int = 2,
         retention: int = TTL,
         pilot_root: Path | None = None,
+        scoped: bool = False,
     ):
         self.root, self.origin = root, origin
+        self.scoped = scoped
         self.with_attachments = attachment_routes
         self.retention = retention
         self.identity = Ed25519PrivateKey.generate()
@@ -190,6 +195,13 @@ class OwnerAcceptance:
         for path in (legacy, restorable, authority):
             path.mkdir(mode=0o700)
         self.archive_db = Database(legacy / "archive.sqlite3", legacy)
+        scope_repo = None
+        if scoped:
+            scope_repo = ArchiveRepository(self.archive_db)
+            scope_repo.ensure_owner(LEGACY)
+            scope_repo.update_owner(LEGACY, {"enabled": True})
+            initialize(scope_repo.db)
+            self.archive_db.set_state(VAULT_STARTED, "synthetic")
         self.vault_path = restorable / DATABASE
         self.vault_path.touch(mode=0o600, exist_ok=False)
         self.vault_db = sqlite3.connect(self.vault_path)
@@ -213,8 +225,13 @@ class OwnerAcceptance:
         self.now = int(time.time())
         self.pilot = PairedVaultPilot(
             cohort=PilotCohort(
-                {OWNER: VaultIntakeBinding(f"acceptance-{OWNER}", frozenset({CHAT, MEDIA_AUTHOR, KEPT_AUTHOR}), 1)},
+                {
+                    OWNER: VaultIntakeBinding(
+                        f"acceptance-{OWNER}", frozenset({CHAT, MEDIA_AUTHOR, KEPT_AUTHOR}), None if scoped else 1
+                    )
+                },
                 legacy=frozenset({LEGACY}),
+                scope_review=scoped,
             ),
             database=self.vault_db,
             files=self.files,
@@ -227,6 +244,7 @@ class OwnerAcceptance:
             max_bytes=6 * 1024**2,
             quota_bytes=8 * 1024**2,
             clock=lambda: self.now,
+            scope_repository=scope_repo,
         )
         media_settings = (
             {
@@ -257,7 +275,8 @@ class OwnerAcceptance:
         for owner in (OWNER, LEGACY):
             repo = self.archive.repository
             repo.ensure_owner(owner)
-            repo.update_owner(owner, {"enabled": True, "paused": False})
+            if not scoped or owner == LEGACY:
+                repo.update_owner(owner, {"enabled": True, "paused": False})
         self.baseline = None
         self.initial = None
         self.media_ref = None
@@ -396,7 +415,8 @@ class OwnerAcceptance:
             "Need genuine paired proof without consent",
         )
         await self.connect(LEGACY)
-        await self.connect(OWNER)
+        if not self.scoped:
+            await self.connect(OWNER)
         await self.feed("business_message", self.message(LEGACY, 1, 110, LEGACY_BODY))
         self.baseline = self.legacy_rows()
         require(self.baseline == ((LEGACY, LEGACY_BODY + " "),), "Legacy fixture was not indexed")
@@ -560,6 +580,9 @@ class OwnerAcceptance:
         return target, digest
 
     def erase_author(self):
+        if self.scoped:
+            self.archive.repository.set_author_optout(REMOVED_AUTHOR, True)
+            require(self.archive.repository.private_erasure_pending(), "Author intent was not fenced")
         with self.pinned_witness() as before:
             scope = AuthorLedger(self.vault_db, self.author_key).exclusion(REMOVED_AUTHOR)
             intent = ErasureIntent(
@@ -578,6 +601,10 @@ class OwnerAcceptance:
             now=self.now,
         )
         self.pin_head(erase.checkpoint)
+        if self.scoped:
+            reconcile_author_exclusions_stopped(
+                self.archive.repository, self.vault_db, self.author_key, self.witness, self.checkpoint
+            )
         self.pilot.ingress.invalidate_vault_author(REMOVED_AUTHOR)
         survivors = 2 + 2 * self.with_attachments
         require(self.counts() == (survivors, int(self.with_attachments)), "Author erasure changed another author")
@@ -669,7 +696,13 @@ async def serve(setup: dict, root: Path):
             audio_seconds=setup.get("audio_seconds", 2),
             retention=3600 if candidate else TTL,
             pilot_root=pilot_root,
+            scoped=setup.get("scoped") is True,
         )
+        if app.scoped:
+            await app.connect(OWNER)
+            for i, chat in enumerate((CHAT, MEDIA_AUTHOR, KEPT_AUTHOR), 50):
+                await app.feed("business_message", app.message(OWNER, i, chat, DENIED_BODY))
+            require(app.counts() == (0, 0), "No capture before review")
         supported = {
             "before-consent": app.before_consent,
             "initial-context": app.initial_context,

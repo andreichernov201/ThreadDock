@@ -18,6 +18,13 @@
       </header>
       <p id="vault-status" role="status" aria-live="polite"
         data-result="starting" data-copy="STARTING">Проверяю вход…</p>
+      <section class="panel" id="vault-scope" hidden>
+        <h2 data-copy="SCOPE">Переписки для Private Vault</h2>
+        <p data-copy="SCOPE_HELP">Проверьте точные ID переписок. Бот получает обычные сообщения до шифрования; временно сохраняет зашифрованный контекст для правок и удалений. Автор может запретить сохранение через /optout.</p>
+        <ul id="vault-scope-chats"></ul>
+        <p id="vault-scope-unavailable" data-copy="SCOPE_UNAVAILABLE" hidden>Не удалось подтвердить выбранные переписки.</p>
+        <label><input id="vault-scope-confirm" type="checkbox"> <span data-copy="SCOPE_CONFIRM">Подтверждаю перечисленные переписки</span></label>
+      </section>
       <section class="panel" id="vault-access" hidden>
         <h2 data-copy="ACCESS">Доступ к архиву</h2>
         <button id="vault-open" class="button primary" type="button"
