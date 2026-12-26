@@ -117,7 +117,8 @@ export function createPairedVaultSession(
   function discard() {
     const operation = active;
     active = undefined;
-    keys = proof = unbound = undefined;
+    keys = proof = unbound = scope = undefined;
+    captureApproved = false;
     viewer?.lock();
     viewer = undefined;
     if (!closing && phase !== "signed_out") phase = "closed";
