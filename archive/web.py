@@ -94,6 +94,7 @@ async def body_json(request, repository) -> dict:
 VALIDATION_MESSAGES = {
     T.ARCHIVE_AUTH_PIN_LENGTH: "pin_length",
     T.ARCHIVE_REPOSITORY_INVALID_TIMEZONE: "timezone_invalid",
+    T.ARCHIVE_REPOSITORY_PRIVATE_LEGACY_ONLY: "private_archive_legacy_only",
     T.ARCHIVE_WEB_INVALID_QUERY: "invalid_query",
     T.ARCHIVE_WEB_JSON_OBJECT_REQUIRED: "invalid_body",
     T.ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED: "confirmation_required",
@@ -151,10 +152,15 @@ def create_web_app(
             bot_id=service.bot.id,
             account_mode=getattr(service, "vault_runtime", None) is not None,
             admit=paired_vault.admit if paired_vault else None,
+            recheck=paired_vault.recheck if paired_vault else None,
         )
         if private_vault is not None or paired_vault is not None
         else None
     )
+
+    def require_legacy_archive(owner_id):
+        if not service.legacy_archive_available(owner_id):
+            raise ValueError(T.ARCHIVE_REPOSITORY_PRIVATE_LEGACY_ONLY)
 
     def revoke_vault_proofs(request):
         if vault_access is not None:
@@ -383,8 +389,16 @@ def create_web_app(
             "auto_lock": owner["auto_lock"],
         }
         if not locked:
+            public_owner = repository.public_owner(owner["owner_id"])
+            if public_owner.get("private_archive_pending") and paired_vault is not None and vault_candidate is not None:
+                try:
+                    vault_access.admit_owner(owner["owner_id"])
+                except web.HTTPException:
+                    pass
+                else:
+                    public_owner["private_archive_entry"] = True
             result.update(
-                owner=repository.public_owner(owner["owner_id"]),
+                owner=public_owner,
                 connections=repository.connections(owner["owner_id"]),
                 bot_username=getattr(service, "bot_username", ""),
                 operator=owner["owner_id"] in config.operators,
@@ -797,7 +811,9 @@ def create_web_app(
     async def delete_stats(request):
         body = await body_json(request, repository)
         confirm_deletion(body, "reset_statistics")
-        repository.reset_statistics(request["owner"]["owner_id"])
+        owner = request["owner"]["owner_id"]
+        require_legacy_archive(owner)
+        repository.reset_statistics(owner)
         return web.json_response({"ok": True})
 
     @routes.post("/api/history/delete")
@@ -807,6 +823,7 @@ def create_web_app(
         owner = request["owner"]["owner_id"]
         async with service.owner_lock(owner):
             current_owner(request, repository)
+            require_legacy_archive(owner)
             repository.clear_history(owner)
             service.cleanup_owner_blobs(owner)
         return web.json_response({"ok": True, **repository.deletion_status(owner)})
@@ -833,6 +850,7 @@ def create_web_app(
         ):
             raise ValueError(T.ARCHIVE_WEB_EXPORT_FORMAT_REQUIRED)
         owner = request["owner"]["owner_id"]
+        require_legacy_archive(owner)
         if chat_id and not repository.chat(owner, chat_id):
             raise LookupError()
         task_id = repository.request_export(
@@ -872,6 +890,7 @@ def create_web_app(
         owner = request["owner"]["owner_id"]
         async with service.owner_lock(owner):
             current_owner(request, repository)
+            require_legacy_archive(owner)
             repository.update_owner(owner, {"enabled": False})
             repository.purge_owner(owner)
             service.cleanup_owner_blobs(owner)

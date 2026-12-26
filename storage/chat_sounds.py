@@ -4,18 +4,12 @@ import re
 import time
 from dataclasses import dataclass
 
+from storage.v2_schema import CHAT_SOUND_DDL
+
 _MAX_PER_OWNER = 50
 _MAX_TOTAL = 2_000
 _CLIP_ID = re.compile(r"[a-f0-9]{20}\Z")
 _TABLE = "chat_tool_sounds"
-_SOUND_SCHEMA = """
-CREATE TABLE IF NOT EXISTS chat_tool_sounds (
- bot_id INTEGER NOT NULL CHECK(bot_id>0), owner_id INTEGER NOT NULL CHECK(owner_id>0),
- clip_id TEXT NOT NULL CHECK(length(clip_id)=20), title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 64),
- file_id TEXT NOT NULL CHECK(length(file_id) BETWEEN 1 AND 512), created_at INTEGER NOT NULL,
- PRIMARY KEY(bot_id,owner_id,clip_id)
-)
-"""
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -64,7 +58,7 @@ class SoundLibrary:
         ):
             raise ValueError("Invalid sound metadata")
         with self.db:
-            self.db.execute(_SOUND_SCHEMA)
+            self.db.execute(CHAT_SOUND_DDL)
             cursor = self.db.execute(
                 """INSERT OR IGNORE INTO chat_tool_sounds (bot_id,owner_id,clip_id,title,file_id,created_at)
                 SELECT ?,?,?,?,?,?

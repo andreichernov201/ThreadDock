@@ -71,7 +71,7 @@ class TransportTest(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.repo, text=True)
 
-    def invoke(self, manifest_hash=None, **extra_env):
+    def invoke(self, manifest_hash=None, previous=None, **extra_env):
         return subprocess.run(
             [
                 "bash",
@@ -80,6 +80,7 @@ class TransportTest(unittest.TestCase):
                 manifest_hash or self.hash,
                 str(self.packet / "manifest"),
                 str(self.packet / "bundle"),
+                *([previous] if previous is not None else []),
             ],
             check=False,
             cwd=self.repo,
@@ -124,3 +125,30 @@ class TransportTest(unittest.TestCase):
             with self.subTest(env=env):
                 self.assertNotEqual(self.invoke(hash_pin, **env).returncode, 0)
                 self.assertFalse((self.root / "called").exists())
+
+    def test_only_exact_forward_ancestor_can_be_staged_for_refresh(self):
+        previous = self.sha
+        (self.repo / "source").write_text("next fixture")
+        self.git("add", "source")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "next")
+        self.sha = self.git("rev-parse", "HEAD").strip()
+        self.env["GITHUB_SHA"] = self.sha
+        manifest = json.dumps({"schema": 1, "commit": self.sha, "profile": "isolated"}).encode()
+        (self.packet / "manifest").write_bytes(manifest)
+        self.hash = hashlib.sha256(manifest).hexdigest()
+        for invalid in (self.sha, "f" * 40, "not-a-commit"):
+            self.assertNotEqual(self.invoke(previous=invalid).returncode, 0)
+            self.assertFalse((self.root / "called").exists())
+        result = self.invoke(previous=previous)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        evidence = self.remote_base / "releases" / self.sha / "release-refresh-from.json"
+        self.assertEqual(
+            json.loads(evidence.read_text()),
+            {
+                "schema": "threaddock-protected-forward-v1",
+                "previous": previous,
+                "candidate": self.sha,
+                "manifest_sha256": self.hash,
+            },
+        )
+        self.assertEqual(evidence.stat().st_mode & 0o777, 0o400)

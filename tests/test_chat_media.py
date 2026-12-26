@@ -203,7 +203,7 @@ class _AppFixture(unittest.IsolatedAsyncioTestCase):
         self.worker = Server(WorkerSettings(profile=profile, request_timeout=30))
         self.tasks = set()
         self.addAsyncCleanup(self.worker.shutdown)
-        p = patch("services.media_ipc.asyncio.open_unix_connection", side_effect=self.connect)
+        p = patch("services.media_ipc.asyncio.open_unix_connection", new=self.connect, create=True)
         p.start()
         self.addCleanup(p.stop)
 

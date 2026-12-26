@@ -16,6 +16,7 @@ export function pairedHttp(session) {
   }
   return Object.freeze({
     status: (signal) => send("/status", {}, signal),
+    confirmScope: (fields, signal) => send("/scope/confirm", fields, signal),
     enroll: (recipients, signal) => send("/enrollment/begin", { recipients }, signal),
     recover: (signal) => send("/recovery/begin", {}, signal),
     confirm: (challenge_id, purpose, answers, signal) =>

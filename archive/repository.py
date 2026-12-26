@@ -22,6 +22,7 @@ from archive.detail import (
 )
 from archive.media_erasure import MediaErasure, without_removed_media
 from archive.outbox import ArchiveOutbox
+from archive.private_vault_default import AUTHOR_RECONCILIATION, author_erasure_pending, permits_legacy, vault_started
 from archive.reconnect import LATEST_VERSION, resolve_chat_id, resolve_message_id, version_order, version_position
 from archive.schema import DEFAULT_MEDIA_TYPES, DEFAULT_MEDIA_TYPES_JSON, migrate
 from archive.statistics_queries import StatisticsQueries
@@ -142,13 +143,23 @@ class ArchiveRepository(ArchiveOutbox):
             is not None
         )
 
+    def private_erasure_pending(self) -> bool:
+        return author_erasure_pending(self.db)
+
     def set_author_optout(self, sender_id: int, excluded: bool) -> set[int]:
         """Global author policy, independent of the archive owner's preferences."""
         with self.db:
             if not excluded:
+                if author_erasure_pending(self.db):
+                    raise ValueError(T.ARCHIVE_REPOSITORY_PRIVATE_ERASURE_PENDING)
                 self.db.execute("DELETE FROM archive_author_optouts WHERE sender_id=?", (sender_id,))
                 return set()
             self.db.execute("INSERT OR IGNORE INTO archive_author_optouts VALUES (?,?)", (sender_id, time.time()))
+            if vault_started(self.db):
+                # Record the exact author and the reconciliation fence atomically before an external witness.
+                self.db.execute(
+                    "INSERT OR REPLACE INTO state(key,value) VALUES (?,?)", (AUTHOR_RECONCILIATION, "pending")
+                )
             owners = {
                 row[0]
                 for row in self.db.execute(
@@ -165,9 +176,13 @@ class ArchiveRepository(ArchiveOutbox):
             raise LookupError("Owner not found")
         row["has_pin"] = bool(row.pop("pin_hash"))
         row.pop("pin_salt")
+        if not permits_legacy(self.db, owner_id):
+            row["private_archive_pending"] = True
         return row
 
     def update_owner(self, owner_id: int, changes: dict) -> dict:
+        if not permits_legacy(self.db, owner_id) and (changes.get("enabled") is True or changes.get("paused") is False):
+            raise ValueError(T.ARCHIVE_REPOSITORY_PRIVATE_PENDING)
         allowed = (
             BOOLEAN_SETTINGS
             | JSON_SETTINGS
@@ -436,6 +451,8 @@ class ArchiveRepository(ArchiveOutbox):
         update_id: int | None = None,
     ) -> int | None:
         owner = self.owner(owner_id)
+        if not permits_legacy(self.db, owner_id):
+            return None
         if not owner or not owner["enabled"] or owner["paused"] or self.author_excluded(sender_id):
             return None
         with self.db:
@@ -755,7 +772,7 @@ class ArchiveRepository(ArchiveOutbox):
         username: str = "",
     ) -> int:
         owner = self.owner(owner_id)
-        if not owner or not owner["enabled"] or owner["paused"]:
+        if not permits_legacy(self.db, owner_id) or not owner or not owner["enabled"] or owner["paused"]:
             return 0
         now, count = time.time(), 0
         with self.db:

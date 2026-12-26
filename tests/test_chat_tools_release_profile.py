@@ -106,6 +106,13 @@ class ChatToolsReleaseProfileTests(unittest.TestCase):
                 bad = copy.deepcopy(expanded)
                 bad["services"][WORKER][key] = value
                 check_overlay(base, bad, DIGEST)
+        expanded["services"][WORKER]["entrypoint"] = None  # Compose v5 inherited default
+        check_overlay(base, expanded, DIGEST)
+        for entrypoint in ([], "", ["python"], ["/bin/sh"]):
+            with self.subTest(entrypoint=entrypoint), self.assertRaises(ValueError):
+                bad = copy.deepcopy(expanded)
+                bad["services"][WORKER]["entrypoint"] = entrypoint
+                check_overlay(base, bad, DIGEST)
         expanded["services"][WORKER]["image"] = "threaddock:chat-tools-worker"
         check_overlay(base, expanded, DIGEST, ci=True)
 

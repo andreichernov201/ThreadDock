@@ -26,6 +26,7 @@ const errorCopy = {
   invalid_body: "INVALID_DETAILS",
   confirmation_required: "ACTION_FAILED",
   consent_required: "CONSENT_REQUIRED",
+  private_archive_legacy_only: "PRIVATE_ARCHIVE_LEGACY_ONLY",
   export_format: "INVALID_DETAILS",
   retry_confirmation: "CHECK_TELEGRAM_FIRST",
   retry_stale: "CHECK_TELEGRAM_FIRST",

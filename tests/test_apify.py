@@ -153,7 +153,12 @@ class ApifyPolicyTests(DatabaseFixture, unittest.TestCase):
             self.assertFalse(other.reserve_apify_run(20))
 
     def test_disabled_default_and_recheck_scopes(self):
-        settings = replace(self.settings, media_mode="isolated")
+        settings = replace(
+            self.settings,
+            media_mode="isolated",
+            media_socket=str(self.root / "media.sock"),
+            preview_socket=str(self.root / "preview.sock"),
+        )
         enabled = replace(settings, apify_allowed_user_ids=frozenset({10}))
         uid = Destination(10, 1, 10)
         key = CacheScope("user", 10, apify=True).media_key("example")
@@ -322,6 +327,7 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             self.settings,
             media_mode="isolated",
             media_socket=str(self.path),
+            preview_socket=str(self.root / "preview.sock"),
             apify_allowed_user_ids=frozenset({20}),
             apify_daily_runs=1,
             chat_tools_enabled=True,

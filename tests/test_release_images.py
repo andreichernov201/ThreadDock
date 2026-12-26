@@ -6,8 +6,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.release_images import (
+    CHAT_TOOLS_ROLE,
     COMPOSE_ENV,
     IDENTITY,
+    ISOLATED_CI_PLAN,
     ISSUER,
     PLANS,
     REGISTRY,
@@ -30,6 +32,12 @@ class ReleaseImageManifestTests(unittest.TestCase):
             role: REGISTRY + spec[3] + "@sha256:" + f"{index:x}" * 64
             for index, (role, spec) in enumerate(PLANS["isolated"].items(), 1)
         }
+
+    def test_chat_tools_release_reuses_verified_minimal_media_variant(self):
+        self.assertEqual(ISOLATED_CI_PLAN[CHAT_TOOLS_ROLE][2], "minimal")
+        self.assertEqual(ISOLATED_CI_PLAN["minimal_worker"], PLANS["isolated"]["minimal_worker"])
+        self.assertNotIn(CHAT_TOOLS_ROLE, PLANS["isolated"])
+        self.assertEqual(PLANS["legacy"]["worker"][2], "debian")
 
     def test_isolated_requires_all_images_bound_to_their_roles(self):
         model = manifest("isolated", COMMIT, self.refs)

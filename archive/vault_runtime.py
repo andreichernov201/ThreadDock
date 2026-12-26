@@ -62,6 +62,7 @@ class ConnectedOwners:
     """ArchiveService checks the live connection, chat allowlist and opt-outs on every write."""
 
     bindings = {}
+    scope_review = False
 
     def __init__(self, database):
         self.database = database
@@ -128,6 +129,10 @@ class VaultRuntime:
         fresh = not base.exists()
         binding = None
         if service.database is not None:
+            from archive.private_vault_default import vault_started
+
+            if vault_started(service.database.connection):
+                raise RuntimeError("Account archive requires migration of the previously activated pilot")
             binding = service.database.connection.execute(
                 "SELECT value FROM state WHERE key='private_vault_lineage'"
             ).fetchone()

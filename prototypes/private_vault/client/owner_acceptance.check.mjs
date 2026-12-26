@@ -22,7 +22,8 @@ const denied = "Acceptance refused before consent";
 test("actual archive Dispatcher to paired proof, ciphertext read, erasure and paused restore", async () => {
   const attachments = process.env.VAULT_ACCEPTANCE_AUDIO === "1";
   const started = process.hrtime.bigint();
-  const fixture = await startAcceptedApp({ attachments, audio_seconds: Number(process.env.VAULT_ACCEPTANCE_AUDIO_SECONDS ?? 2) });
+  const scoped = process.env.VAULT_ACCEPTANCE_DEFAULT_PRIVATE === "1";
+  const fixture = await startAcceptedApp({ attachments, scoped, audio_seconds: Number(process.env.VAULT_ACCEPTANCE_AUDIO_SECONDS ?? 2) });
   const nativeFetch = globalThis.fetch;
   globalThis.fetch = (input, options) => {
     const url = new URL(input, fixture.origin);
@@ -49,7 +50,12 @@ test("actual archive Dispatcher to paired proof, ciphertext read, erasure and pa
     const owner = await login(fixture.owner);
     const legacy = await login(fixture.legacy);
     const client = pairedHttp(owner);
-    assert.equal((await client.status()).vault, null);
+    const initialStatus = await client.status();
+    assert.equal(initialStatus.vault, null);
+    if (scoped) {
+      assert.deepEqual(initialStatus.scope.chat_ids, [120, 121, 122]);
+      await client.confirmScope({ ...initialStatus.scope, purpose: "enrollment", expected_epoch: null, retention_seconds: null });
+    }
     await assert.rejects(pairedHttp(legacy).status(), { status: 403 });
     await assert.rejects(pairedHttp({ ...legacy, init_data: fixture.owner }).status(), { status: 401 });
     const keys = { recordKeyPair: await generateRecordKey(), attachmentIdentity: await generateIdentity() };
@@ -63,11 +69,13 @@ test("actual archive Dispatcher to paired proof, ciphertext read, erasure and pa
     const { proof } = await client.confirm(pending.ref.challenge_id, "enroll", pending.answers);
     assert.equal((await client.status()).vault.capture_enabled, false);
     assert.deepEqual(await fixture.send({ step: "before-consent" }), { paused: true, legacy_rows: 1 });
+    if (scoped) await client.confirmScope({ ...initialStatus.scope, purpose: "capture", expected_epoch: 0, retention_seconds: fixture.retention });
     const { vault } = await client.consent({
       proof_id: proof.challenge_id, expected_epoch: 0, enabled: true, retention_seconds: fixture.retention,
     });
     assert(vault.capture_enabled);
     assert.equal(vault.consent_epoch, 1);
+    if (scoped) await new Promise((resolve) => setTimeout(resolve, 6000));
 
     const initial = await fixture.send({ step: "initial-context" });
     if (process.env.VAULT_ACCEPTANCE_RETAINED === "1") {
@@ -109,6 +117,7 @@ test("actual archive Dispatcher to paired proof, ciphertext read, erasure and pa
     }
 
     await fixture.send({ step: "erase-author" });
+    if (scoped) await new Promise((resolve) => setTimeout(resolve, 6000));
     const withoutAuthor = await projection();
     assert.equal(withoutAuthor.timeline.search(edit).length, 0);
     assert.equal(withoutAuthor.timeline.search(kept).length, 1);

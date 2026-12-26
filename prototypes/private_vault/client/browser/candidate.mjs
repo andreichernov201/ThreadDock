@@ -18,7 +18,7 @@ function mountCandidate(root) {
   const account = root.hasAttribute("data-account");
   let locale = (globalThis.navigator.language || "").startsWith("ru") ? "ru" : "en";
   let login, vault, operation, recoveryURL, expiry;
-  let confirmation;
+  let confirmation, renderedScope;
   let pin = false, ended = false;
   const text = (key) => candidateText(locale, key);
   const media = candidateMedia(el("vault-media"), text, accessLost);
@@ -60,6 +60,21 @@ function mountCandidate(root) {
     const phase = state?.phase;
     const available = Boolean(vault && !ended);
     const busy = Boolean(operation);
+    const review = Boolean(state?.reviewRequired && available && !pin && ["empty", "ready"].includes(phase) && !state?.capture);
+    const identity = review ? `${phase}:${state.scope?.scope_digest || ""}` : undefined;
+    if (identity !== renderedScope) {
+      el("vault-scope-confirm").checked = false;
+      renderedScope = identity;
+    }
+    el("vault-scope").hidden = !review;
+    el("vault-scope-unavailable").hidden = Boolean(state?.scope);
+    el("vault-scope-confirm").disabled = busy || !state?.scope;
+    el("vault-scope-chats").replaceChildren(...(review && state.scope?.chat_ids || []).map((id) => {
+      const li = document.createElement("li");
+      li.textContent = String(id);
+      return li;
+    }));
+    const scopeReady = !state?.reviewRequired || Boolean(state.scope && el("vault-scope-confirm").checked);
     el("vault-access").hidden = !available;
     el("vault-open").hidden = !available || pin || !["closed", "device_locked", "pending"].includes(phase);
     el("vault-unlock").hidden = !available || !pin;
@@ -89,15 +104,16 @@ function mountCandidate(root) {
     privacy?.render(available && !pin ? (unavailable ? "unavailable" : phase) : null, busy);
     pinPanel?.render(available && !pin && phase === "ready", busy);
     el("vault-settings").hidden = !available || pin || phase !== "ready";
-    el("vault-retention").hidden = el("vault-retention-label").hidden = Boolean(state?.capture && !account);
-
-    el("vault-capture-status").textContent = text(state?.capture ? "CAPTURING" : "PAUSED");
+    el("vault-retention").hidden = el("vault-retention-label").hidden = Boolean(state?.capture && (!account || state.reviewRequired));
+    el("vault-capture-status").textContent = text(state?.capture ? state.captureApproved ? "CAPTURING" : "SCOPE_PAUSED" : "PAUSED");
     el("vault-capture").textContent = text(state?.capture ? "PAUSE" : "ENABLE");
     el("vault-copy-saved").hidden = phase !== "backup_required";
     el("vault-copy-hide").disabled = busy || phase === "backup_required";
     for (const id of ["vault-open", "vault-create", "vault-signout", "vault-capture", "vault-copy-saved"]) {
       el(id).disabled = busy;
     }
+    el("vault-create").disabled ||= !scopeReady;
+    el("vault-capture").disabled ||= !state?.capture && !scopeReady;
     for (const id of ["vault-unlock", "vault-restore"]) {
       el(id).querySelector('button[type="submit"]').disabled = busy;
     }
@@ -133,6 +149,9 @@ function mountCandidate(root) {
     media.close();
     clearCopy();
     for (const id of fields) el(id).value = "";
+    el("vault-scope-confirm").checked = false;
+    el("vault-scope-chats").replaceChildren();
+    renderedScope = undefined;
   }
 
   function accessLost() {
@@ -250,17 +269,20 @@ function mountCandidate(root) {
     }
   }
 
+  el("vault-scope-confirm").addEventListener("change", render);
+  const approvedScope = () => el("vault-scope-confirm").checked ? vault.status().scope?.scope_digest : undefined;
   el("vault-create").addEventListener(
     "click",
     () => run(async (signal) => {
-      const result = await vault.enroll();
+      const scope = approvedScope();
+      const result = await vault.enroll(scope);
       signal.throwIfAborted();
       if (!account) return enrollment(result, signal);
       if (result.phase !== "ready") {
         report("pending", "ACCOUNT_RETRY");
         return;
       }
-      await vault.changeCapture(true, Number(el("vault-retention").value));
+      await vault.changeCapture(true, Number(el("vault-retention").value), scope);
       signal.throwIfAborted();
       await showTimeline(signal);
       report("ready", "READY");
@@ -304,7 +326,7 @@ function mountCandidate(root) {
   el("vault-capture").addEventListener("click", () =>
     run(async (signal) => {
       const enabled = !vault.status().capture;
-      const state = await vault.changeCapture(enabled, Number(el("vault-retention").value));
+      const state = await vault.changeCapture(enabled, Number(el("vault-retention").value), approvedScope());
       signal.throwIfAborted();
       report(state.capture ? "capture-on" : "capture-paused", state.capture ? "CAPTURING" : "PAUSED");
     }, "CAPTURE_FAILED"));

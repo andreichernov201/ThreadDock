@@ -128,7 +128,7 @@ class ChatToolsStackTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             video={"file_id": "original", "file_unique_id": "original", "width": 128, "height": 96, "duration": 2},
         )
         with (
-            patch("services.media_ipc.asyncio.open_unix_connection", side_effect=ipc),
+            patch("services.media_ipc.asyncio.open_unix_connection", new=ipc, create=True),
             patch.object(Bot, "download_file", autospec=True, side_effect=file),
         ):
             circular, circle = await command(81, ".round", original)
