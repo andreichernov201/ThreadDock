@@ -24,7 +24,8 @@ from services.links import VideoLink, normalize_url
 from services.media import MediaTools
 from services.network import SafeProxy
 from services.processes import directory_size, run_process
-from services.tiktok import PhotoPost, TikTokPhotos, photo_motion_urls
+from services.tiktok import PhotoPost, TikTokPhotos
+from services.tiktok_live import NONPUBLIC_FIELDS, slide_motion
 from services.ytdlp import source_error
 
 logger = logging.getLogger(__name__)
@@ -165,10 +166,10 @@ class GalleryAdapter:
                 str(metadata.get("title") or metadata.get("desc") or "TikTok")[:500],
                 tuple((url,) for url, _ in image_entries),
                 tuple(url for url, info in entries if info.get("type") == "audio"),
-                tuple(photo_motion_urls(info.get("image") or {}) for _, info in image_entries),
+                tuple(slide_motion(info.get("image")) for _, info in image_entries),
                 bool(metadata.get("story") or metadata.get("is_story")),
                 next(iter(ids)),
-                not any(metadata.get(key) for key in ("privateItem", "is_private", "forFriend", "secret")),
+                not any(metadata.get(key) for key in NONPUBLIC_FIELDS),
             )
             return await TikTokPhotos(self.settings, self.http, self.tools).render_post(link, directory, post)
         assets: list[Asset] = []

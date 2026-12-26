@@ -8,6 +8,7 @@ from urllib.parse import urlencode, urlsplit
 
 from core import texts as T
 from core.errors import MediaError
+from core.models import DeliveryMode, MediaBundle
 from services.http import PublicHttp
 from services.links import LinkError, VideoLink
 
@@ -34,13 +35,34 @@ def selected_comment(payload: bytes, identifier: str, video_id: str) -> str:
     return ""
 
 
+def _clip_caption(value: str) -> str:
+    # Telegram measures offsets in UTF-16; never cut a surrogate pair.
+    encoded = value.encode("utf-16-le")
+    return value if len(encoded) <= 2048 else encoded[:2046].decode("utf-16-le", errors="ignore") + "…"
+
+
 def comment_caption(text: str) -> str:
-    # Telegram measures entity offsets in UTF-16. Keep even emoji-only comments
-    # within the caption limit without cutting a surrogate pair or parsing HTML.
-    value = T.DOWNLOAD_COMMENT_CAPTION.format(text=text)
-    if len(value.encode("utf-16-le")) <= 2048:
-        return value
-    return value.encode("utf-16-le")[:2046].decode("utf-16-le", errors="ignore") + "…"
+    return _clip_caption(T.DOWNLOAD_COMMENT_CAPTION.format(text=text))
+
+
+def media_caption(bundle: MediaBundle, mode: DeliveryMode) -> str:
+    if mode == "audio":
+        return ""
+    comment = comment_caption(bundle.comment) if bundle.comment else ""
+    if (
+        mode == "video"
+        and bundle.platform == "TikTok"
+        and bundle.motion_pending
+        and bundle.originals
+        and bundle.audio
+        and bundle.video is None
+        and not re.search(r"/stor(?:y|ies)(?:/|$)", urlsplit(bundle.source_url).path)
+    ):
+        # The source offered a soundtrack but there is no verified slideshow.
+        # Report the fallback without assuming which frames were Live Photos.
+        note = T.text("SERVICES_TIKTOK_SLIDESHOW_ORIGINALS")
+        return _clip_caption(f"{note}\n\n{comment}" if comment else note)
+    return comment
 
 
 class TikTokComments:

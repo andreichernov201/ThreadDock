@@ -12,7 +12,7 @@ from services.delivery import TelegramDelivery
 from services.gallery import GalleryAdapter
 from services.processes import ProcessResult
 from services.tiktok import PhotoPost, TikTokPhotos, parse_photo_page
-from services.tiktok_live import parse_live_photos, public_live_photos, public_video_urls
+from services.tiktok_live import SlideMotion, parse_live_photos, public_live_photos, public_video_urls
 from tests.support import DatabaseFixture
 
 
@@ -42,7 +42,7 @@ class ResolverTests(unittest.IsolatedAsyncioTestCase):
     def test_keeps_live_photo_in_second_position(self):
         self.assertEqual(
             parse_live_photos(self.response(), self.identifier, self.images),
-            ((), ("https://v.tiktokcdn-us.com/motion.mp4",)),
+            (SlideMotion(), SlideMotion(("https://v.tiktokcdn-us.com/motion.mp4",), True)),
         )
 
     def test_wrong_post_or_still_order_is_rejected(self):
@@ -59,7 +59,25 @@ class ResolverTests(unittest.IsolatedAsyncioTestCase):
         ):
             body = json.loads(self.response())
             body["items"][0]["image_post_info"]["images"][1]["video"]["url_list"] = [url]
-            self.assertIsNone(parse_live_photos(json.dumps(body).encode(), self.identifier, self.images))
+            result = parse_live_photos(json.dumps(body).encode(), self.identifier, self.images)
+            self.assertEqual(result, (SlideMotion(), SlideMotion(declared=True)))
+
+    def test_bad_motion_metadata_does_not_discard_a_different_safely_bound_slide(self):
+        data = json.loads(self.response())
+        stills = data["items"][0]["image_post_info"]["images"]
+        stills[0]["live_photo_video"] = {"play_addr": {"url_list": ["https://resolver.example/untrusted"]}}
+        result = parse_live_photos(json.dumps(data).encode(), self.identifier, self.images)
+        self.assertEqual(
+            result,
+            (SlideMotion(declared=True), SlideMotion(("https://v.tiktokcdn-us.com/motion.mp4",), True)),
+        )
+
+    def test_private_or_duplicate_still_metadata_cannot_bind_motion(self):
+        self.assertIsNone(parse_live_photos(self.response(is_private=True), self.identifier, self.images))
+        data = json.loads(self.response())
+        stills = data["items"][0]["image_post_info"]["images"]
+        stills[1]["display_image"] = stills[0]["display_image"]
+        self.assertIsNone(parse_live_photos(json.dumps(data).encode(), self.identifier, (self.images[0],) * 2))
 
     async def test_lookup_contacts_only_first_party_and_preserves_photos_on_timeout(self):
         http = SimpleNamespace(get_browser=AsyncMock(side_effect=TimeoutError()))
@@ -213,6 +231,82 @@ class MotionBundleTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(post.images), 2)
         self.assertTrue(post.is_public)
 
+    async def test_short_link_combines_inline_and_player_clips_without_changing_slide_order(self):
+        from services.links import normalize_url
+
+        identifier = ResolverTests.identifier
+        short = "https://vt.tiktok.com/Fixture/"
+        photo = f"https://www.tiktok.com/@fixture/photo/{identifier}"
+        alternate = photo.replace("/photo/", "/video/")
+        stills = tuple(f"https://p.tiktokcdn.com/still-{index}~original.jpeg" for index in range(3))
+        motion_urls = ("https://v.tiktokcdn.com/player.mp4", "https://v.tiktokcdn.com/inline.mp4")
+        images = [{"imageURL": {"urlList": [url]}} for url in stills]
+        images[2]["live_photo_video"] = {"play_addr": {"url_list": [motion_urls[1]]}}
+        state = (
+            b'<script id="SIGI_STATE">'
+            + json.dumps({"id": identifier, "imagePost": {"images": images}}).encode()
+            + b"</script>"
+        )
+        player_images = [{"display_image": {"url_list": [url]}} for url in stills]
+        player_images[1]["video"] = {"play_addr": {"url_list": [motion_urls[0]]}}
+        payload = json.dumps(
+            {"status_code": 0, "items": [{"id_str": identifier, "image_post_info": {"images": player_images}}]}
+        ).encode()
+        directory = self.root / "work" / "mixed"
+        directory.mkdir(parents=True)
+
+        async def get(url, limit, *, destination=None):
+            if destination is None:
+                self.assertIn(url, (short, alternate))
+                return SimpleNamespace(url=photo if url == short else alternate, body=b"" if url == short else state)
+            self.assertIn(url, stills + motion_urls)
+            destination.write_bytes(b"synthetic-photo" if url in stills else url.encode())
+            return SimpleNamespace(content_type="image/jpeg" if url in stills else "video/mp4")
+
+        async def compatible(source, directory):
+            (directory / "video.mp4").write_bytes(source.read_bytes())
+            return Asset("video.mp4", "video", 3, 320, 240), False
+
+        async def slideshow(images, audio, directory, *, motion):
+            self.assertIsNone(audio)
+            self.assertEqual([path.name for path in images], [f"original-{i:03}.jpg" for i in range(1, 4)])
+            self.assertEqual(
+                {i: path.read_bytes() for i, path in motion.items()},
+                {
+                    1: motion_urls[0].encode(),
+                    2: motion_urls[1].encode(),
+                },
+            )
+            (directory / "slideshow.mp4").write_bytes(b"synthetic-moving-slideshow")
+            return Asset("slideshow.mp4", "video", 9, 320, 240), False
+
+        http = SimpleNamespace(
+            get=AsyncMock(side_effect=get),
+            get_browser=AsyncMock(return_value=SimpleNamespace(body=payload)),
+        )
+        media = SimpleNamespace(
+            probe=AsyncMock(return_value=SimpleNamespace(video_codec="mjpeg", width=320, height=240)),
+            photo=AsyncMock(side_effect=lambda path, root, **kwargs: Asset(path.name, "photo")),
+            compatible_video=AsyncMock(side_effect=compatible),
+            slideshow=AsyncMock(side_effect=slideshow),
+            extract_audio=AsyncMock(side_effect=AssertionError("No audio requested by the fixture")),
+        )
+        bundle = await TikTokPhotos(self.settings, http, media).download(normalize_url(short), directory)
+        self.assertFalse(bundle.motion_pending)
+        self.assertFalse(bundle.has_audio)
+        self.assertEqual([asset.kind for asset in bundle.items("photos")], ["photo", "video", "video"])
+        self.assertEqual([asset.kind for asset in bundle.items("video")], ["video"])
+        self.assertEqual(
+            [asset.photo_filename for asset in bundle.originals], ["", "original-002.jpg", "original-003.jpg"]
+        )
+        self.assertTrue(bundle.video.filename.startswith("slideshow-"))
+        self.assertEqual(
+            [call.args[0] for call in http.get.await_args_list],
+            [short, alternate, *stills, *motion_urls],
+        )
+        http.get_browser.assert_awaited_once()
+        media.extract_audio.assert_not_awaited()
+
     async def test_render_uses_motion_and_original_retains_native_pair(self):
         directory = self.root / "cache" / "bundle"
         directory.mkdir(parents=True)
@@ -242,7 +336,7 @@ class MotionBundleTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             "Post",
             (("https://cdn.example/1",), ("https://cdn.example/2",)),
             ("https://cdn.example/music",),
-            ((), ("https://v.tiktokcdn.com/motion",)),
+            (SlideMotion(), SlideMotion(("https://v.tiktokcdn.com/motion",), True)),
         )
         from services.links import normalize_url
 
@@ -259,7 +353,8 @@ class MotionBundleTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         degraded = await photos._render_post(normalize_url("https://www.tiktok.com/@user/photo/123"), fallback, post)
         self.assertEqual([a.kind for a in degraded.originals], ["photo", "photo"])
         self.assertTrue(degraded.motion_pending)
-        self.assertNotEqual(result.video.filename, degraded.video.filename)
+        self.assertIsNone(degraded.video)
+        self.assertEqual(media.slideshow.await_count, 1)
 
     async def test_private_or_disabled_lookup_never_contacts_resolver(self):
         from services.links import normalize_url
@@ -337,6 +432,27 @@ class MotionDeliveryTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def test_degraded_result_is_not_reused_through_telegram_file_ids(self):
         job = self.job(mode="photos")
         await self.delivery.deliver(job, replace(self.bundle_value, motion_pending=True))
+        self.assertIsNone(self.delivery.cached(job))
+
+    async def test_pending_slideshow_sends_originals_with_plain_honest_caption(self):
+        job = self.job(mode="video")
+        audio = Asset("fixture-audio.m4a", "audio")
+        audio.path(self.bundle_value.directory).write_bytes(b"fixture")
+        bundle = replace(
+            self.bundle_value,
+            source_url="https://www.tiktok.com/@fixture/photo/7000000000000000001",
+            platform="TikTok",
+            motion_pending=True,
+            audio=audio,
+        )
+        # No keyboard is sent in this fixture; retain native asset ordering.
+        self.delivery.keyboard = lambda *args: None
+        await self.delivery.deliver(job, bundle)
+        media = self.bot.send_media_group.call_args.kwargs["media"]
+        self.assertIsInstance(media[0], InputMediaPhoto)
+        self.assertIsInstance(media[1], InputMediaVideo)
+        self.assertIn("доступные оригиналы", media[0].caption)
+        self.assertIsNone(media[0].parse_mode)
         self.assertIsNone(self.delivery.cached(job))
 
     async def test_single_live_photo_uses_full_video_in_every_visual_mode(self):

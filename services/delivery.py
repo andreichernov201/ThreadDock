@@ -23,7 +23,7 @@ from core.errors import MediaError, MissingAsset
 from core.models import Asset, Destination, Job, MediaBundle
 from core.scheduling import upload_timeout
 from services.access import sender_permitted
-from services.comments import comment_caption
+from services.comments import media_caption
 from services.cookies import job_permitted
 from storage.database import Database
 
@@ -164,7 +164,7 @@ class TelegramDelivery:
         options = target_options(job.destination)
         options["request_timeout"] = upload_timeout(size, self._check_send(job))
         self.database.status(job.id, "sending")
-        caption_options = {"caption": comment_caption(caption), "parse_mode": None} if caption else {}
+        caption_options = {"caption": caption, "parse_mode": None} if caption else {}
         if len(assets) > 1:
             return await send_group(self.bot, assets, inputs, options, caption_options)
         options.update(caption_options)
@@ -201,7 +201,7 @@ class TelegramDelivery:
             started = time.monotonic()
             outcome = "error"
             try:
-                caption = bundle.comment if index == 0 and job.mode != "audio" else ""
+                caption = media_caption(bundle, job.mode) if index == 0 else ""
                 try:
                     messages = await self._send_piece(job, bundle, piece, use_cache=True, caption=caption)
                 except TelegramBadRequest as error:

@@ -238,6 +238,7 @@ SERVICES_TIKTOK_TOO_MANY_PHOTOS = "В публикации слишком мно
 SERVICES_TIKTOK_INVALID_IMAGE = "Источник вернул неподдерживаемое изображение."
 SERVICES_TIKTOK_PHOTO_POST_TOO_LARGE = "Фотопубликация превышает допустимый размер."
 SERVICES_TIKTOK_MUSIC_UNAVAILABLE = "Не удалось получить музыку фотопубликации."
+SERVICES_TIKTOK_SLIDESHOW_ORIGINALS = "Не удалось сохранить движение в слайдшоу. Отправлены доступные оригиналы."
 SERVICES_TIKTOK_PHOTO_METADATA_UNAVAILABLE = (
     "Не удалось прочитать данные фотопубликации TikTok. Возможно, сайт изменил формат страницы или ограничил доступ."
 )
@@ -537,6 +538,7 @@ TELEGRAM_EN = {
     "SERVICES_APPLICATION_RESTARTING": "The bot isn’t accepting new links right now. Try again shortly.",
     "SERVICES_DELIVERY_ALBUM_ACTIONS": "Download separately",
     "SERVICES_DELIVERY_AUDIO": "Audio",
+    "SERVICES_TIKTOK_SLIDESHOW_ORIGINALS": "The slideshow could not preserve motion. Sending the available originals.",
     "SERVICES_DELIVERY_FILE_TOO_LARGE": "The file exceeds Telegram’s size limit.",
     "SERVICES_DELIVERY_ORIGINAL_PHOTOS": "Photos",
     "SERVICES_DELIVERY_PERMISSION_REVOKED": "Automatic downloads are disabled or access was removed.",

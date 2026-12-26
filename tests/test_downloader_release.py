@@ -16,6 +16,7 @@ from services.links import normalize_url
 from services.media import MediaInfo
 from services.pipeline import MediaPipeline
 from services.tiktok import PhotoPost, TikTokPhotos, parse_photo_page, parse_video_page
+from services.tiktok_live import SlideMotion
 from tests.support import DatabaseFixture
 from tests.test_handlers import incoming
 
@@ -83,14 +84,14 @@ class PhotoFallbackTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 "images": [
                     {
                         "imageURL": {"urlList": ["https://cdn.example/still"]},
-                        "video": {"playAddr": {"urlList": ["https://cdn.example/motion"]}},
+                        "video": {"playAddr": {"urlList": ["https://v.tiktokcdn.com/motion"]}},
                     }
                 ]
             },
         }
         post = parse_photo_page('<script id="SIGI_STATE">' + json.dumps(data) + "</script>", "123")
         self.assertEqual(post.images[0], ("https://cdn.example/still",))
-        self.assertEqual(post.motion[0], ("https://cdn.example/motion",))
+        self.assertEqual(post.motion[0], SlideMotion(("https://v.tiktokcdn.com/motion",), True))
 
 
 class GalleryMetadataTests(unittest.TestCase):

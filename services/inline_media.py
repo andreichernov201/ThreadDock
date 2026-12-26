@@ -24,7 +24,7 @@ from aiogram.types import (
 
 from core import texts as T
 from core.models import Asset, DeliveryMode, MediaBundle
-from services.comments import comment_caption
+from services.comments import media_caption
 
 InlineResult = (
     InlineQueryResultCachedVideo
@@ -49,7 +49,7 @@ MEDIA_TITLE = {
 
 def inline_result(key: str, bundle: MediaBundle, mode: DeliveryMode, files: list[tuple[Asset, str]]) -> InlineResult:
     identifier = key if mode == "video" else hashlib.sha256(f"{key}:{mode}".encode()).hexdigest()
-    caption = comment_caption(bundle.comment) if bundle.comment and mode != "audio" else None
+    caption = media_caption(bundle, mode) or None
     if len(files) > 1:
         rich = _rich_album(files, caption)
         return InlineQueryResultArticle(
