@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
 
+from core import texts as T
 from core.errors import MediaError
 from core.models import Asset, CacheScope, MediaBundle, RenderOptions
 from handlers.links import handle_links
@@ -314,6 +315,28 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         bot.send_video.assert_not_awaited()
         self.assertEqual((row["status"], row["error_code"]), ("queued", "source_rate_limited"))
         self.assertGreaterEqual(row["available_at"] - row["updated_at"], 74)
+        self.assertEqual(len(self.posts), 1)
+        self.assertFalse(self.downloads)
+
+    async def test_share_login_denial_prompts_for_a_direct_link_without_retry_or_fallback(self):
+        self.metadata = web.json_response(
+            {"status": "error", "error": {"code": "error.api.link.login_required"}},
+            status=400,
+        )
+        with (
+            patch("services.http.PublicHttp.resolve", new_callable=AsyncMock) as resolve,
+            patch("services.instagram.InstagramEmbed.entries", new_callable=AsyncMock) as embed,
+            patch("services.ytdlp.YtDlpAdapter.download", new_callable=AsyncMock) as video,
+            patch("services.gallery.GalleryAdapter.download", new_callable=AsyncMock) as gallery,
+        ):
+            bot, row = await self.telegram(SHARE)
+        for alternate in (resolve, embed, video, gallery):
+            alternate.assert_not_awaited()
+        bot.send_video.assert_not_awaited()
+        bot.send_message.assert_awaited_once()
+        self.assertEqual(bot.send_message.await_args.kwargs["text"], T.DOWNLOAD_INSTAGRAM_DIRECT_LINK)
+        self.assertIsNone(bot.send_message.await_args.kwargs["reply_markup"])
+        self.assertEqual((row["status"], row["error_code"]), ("failed", "instagram_share_login_required"))
         self.assertEqual(len(self.posts), 1)
         self.assertFalse(self.downloads)
 
