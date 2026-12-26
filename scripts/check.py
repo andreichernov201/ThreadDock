@@ -10,6 +10,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def lint_checks(executable: str) -> list[list[str]]:
+    return [
+        [executable, "-m", "ruff", "check", "."],
+        [executable, "-m", "ruff", "format", "--check", "."],
+    ]
+
+
 def python_checks(
     executable: str, platform: str, *, record_coverage: bool = False, diagnose_hangs: bool = False
 ) -> list[list[str]]:
@@ -21,8 +28,7 @@ def python_checks(
     if diagnose_hangs:
         discovery.append("-v")
     commands = [
-        [executable, "-m", "ruff", "check", "."],
-        [executable, "-m", "ruff", "format", "--check", "."],
+        *lint_checks(executable),
         discovery,
     ]
     if platform == "linux":
@@ -31,14 +37,28 @@ def python_checks(
     return commands
 
 
+def web_checks() -> list[list[str]]:
+    return [
+        ["deno", "fmt", "--check", "--no-config", "archive/web", "tests/web_test.js", "tests/archive_fixture.mjs"],
+        ["deno", "test", "--no-config", "--allow-read=archive/web", "tests/web_test.js"],
+        ["node", "tests/ui_smoke.cjs"],
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--full", action="store_true", help="require media, Deno and browser checks")
     parser.add_argument("--record-coverage", action="store_true", help="record coverage from the Python test suite")
     parser.add_argument("--diagnose-hangs", action="store_true", help="show test names and dump stacks after 5 minutes")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--full", action="store_true", help="require media, Deno and browser checks")
+    profiles.add_argument(
+        "--mini-app", action="store_true", help="run Mini App and archive access checks without Docker"
+    )
     arguments = parser.parse_args()
     os.chdir(ROOT)
-    required = ["ffmpeg", "ffprobe", "yt-dlp", "gallery-dl", "deno", "node"] if arguments.full else []
+    required = ["deno", "node", "ffmpeg"] if arguments.full or arguments.mini_app else []
+    if arguments.full:
+        required.extend(("ffprobe", "yt-dlp", "gallery-dl"))
     missing = [name for name in required if not shutil.which(name)]
     if missing:
         print("Missing integration tools: " + ", ".join(missing), file=sys.stderr)
@@ -66,13 +86,19 @@ def main() -> int:
             ]
         )
     environment = os.environ | {"THREADDOCK_TEST_PYTHON": sys.executable}
+    if arguments.mini_app:
+        commands = [
+            *lint_checks(sys.executable),
+            [sys.executable, "-m", "unittest", "-q", "tests.test_archive", "tests.test_archive_lifecycle"],
+            *web_checks(),
+        ]
     for command in commands:
         print("Running: " + " ".join(command), flush=True)
         result = subprocess.run(command, check=False, env=environment)
         if result.returncode:
             return result.returncode
-    if not arguments.full:
-        print("Python checks passed. Use --full for required media, Deno and browser checks.")
+    if not (arguments.full or arguments.mini_app):
+        print("Python checks passed. Add --mini-app for the browser and archive, or --full for media integration.")
     return 0
 
 

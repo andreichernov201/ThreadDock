@@ -84,21 +84,35 @@ p text
 
 В VS Code выбери **Dev Containers: Reopen in Container** или открой
 GitHub Codespace. [Dev Container](.devcontainer/devcontainer.json) подготовит
-зависимости и Chromium, но не запустит бота. Перейди к команде с `--full`.
+зависимости и Chromium, но не запустит бота. Выбери проверку ниже.
 
-На своей машине к окружению тестового бота добавь Node.js 24.
-Для тестов зашифрованных копий нужен `age`. Установи браузер и запусти проверку:
+На своей машине установи Node.js 24, Deno 2 и FFmpeg. Перед первым
+браузерным прогоном установи зависимости и Chromium:
 
 ```sh
 npm ci --ignore-scripts
 npx playwright install chromium
-uv run --locked --extra media python scripts/check.py --full
 ```
 
 Если в Linux не хватает системных библиотек Chromium, используй Dev Container
 или установи их через `npx playwright install-deps chromium`.
-`--full` добавляет к проверкам Python форматирование и тесты Deno, затем
-прогон Mini App в Chromium. Только интерфейс: `npm run test:ui`.
+
+Для работы над Mini App запускай:
+
+```sh
+uv run --locked python scripts/check.py --mini-app
+```
+
+Это Ruff, тесты архива, Deno и Mini App в Chromium на тестовых данных. Docker,
+токен и загрузчики не нужны. Только браузер: `npm run test:ui`.
+
+Для изменений медиа или сервера нужна полная проверка, включая Python-тесты и
+загрузчики. Для тестов зашифрованных копий установи `age`:
+
+```sh
+uv run --locked --extra media python scripts/check.py --full
+```
+
 Снимки экрана: `.deploy-work/threaddock-ui/`, в CI смотри артефакт `archive-ui`.
 Отдельно проверь [реальные источники и Telegram](docs/release-checklist.md).
 
@@ -116,8 +130,9 @@ uv run --locked --extra media python scripts/check.py --full
 ## Изменения
 
 Создай ветку от актуальной `main`. Перед PR запусти проверку без токена,
-а для медиа или интерфейса добавь `--full`. Укажи, как повторить сценарий,
-что проверено на тестовых данных и что получилось в Telegram.
+для интерфейса добавь `--mini-app`, для медиа или сервера `--full`.
+Укажи, как повторить сценарий, что проверено на тестовых данных и что
+получилось в Telegram.
 
 Python форматируется через `uv run --locked ruff format .`, JavaScript через
 `deno fmt --no-config archive/web tests/web_test.js tests/archive_fixture.mjs`.
@@ -153,5 +168,17 @@ PR не публикует образы и не получает секреты 
 проверки. [Публикация и деплой](docs/deployment.md) требуют отдельного ручного
 запуска владельцем на точном актуальном SHA; для изолированного профиля VPS
 из этого workflow не обновляется.
+
+Для ранней обратной связи без сборки образов можно вручную запустить
+**Mini App quick feedback**. Из опубликованной ветки от актуальной `main`:
+
+```sh
+gh workflow run mini-app-quick.yml --ref "$(git branch --show-current)"
+```
+
+Она принимает только известные пути интерфейса, его тестов и документации.
+Для смешанных или неизвестных изменений запускай обычный CI. Быстрая проверка
+не заменяет обязательные проверки PR, сканирование и подпись релиза. Push в
+`main` не отменяет проверку отдельно запущенной публикации.
 
 Не коммить `.env`, cookies, `data/`, резервные копии или содержимое переписок.
