@@ -24,7 +24,7 @@ root=../package
 doc="$root/usr/share/doc/threaddock-tesseract"
 data="$root/usr/share/threaddock-tesseract"
 mkdir -p "$root/DEBIAN" "$root/usr/bin" "$doc" "$data/source"
-install -m 755 build/tesseract "$root/usr/bin/tesseract"
+install -m 755 build/bin/tesseract "$root/usr/bin/tesseract"
 strip --strip-unneeded "$root/usr/bin/tesseract"
 install -m 644 debian/copyright "$doc/"
 install -m 644 LICENSE "$data/source/"

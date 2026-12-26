@@ -8,6 +8,11 @@
 Команды подходят для Linux, macOS и PowerShell в Windows. Если репозиторий
 уже есть, открой его корень и начни с `uv sync`.
 
+На Mac с Intel для тестов Vault нужны Xcode Command Line Tools, Rust
+и OpenSSL: PyCA поставляет готовый пакет для Mac только под Apple Silicon.
+Установи `brew install rust openssl@3` и перед `uv sync` выполни
+`export OPENSSL_DIR="$(brew --prefix openssl@3)"`.
+
 ```sh
 git clone https://github.com/andreichernov201/ThreadDock.git
 cd ThreadDock

@@ -105,6 +105,13 @@ jobs:
           python-version: ${{ matrix.python }}
           version: "0.13.10"
           enable-cache: true
+      - name: Select OpenSSL headers for the Intel macOS Vault tests
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        run: |
+          cargo --version
+          openssl_dir="$(brew --prefix openssl@3)"
+          test -r "$openssl_dir/include/openssl/ssl.h"
+          printf 'OPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
       - run: uv sync --locked
       - if: runner.os != 'macOS'
         run: uv run --locked python scripts/check.py

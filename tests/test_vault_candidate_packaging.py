@@ -15,7 +15,7 @@ from scripts.release_images import ISOLATED_CI_PLAN, PLANS, REGISTRY, manifest
 
 ROOT = Path(__file__).resolve().parents[1]
 DIGEST, PROFILE_DIGEST, CLIENT_DIGEST = (number * 64 for number in "456")
-SYNTHETIC_ROOT = Path("/tmp/threaddock-vault-test-synthetic")
+SYNTHETIC_ROOT = Path(tempfile.gettempdir()).resolve() / (profile.PROJECT + "-synthetic")
 
 
 def receipt(raw):
@@ -210,7 +210,8 @@ class VaultCandidatePackaging(unittest.TestCase):
         from prototypes.private_vault.erasure_authority import ErasureAuthorityError, SQLiteErasureWitness
 
         with tempfile.TemporaryDirectory() as work:
-            archive, witness = (Path(work) / name for name in ("archive", "witness"))
+            root = Path(work).resolve()
+            archive, witness = (root / name for name in ("archive", "witness"))
             for path in (archive, witness):
                 path.mkdir(mode=0o700)
             valid = SQLiteErasureWitness(witness, archive, lineage=data["lineage"], authority_key=b"X" * 32)

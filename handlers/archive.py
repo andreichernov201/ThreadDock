@@ -78,6 +78,9 @@ async def archive_command(message: Message, app: Application):
     owner = repository.ensure_owner(message.from_user.id, message.from_user.language_code or "ru")
     arguments = (message.text or "").split()
     command = arguments[0].split("@")[0]
+    if command in {"/delete_me", "/export"} and not app.archive.legacy_archive_available(owner["owner_id"]):
+        await message.answer(T.text("ARCHIVE_REPOSITORY_PRIVATE_LEGACY_ONLY"), reply_markup=app.archive.web_button())
+        return
     if owner["pin_hash"] and command != "/archive":
         await message.answer(T.text("HANDLERS_ARCHIVE_PIN_REQUIRED"), reply_markup=app.archive.web_button())
         return

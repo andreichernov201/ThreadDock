@@ -138,7 +138,8 @@ USER root
 ARG VAULT_CLIENT_MANIFEST_SHA256
 COPY --from=vault-age /age /opt/threaddock-vault/bin/age
 COPY --from=vault-age /LICENSE.age /opt/threaddock-vault/LICENSE.age
-COPY --from=vault-client /manifest.json /vault-client.mjs /licenses.txt /opt/threaddock-vault/client/
+# Build inputs are produced under umask 077; the public bundle must be readable by the runtime user.
+COPY --from=vault-client --chmod=0444 /manifest.json /vault-client.mjs /licenses.txt /opt/threaddock-vault/client/
 COPY scripts/vault_candidate_inputs.py scripts/
 RUN --network=none --mount=type=bind,source=prototypes/private_vault,target=/tmp/vault-prototypes,readonly \
     python -B -m scripts.vault_candidate_inputs install-runtime /tmp/vault-prototypes /app/prototypes/private_vault \

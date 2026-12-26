@@ -173,6 +173,9 @@ class ArchiveService:
             return None
         return mode if isinstance(mode, ArchiveWriteMode) else None
 
+    def legacy_archive_available(self, owner_id: int) -> bool:
+        return self._ingress_mode(owner_id) is ArchiveWriteMode.LEGACY
+
     def _save_legacy_connection(self, connection) -> None:
         rights = connection.rights.model_dump(exclude_none=True) if connection.rights else {}
         self.repository.save_connection(
@@ -1051,7 +1054,7 @@ class ArchiveService:
 
     async def _export(self, task: dict, owner: dict) -> dict:
         owner_id = owner["owner_id"]
-        if not self.repository.export_authorized(owner_id, task["id"]):
+        if not self.legacy_archive_available(owner_id) or not self.repository.export_authorized(owner_id, task["id"]):
             raise MediaError(T.text("ARCHIVE_SERVICE_EXPORT_INVALIDATED"), code="export_invalidated")
         folder = self.safe_path(Path("exports") / str(owner_id) / uuid.uuid4().hex, self.exports)
         with self.scratch.directory(EXPORT_BYTES) if self.scratch else nullcontext(folder) as workspace:
@@ -1066,7 +1069,11 @@ class ArchiveService:
         sent = 0
 
         def authorize():
-            if stopped.is_set() or not self.repository.export_authorized(owner_id, task["id"]):
+            if (
+                stopped.is_set()
+                or not self.legacy_archive_available(owner_id)
+                or not self.repository.export_authorized(owner_id, task["id"])
+            ):
                 stopped.set()
                 raise MediaError(T.text("ARCHIVE_SERVICE_EXPORT_INVALIDATED"), code="export_invalidated")
 

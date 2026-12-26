@@ -65,6 +65,11 @@ def _disjoint(paths):
             raise ValueError("Prepared Vault storage and witness roots must be disjoint")
 
 
+def _require_posix_storage():
+    if os.name != "posix":
+        raise ValueError("Prepared Vault requires POSIX file modes and ownership")
+
+
 def _checked_db(path):
     metadata = path.lstat()
     if (
@@ -107,6 +112,7 @@ def reconcile_author_exclusions_stopped(repository, database, author_key, witnes
     Call with both writers stopped and the independently updated authenticated head.
     Never create or advance the witness, and never delete owners or other records here.
     """
+    _require_posix_storage()
     _private_directory(witness.archive_root / OBJECTS)
     _checked_db(witness.archive_root / DATABASE)
     witness.require_archive_storage(database, CiphertextFiles(witness.archive_root / OBJECTS), author_key=author_key)
@@ -133,6 +139,7 @@ def prepare_runtime(service, *, profile_path: str, profile_sha256: str):
         return None
     if service.protected is None or service.settings.media_mode != "isolated":
         raise ValueError("Prepared Vault needs protected isolated Core")
+    _require_posix_storage()
     profile_path = _absolute(profile_path)
     value = _read_profile(profile_path, profile_sha256)
     archive_root, witness_root, checkpoint = map(

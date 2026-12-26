@@ -53,6 +53,7 @@ ARCHIVE_CONFIG_NUMERIC_CONFIG_REQUIRED = "Проверь числовые нас
 ARCHIVE_CONFIG_INVALID_CONFIG = "Недопустимые настройки порта или объёма архива."
 ARCHIVE_EXPORTS_UNKNOWN_FORMAT = "Неизвестный формат экспорта."
 ARCHIVE_REPOSITORY_PRIVATE_PENDING = "Private Vault: запись выключена до настройки личного ключа и подтверждения переписок. Обычный архив не включится автоматически."
+ARCHIVE_REPOSITORY_PRIVATE_LEGACY_ONLY = "Это действие относится к обычному архиву. Удаление и экспорт данных Private Vault пока недоступны; его записи не изменены."
 ARCHIVE_REPOSITORY_PRIVATE_ERASURE_PENDING = "Сохранение в Private Vault остановлено. Запрет записи сохранён, но удаление ранее зашифрованных записей ещё проверяется."
 ARCHIVE_REPOSITORY_UNKNOWN_SETTING = "Неизвестная настройка."
 ARCHIVE_REPOSITORY_BOOLEAN_SETTING_REQUIRED = "Настройка должна быть переключателем."
@@ -409,6 +410,7 @@ ARCHIVE_API_ERRORS_EN = {
     "biometric_invalid": "Biometric verification failed.",
     "confirmation_required": "Confirm the action and try again.",
     "consent_required": "Confirm that ThreadDock can archive permitted conversations.",
+    "private_archive_legacy_only": "This action applies to the legacy archive. Private Vault deletion and export are not available yet; its records are unchanged.",
     "export_format": "Choose a supported export format.",
     "retry_confirmation": "Check your private chat with the bot first.",
     "retry_stale": "The delivery status changed. Refresh and check your private chat.",
@@ -500,6 +502,7 @@ TELEGRAM_EN = {
     "ARCHIVE_EXPORTS_DELETED": "Deleted",
     "HANDLERS_ARCHIVE_DELETE_NO_WEB": "Open the ThreadDock app to delete your archive. The app is currently unavailable.",
     "ARCHIVE_REPOSITORY_PRIVATE_PENDING": "Private Vault is paused until your personal key and selected chats are confirmed. Legacy archiving will not start automatically.",
+    "ARCHIVE_REPOSITORY_PRIVATE_LEGACY_ONLY": "This action applies to the legacy archive. Private Vault deletion and export are not available yet; its records are unchanged.",
     "ARCHIVE_REPOSITORY_PRIVATE_ERASURE_PENDING": "Private Vault capture is paused. Your exclusion is registered, but erasure of previously encrypted records is still being verified.",
     "ARCHIVE_AUTHOR_OPTIN": "Your new messages can be archived again. Deleted records won’t be restored.",
     "ARCHIVE_AUTHOR_OPTOUT": "The bot won’t save your messages in any archive. Previous records were removed from the database. The bot cleans up local files and will try to remove known copies from storage groups.\n\nArchive owners need to delete any remaining Telegram copies, exports and backups manually. Send /optin to allow new messages to be archived again.",

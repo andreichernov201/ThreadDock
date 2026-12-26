@@ -1,6 +1,8 @@
 """Synthetic regression tests for the default Vault's rebuilt integration boundary."""
 
+import os
 import sqlite3
+import sys
 import time
 import unittest
 from dataclasses import replace
@@ -310,7 +312,6 @@ class PreparedRuntimeTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         import hashlib
         import json
-        import os
         import tempfile
         from dataclasses import asdict
         from pathlib import Path
@@ -332,7 +333,16 @@ class PreparedRuntimeTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.app = Application(self.settings, self.database, self.bot, None, private_archive_default=True)
         # Profile-admission fixture only; SQLCipher+isolated container acceptance is independent.
         self.app.archive.protected = object()
-        self.app.archive.settings = replace(self.settings, media_mode="isolated")
+        self.app.archive.settings = replace(
+            self.settings,
+            media_mode="isolated",
+            media_socket=str(self.root / "media.sock"),
+            preview_socket=str(self.root / "preview.sock"),
+        )
+        if os.name != "posix":
+            # Rejection must occur even before the runtime resolves a profile.
+            self.profile = self.root / "missing-profile.json"
+            return
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         archive, authority, pins, candidate = [root / name for name in ("archive", "witness", "pins", "candidate")]
         for path in (archive, authority, pins, candidate):
@@ -367,7 +377,7 @@ class PreparedRuntimeTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         ).encode()
         (candidate / MANIFEST).write_bytes(manifest)
         # The executable is only pinned in this admission test, never invoked.
-        age = Path(os.environ.get("VAULT_AGE", "/usr/bin/true")).resolve()
+        age = Path(sys.executable).resolve()
         self.profile = pins / "profile.json"
         self.profile.touch(mode=0o600)
         self.value = {
@@ -399,11 +409,24 @@ class PreparedRuntimeTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     def prepare(self):
         from archive.private_vault_runtime import prepare_runtime
 
-        return prepare_runtime(self.app.archive, profile_path=str(self.profile), profile_sha256=self.pin())
+        digest = self.pin() if os.name == "posix" else "0" * 64
+        return prepare_runtime(self.app.archive, profile_path=str(self.profile), profile_sha256=digest)
 
     async def test_prepared_profile_admits_only_bound_owner_no_capture_before_scope(self):
         self.database.save_connection("scope-20", 20, True, True)
         self.database.touch_business_chat("scope-20", 120, int(time.time()))
+        if os.name != "posix":
+            # The protected isolated image runs on Linux. Native hosts without
+            # POSIX ownership checks must not activate this profile.
+            ingress = self.app.archive._ingress
+            with self.assertRaisesRegex(ValueError, "requires POSIX file modes and ownership"):
+                self.prepare()
+            self.assertIs(self.app.archive._ingress, ingress)
+            self.assertIs(self.app.archive._ingress_mode(10), ArchiveWriteMode.LEGACY)
+            self.assertIs(self.app.archive._ingress_mode(20), ArchiveWriteMode.VAULT)
+            self.assertIsNone(self.repo.db.execute("SELECT value FROM state WHERE key=?", (VAULT_STARTED,)).fetchone())
+            self.bot.get_file.assert_not_awaited()
+            return
         runtime = self.prepare()
         self.addCleanup(runtime.close)
         self.assertIs(self.app.archive._ingress_mode(10), ArchiveWriteMode.LEGACY)
@@ -420,18 +443,21 @@ class PreparedRuntimeTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.bot.get_file.assert_not_awaited()
 
     def test_pending_author_not_cleared_by_unrelated_witness_or_hardlinked_store(self):
-        import os
-
         from archive.private_vault_runtime import reconcile_author_exclusions_stopped
         from prototypes.private_vault.backup import VaultBackupError
 
         self.database.set_state(VAULT_STARTED, "prepared")
         self.repo.set_author_optout(120, True)
+        if os.name != "posix":
+            with self.assertRaisesRegex(ValueError, "requires POSIX file modes and ownership"):
+                reconcile_author_exclusions_stopped(self.repo, None, None, None, None)
+            self.assertTrue(self.repo.private_erasure_pending())
+            return
         db = sqlite3.connect(self.path)
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA synchronous=FULL")
         try:
-            with self.assertRaises(VaultBackupError):
+            with self.assertRaisesRegex(VaultBackupError, "Independent author reconciliation is incomplete"):
                 reconcile_author_exclusions_stopped(self.repo, db, self.author_key, self.witness, self.checkpoint)
         finally:
             db.close()
