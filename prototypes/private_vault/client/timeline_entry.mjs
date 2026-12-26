@@ -106,6 +106,7 @@ export function timelineVersion(ref, capture) {
     ...(history && { saved_attachments: Object.freeze(history.saved) }),
     ...(original_missing ? { original_missing: true } : {}),
   });
+  sourceChats.set(view, source_chat_id);
   return {
     message: JSON.stringify([ref.vault_id, connection_id, source_chat_id, telegram_id, sent_at]),
     expires: ref.expires_at,
@@ -115,6 +116,9 @@ export function timelineVersion(ref, capture) {
     view,
   };
 }
+
+const sourceChats = new WeakMap();
+export function sourceChat(version) { return sourceChats.get(version); }
 
 function compareId(a, b) {
   return a === b ? 0 : a < b ? -1 : 1;

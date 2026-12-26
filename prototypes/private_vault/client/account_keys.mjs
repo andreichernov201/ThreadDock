@@ -59,12 +59,20 @@ function hex(bytes) {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+function accountBinding({ owner_id, vault_id, key_epoch }, recipients) {
+  return JSON.stringify(["ThreadDock/account/v1", owner_id, vault_id, key_epoch, recipients.record, recipients.attachment]);
+}
+
+export async function removeAccountKeys({ context, recipients }, signal) {
+  const key = "td1_" + await publicKeyFingerprint(accountBinding(context, recipients));
+  if (!await cloud("deleteStorageValues", { keys: [key] }, signal)) throw new Error();
+}
+
 export function telegramAccount(session) {
   // Telegram keeps only the wrapped keyset. The archive never receives this value.
   async function scope(context, recipients, signal) {
-    const { owner_id, vault_id, key_epoch } = context;
-    const binding = JSON.stringify(["ThreadDock/account/v1", owner_id, vault_id, key_epoch,
-      recipients.record, recipients.attachment]);
+    const { owner_id } = context;
+    const binding = accountBinding(context, recipients);
     const key = "td1_" + await publicKeyFingerprint(binding);
     const data = { protocol: "threaddock.account.v1", init_data: session.init_data };
     const reply = await postVaultJSON("/api/private-vault/v2/account", { session, data, signal });

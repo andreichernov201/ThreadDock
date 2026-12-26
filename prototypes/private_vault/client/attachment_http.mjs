@@ -12,6 +12,7 @@ const playable = new Set([
     "audio/ogg",
     "audio/wav",
     "audio/webm",
+    "image/gif",
     "image/jpeg",
     "image/png",
     "image/webp",
@@ -19,7 +20,10 @@ const playable = new Set([
     "video/webm",
 ]);
 
+export const livePhotoType = "application/vnd.threaddock.live-photo";
+
 export function playableAttachmentKind(type) {
+    if (type === livePhotoType) return "video";
     return playable.has(type) ? type.slice(0, type.indexOf("/")) : null;
 }
 

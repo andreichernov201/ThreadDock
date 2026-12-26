@@ -31,7 +31,7 @@ from scripts.backup import (
     vault_files,
 )
 from scripts.backup import fingerprint as fingerprint
-from scripts.restore import MAX_BYTES
+from scripts.restore import MAX_BYTES, require_current_checkpoint
 from storage.keys import CoreKeys, FileKeyProvider, KeyID, _private_directory
 
 MAX_FILES = 50_000
@@ -592,6 +592,7 @@ def _quarantine(args, key, signature, public) -> dict:
         root = Path(work) / "quarantined"
         root.mkdir(mode=0o700)
         digest = _recover(args, key, signature, root, public=public)
+        require_current_checkpoint(root, getattr(args, "current_checkpoint", None))
         sync_directory(Path(work))
         _publish_once(Path(work), args.destination)
     return {
@@ -679,6 +680,8 @@ def main():
         if name == "restore-quarantine":
             options["help"] = "Recover to a new quarantine under an empty private parent; never activate"
         command = commands.add_parser(name, allow_abbrev=False, **options)
+        if name == "restore-quarantine":
+            command.add_argument("--current-checkpoint", type=Path)
         command.add_argument("source", type=Path)
         for option in ("generation", "storage-generation", "database-version", "attachment-version", "backup-version"):
             command.add_argument("--" + option, type=int, required=True)

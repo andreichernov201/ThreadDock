@@ -49,10 +49,16 @@ class HiddenContextSweeper:
         sync_directory(archive_root)
         return self._files.remove_expired_hidden(objects)
 
-    async def sweep_once(self) -> HiddenSweepResult:
+    async def sweep_once(self, *, include_retained: bool = False) -> HiddenSweepResult:
         async with self._lock:
             archive_root = self._store.require_hidden_objects(self._files)
-            batch = self._store.expire_hidden(self._owner_id, self._vault_id, now=self._clock(), limit=self._batch_size)
+            batch = self._store.expire_hidden(
+                self._owner_id,
+                self._vault_id,
+                now=self._clock(),
+                limit=self._batch_size,
+                include_retained=include_retained,
+            )
             removed = 0
             if batch.objects:
                 removed = await finish_io(self._unlink, archive_root, batch.objects)

@@ -52,6 +52,26 @@ class LegacyVersion:
 
 
 _OWNED_TABLES = ("archive_messages", "archive_versions", "archive_events", "archive_media")
+_STANDALONE_ONLY = (
+    ("legacy chat aliases", "SELECT 1 FROM archive_chat_aliases WHERE owner_id=?"),
+    ("legacy message aliases", "SELECT 1 FROM archive_message_aliases WHERE owner_id=?"),
+    ("statistics-only history", "SELECT 1 FROM archive_stat_messages WHERE owner_id=?"),
+    ("statistics-only events", "SELECT 1 FROM archive_stat_events WHERE owner_id=?"),
+)
+
+_SHARED_ONLY = (
+    (
+        "cross-owner chat aliases",
+        """SELECT 1 FROM archive_chat_aliases a JOIN archive_chats c ON c.id=a.chat_id
+           WHERE (a.owner_id=?1 OR c.owner_id=?1) AND a.owner_id!=c.owner_id""",
+    ),
+    (
+        "cross-owner message aliases",
+        """SELECT 1 FROM archive_message_aliases a JOIN archive_messages m ON m.id=a.message_id
+           WHERE (a.owner_id=?1 OR m.owner_id=?1) AND a.owner_id!=m.owner_id""",
+    ),
+)
+
 _UNSUPPORTED = (
     (
         "missing archived version or author",
@@ -71,10 +91,6 @@ _UNSUPPORTED = (
       status NOT IN ('done','failed','superseded')""",
     ),
     ("chat events without a message", "SELECT 1 FROM archive_events WHERE owner_id=? AND message_id IS NULL"),
-    ("legacy chat aliases", "SELECT 1 FROM archive_chat_aliases WHERE owner_id=?"),
-    ("legacy message aliases", "SELECT 1 FROM archive_message_aliases WHERE owner_id=?"),
-    ("statistics-only history", "SELECT 1 FROM archive_stat_messages WHERE owner_id=?"),
-    ("statistics-only events", "SELECT 1 FROM archive_stat_events WHERE owner_id=?"),
     (
         "unmatched archive relationships",
         """SELECT 1 FROM archive_messages m JOIN archive_chats c ON c.id=m.chat_id
@@ -126,9 +142,10 @@ def _deadline(message, source_days: int, approved_seconds: int | None, now: int)
 
 
 class LegacyArchive:
-    def __init__(self, source, *, saved_bytes: bool = False):
+    def __init__(self, source, *, saved_bytes: bool = False, shared_owner_state: bool = False):
         self._source = source
         self._saved_bytes = saved_bytes
+        self._shared_owner_state = shared_owner_state
 
     def verify_copy(self) -> None:
         marker = self._source.execute("SELECT value FROM state WHERE key=?", (SOURCE_MARKER,)).fetchone()
@@ -155,7 +172,10 @@ class LegacyArchive:
             ).fetchone()
         ):
             raise MigrationRefused("The selected owner has attachment erasures that this Vault cannot preserve")
-        for reason, query in _UNSUPPORTED:
+        # In-place imports keep numeric summaries and identity tables in Core.
+        # Standalone rehearsal bundles must still reject unsupported side tables.
+        additional = _SHARED_ONLY if self._shared_owner_state else _STANDALONE_ONLY
+        for reason, query in _UNSUPPORTED + additional:
             if self._source.execute(query + " LIMIT 1", (owner_id,)).fetchone() is not None:
                 raise MigrationRefused(f"The selected owner has unsupported {reason}")
         condition = (

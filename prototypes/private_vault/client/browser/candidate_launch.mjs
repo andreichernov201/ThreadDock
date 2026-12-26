@@ -26,6 +26,7 @@ export async function archiveLogin(initData, signal) {
     ownerId: value.user.id,
     session: { token: value.token, csrf: value.csrf, init_data: initData },
     hasPin: value.has_pin,
+    autoLock: Number.isInteger(value.auto_lock) && value.auto_lock > 0 ? value.auto_lock : 300,
     locked: value.locked,
     locale: value.language === "en" ? "en" : "ru",
   };

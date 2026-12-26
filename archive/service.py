@@ -313,7 +313,12 @@ class ArchiveService:
             if item is None or item["captured_from_reply"]:
                 return VaultCaptureResult.EXCLUDED
             payload = item["payload"]
-            if len(payload["media"]) != int(media) or (
+            paired_photo = (
+                self.vault_runtime is not None
+                and message.content_type == ContentType.LIVE_PHOTO
+                and [part["kind"] for part in payload["media"]] == ["photo", "live_photo"]
+            )
+            if (not paired_photo and len(payload["media"]) != int(media)) or (
                 (payload["ephemeral"] or payload["protected"]) and (not media or self.vault_runtime is None)
             ):
                 return VaultCaptureResult.UNSUPPORTED

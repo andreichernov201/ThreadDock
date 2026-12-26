@@ -84,7 +84,32 @@ def _verify(destination: Path) -> int:
         return blobs
 
 
-def restore(source: Path, destination: Path, identity: Path, *, max_bytes: int = MAX_BYTES) -> int:
+def require_current_checkpoint(destination: Path, current_checkpoint: Path | None) -> None:
+    """Never use the checkpoint bundled with a backup as its own rollback authority."""
+    recovered = destination / "private-vault/control/latest.json"
+    if not recovered.exists() and current_checkpoint is None:
+        return
+    if (
+        current_checkpoint is None
+        or current_checkpoint.is_symlink()
+        or current_checkpoint.resolve().is_relative_to(destination.resolve())
+        or not current_checkpoint.is_file()
+        or not 1 <= current_checkpoint.stat().st_size <= 512
+        or not recovered.is_file()
+        or recovered.stat().st_size > 512
+        or recovered.read_bytes() != current_checkpoint.read_bytes()
+    ):
+        raise ValueError("Archive requires a matching independent current erasure checkpoint")
+
+
+def restore(
+    source: Path,
+    destination: Path,
+    identity: Path,
+    *,
+    max_bytes: int = MAX_BYTES,
+    current_checkpoint: Path | None = None,
+) -> int:
     if max_bytes <= 0:
         raise ValueError("Invalid restore limit")
     identity = identity.resolve(strict=True)
@@ -107,6 +132,7 @@ def restore(source: Path, destination: Path, identity: Path, *, max_bytes: int =
                     pass
             if process.wait():
                 raise ValueError("Backup decryption failed")
+        require_current_checkpoint(destination, current_checkpoint)
         return _verify(destination)
     except BaseException:
         shutil.rmtree(destination)
@@ -116,6 +142,7 @@ def restore(source: Path, destination: Path, identity: Path, *, max_bytes: int =
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--identity", type=Path, required=True, help="Path to the offline age identity")
+    parser.add_argument("--current-checkpoint", type=Path, help="Trusted latest.json kept separately from this backup")
     parser.add_argument("--max-bytes", type=int, default=MAX_BYTES)
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)

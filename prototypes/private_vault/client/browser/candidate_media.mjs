@@ -1,17 +1,18 @@
-import { playableAttachmentKind } from "../attachment_http.mjs";
+import { livePhotoType, playableAttachmentKind } from "../attachment_http.mjs";
 import { TimelineAccessLost } from "../timeline_page.mjs";
 
 // Native controls play a verified local copy. No download link or remote player is needed.
 export function candidateMedia(root, text, accessLost) {
   const body = root.querySelector("#vault-media-body");
   const status = root.querySelector("#vault-media-status");
-  let operation, url, player;
+  let operation, url, poster, player;
 
   function reset() {
     operation?.abort();
     operation = undefined;
     if (player instanceof HTMLMediaElement) {
       player.pause();
+      player.removeAttribute("poster");
       player.removeAttribute("src");
       player.load();
     } else {
@@ -22,7 +23,8 @@ export function candidateMedia(root, text, accessLost) {
     body.replaceChildren();
     status.textContent = "";
     if (url) URL.revokeObjectURL(url);
-    url = undefined;
+    if (poster) URL.revokeObjectURL(poster);
+    poster = url = undefined;
   }
 
   function close() {
@@ -42,7 +44,7 @@ export function candidateMedia(root, text, accessLost) {
     operation = pending;
     status.textContent = text("MEDIA_OPENING");
     try {
-      const file = await load(pending.signal);
+      let file = await load(pending.signal);
       if (operation !== pending) return;
       if (!(file instanceof Blob)) throw new Error();
       const kind = playableAttachmentKind(file.type);
@@ -64,6 +66,15 @@ export function candidateMedia(root, text, accessLost) {
       element.addEventListener("error", () => {
         if (operation === pending) status.textContent = text("MEDIA_FAILED");
       }, { signal: pending.signal, once: true });
+      if (file.type === livePhotoType) {
+        const header = new DataView(await file.slice(0, 8).arrayBuffer());
+        if (operation !== pending) return;
+        const split = 8 + header.getUint32(4);
+        if (header.getUint32(0) !== 0x54444c31 || split <= 8 || split >= file.size) throw new Error();
+        poster = URL.createObjectURL(file.slice(8, split, "image/jpeg"));
+        element.poster = poster;
+        file = file.slice(split, file.size, "video/mp4");
+      }
       url = URL.createObjectURL(file);
       player = element;
       body.classList.add("archive-media-" + kind);

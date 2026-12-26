@@ -42,7 +42,11 @@ class SafeFormatter(logging.Formatter):
             record.exc_info = None
             record.exc_text = None
         text = super().format(record)
-        text = re.sub(r"https?://\S+", "[url]", text)
+        # Redact complete links including URL-encoded and JSON-escaped forms.
+        # A proxy can also report just the request path or a query fragment.
+        text = re.sub(r"(?i)(?:https?(?::|%3a)(?:\\?/|%2f){2}|www\.)\S+", "[url]", text)
+        text = re.sub(r"(?i)(?:[?&]|%3f|%26)\S+", "[query]", text)
+        text = re.sub(r"(?i)\b(?:token|access_token|signature|sig|api_key|auth|secret)\s*=\s*\S+", "[secret]", text)
         text = re.sub(r"\b\d{5,}:[A-Za-z0-9_-]{20,}\b", "[token]", text)
         return text.replace("\r", "\\r").replace("\n", "\\n")
 

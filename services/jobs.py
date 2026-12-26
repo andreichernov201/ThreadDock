@@ -141,7 +141,21 @@ class JobQueue:
             or self.database.get_cache_alias(job.cache_scope.stored_key(job.media_key, legacy=True))
             or self.database.get_cache_alias(job.media_key)
         )
-        return normalize_url(alias[1] if alias else job.url).cache_key
+        if alias:
+            return normalize_url(alias[1]).cache_key
+        return job.publication_digest or normalize_url(job.url).cache_key
+
+    def _complete(self, job: Job, bundle) -> None:
+        # Alternative-format buttons may need to fetch again after eviction.
+        # With no buttons, only equality evidence for mirrored posts is needed.
+        digest = ""
+        if TelegramDelivery.keyboard(job, bundle) is None:
+            try:
+                digest = normalize_url(job.url).cache_key
+            except LinkError:
+                # A legacy source must not undo an acknowledged delivery.
+                pass
+        self.database.complete_job(job.id, publication_digest=digest)
 
     def _has_matching_delivery(self, job: Job) -> bool:
         if job.progress:
@@ -291,7 +305,7 @@ class JobQueue:
                     row = self._active_job(job.id)
                     with self.pipeline.using(bundle):
                         await self.delivery.deliver(replace(job, progress=row["progress"]), bundle)
-                self.database.complete_job(job.id)
+                self._complete(job, bundle)
                 logger.info("download_done elapsed_ms=%s", round((time.monotonic() - started) * 1000))
                 active = self.settings.request_timeout - self.database.request_remaining(
                     job.id, self.settings.request_timeout
@@ -429,7 +443,7 @@ class JobQueue:
         pieces = (len(bundle.items(job.mode)) + 9) // 10 if bundle else 0
         if pieces and row["progress"] >= pieces:
             # All media has accepted receipts; an optional keyboard edit timed out.
-            self.database.complete_job(job.id)
+            self._complete(job, bundle)
             return
         if row["status"] == "sending":
             # A cancelled upload may already have been accepted by Telegram.

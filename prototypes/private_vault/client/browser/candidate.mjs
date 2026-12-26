@@ -1,3 +1,5 @@
+import { mountPrivacy } from "./privacy.mjs";
+import { mountPin } from "./account_pin.mjs";
 import { startTelegram, telegramAccount } from "../account_keys.mjs";
 import { openPrivateAttachment, playableAttachmentKind } from "../attachment_http.mjs";
 import { createPairedVaultSession } from "../paired_session.mjs";
@@ -20,10 +22,29 @@ function mountCandidate(root) {
   let pin = false, ended = false;
   const text = (key) => candidateText(locale, key);
   const media = candidateMedia(el("vault-media"), text, accessLost);
-  const timeline = timelinePanel(el("timeline"), accessLost, { media, locale: () => locale, lock: lockArchive });
+  const privacy = account ? mountPrivacy(el, {
+    run, login: () => login, state: () => vault.status(), locale: () => locale, end: accessLost, report,
+  }) : null;
+  const timeline = timelinePanel(el("timeline"), accessLost, { exclude: privacy?.exclude, media, locale: () => locale, lock: lockArchive });
+
+  let pinTimer;
+  function scheduleLock() {
+    clearTimeout(pinTimer);
+    if (account && login.hasPin) pinTimer = setTimeout(lockArchive, login.autoLock * 1000);
+  }
+  const pinPanel = account ? mountPin(el("vault-erase"), {
+    run, login: () => login,
+    changed(hasPin) {
+      login.hasPin = hasPin;
+      vault.invalidateProof();
+      scheduleLock();
+      report("ready", "READY");
+    },
+  }) : null;
 
   function translate() {
     document.documentElement.lang = locale;
+    if (account) document.title = root.querySelector("h1").textContent = locale === "ru" ? "Архив" : "Archive";
     for (const node of root.querySelectorAll("[data-copy]")) node.textContent = text(node.dataset.copy);
     for (const node of root.querySelectorAll("[data-label]")) node.setAttribute("aria-label", text(node.dataset.label));
   }
@@ -64,11 +85,13 @@ function mountCandidate(root) {
     }
     el("vault-erase").hidden = !account || !available || pin || phase !== "ready";
     el("vault-erase").disabled = busy;
+    const unavailable = phase === "closed" && state?.recipients && el("vault-status").dataset.result === "failed";
+    privacy?.render(available && !pin ? (unavailable ? "unavailable" : phase) : null, busy);
+    pinPanel?.render(available && !pin && phase === "ready", busy);
     el("vault-settings").hidden = !available || pin || phase !== "ready";
-    el("vault-retention").hidden = el("vault-retention-label").hidden = Boolean(state?.capture);
-    const choice = el("vault-retention").selectedOptions[0];
-    const duration = state?.capture && account && choice ? " · " + choice.textContent : "";
-    el("vault-capture-status").textContent = text(state?.capture ? "CAPTURING" : "PAUSED") + duration;
+    el("vault-retention").hidden = el("vault-retention-label").hidden = Boolean(state?.capture && !account);
+
+    el("vault-capture-status").textContent = text(state?.capture ? "CAPTURING" : "PAUSED");
     el("vault-capture").textContent = text(state?.capture ? "PAUSE" : "ENABLE");
     el("vault-copy-saved").hidden = phase !== "backup_required";
     el("vault-copy-hide").disabled = busy || phase === "backup_required";
@@ -97,6 +120,9 @@ function mountCandidate(root) {
   }
 
   function clearView() {
+    privacy?.clear();
+    pinPanel?.clear();
+    clearTimeout(pinTimer);
     const pending = operation;
     operation = undefined;
     pending?.abort();
@@ -201,6 +227,7 @@ function mountCandidate(root) {
       await unlockArchive(login.session, value, signal);
       signal.throwIfAborted();
       pin = false;
+      scheduleLock();
       await openDevice(signal, true);
     }, "PIN_FAILED");
   });
@@ -262,6 +289,16 @@ function mountCandidate(root) {
         backup.fill(0);
       }
     }, "RESTORE_FAILED");
+  });
+
+  if (account) el("vault-retention").addEventListener("change", (event) => {
+    const next = Number(event.target.value);
+    if (!vault?.status().capture) return;
+    run(async (signal) => {
+      await vault.changeCapture(true, next);
+      signal.throwIfAborted();
+      report("capture-on", "CAPTURING");
+    }, "CAPTURE_FAILED");
   });
 
   el("vault-capture").addEventListener("click", () =>
@@ -330,6 +367,7 @@ function mountCandidate(root) {
     }
     const binding = ["locking", "signing_out"].includes(vault.status().phase);
     if (binding) return; // Local views were cleared before the transition.
+    if (account && login.hasPin && !pin) return lockArchive();
     clearView();
     report("closed", "OPEN_DEVICE");
     render();

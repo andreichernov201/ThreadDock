@@ -3,6 +3,7 @@
 import asyncio
 import hmac
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -24,7 +25,13 @@ from prototypes.private_vault.erasure_authority import ErasureIntent, SQLiteEras
 from prototypes.private_vault.hidden_context_sweep import HiddenContextSweeper
 from prototypes.private_vault.owner_erasure_requests import StoppedOwnerErasureRequests
 from prototypes.private_vault.pilot_composition import PairedVaultPilot, PinnedPilotHead
-from prototypes.private_vault.sqlite_store import EXPERIMENT_SCHEMA, SQLiteVaultStore
+from prototypes.private_vault.sqlite_store import (
+    DUE_SCHEMA,
+    EXPERIMENT_SCHEMA,
+    IMPORT_SCHEMA,
+    RETIRED_SCHEMA,
+    SQLiteVaultStore,
+)
 
 
 class TelegramFiles:
@@ -160,6 +167,10 @@ class VaultRuntime:
                 self.store.initialize_author_policy()
             elif not (root / "objects").is_dir():
                 raise RuntimeError("Missing Vault objects")
+            else:
+                self.db.execute(DUE_SCHEMA)
+                self.db.execute(IMPORT_SCHEMA)
+                self.db.execute(RETIRED_SCHEMA)
             self.files = CiphertextFiles(root / "objects")
             self.witness = SQLiteErasureWitness(
                 authority, root, lineage=material[96:].hex(), authority_key=material[32:64]
@@ -189,6 +200,10 @@ class VaultRuntime:
             )
             self.store.reconcile_attachments_stopped(self.files)
             self.clear = OwnerClear(self)
+            if service.database is not None:
+                from archive.account_privacy import recover_erasures
+
+                recover_erasures(self)
             if service.database is not None and not binding:
                 db = service.database.connection
                 db.execute("PRAGMA secure_delete=ON")
@@ -240,17 +255,33 @@ class VaultRuntime:
         if state.excluded != excluded:
             self.erase("author-optout" if excluded else "author-optin", sender)
 
+    async def expire_batch(self, now):
+        with self.db:
+            self.db.execute("DELETE FROM private_vault_challenges WHERE expires_at<=?", (now,))
+        # Bound each index scan independently. Unlinks are durable before the file
+        # operation, and resumed even when the original parent row no longer exists.
+        due = self.db.execute(
+            """
+            SELECT owner_id,vault_id FROM private_vaults WHERE vault_id IN (
+              SELECT vault_id FROM (SELECT vault_id FROM private_vault_hidden_cleanup LIMIT 32)
+              UNION ALL SELECT vault_id FROM (SELECT vault_id FROM private_vault_live_history
+                  WHERE retained=0 AND context_until<=? ORDER BY context_until LIMIT 32)
+              UNION ALL SELECT vault_id FROM (SELECT vault_id FROM private_vault_records_v2
+                  WHERE expires_at<=? ORDER BY expires_at LIMIT 32)
+            ) LIMIT 8""",
+            (now, now),
+        ).fetchall()
+        for owner, vault in due:
+            await HiddenContextSweeper(
+                self.store, self.files, owner_id=owner, vault_id=vault, clock=lambda: now, batch_size=32
+            ).sweep_once(include_retained=True)
+        return bool(due)
+
     async def maintain(self):
-        stop = self.service.stopping
-        last_expiry = 0
-        while not stop.is_set():
-            now = int(time.time())
-            with self.db:
-                self.db.execute("DELETE FROM private_vault_challenges WHERE expires_at<=?", (now,))
-            for owner, vault in self.db.execute("SELECT owner_id,vault_id FROM private_vaults").fetchall():
-                await HiddenContextSweeper(self.store, self.files, owner_id=owner, vault_id=vault).sweep_once()
-            if self.db.execute("SELECT 1 FROM private_vault_records_v2 WHERE expires_at<=? LIMIT 1", (now,)).fetchone():
-                if not self.service._vault_connections_in_flight and now - last_expiry >= 86400:
-                    last_expiry = now
-                    self.erase("expiry-through")
-            await self.service._idle(60)
+        while not self.service.stopping.is_set():
+            try:
+                more = await self.expire_batch(int(time.time()))
+            except (OSError, sqlite3.Error, VaultAccessDenied, ValueError):
+                logging.getLogger(__name__).warning("archive_expiry unavailable")
+                more = False
+            await self.service._idle(0.25 if more else 15)

@@ -152,7 +152,30 @@ PLATFORM_HOSTS = {
     "Pinterest": {"pinterest.com", "www.pinterest.com", "pinterest.ru", "www.pinterest.ru", "pin.it"},
 }
 _URL_PATTERN = re.compile(r"\b(?:https?://|www\.)[^\s<>\"'«»]+", re.IGNORECASE)
-_TRACKING_PARAMS = {"si", "feature", "fbclid", "igsh", "igshid", "gclid"}
+# Only selectors used by supported routes may reach the queue, a worker, or
+# an upstream extractor. CDN URLs returned by extractors are not publication
+# links and do not pass through this filter.
+_QUERY_KEYS = {
+    "YouTube": {"v", "lb", "t", "start", "end", "clip"},
+    "TikTok": {"share_comment_id", "comment_id"},
+    "Instagram": {"img_index"},
+    "VK": {"z", "w", "oid", "id", "hash", "hd", "list", "access_key", "video", "clip"},
+    "Vimeo": {"h"},
+}
+
+
+def _publication_query(platform: str, query: str) -> list[tuple[str, str]]:
+    allowed = _QUERY_KEYS.get(platform, ())
+    selected = {}
+    for key, value in parse_qsl(query):
+        if key not in allowed or key in selected:
+            continue
+        if platform in {"TikTok", "Instagram"} and not re.fullmatch(r"[0-9]{1,25}", value):
+            continue
+        if platform == "YouTube" and not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value):
+            continue
+        selected[key] = value
+    return list(selected.items())
 
 
 def _trim_punctuation(url: str) -> str:
@@ -221,11 +244,7 @@ def normalize_url(raw_url: str) -> VideoLink:
         raise LinkError("SERVICES_LINKS_PUBLICATION_REQUIRED")
     if platform == "YouTube" and parts.path.rstrip("/") == "/playlist":
         raise LinkError("SERVICES_LINKS_PLAYLIST_UNSUPPORTED")
-    query = [
-        (key, value)
-        for key, value in parse_qsl(parts.query, keep_blank_values=True)
-        if not key.lower().startswith("utm_") and key.lower() not in _TRACKING_PARAMS
-    ]
+    query = _publication_query(platform, parts.query)
     if host in {"youtu.be", "www.youtu.be"}:
         video_id = parts.path.strip("/")
         if not re.fullmatch(r"[\w-]+", video_id, flags=re.ASCII):

@@ -44,7 +44,21 @@ class WorkerSettings:
 
 
 def load_worker(authorized: bool) -> WorkerSettings:
-    if {"BOT_TOKEN", "COOKIES_FILE", "BOT_API_BASE_URL", "DATA_DIR"}.intersection(os.environ):
+    forbidden = {
+        "BOT_TOKEN",
+        "BOT_TOKEN_FILE",
+        "COOKIES_FILE",
+        "BOT_API_BASE_URL",
+        "DATA_DIR",
+        "DATABASE_KEY_VERSION",
+        "ATTACHMENT_KEY_VERSION",
+        "APIFY_API_TOKEN",
+        "TELEGRAM_API_ID",
+        "TELEGRAM_API_HASH",
+    }
+    if forbidden.intersection(os.environ) or any(
+        name.startswith(("STORAGE_", "VAULT_", "ARCHIVE_")) for name in os.environ
+    ):
         raise ValueError("Unexpected Core configuration")
     path = os.getenv("WORKER_COOKIES_FILE", "")
     epoch = os.getenv("MEDIA_AUTH_PROFILE", "")

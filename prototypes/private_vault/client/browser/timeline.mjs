@@ -57,7 +57,9 @@ function badges(version, t) {
   return flags.join(", ");
 }
 
-export function timelinePanel(root, accessLost, { media, locale = () => "ru", lock = accessLost } = {}) {
+import { sourceChat } from "../timeline_entry.mjs";
+
+export function timelinePanel(root, accessLost, { media, exclude, locale = () => "ru", lock = accessLost } = {}) {
   const search = root.querySelector("#timeline-search");
   const next = root.querySelector("#timeline-next");
   const clear = root.querySelector("#timeline-clear");
@@ -109,6 +111,7 @@ export function timelinePanel(root, accessLost, { media, locale = () => "ru", lo
         }
         row.append(item);
       }
+      if (version === message.versions[0]) exclude?.(row, sourceChat(version));
       details.append(row);
     }
   }

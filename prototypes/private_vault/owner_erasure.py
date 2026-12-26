@@ -107,6 +107,11 @@ def apply_owner_reset(db: sqlite3.Connection, selection: OwnerVaultReset, *, aut
     )
 
 
+def retirement_receipt(target: OwnerVaultReset, key: bytes) -> bytes:
+    scope = f"retire-v1/{target.vault_id}/{target.owner_binding}/{target.next_epoch}"
+    return hmac.digest(key, scope.encode("ascii"), "sha256")
+
+
 def require_vault_floor(
     db: sqlite3.Connection,
     applied: AppliedVaultReset,
@@ -117,6 +122,13 @@ def require_vault_floor(
 ) -> None:
     target = applied.selection
     row = db.execute(f"SELECT {_COLUMNS} FROM private_vaults WHERE vault_id=?", (target.vault_id,)).fetchone()
+    if row is None and not just_cleared:
+        retired = db.execute(
+            "SELECT receipt FROM private_vault_retired WHERE vault_id=?", (target.vault_id,)
+        ).fetchone()
+        if retired and hmac.compare_digest(retired[0], retirement_receipt(target, author_key)):
+            if not db.execute("SELECT 1 FROM private_vault_records_v2 WHERE vault_id=?", (target.vault_id,)).fetchone():
+                return
     current = _selection(row, author_key)
     if (
         current.owner_binding != target.owner_binding

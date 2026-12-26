@@ -15,6 +15,9 @@ from archive.content import message_payload
 VAULT_MEDIA_TYPES = frozenset(
     {
         ContentType.PHOTO,
+        ContentType.ANIMATION,
+        ContentType.STICKER,
+        ContentType.LIVE_PHOTO,
         ContentType.VIDEO,
         ContentType.VIDEO_NOTE,
         ContentType.AUDIO,

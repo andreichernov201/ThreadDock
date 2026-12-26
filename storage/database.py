@@ -5,6 +5,7 @@ Downloader tables store operational metadata and public URLs. The separate archi
 repository owns opt-in message storage in the same SQLite database.
 """
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -17,6 +18,7 @@ from core.models import CHAT_TOOL_DOWNLOAD_PREFIX, CacheScope, Destination, Job,
 from core.scheduling import DEFAULT_REQUEST_TIMEOUT, Candidate, Estimate
 from storage.business import BUSINESS_READY, BUSINESS_SCHEMA, BusinessDedup
 from storage.cipher import SqlCipher
+from storage.downloader_privacy import prune_tags, track_cache
 from storage.keys import CoreKeys
 from storage.replies import REPLY_SCHEMA, ReplyStore
 
@@ -46,6 +48,7 @@ CREATE TABLE IF NOT EXISTS telegram_files (
  bot_id INTEGER NOT NULL, cache_key TEXT NOT NULL, filename TEXT NOT NULL, kind TEXT NOT NULL,
  file_id TEXT NOT NULL, PRIMARY KEY(bot_id, cache_key, filename, kind)
 );
+CREATE INDEX IF NOT EXISTS telegram_files_cache ON telegram_files(cache_key);
 CREATE TABLE IF NOT EXISTS groups (chat_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS connections (
  id TEXT PRIMARY KEY, owner_id INTEGER NOT NULL, enabled INTEGER NOT NULL, can_reply INTEGER NOT NULL
@@ -70,6 +73,12 @@ CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS guest_replies (query_hash TEXT PRIMARY KEY, expires_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS guest_replies_expiry ON guest_replies(expires_at);
 """
+
+
+def _request_digest(key: str) -> str:
+    # Preserve routing flags without repeating Telegram IDs in a unique index.
+    prefix = next((p for p in (CHAT_TOOL_DOWNLOAD_PREFIX, "apify:", "callback:") if key.startswith(p)), "")
+    return prefix + "sha256:" + hashlib.sha256(key.encode()).hexdigest()
 
 
 class Database(BusinessDedup, ReplyStore):
@@ -117,6 +126,7 @@ class Database(BusinessDedup, ReplyStore):
         )
         self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.execute("PRAGMA foreign_keys=ON")
+        self.connection.execute("PRAGMA secure_delete=ON")
         version = self.connection.execute("PRAGMA user_version").fetchone()[0]
         if version > 2:
             raise RuntimeError("Database schema is newer than this application")
@@ -160,8 +170,41 @@ class Database(BusinessDedup, ReplyStore):
                 SELECT c.key,c.bundle,c.accessed_at FROM cache c
                 WHERE EXISTS (SELECT 1 FROM telegram_files f WHERE f.cache_key=c.key)"""
             )
+        if "publication_digest" not in columns:
+            self._minimize_legacy_downloads()
         if version == 0:
             self.connection.execute("PRAGMA user_version=1")
+
+    def _minimize_legacy_downloads(self) -> None:
+        # Keep WAL growth bounded on upgrades. Only mark completion after
+        # the last batch so a crash simply repeats idempotent redactions.
+        for table, assignment, predicate in (
+            ("deliveries", "message_ids='[]'", "message_ids!='[]'"),
+            ("jobs", "url=''", "status='cancelled' AND progress=0 AND url!=''"),
+            *(
+                (
+                    name,
+                    "bundle=json_set(bundle,'$.source_url','')",
+                    "CASE WHEN json_valid(bundle) THEN json_extract(bundle,'$.source_url')!='' END",
+                )
+                for name in ("cache", "telegram_cache")
+            ),
+        ):
+            last = 0
+            while True:
+                upper = self.connection.execute(
+                    f"SELECT MAX(rowid) FROM (SELECT rowid FROM {table} WHERE rowid>? ORDER BY rowid LIMIT 256)",
+                    (last,),
+                ).fetchone()[0]
+                if upper is None:
+                    break
+                with self.connection:
+                    self.connection.execute(
+                        f"UPDATE {table} SET {assignment} WHERE rowid>? AND rowid<=? AND {predicate}",
+                        (last, upper),
+                    )
+                last = upper
+        self.connection.execute("ALTER TABLE jobs ADD COLUMN publication_digest TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         self.connection.close()
@@ -212,7 +255,7 @@ class Database(BusinessDedup, ReplyStore):
                 "SELECT id,status FROM jobs WHERE business_request_id>0 AND (status='uncertain' OR progress>0)"
             ).fetchall():
                 self._business_transition(row["id"], row["status"])
-            self.connection.execute("""UPDATE jobs SET status='cancelled',retryable=0,error_code='duplicate_delivered'
+            self.connection.execute("""UPDATE jobs SET status='cancelled',url=CASE WHEN progress=0 THEN '' ELSE url END,retryable=0,error_code='duplicate_delivered'
                 WHERE status='queued' AND EXISTS (
                   SELECT 1 FROM jobs delivered WHERE delivered.status='done'
                   AND delivered.cache_key=jobs.cache_key AND delivered.chat_id=jobs.chat_id
@@ -223,7 +266,7 @@ class Database(BusinessDedup, ReplyStore):
             # Old callback IDs created one job per tap. Retire only those duplicate
             # actions; links sent in distinct Telegram messages remain distinct requests.
             self.connection.execute(
-                """UPDATE jobs AS j SET status='cancelled',error_code='duplicate_action'
+                """UPDATE jobs AS j SET status='cancelled',url=CASE WHEN progress=0 THEN '' ELSE url END,error_code='duplicate_action'
                 WHERE j.status='queued' AND j.request_key LIKE 'callback:%'
                 AND EXISTS (SELECT 1 FROM jobs p WHERE p.id<j.id
                   AND p.business_id=j.business_id AND p.chat_id=j.chat_id
@@ -270,7 +313,9 @@ class Database(BusinessDedup, ReplyStore):
             new = [
                 (*item, self._business_request(event_id, slot))
                 for slot, item in enumerate(requests)
-                if not self.connection.execute("SELECT 1 FROM jobs WHERE request_key=?", (item[0],)).fetchone()
+                if not self.connection.execute(
+                    "SELECT 1 FROM jobs WHERE request_key IN (?,?)", (item[0], _request_digest(item[0]))
+                ).fetchone()
                 and (
                     event_id
                     or not self.connection.execute(
@@ -311,7 +356,7 @@ class Database(BusinessDedup, ReplyStore):
                 "INSERT INTO jobs(request_key,url,cache_key,chat_id,message_id,requester_id,thread_id,business_id,mode,created_at,updated_at,requested_at,render_options,business_request_id,language) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 [
                     (
-                        key,
+                        _request_digest(key),
                         url,
                         cache_key,
                         destination.chat_id,
@@ -338,7 +383,7 @@ class Database(BusinessDedup, ReplyStore):
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             source = self.get_job(source_id)
-            if source is None:
+            if source is None or source["status"] == "cancelled":
                 return "expired"
             row = self.connection.execute(
                 """SELECT * FROM jobs WHERE business_id=? AND chat_id=?
@@ -348,6 +393,8 @@ class Database(BusinessDedup, ReplyStore):
             ).fetchone()
             if row and row["status"] in {"queued", "running", "ready", "sending", "done", "uncertain"}:
                 return row["status"]
+            if not (row or source)["url"]:
+                return "expired"
             self._check_capacity((row or source)["requester_id"], 1, capacity, user_capacity)
             if row:
                 # Keep accepted album checkpoints: retry only the remaining pieces.
@@ -365,7 +412,7 @@ class Database(BusinessDedup, ReplyStore):
                     """INSERT INTO jobs(request_key,url,cache_key,chat_id,message_id,requester_id,
                     thread_id,business_id,mode,created_at,updated_at,requested_at,render_options,language) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
-                        key,
+                        _request_digest(key),
                         source["url"],
                         source["cache_key"],
                         source["chat_id"],
@@ -402,6 +449,7 @@ class Database(BusinessDedup, ReplyStore):
             row["progress"],
             RenderOptions(**json.loads(row["render_options"])),
             from_chat_tool=row["request_key"].startswith(CHAT_TOOL_DOWNLOAD_PREFIX),
+            publication_digest=row["publication_digest"],
         )
 
     def _prepare_turn(self, requester: int, now: float) -> int:
@@ -526,8 +574,9 @@ class Database(BusinessDedup, ReplyStore):
                     "UPDATE jobs SET active_since=? WHERE id=? AND active_since=0", (time.time(), job_id)
                 )
             self.connection.execute(
-                "UPDATE jobs SET status=?,error_code=?,available_at=?,updated_at=? WHERE id=?",
-                (status, code, time.time() + delay, time.time(), job_id),
+                """UPDATE jobs SET status=?,error_code=?,available_at=?,updated_at=?,
+                url=CASE WHEN ?='cancelled' AND progress=0 THEN '' ELSE url END WHERE id=?""",
+                (status, code, time.time() + delay, time.time(), status, job_id),
             )
             self._business_transition(job_id, status)
 
@@ -560,7 +609,7 @@ class Database(BusinessDedup, ReplyStore):
             for identifier in ids:
                 self._pause(identifier, now)
                 self.connection.execute(
-                    """UPDATE jobs SET status='cancelled', retryable=0, error_code='chat_tool_stopped',
+                    """UPDATE jobs SET status='cancelled',url='', retryable=0, error_code='chat_tool_stopped',
                     updated_at=? WHERE id=?""",
                     (now, identifier),
                 )
@@ -571,7 +620,7 @@ class Database(BusinessDedup, ReplyStore):
         with self.connection:
             self.connection.execute(
                 "INSERT OR REPLACE INTO deliveries(job_id,piece,message_ids,created_at) VALUES (?,?,?,?)",
-                (job_id, piece, json.dumps(message_ids), time.time()),
+                (job_id, piece, "[]", time.time()),
             )
             self.connection.execute(
                 "UPDATE jobs SET progress=?,status='running',updated_at=? WHERE id=?", (piece + 1, time.time(), job_id)
@@ -612,7 +661,7 @@ class Database(BusinessDedup, ReplyStore):
         )
         return [self._job(other) for other in rows]
 
-    def complete_job(self, job_id: int) -> None:
+    def complete_job(self, job_id: int, *, publication_digest: str = "") -> None:
         """A confirmed delivery supersedes queued retries of the same message and media."""
         with self.connection:
             row = self.get_job(job_id)
@@ -620,12 +669,14 @@ class Database(BusinessDedup, ReplyStore):
                 return
             self._pause(job_id, time.time())
             self.connection.execute(
-                "UPDATE jobs SET status='done',retryable=0,error_code=NULL,updated_at=? WHERE id=?",
-                (time.time(), job_id),
+                """UPDATE jobs SET status='done',retryable=0,error_code=NULL,updated_at=?,
+                publication_digest=CASE WHEN ?!='' THEN ? ELSE publication_digest END,
+                url=CASE WHEN ?!='' THEN '' ELSE url END WHERE id=?""",
+                (time.time(), publication_digest, publication_digest, publication_digest, job_id),
             )
             self._business_transition(job_id, "done")
             self.connection.execute(
-                """UPDATE jobs SET status='cancelled',retryable=0,error_code='duplicate_delivered',updated_at=?
+                """UPDATE jobs SET status='cancelled',url=CASE WHEN progress=0 THEN '' ELSE url END,retryable=0,error_code='duplicate_delivered',updated_at=?
                 WHERE id!=? AND cache_key=? AND chat_id=? AND message_id=? AND business_id=? AND mode=?
                 AND (business_request_id=0 OR business_request_id=?)
                 AND status IN ('queued','failed')""",
@@ -676,10 +727,14 @@ class Database(BusinessDedup, ReplyStore):
         ).fetchone()
         return (row[0], row[1]) if row else None
 
-    def remember_cache_alias(self, alias: str, key: str, canonical_url: str) -> None:
+    def remember_cache_alias(
+        self, alias: str, key: str, canonical_url: str, *, scope: CacheScope | None = None
+    ) -> None:
         if alias == key:
             return
         with self.connection:
+            track_cache(self.connection, scope, alias)
+            track_cache(self.connection, scope, key)
             # Older manifests may have a live job or Telegram file IDs using the
             # original key. Their retention and delivery behavior remain intact.
             self.connection.execute(
@@ -708,10 +763,11 @@ class Database(BusinessDedup, ReplyStore):
             self.delete_cache(key)
             return None
 
-    def put_cache(self, key: str, bundle: MediaBundle, ttl: int) -> None:
+    def put_cache(self, key: str, bundle: MediaBundle, ttl: int, *, scope: CacheScope | None = None) -> None:
         key = self.canonical_cache_key(key)
         now = time.time()
         with self.connection:
+            track_cache(self.connection, scope, key)
             self.connection.execute(
                 """INSERT INTO cache(key,bundle,expires_at,accessed_at,saved_at) VALUES (?,?,?,?,?)
                 ON CONFLICT(key) DO UPDATE SET bundle=excluded.bundle,accessed_at=excluded.accessed_at,
@@ -965,4 +1021,5 @@ class Database(BusinessDedup, ReplyStore):
                 )""",
                 (time.time() - 30 * 86400,),
             )
+            prune_tags(self.connection)
             self._business_prune()

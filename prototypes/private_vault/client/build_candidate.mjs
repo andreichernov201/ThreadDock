@@ -34,10 +34,12 @@ const CSP =
 const MODULES = [
     "account_keys.mjs",
     "attachment_http.mjs",
+    "browser/account_pin.mjs",
     "browser/candidate.mjs",
     "browser/candidate_launch.mjs",
     "browser/candidate_media.mjs",
     "browser/candidate_text.mjs",
+    "browser/privacy.mjs",
     "browser/timeline.mjs",
     "browser/webcrypto.mjs",
     "device_keys.mjs",

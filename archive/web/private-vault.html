@@ -5,7 +5,7 @@
     <meta name="viewport"
       content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="color-scheme" content="dark">
-    <title>ThreadDock · Private Vault</title>
+    <title>ThreadDock · Архив</title>
     <link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/assets/style.css">
     <script type="module" src="/private-vault/assets/vault-client.mjs"
@@ -20,7 +20,7 @@
           <path d="m11 15 3.5 3.5L21 12" stroke-linecap="round"
             stroke-linejoin="round" />
         </svg>
-        <h1>Private Vault</h1>
+        <h1>Архив</h1>
       </header>
       <p id="vault-status" role="status" aria-live="polite"
         data-result="starting" data-copy="STARTING">Проверяю вход…</p>
@@ -97,12 +97,14 @@
         <section id="timeline-details" aria-label="Версии сообщения"
           data-label="VERSIONS"></section>
       </section>
-      <button id="vault-erase" type="button" class="button subtle"
-        data-copy="ERASE" hidden>Удалить записи Vault</button>
+      <section id="account-controls" class="panel" hidden>
+        <button id="vault-erase" type="button" class="button subtle"
+          data-copy="ERASE" hidden>Очистить историю</button>
+      </section>
       <dialog id="vault-confirm">
-        <h2 data-copy="ERASE">Удалить записи Vault</h2>
+        <h2 data-copy="ERASE">Очистить историю</h2>
         <p
-          data-copy="ERASE_WARNING">Все записи и вложения Vault будут удалены. Сохранение остановится.</p>
+          data-copy="ERASE_WARNING">Все записи и вложения архива будут удалены. Сохранение остановится.</p>
         <button type="button" id="vault-cancel" class="button"
           data-copy="CANCEL">Отмена</button>
         <button type="button" id="vault-approve" class="button"
@@ -115,7 +117,7 @@
           aria-live="polite"></p>
         <div id="vault-media-body" class="archive-media-stage"></div>
       </dialog>
-      <noscript>Для открытия Private Vault нужен JavaScript.</noscript>
+      <noscript>Для открытия архива нужен JavaScript.</noscript>
     </main>
   </body>
 </html>

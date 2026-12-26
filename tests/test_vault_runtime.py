@@ -13,10 +13,10 @@ from tests.test_private_vault_saved_migration import SavedMigrationFixture
 
 
 class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
-    def runtime(self):
+    def runtime(self, service=None):
         from archive.vault_runtime import VaultRuntime
 
-        service = SimpleNamespace(
+        service = service or SimpleNamespace(
             settings=SimpleNamespace(data_dir=self.root),
             bot=SimpleNamespace(id=11),
             config=ArchiveSettings(),
@@ -30,6 +30,73 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         self.addCleanup(runtime.db.close)
         return runtime
 
+    async def test_vault_extended_media_roundtrip(self):
+        import hashlib
+        import time
+
+        from aiogram.types import Message
+
+        from archive.intake import VaultCaptureResult
+        from archive.service import ArchiveService
+        from config import Settings
+        from prototypes.private_vault.rehearsal import fixture
+        from storage.database import Database
+
+        db = Database(self.root / "media.sqlite3", self.root)
+        self.addCleanup(db.close)
+        db.save_connection("fixture-routing-1", 1, True, True)
+        service = ArchiveService(
+            Settings(token="test", data_dir=self.root, business_enabled=True), db, SimpleNamespace(id=11)
+        )
+        service.repository.ensure_owner(1)
+        runtime = self.runtime(service)
+        service.use_vault(runtime)
+        self.store = runtime.store
+        self.enrollment = runtime.stack.pairing.enrollment
+        self.identities[1] = self.root / "another.age-key"
+        self.enroll(1)
+
+        async def stream(source, file_id, *, size):
+            yield file_id.encode()
+
+        original = fixture(1, sent_at=int(time.time()) - 1).model_dump(exclude_none=True, by_alias=True)
+        original.pop("document")
+        single = {"file_id": "clip", "file_unique_id": "unique", "file_size": 4, "width": 10, "height": 10}
+        still = dict(single, file_id="jpeg", file_unique_id="poster")
+        sticker = dict(single, type="regular", is_animated=False, is_video=False)
+        live = dict(single, duration=1, photo=[still])
+        cases = [
+            ("animation", dict(single, duration=1), "video/mp4"),
+            ("animation", dict(single, duration=1, mime_type="image/gif"), "image/gif"),
+            ("sticker", sticker, "image/webp"),
+            ("sticker", dict(sticker, is_video=True), "video/webm"),
+            ("sticker", dict(sticker, is_animated=True), "application/x-tgsticker"),
+            ("live_photo", live, "application/vnd.threaddock.live-photo"),
+        ]
+        with patch("archive.vault_runtime.TelegramFiles.stream", stream):
+            for seq, (kind, part, mime) in enumerate(cases, 10):
+                message = Message.model_validate(original | {"message_id": seq, kind: part})
+                self.assertEqual(await service.capture(message, update_id=seq), VaultCaptureResult.STORED, mime)
+                self.assertEqual(await service.capture(message, update_id=seq), VaultCaptureResult.REPEATED)
+            short = Message.model_validate(original | {"message_id": 25, "live_photo": dict(live, file_size=5)})
+            self.assertEqual(await service.capture(short, update_id=25), VaultCaptureResult.FAILED)
+        self.assertFalse(list(runtime.files.root.glob("*.part")))
+        restored = [self.read_media(path) for path in runtime.files.root.glob("*.age")]
+        self.assertCountEqual([row[0]["media"]["mime_type"] for row in restored], [case[2] for case in cases])
+        for header, size, digest in restored:
+            payload = b"TDL1\0\0\0\4jpegclip" if header["media"]["mime_type"] == cases[-1][2] else b"clip"
+            self.assertEqual((size, digest), (len(payload), hashlib.sha256(payload).hexdigest()))
+
+        expiry = runtime.db.execute("SELECT max(expires_at) FROM private_vault_records_v2").fetchone()[0]
+        self.assertIsNotNone(expiry)
+        head = runtime.head()
+        with patch.object(runtime.files, "reconcile_stopped", side_effect=AssertionError):
+            self.assertTrue(await runtime.expire_batch(expiry))
+            self.assertFalse(await runtime.expire_batch(expiry))
+        self.assertEqual(head, runtime.head())
+        self.assertEqual(list(runtime.files.root.glob("*.age")), [])
+        self.assertFalse(runtime.db.execute("SELECT 1 FROM private_vault_records_v2").fetchone())
+
     async def test_source_remains_read_only_and_one_account_restores(self):
         from archive.vault_migrate import migrate
 
@@ -40,9 +107,19 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         self.enroll(1)
         runtime.pause(1)
 
-        async def run(approve=None):
+        async def run(approve=None, *, verify=False):
             with closing(self.cipher.open_existing(self.source, readonly=True)) as src:
-                return await migrate(src, self.blobs, runtime, self.age, 1, approve, clock=lambda: NOW)
+                return await migrate(
+                    src,
+                    self.blobs,
+                    runtime,
+                    self.age,
+                    1,
+                    approve,
+                    clock=lambda: NOW,
+                    approve_source=plan["source"] if approve else None,
+                    verify=verify,
+                )
 
         plan = await run()
         with self.assertRaises(ValueError):
@@ -50,6 +127,7 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         self.assertFalse(runtime.db.execute("SELECT * FROM private_vault_records_v2").fetchall())
         result = await run(plan["recipient"])
         self.assertTrue(result["published"])
+        self.assertTrue((await run(verify=True))["verified"])
         with self.assertRaises(ValueError):
             await run(plan["recipient"])
         self.assertEqual(self.migration.source_fingerprint(self.source), self.snapshot)
@@ -155,3 +233,67 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         self.assertEqual(reopened.account_wrap(1), runtime.account_wrap(1))
         self.assertFalse(reopened.store.paired_status(1).capture_enabled)
         self.assertEqual(reopened.db.execute("SELECT count(*) FROM private_vault_attachments").fetchone()[0], 1)
+
+    async def test_real_encrypted_snapshot_blocked_after_account_erasure(self):
+        import time
+
+        from archive.account_privacy import PENDING, recover_erasures
+        from archive.private_vault_enrollment import VerifiedVaultSession
+        from archive.private_vault_owner_erasure_http import ClearVaultContext
+        from archive.service import ArchiveService
+        from config import Settings
+        from scripts.backup import backup
+        from scripts.restore import restore
+        from storage.database import Database
+
+        env = patch.dict(os.environ, {"PATH": str(self.age.executable.parent) + os.pathsep + os.environ["PATH"]})
+        env.start()
+        self.addCleanup(env.stop)
+        data = self.root / "volume"
+        data.mkdir(mode=0o700)
+        db = Database(data / "threaddock.sqlite3", data)
+        self.addCleanup(db.close)
+        service = ArchiveService(
+            Settings(token="test", data_dir=data, business_enabled=True), db, SimpleNamespace(id=11)
+        )
+        for owner in (1, 2):
+            db.save_connection(f"fixture-routing-{owner}", owner, True, True)
+            service.repository.ensure_owner(owner)
+        runtime = self.runtime(service)
+        service.use_vault(runtime)
+        self.store = runtime.store
+        self.enrollment = runtime.stack.pairing.enrollment
+        identity = self.root / "synthetic.age-key"
+        self.identities[1] = identity
+        self.enroll(1)
+        now = int(time.time())
+        actor = VerifiedVaultSession(1, "b" * 64, now + 90)
+        state = runtime.store.paired_status(1)
+        context = ClearVaultContext(state.vault_id, state.key_epoch, state.consent_epoch)
+        recipients = self.root / "recipients"
+        recipients.write_bytes(self.command(self.age.executable.with_name("age-keygen"), "-y", identity).stdout)
+        snapshot = self.root / "before.tar.age"
+        with self.assertRaises(ValueError):
+            backup(data, self.root / "plain.tar")
+        backup(data, snapshot, recipients=recipients)
+        with self.assertRaises(ValueError):
+            restore(snapshot, self.root / "missing", identity)
+        restore(snapshot, self.root / "before", identity, current_checkpoint=runtime.checkpoint)
+        plan = runtime.clear.prepare(actor, context, now=now)
+        runtime.clear.confirm(actor, plan.confirmation, now=now)
+        db.set_state(PENDING + "1", "1")
+        runtime.db.close()
+        restarted = self.runtime(service)
+        recover_erasures(restarted)
+        self.assertIsNone(restarted.store.paired_status(1))
+        self.assertIsNone(service.repository.owner(1))
+        self.assertIsNotNone(service.repository.owner(2))
+        self.assertIsNone(db.connection_info("fixture-routing-1"))
+        with self.assertRaises(ValueError):
+            restore(snapshot, self.root / "rollback", identity, current_checkpoint=restarted.checkpoint)
+        self.assertFalse((self.root / "rollback").exists())
+        after = self.root / "after.tar.age"
+        backup(data, after, recipients=recipients)
+        restore(after, self.root / "after", identity, current_checkpoint=restarted.checkpoint)
+        restarted.db.close()
+        self.assertIsNone(self.runtime(service).store.paired_status(1))

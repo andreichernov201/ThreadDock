@@ -327,11 +327,11 @@ ARCHIVE_SERVICE_NOTIFICATION_HEADER = "<b>{title}</b>\n{chat}"
 
 ARCHIVE_SERVICE_EMPTY_PREVIEW = "Без текста или подписи"
 
-ARCHIVE_VAULT_ERASE = "Внизу ленты нажмите «Удалить записи Vault» и подтвердите удаление. Сохранение остановится. Переписки Telegram и старый архив останутся без изменений."
-ARCHIVE_VAULT_LOCAL = "В Private Vault доступны лента, поиск и просмотр вложений. Серверный экспорт, статистика и уведомления о содержимом отключены."
+ARCHIVE_VAULT_ERASE = "Откройте архив и выберите «Удалить мои данные». Подтвердите удаление в приложении."
+ARCHIVE_VAULT_LOCAL = "В архиве доступны лента, поиск и просмотр вложений. Серверный экспорт, статистика и уведомления о содержимом отключены."
 ARCHIVE_VAULT_SETUP = "Откройте архив и нажмите «Включить архив». Бот шифрует сообщения перед записью. Доступ привязан к вашему аккаунту Telegram."
 ARCHIVE_VAULT_PAUSED = "Сохранение приостановлено. Откройте архив, чтобы продолжить."
-ARCHIVE_VAULT_ON = "Private Vault включён. Для поиска и управления откройте архив."
+ARCHIVE_VAULT_ON = "Архив включён. Для поиска и управления откройте архив."
 HANDLERS_ARCHIVE_OVERVIEW = "Сохранение: {state}\nTelegram Business: {connection}\n\nВ архив попадают только новые сообщения из разрешённых переписок, пока сохранение включено."
 
 HANDLERS_ARCHIVE_STATE_ENABLED = "включено"
@@ -571,11 +571,11 @@ TELEGRAM_EN = {
     "HANDLERS_ARCHIVE_NOTIFICATIONS_DISABLED": "Notifications are off. Your archiving settings haven’t changed.",
     "HANDLERS_ARCHIVE_NOTIFICATIONS_ENABLED": "Notifications enabled.",
     "HANDLERS_ARCHIVE_NOT_CONNECTED": "disconnected",
-    "ARCHIVE_VAULT_ERASE": "Tap “Erase Vault entries” below the timeline and confirm. Capture will pause. Telegram chats and the old archive will stay unchanged.",
-    "ARCHIVE_VAULT_LOCAL": "Open Private Vault for your timeline, search and media. Server exports, statistics and content notifications are disabled.",
+    "ARCHIVE_VAULT_ERASE": "Open the archive and confirm “Delete my data”.",
+    "ARCHIVE_VAULT_LOCAL": "Open the archive for your timeline, search and media. Server exports, statistics and content notifications are disabled.",
     "ARCHIVE_VAULT_SETUP": "Open the archive and tap “Enable archive”. The bot encrypts messages before storage. Access is linked to your Telegram account.",
     "ARCHIVE_VAULT_PAUSED": "Capture is paused. Open the archive to resume.",
-    "ARCHIVE_VAULT_ON": "Private Vault is on. Open the archive to search or manage it.",
+    "ARCHIVE_VAULT_ON": "Archive is on. Open the archive to search or manage it.",
     "HANDLERS_ARCHIVE_OVERVIEW": "Archiving: {state}\nTelegram Business: {connection}\n\nOnly new messages from permitted chats are saved while archiving is on.",
     "HANDLERS_ARCHIVE_PIN_REQUIRED": "Unlock the archive in the app first.",
     "HANDLERS_ARCHIVE_PRIVATE_ARCHIVE_REQUIRED": "Open your archive in your private chat with the bot.",

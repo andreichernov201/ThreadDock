@@ -118,7 +118,7 @@ class BusinessDedup:
         for row in rows:
             self._pause(row[0], time.time())
             self.connection.execute(
-                "UPDATE jobs SET status='cancelled',retryable=0,error_code='business_duplicate',updated_at=? WHERE id=?",
+                "UPDATE jobs SET status='cancelled',url=CASE WHEN progress=0 THEN '' ELSE url END,retryable=0,error_code='business_duplicate',updated_at=? WHERE id=?",
                 (time.time(), row[0]),
             )
 

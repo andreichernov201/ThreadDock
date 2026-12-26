@@ -28,6 +28,7 @@ from archive.private_vault_paired_http import PairedPrivateVaultHTTP, PairedPriv
 from archive.protected import bound_ref
 from archive.request_limits import RequestLimits
 from archive.sessions import ArchiveLocked, current_owner
+from archive.telegram_identity import TELEGRAM_IDENTITY_MAX_AGE, TelegramIdentityError, verify_telegram_identity
 from archive.timeline_http import timeline_routes
 from archive.timezones import date_bounds
 from core import texts as T
@@ -334,6 +335,17 @@ def create_web_app(
     async def authenticate(request):
         body = await body_json(request, repository)
         user = validate_init_data(body.get("init_data", ""), service.settings.token, max_age=config.init_data_ttl)
+        ttl = config.session_ttl
+        if runtime is not None:
+            # Account sessions must not outlive the signed Telegram assertion,
+            # even on /unlock or /lock where the assertion is not retransmitted.
+            try:
+                identity = verify_telegram_identity(body["init_data"], bot_id=service.bot.id)
+            except TelegramIdentityError:
+                raise web.HTTPUnauthorized() from None
+            ttl = min(ttl, identity.auth_date + TELEGRAM_IDENTITY_MAX_AGE - time.time())
+            if identity.owner_id != user["id"] or ttl <= 0:
+                raise web.HTTPUnauthorized()
         key, now = user["id"], time.monotonic()
         since, count = auth_attempts.get(key, (now, 0))
         if now - since >= 60:
@@ -348,7 +360,7 @@ def create_web_app(
                 raise web.HTTPTooManyRequests(headers={"Retry-After": "1"})
         auth_attempts[key] = (since, count + 1)
         owner = repository.ensure_owner(user["id"], user.get("language_code", "ru"))
-        token, csrf = repository.create_session(user["id"], config.session_ttl)
+        token, csrf = repository.create_session(user["id"], ttl)
         result = {
             "token": token,
             "csrf": csrf,
@@ -357,7 +369,9 @@ def create_web_app(
             "language": owner["language"],
             "user": {"id": user["id"], "first_name": user.get("first_name", "")},
         }
-        if body.get("include_session") is True:
+        if runtime is not None:
+            result["auto_lock"] = owner["auto_lock"]
+        elif body.get("include_session") is True:
             result["session"] = session_payload(owner, result["locked"])
         return web.json_response(result)
 
@@ -412,19 +426,20 @@ def create_web_app(
 
     async def check_pin(request, pin):
         owner = current_owner(request, repository)
-        reserve_attempt(owner["owner_id"])
         if owner["pin_hash"]:
+            reserve_attempt(owner["owner_id"])
             valid = await asyncio.to_thread(verify_pin, pin, owner["pin_hash"], owner["pin_salt"])
             owner = current_owner(request, repository)
             if not valid:
                 raise web.HTTPForbidden(reason="Invalid archive PIN")
-        finish_unlock(request, owner)
+        return owner
 
     @routes.post("/api/unlock")
     async def unlock(request):
         body = await body_json(request, repository)
         async with credential_lock(request):
-            await check_pin(request, body.get("pin", ""))
+            owner = await check_pin(request, body.get("pin", ""))
+            finish_unlock(request, owner)
         return web.json_response({"ok": True})
 
     @routes.post("/api/unlock-biometric")
@@ -476,13 +491,23 @@ def create_web_app(
 
     @routes.post("/api/pin")
     async def pin(request):
-        body = await body_json(request, repository)
+        return await update_pin(request, await body_json(request, repository))
+
+    async def update_pin(request, body, actor=None):
         async with credential_lock(request):
-            await check_pin(request, body.get("current_pin", ""))
+            if actor is not None:
+                vault_access.recheck(request, actor)
+            checked = await check_pin(request, body.get("current_pin", ""))
+            if checked["pin_hash"]:
+                # An incorrect *new* PIN format is not a failed credential check.
+                with repository.db:
+                    repository.db.execute("DELETE FROM archive_unlock_limits WHERE owner_id=?", (checked["owner_id"],))
             new_pin = body.get("new_pin")
             if not isinstance(new_pin, str):
                 raise ValueError(T.ARCHIVE_AUTH_PIN_LENGTH)
             encoded, salt = await asyncio.to_thread(hash_pin, new_pin) if new_pin else (None, None)
+            if actor is not None:
+                vault_access.recheck(request, actor)
             owner, session = current_owner(request, repository), request["session"]
             with repository.db:
                 repository.db.execute(
@@ -904,6 +929,16 @@ def create_web_app(
         from archive.private_vault_owner_erasure_http import private_vault_clear_routes
 
         app.add_routes(private_vault_clear_routes(vault_access, runtime.clear))
+        from archive.account_privacy import privacy_routes
+
+        app.add_routes(privacy_routes(vault_access, runtime))
+
+        @routes.post("/api/private-vault/v2/pin")
+        async def account_pin(request):
+            actor, _, body = await vault_access.authorize(
+                request, protocol="threaddock.account.pin.v1", fields={"current_pin", "new_pin"}
+            )
+            return await update_pin(request, body, actor)
 
         @routes.post("/api/private-vault/v2/account")
         async def account(request):

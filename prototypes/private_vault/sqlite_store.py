@@ -60,6 +60,23 @@ from prototypes.private_vault.erasure_types import (
     RECORD_ERASURE_SCHEMA,
 )
 
+DUE_SCHEMA = """CREATE INDEX IF NOT EXISTS private_vault_due_context
+ ON private_vault_live_history(context_until,vault_id) WHERE retained=0;"""
+
+RETIRED_SCHEMA = """
+CREATE TABLE IF NOT EXISTS private_vault_retired (
+ vault_id TEXT PRIMARY KEY, receipt BLOB NOT NULL CHECK(length(receipt)=32)
+) STRICT, WITHOUT ROWID;
+"""
+
+IMPORT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS private_vault_imports (
+ vault_id TEXT PRIMARY KEY REFERENCES private_vaults(vault_id) ON DELETE CASCADE,
+ source_mac BLOB NOT NULL CHECK(length(source_mac)=32),
+ archive_mac BLOB NOT NULL CHECK(length(archive_mac)=32)
+) STRICT, WITHOUT ROWID;
+"""
+
 EXPERIMENT_SCHEMA = (
     f"""
 CREATE TABLE private_vaults (
@@ -156,6 +173,9 @@ CREATE TABLE private_vault_ordinary_captures (
  FOREIGN KEY (vault_id,record_id) REFERENCES private_vault_attachments(vault_id,record_id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 """
+    + DUE_SCHEMA
+    + RETIRED_SCHEMA
+    + IMPORT_SCHEMA
     + AUTHOR_POLICY_SCHEMA
     + ERASURE_APPLIED_SCHEMA
     + OWNER_CLEAR_SCHEMA
@@ -745,7 +765,7 @@ class SQLiteVaultStore:
         if record is None:
             return None
         rows = self._db.execute(
-            "SELECT * FROM private_vault_attachments WHERE vault_id=? AND parent_id=? LIMIT 2",
+            "SELECT * FROM private_vault_attachments WHERE vault_id=? AND parent_id=? LIMIT 33",
             (ref.vault_id, ref.record_id),
         ).fetchall()
         saved_author = self._db.execute(
@@ -997,7 +1017,9 @@ class SQLiteVaultStore:
             pending.append(ExpiredHiddenObject(vault, record, size))
         return tuple(pending)
 
-    def expire_hidden(self, owner_id: int, vault_id: str, *, now: int, limit: int) -> HiddenExpiryBatch:
+    def expire_hidden(
+        self, owner_id: int, vault_id: str, *, now: int, limit: int, include_retained: bool = False
+    ) -> HiddenExpiryBatch:
         """Delete a bounded set of expired context, leaving a receipt before any file unlink."""
         if (
             not positive_integer(owner_id)
@@ -1019,15 +1041,30 @@ class SQLiteVaultStore:
                    ORDER BY context_until,record_id LIMIT ?""",
                 (vault_id, now, limit - len(pending)),
             ).fetchall()
+            if include_retained:
+                # The authenticated deadline already makes these records unreadable. Reuse
+                # the durable unlink queue without appending one witness event per timer tick.
+                seen = {record for record, _ in expired}
+                for (record,) in self._db.execute(
+                    """SELECT record_id FROM private_vault_records_v2
+                       WHERE vault_id=? AND expires_at<=? ORDER BY expires_at LIMIT ?""",
+                    (vault_id, now, limit - len(pending)),
+                ):
+                    if len(expired) + len(pending) >= limit:
+                        break
+                    if record not in seen:
+                        expired.append((record, None))
             for row in expired:
                 record_id, objects = row
                 linked = self._db.execute(
                     """SELECT record_id,ciphertext_size FROM private_vault_attachments
-                       WHERE vault_id=? AND parent_id=? LIMIT 2""",
+                       WHERE vault_id=? AND parent_id=? LIMIT 33""",
                     (vault_id, record_id),
                 ).fetchall()
-                if len(linked) != objects - 1:
+                if objects is not None and len(linked) != objects - 1:
                     raise VaultAccessDenied("Private expiry attachment inventory changed")
+                if len(linked) > MAX_HIDDEN_SWEEP_BATCH:
+                    raise VaultAccessDenied("Unexpected number of expired attachments")
                 self._db.executemany(
                     "INSERT INTO private_vault_hidden_cleanup VALUES (?,?,?)",
                     ((vault_id, child_id, child_size) for child_id, child_size in linked),

@@ -202,7 +202,7 @@ class MediaPipeline:
                             raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
                         resolved_key = scope.key(render.cache_key(link.cache_key))
                         if resolved_key != cache_key and not link.is_short:
-                            self.database.remember_cache_alias(cache_key, resolved_key, link.url)
+                            self.database.remember_cache_alias(cache_key, resolved_key, link.url, scope=scope)
                             if alias := self.database.get_cache_alias(cache_key):
                                 cache_key = alias[0]
                 await locks.enter_async_context(self.locks.hold(cache_key))
@@ -317,6 +317,7 @@ class MediaPipeline:
                         cache_key,
                         bundle,
                         min(60, self.settings.cache_ttl) if bundle.motion_pending else self.settings.cache_ttl,
+                        scope=scope,
                     )
                 except Exception:
                     remove_directory(target, self.cache)

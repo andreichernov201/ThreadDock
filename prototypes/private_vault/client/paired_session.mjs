@@ -201,6 +201,7 @@ export function createPairedVaultSession(
   return Object.freeze({
     status,
     closeView: discard,
+    invalidateProof() { proof = undefined; },
 
     open({ interactive = false } = {}) {
       if (closing) throw new Error("Private vault session is closing");

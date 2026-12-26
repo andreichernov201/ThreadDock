@@ -202,7 +202,7 @@ jobs:
                   prototypes.crypto_lab.test_protected_migrate tests.test_storage_keys
                   tests.test_telegram_identity tests.test_private_vault_http.SignedPrivateVaultTests
                   tests.test_private_vault_migration_rehearsal
-                  tests.test_private_vault_paired_http.SignedPairedHTTPTests tests.test_private_vault_pilot_composition tests.test_vault_runtime
+                  tests.test_private_vault_paired_http.SignedPairedHTTPTests tests.test_private_vault_pilot_composition tests.test_vault_runtime tests.test_vault_migration_recovery
                   tests.test_private_vault_read_http.CiphertextReadHTTPTests
                   tests.test_private_vault_attachment_http tests.test_private_vault_managed_timeline
                   tests.test_private_vault_saved_migration tests.test_private_vault_migration_import

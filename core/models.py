@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -87,7 +87,7 @@ class Destination:
 @dataclass(frozen=True)
 class Job:
     id: int
-    url: str
+    url: str = field(repr=False)
     media_key: str
     destination: Destination
     mode: DeliveryMode
@@ -95,6 +95,7 @@ class Job:
     progress: int = 0
     render: RenderOptions = RenderOptions()
     from_chat_tool: bool = False
+    publication_digest: str = ""
 
     @property
     def cache_scope(self) -> CacheScope:
@@ -140,7 +141,8 @@ class Asset:
 @dataclass(frozen=True)
 class MediaBundle:
     directory: Path
-    source_url: str
+    # Ephemeral provenance, never needed to serve a cached generation.
+    source_url: str = field(repr=False, compare=False)
     platform: str
     title: str
     video: Asset | None
@@ -195,6 +197,7 @@ class MediaBundle:
         for asset in self.assets:
             asset.path(self.directory)
         data["directory"] = relative
+        data["source_url"] = ""
         return json.dumps(data, ensure_ascii=False)
 
     @staticmethod

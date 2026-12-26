@@ -7,6 +7,7 @@ import json
 import math
 import re
 import sqlite3
+import struct
 import time
 from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import aclosing
@@ -303,8 +304,10 @@ class PairedVaultIntake(VaultTextIntake):
 
     async def capture_media(self, item: CapturedMessage, authorize: Callable[[], None]) -> VaultCaptureResult:
         payload = item["payload"]
+        parts = payload["media"]
+        paired_photo = self.permits is not None and [part["kind"] for part in parts] == ["photo", "live_photo"]
         if (
-            len(payload["media"]) != 1
+            (len(parts) != 1 and not paired_photo)
             or item["captured_from_reply"]
             or (
                 self.permits is None
@@ -317,15 +320,27 @@ class PairedVaultIntake(VaultTextIntake):
             )
         ):
             return VaultCaptureResult.UNSUPPORTED
-        (metadata,) = payload["media"]
-        file_id, size, kind = metadata["file_id"], metadata["size"], metadata["kind"]
-        if (
-            kind not in VAULT_MEDIA_TYPES
-            or not isinstance(file_id, str)
-            or not TELEGRAM_FILE_ID.fullmatch(file_id)
-            or not positive_integer(size)
-            or size > min(self._max_bytes, self._quota_bytes)
+        if any(
+            part["kind"] not in VAULT_MEDIA_TYPES
+            or not isinstance(part["file_id"], str)
+            or not TELEGRAM_FILE_ID.fullmatch(part["file_id"])
+            or not positive_integer(part["size"])
+            for part in parts
         ):
+            return VaultCaptureResult.UNSUPPORTED
+        metadata = parts[-1]
+        kind, filename, mime = metadata["kind"], metadata["filename"], metadata["mime_type"]
+        size = sum(part["size"] for part in parts)
+        prefix = b""
+        if paired_photo:
+            # One authenticated stream and one atomic publication for both originals.
+            # Inside age only: TDL1, uint32 big-endian JPEG length, JPEG, MP4.
+            if parts[0]["size"] >= 2**32 or mime != "video/mp4":
+                return VaultCaptureResult.UNSUPPORTED
+            prefix = struct.pack(">4sI", b"TDL1", parts[0]["size"])
+            filename, mime = "Live Photo", "application/vnd.threaddock.live-photo"
+            size += len(prefix)
+        if size > min(self._max_bytes, self._quota_bytes):
             return VaultCaptureResult.UNSUPPORTED
         try:
             plan = self._plan(item, authorize)
@@ -340,8 +355,8 @@ class PairedVaultIntake(VaultTextIntake):
             media = Attachment(
                 item["owner_id"],
                 plan.ref.record_id,
-                metadata["filename"],
-                metadata["mime_type"],
+                filename,
+                mime,
                 size,
                 payload["protected"],
                 payload["ephemeral"],
@@ -382,7 +397,7 @@ class PairedVaultIntake(VaultTextIntake):
                     recipient,
                     ref,
                     media,
-                    self._chunks(file_id, size, authorize),
+                    self._media_chunks(parts, prefix, authorize),
                     self._attachment_sealer,
                     now=plan.now,
                     max_bytes=self._max_bytes,
@@ -424,6 +439,23 @@ class PairedVaultIntake(VaultTextIntake):
         if self._paired.capture_attachment(plan.ref, now=self._clock(), author=plan.author) != stored:
             raise VaultCaptureDenied("Private capture changed during verification")
         return True
+
+    async def _media_chunks(
+        self, parts: list[dict], prefix: bytes, authorize: Callable[[], None]
+    ) -> AsyncGenerator[bytes, None]:
+        if prefix:
+            authorize()
+            yield prefix
+        for part in parts:
+            remaining = part["size"]
+            async with aclosing(self._chunks(part["file_id"], remaining, authorize)) as chunks:
+                async for chunk in chunks:
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise ValueError("Oversized private media part")
+                    yield chunk
+            if remaining:
+                raise ValueError("Incomplete private media part")
 
     async def _chunks(self, file_id: str, size: int, authorize: Callable[[], None]) -> AsyncGenerator[bytes, None]:
         authorize()

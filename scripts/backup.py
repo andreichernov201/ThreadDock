@@ -315,6 +315,8 @@ def backup(
     require_space: bool = False,
 ) -> None:
     source = source.resolve(strict=True)
+    if (source / "private-vault").exists() and (database_only or recipients is None):
+        raise ValueError("An account archive requires a full encrypted backup")
     stream = destination == Path("-")
     if stream and (recipients is None or keep or database_only):
         raise ValueError("Streaming requires an encrypted full backup without pruning")
