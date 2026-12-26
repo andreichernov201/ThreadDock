@@ -1,0 +1,18 @@
+# Opt-in public Instagram comparison. Apply only to an isolated stack.
+services:
+  bot:
+    environment:
+      APIFY_ALLOWED_USER_IDS: ${APIFY_ALLOWED_USER_IDS:?Set the pilot Telegram user IDs}
+      APIFY_DAILY_RUNS: ${APIFY_DAILY_RUNS:-10}
+  media:
+    environment:
+      MEDIA_APIFY_SOCKET: /run/egress/apify.sock
+  egress:
+    environment:
+      APIFY_API_TOKEN_FILE: /run/secrets/apify_api_token
+    volumes:
+      - type: bind
+        source: ${APIFY_TOKEN_PATH:?Set the path to the scoped Apify token file}
+        target: /run/secrets/apify_api_token
+        read_only: true
+        bind: {create_host_path: false}

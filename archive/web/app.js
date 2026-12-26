@@ -1,6 +1,6 @@
+import { createArchiveClient, UserError } from "./archive-api.js";
 import { catalogs, fill, normalizeLanguage } from "./texts.js";
 import {
-  boundedMediaBlob,
   controlsWithin,
   loadPlaybackControls,
   MediaTooLarge,
@@ -191,142 +191,27 @@ let toastTimer, searchTimer;
 let viewRequest, pollRequest, chatsRequest, timezoneRequest, statisticsView;
 let pageObserver, thumbnailReads, detailRequest, mediaViewer;
 
-class UserError extends Error {
-  constructor(message, supportCode = "") {
-    super(message);
-    this.supportCode = supportCode;
-  }
-}
+const api = createArchiveClient({
+  getSession: () => ({
+    epoch: S.epoch,
+    token: S.token,
+    csrf: S.csrf,
+    language: S.lang,
+    readSignal: S.reads.signal,
+  }),
+  getCopy: () => COPY,
+  onSessionRejected(reason) {
+    if (reason === "locked") {
+      showLock();
+      return;
+    }
+    S.token = "";
+    S.csrf = "";
+    clearPrivate();
+    showLogin();
+  },
+});
 
-function apiError(response, payload) {
-  const keys = {
-    authentication: "SIGN_IN_AGAIN",
-    401: "SIGN_IN_AGAIN",
-    403: "ACCESS_DENIED",
-    404: "ITEM_NOT_FOUND",
-    429: "TRY_LATER",
-    locked: "YOUR_ARCHIVE_IS_LOCKED",
-    not_found: "ITEM_NOT_FOUND",
-    internal: "ACTION_FAILED",
-    pin_incorrect: "PIN_INCORRECT",
-    biometric_invalid: "BIOMETRIC_FAILED",
-    pin_length: "PIN_LENGTH",
-    protected_media: "PROTECTED_FILE",
-    remote_media: "REMOTE_MEDIA",
-    ephemeral_copy_missing: "EPHEMERAL_COPY_MISSING",
-    invalid_query: "INVALID_DETAILS",
-    invalid_body: "INVALID_DETAILS",
-    confirmation_required: "ACTION_FAILED",
-    consent_required: "CONSENT_REQUIRED",
-    export_format: "INVALID_DETAILS",
-    retry_confirmation: "CHECK_TELEGRAM_FIRST",
-    retry_stale: "CHECK_TELEGRAM_FIRST",
-    vault_not_private: "VAULT_NOT_PRIVATE",
-    vault_requirements: "VAULT_REQUIREMENTS",
-    invalid_details: "INVALID_DETAILS",
-    timezone_invalid: "TIMEZONE_INVALID",
-    invalid_request: "INVALID_DETAILS",
-  };
-  const key = Object.hasOwn(keys, payload.message_key)
-    ? keys[payload.message_key]
-    : Object.hasOwn(keys, payload.code)
-    ? keys[payload.code]
-    : undefined;
-  const operation = payload.operation_id ||
-    response.headers.get("X-Operation-Id") || "";
-  const supportCode = /^[a-f0-9]{32}$/.test(operation) ? operation : "";
-  return new UserError(
-    Object.hasOwn(COPY, key) ? COPY[key] : COPY.ACTION_FAILED,
-    supportCode,
-  );
-}
-
-class Client {
-  async request(path, options = {}) {
-    const epoch = S.epoch;
-    const method = options.method || "GET";
-    const signal = options.signal ||
-      (method === "GET" ? S.reads.signal : undefined);
-    const headers = {
-      Authorization: `Bearer ${S.token}`,
-      "X-CSRF-Token": S.csrf,
-      "Accept-Language": S.lang,
-      ...options.headers,
-    };
-    let body = options.body;
-    if (body && !(body instanceof FormData)) {
-      headers["Content-Type"] = "application/json";
-      body = JSON.stringify(body);
-    }
-    const response = await fetch(path, {
-      method,
-      headers,
-      body,
-      credentials: "omit",
-      cache: "no-store",
-      signal,
-    });
-    const data = await response.json().catch(() => null);
-    if (epoch !== S.epoch || signal?.aborted) {
-      throw new DOMException("Stale response", "AbortError");
-    }
-    if (!response.ok) {
-      if (response.status === 423) showLock();
-      if (response.status === 401) {
-        S.token = "";
-        S.csrf = "";
-        clearPrivate();
-        showLogin();
-      }
-      throw apiError(response, data || {});
-    }
-    if (!data) throw new UserError(COPY.ACTION_FAILED);
-    return data;
-  }
-  async media(id, {
-    preview,
-    head,
-    maxBytes = VIEWER_BYTES,
-    signal = S.reads.signal,
-  } = {}) {
-    const epoch = S.epoch;
-    const response = await fetch(
-      `/api/media/${id}/${preview ? "preview" : "file"}`,
-      {
-        method: head ? "HEAD" : "GET",
-        headers: { Authorization: `Bearer ${S.token}` },
-        cache: "no-store",
-        credentials: "omit",
-        signal,
-      },
-    );
-    if (!response.ok) {
-      const result = await response.json().catch(() => ({}));
-      if (epoch !== S.epoch || signal.aborted) {
-        throw new DOMException("Stale response", "AbortError");
-      }
-      if (response.status === 423) showLock();
-      if (response.status === 401) {
-        S.token = "";
-        S.csrf = "";
-        clearPrivate();
-        showLogin();
-      }
-      throw apiError(response, result);
-    }
-    if (epoch !== S.epoch || signal.aborted) {
-      await response.body?.cancel().catch(() => {});
-      throw new DOMException("Stale response", "AbortError");
-    }
-    if (head || response.status === 204) return null;
-    const blob = await boundedMediaBlob(response, maxBytes);
-    if (epoch !== S.epoch || signal.aborted) {
-      throw new DOMException("Stale response", "AbortError");
-    }
-    return blob;
-  }
-}
-const api = new Client();
 function clearToast() {
   clearTimeout(toastTimer);
   for (const selector of ["#toast", "#modal-toast"]) {
@@ -472,6 +357,15 @@ async function bootstrap(meta) {
   S.locked = false;
   S.owner = S.meta.owner;
   setLanguage(S.owner.language);
+  if (S.owner.private_archive_entry) {
+    location.replace(`/private-vault${location.hash}`);
+    return;
+  }
+  if (S.owner.private_archive_pending) {
+    tg?.BackButton?.hide();
+    root.innerHTML = `<div class="boot"><section class="activation"><h1>Private Vault</h1><p>${e(COPY.PRIVATE_ARCHIVE_PENDING)}</p></section></div>`;
+    return;
+  }
   if (!S.owner.enabled) {
     showActivation();
     return;
@@ -772,11 +666,7 @@ function eventRow(item) {
     reply_media: "file",
     protected_media: "file",
   })[kind] || eventGlyph[category] || "chats";
-  const chat = S.chats.find(({ id }) => id === item.chat_id);
-  const name = chatLabel(
-    item.chat_title || chat?.title || COPY.CONVERSATION,
-    item.username ?? chat?.username,
-  );
+  const name = chatLabel(item.chat_title || COPY.CONVERSATION, item.username);
   const attachments = (item.media_kinds ?? []).map(attachmentName).join(" · ");
   const excerpt = item.match_text || item.body || item.match_filenames ||
     (kind === "unknown_deleted"
@@ -848,6 +738,15 @@ function attachmentStatus(media) {
   if (media.status === "remote" && !media.ephemeral) return COPY.IN_TELEGRAM;
   return COPY.MEDIA_UNAVAILABLE;
 }
+function deleteMediaButton(media, compact = false) {
+  if (!/^[a-f0-9]{32}$/.test(media.id)) return "";
+  const label = e(fill(COPY.DELETE_MEDIA_LABEL, media.filename));
+  return `<button type="button" class="${
+    compact ? "icon-button media-delete-icon" : "button danger"
+  }" data-action="delete-media" data-media-id="${media.id}" aria-label="${label}" title="${label}">${
+    icon("trash")
+  }${compact ? "" : e(COPY.DELETE_MEDIA)}</button>`;
+}
 function galleryCard(media) {
   return `<article class="media-card"><button class="media-preview" data-action="media" data-id="${media.id}" aria-label="${
     e(media.filename)
@@ -864,13 +763,15 @@ function galleryCard(media) {
     size(media.size)
   }<span>${e(media.chat_title)}</span></small><span class="badge ${
     media.status === "ready" ? "green" : ""
-  }">${e(attachmentStatus(media))}</span>${mediaLabels(media)}${
+  }">${e(attachmentStatus(media))}</span>${
+    mediaLabels(media)
+  }<div class="gallery-media-actions">${
     media.status !== "ready"
       ? ""
       : `<button class="text-button" data-action="send-media" data-id="${media.id}">${
         e(COPY.SEND_TO_TELEGRAM)
       }</button>`
-  }</div></article>`;
+  }${deleteMediaButton(media, true)}</div></div></article>`;
 }
 function renderGallery() {
   shell(
@@ -1531,11 +1432,13 @@ async function openMessage(id, category, event) {
   ).join("");
   const attachments =
     (message.media || []).map((media) =>
-      `<button class="media-attachment" data-action="media" data-id="${media.id}" data-kind="${
+      `<div class="media-attachment-row"><button class="media-attachment" data-action="media" data-id="${media.id}" data-kind="${
         e(media.kind)
       }">${icon(attachmentGlyph(media.kind))}<span>${e(media.filename)}<small>${
         e(attachmentName(media.kind))
-      } · ${e(attachmentStatus(media))}</small></span>${icon("arrow")}</button>`
+      } · ${e(attachmentStatus(media))}</small></span>${
+        icon("arrow")
+      }</button>${deleteMediaButton(media, true)}</div>`
     ).join("") + (message.unavailable_media || []).map((media) =>
       `<div class="media-attachment unavailable" data-kind="${e(media.kind)}">${
         icon(attachmentGlyph(media.kind))
@@ -1635,6 +1538,11 @@ function pinModal() {
   );
 }
 function deleteModal(kind, id = 0, hasMessage = true) {
+  const media = kind === "media" ? findArchiveMedia(id) : null;
+  if (kind === "media" && !media) {
+    toast(COPY.MEDIA_UNAVAILABLE);
+    return;
+  }
   const actions = {
     all: [COPY.DELETE_ACCOUNT_HINT, COPY.DELETE_ARCHIVE, COPY.ARCHIVE_DELETED],
     history: [
@@ -1657,6 +1565,11 @@ function deleteModal(kind, id = 0, hasMessage = true) {
       COPY.DELETE_RECORD,
       COPY.RECORD_DELETED,
     ],
+    media: [
+      fill(COPY.DELETE_MEDIA_HINT, media?.filename ?? ""),
+      COPY.DELETE_MEDIA,
+      COPY.MEDIA_DELETED,
+    ],
     chat: [
       COPY.DELETE_CHAT_HINT,
       COPY.DELETE_CHAT_HISTORY,
@@ -1669,17 +1582,19 @@ function deleteModal(kind, id = 0, hasMessage = true) {
     fill(
       COPY.DELETEMODAL_TEMPLATE,
       kind,
-      kind === "chat" ? S.chat : id,
+      kind === "chat" ? S.chat : e(id),
       e(hint),
       kind === "chat" ? COPY.DELETE_CHAT_OPTIONS : "",
       e(title),
-      kind === "stats" || !hasMessage
+      kind === "stats" || kind === "media" || !hasMessage
         ? ""
         : `<p>${e(COPY.VAULT_DELETION_HINT)}</p>`,
       e(COPY.CANCEL),
     ),
   );
-  modal.querySelector("#delete-form").outcome = outcome;
+  const form = modal.querySelector("#delete-form");
+  form.outcome = outcome;
+  if (kind === "media") form.querySelector("[autofocus]").focus();
 }
 
 function chatSettings() {
@@ -1782,7 +1697,7 @@ function showUnavailableMedia(media, message) {
       title,
       title === message ? "" : message,
     ),
-    actions,
+    actions + deleteMediaButton(media),
   );
 }
 
@@ -1797,13 +1712,17 @@ function closeMediaViewer() {
   if (viewer.url) URL.revokeObjectURL(viewer.url);
 }
 
+function findArchiveMedia(id) {
+  if (!/^[a-f0-9]{32}$/.test(id)) return null;
+  return (S.view === "gallery" && S.items.find((item) => item.id === id)) ||
+    S.openMessage?.media?.find((item) => item.id === id);
+}
+
 async function previewMedia(id) {
   if (S.locked) return;
 
-  const media = S.items.find((item) => item.id === id) ||
-    S.openMessage?.media?.find((item) => item.id === id);
-
-  if (!media || !/^[a-f0-9]{32}$/.test(id)) {
+  const media = findArchiveMedia(id);
+  if (!media) {
     toast(COPY.MEDIA_UNAVAILABLE);
     return;
   }
@@ -1847,7 +1766,7 @@ async function previewMedia(id) {
     <div class="archive-media-meta"><p>${e(attachmentName(media.kind))} · ${
       e(size(media.size))
     }</p>${mediaLabels(media)}</div>`,
-    download + send,
+    download + send + deleteMediaButton(media),
   );
 
   modal.dataset.view = "media";
@@ -2312,6 +2231,8 @@ document.addEventListener("click", async (event) => {
         Number(button.dataset.id),
         button.dataset.record === "1",
       );
+    } else if (action === "delete-media") {
+      deleteModal("media", button.dataset.mediaId);
     } else if (action === "media") await previewMedia(button.dataset.id);
     else if (action === "send-media") {
       button.disabled = true;
@@ -2622,12 +2543,17 @@ document.addEventListener("submit", async (event) => {
       toast(COPY.SETTINGS_SAVED);
     } else if (form.id === "delete-form") {
       const kind = form.dataset.kind;
+      const mediaId = kind === "media" ? form.dataset.message : "";
+      if (kind === "media" && !/^[a-f0-9]{32}$/.test(mediaId)) {
+        throw new UserError(COPY.MEDIA_UNAVAILABLE);
+      }
       const path = {
         all: "/api/delete-me",
         history: "/api/history/delete",
         stats: "/api/stats/delete",
         message: `/api/messages/${Number(form.dataset.message)}/delete`,
         event: `/api/events/${Number(form.dataset.message)}/delete`,
+        media: `/api/media/${mediaId}/delete`,
         chat: `/api/chats/${Number(form.dataset.message)}/delete`,
       }[kind];
       const confirmation = {
@@ -2636,6 +2562,7 @@ document.addEventListener("submit", async (event) => {
         stats: "reset_statistics",
         message: "delete_message",
         event: "delete_event",
+        media: "delete_media",
         chat: "delete_chat_history",
       }[kind];
       const body = { confirmation };
@@ -2644,9 +2571,42 @@ document.addEventListener("submit", async (event) => {
         body.exclude = data.has("exclude");
       }
       const session = S.token;
-      const result = await api.request(path, { method: "POST", body });
+      const mediaDeletion = kind === "media";
+      const closeButtons = mediaDeletion
+        ? [...modal.querySelectorAll('[data-action="close-modal"]')]
+        : [];
+      if (mediaDeletion) form.setAttribute("aria-busy", "true");
+      for (const close of closeButtons) close.disabled = true;
+      let result;
+      try {
+        result = await api.request(path, {
+          method: "POST",
+          body,
+          signal: mediaDeletion ? AbortSignal.timeout(20000) : undefined,
+        });
+      } catch (error) {
+        if (mediaDeletion && error.name === "TimeoutError") {
+          throw new UserError(COPY.MEDIA_DELETE_UNCONFIRMED);
+        }
+        throw error;
+      } finally {
+        if (mediaDeletion) form.removeAttribute("aria-busy");
+        for (const close of closeButtons) close.disabled = false;
+      }
       if (session !== S.token) return;
+      if (
+        mediaDeletion &&
+        (result.ok !== true || !Number.isSafeInteger(result.events_removed) ||
+          result.events_removed < 0)
+      ) {
+        throw new UserError(COPY.ACTION_FAILED);
+      }
       if (modal.contains(form)) modal.close();
+      if (mediaDeletion && result.events_removed > 0) {
+        form.outcome = result.events_removed === 1
+          ? COPY.MEDIA_AND_EVENT_DELETED
+          : COPY.MEDIA_AND_EVENTS_DELETED;
+      }
       const cleanup = result.vault_pending || result.vault_manual
         ? fill(
           COPY.VAULT_DELETION_STATUS,
@@ -2667,7 +2627,7 @@ document.addEventListener("submit", async (event) => {
           S.openMessage = null;
           document.querySelector("#modal-content").textContent = "";
         }
-        S.meta.deletion = result;
+        if (!mediaDeletion || cleanup) S.meta.deletion = result;
         const epoch = S.epoch;
         S.stats = null;
         renderSkeleton(S.view);
@@ -2904,7 +2864,13 @@ setInterval(async () => {
     if (pollRequest === controller) pollRequest = null;
   }
 }, 10000);
-modal.addEventListener("cancel", () => {
+modal.addEventListener("cancel", (event) => {
+  if (
+    modal.querySelector('#delete-form[data-kind="media"][aria-busy="true"]')
+  ) {
+    event.preventDefault();
+    return;
+  }
   closeMediaViewer();
   detailRequest?.abort();
 });

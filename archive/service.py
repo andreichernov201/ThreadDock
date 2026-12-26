@@ -1,8 +1,6 @@
 """Archive ingestion and a durable outbox, independent of downloader jobs."""
 
 import asyncio
-import html
-import json
 import logging
 import os
 import secrets
@@ -11,8 +9,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import nullcontext
-from datetime import datetime
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import Event
 
@@ -25,7 +22,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, WebAppInfo
+from aiogram.types import FSInputFile, InlineKeyboardMarkup, Message
 
 from archive.blobs import (
     ArchiveBlobStore,
@@ -36,8 +33,19 @@ from archive.blobs import (
     sync_publication,
 )
 from archive.config import PREFETCH_TTL, ArchiveSettings
-from archive.content import message_payload
 from archive.exports import bundle_export, iter_bundle_parts, write_export
+from archive.intake import (
+    VAULT_MEDIA_TYPES,
+    ArchiveIngressRoute,
+    ArchiveIngressRouting,
+    ArchiveWriteMode,
+    CapturedDeletion,
+    VaultCaptureDenied,
+    VaultCaptureResult,
+    captured_messages,
+    private_source_is_ordinary,
+)
+from archive.notifications import ArchiveNotifications, archive_button
 from archive.outbox import VaultTopicBusy, VaultTopicUncertain
 from archive.previews import VideoPreviews
 from archive.protected import (
@@ -96,10 +104,15 @@ class ArchiveService:
         *,
         blob_store: ArchiveBlobStore | ProtectedBlobStore | None = None,
         media_admission: asyncio.BoundedSemaphore | None = None,
+        ingress: ArchiveIngressRouting | None = None,
     ):
         self.settings, self.database, self.bot = settings, database, bot
         self.config = config or ArchiveSettings.from_environment()
         self.repository = ArchiveRepository(database)
+        self._notifications = ArchiveNotifications(self.repository, bot)
+        self._ingress = ingress
+        self._vault_connections_in_flight: dict[int, set[asyncio.Event]] = {}
+        self._vault_authors_in_flight: dict[int, set[asyncio.Event]] = {}
         self.previews = VideoPreviews(
             settings.ffmpeg,
             RemoteMedia.offline_preview(settings, admission=media_admission)
@@ -149,138 +162,302 @@ class ArchiveService:
     def owner_lock(self, owner_id: int) -> asyncio.Lock:
         return self._locks.setdefault(owner_id, asyncio.Lock())
 
-    def connection_changed(self, connection) -> None:
+    def _ingress_mode(self, owner_id: int) -> ArchiveWriteMode | None:
+        try:
+            if self._ingress is None:
+                from archive.private_vault_default import permits_legacy
+
+                return ArchiveWriteMode.LEGACY if permits_legacy(self.repository.db, owner_id) else None
+            mode = self._ingress.mode_for(owner_id)
+        except Exception:
+            return None
+        return mode if isinstance(mode, ArchiveWriteMode) else None
+
+    def legacy_archive_available(self, owner_id: int) -> bool:
+        return self._ingress_mode(owner_id) is ArchiveWriteMode.LEGACY
+
+    def _save_legacy_connection(self, connection) -> None:
         rights = connection.rights.model_dump(exclude_none=True) if connection.rights else {}
         self.repository.save_connection(
             connection.id, connection.user.id, connection.is_enabled, rights, connected_at=connection.date.timestamp()
         )
 
-    async def ensure_connection(self, identifier: str) -> dict | None:
+    def connection_changed(self, connection) -> None:
+        owner_id = connection.user.id
+        for capture in self._vault_connections_in_flight.get(owner_id, ()):
+            capture.set()
+        if self._ingress is not None and self._ingress.invalidate_vault_connection is not None:
+            self._ingress.invalidate_vault_connection(owner_id)
+        if self._ingress_mode(owner_id) is ArchiveWriteMode.LEGACY:
+            self._save_legacy_connection(connection)
+
+    async def ensure_connection(self, identifier: str) -> ArchiveIngressRoute | None:
         info = self.database.connection_info(identifier)
+        connection = None
         if info is None:
             connection = await self.bot.get_business_connection(identifier)
+            if connection.id != identifier:
+                return None
             self.database.save_connection(
                 connection.id,
                 connection.user.id,
                 connection.is_enabled,
                 bool(connection.rights and connection.rights.can_reply),
             )
-            self.connection_changed(connection)
             info = self.database.connection_info(identifier)
-        elif self.repository.connection(info["owner_id"], identifier) is None:
-            connection = await self.bot.get_business_connection(identifier)
-            self.connection_changed(connection)
-        return dict(info) if info and info["enabled"] else None
+        if info is None:
+            return None
+        owner_id = info["owner_id"]
+        mode = self._ingress_mode(owner_id)
+        if mode is ArchiveWriteMode.LEGACY:
+            if connection is None and self.repository.connection(owner_id, identifier) is None:
+                connection = await self.bot.get_business_connection(identifier)
+                if (connection.id, connection.user.id) != (identifier, owner_id):
+                    return None
+                info = self.database.connection_info(identifier)
+                if info is None or info["owner_id"] != owner_id:
+                    return None
+                mode = self._ingress_mode(owner_id)
+            if connection is not None and mode is ArchiveWriteMode.LEGACY:
+                self._save_legacy_connection(connection)
+        return ArchiveIngressRoute(owner_id, mode) if info["enabled"] else None
 
-    async def capture(self, message: Message, *, edited: bool = False, update_id: int | None = None) -> None:
+    def author_policy_changed(self, sender_id: int) -> None:
+        for capture in self._vault_authors_in_flight.get(sender_id, ()):
+            capture.set()
+        if self._ingress is not None and self._ingress.invalidate_vault_author is not None:
+            self._ingress.invalidate_vault_author(sender_id)
+
+    @contextmanager
+    def _vault_authorization(self, owner_id: int, connection_id: str):
+        changed = asyncio.Event()
+        captures = self._vault_connections_in_flight.setdefault(owner_id, set())
+        captures.add(changed)
+        authors = set()
+
+        def authorize(sender_id: int | None) -> None:
+            info = self.database.connection_info(connection_id)
+            if (
+                changed.is_set()
+                or self._ingress_mode(owner_id) is not ArchiveWriteMode.VAULT
+                or self.repository.private_erasure_pending()
+                or info is None
+                or not info["enabled"]
+                or info["owner_id"] != owner_id
+                or self.database.has_other_enabled_connection(owner_id, connection_id)
+                or self.repository.author_excluded(sender_id)
+            ):
+                raise VaultCaptureDenied("Private archive authorization changed")
+            if sender_id is not None and sender_id not in authors:
+                authors.add(sender_id)
+                self._vault_authors_in_flight.setdefault(sender_id, set()).add(changed)
+
+        try:
+            yield authorize
+        finally:
+            for sender_id in authors:
+                authored = self._vault_authors_in_flight[sender_id]
+                authored.remove(changed)
+                if not authored:
+                    del self._vault_authors_in_flight[sender_id]
+            captures.remove(changed)
+            if not captures:
+                del self._vault_connections_in_flight[owner_id]
+
+    @staticmethod
+    def _report_vault_capture(result: VaultCaptureResult, operation: str) -> VaultCaptureResult:
+        if result in {
+            VaultCaptureResult.UNSUPPORTED,
+            VaultCaptureResult.UNRESOLVED,
+            VaultCaptureResult.QUOTA,
+            VaultCaptureResult.DENIED,
+            VaultCaptureResult.TIMEOUT,
+            VaultCaptureResult.FAILED,
+        }:
+            logger.warning("private_archive_ingress result=%s operation=%s", result.value, operation)
+        return result
+
+    async def _capture_vault(
+        self, message: Message, *, owner_id: int, edited: bool, update_id: int | None
+    ) -> VaultCaptureResult:
+        routing = self._ingress
+        if routing is None:
+            return VaultCaptureResult.DENIED
+        if not private_source_is_ordinary(message):
+            return VaultCaptureResult.UNSUPPORTED
+        media = message.content_type in VAULT_MEDIA_TYPES
+        if (
+            (not media and message.content_type != ContentType.TEXT)
+            or (
+                media
+                and (routing.write_vault_media is None or message.media_group_id is not None or message.paid_media)
+            )
+            or message.reply_to_message is not None
+            or message.from_user is None
+            or (edited and message.edit_date is None)
+            or type(update_id) is not int
+            or update_id <= 0
+        ):
+            return VaultCaptureResult.UNSUPPORTED
+        writer = routing.write_vault_media if media else routing.write_vault
+        if writer is None:
+            return VaultCaptureResult.DENIED
+        timeout = routing.media_timeout_seconds if media else routing.text_timeout_seconds
+        try:
+            item = next(
+                captured_messages(
+                    message,
+                    owner_id=owner_id,
+                    edited=edited,
+                    update_id=update_id,
+                    author_excluded=self.repository.author_excluded,
+                ),
+                None,
+            )
+            if item is None:
+                return VaultCaptureResult.EXCLUDED
+            payload = item["payload"]
+            if len(payload["media"]) != int(media) or payload["ephemeral"] or payload["protected"]:
+                return VaultCaptureResult.UNSUPPORTED
+
+            connection_id, sender_id = item["connection_id"], item["sender_id"]
+
+            with self._vault_authorization(owner_id, connection_id) as check:
+
+                def authorize() -> None:
+                    check(sender_id)
+
+                authorize()
+                async with asyncio.timeout(timeout):
+                    result = await writer(item, authorize)
+            return result if isinstance(result, VaultCaptureResult) else VaultCaptureResult.FAILED
+        except VaultCaptureDenied:
+            return VaultCaptureResult.DENIED
+        except TimeoutError:
+            return VaultCaptureResult.TIMEOUT
+        except Exception:
+            # Do not log exceptions that may contain the incoming update or media reference.
+            return VaultCaptureResult.FAILED
+
+    async def capture(
+        self, message: Message, *, edited: bool = False, update_id: int | None = None
+    ) -> VaultCaptureResult | None:
         if (
             not message.business_connection_id
             or message.chat.type != "private"
             or not self.settings.business_enabled
             or (self.settings.business_chats and message.chat.id not in self.settings.business_chats)
         ):
-            return
+            return None
         if message.sender_business_bot:
-            return
+            return None
         # Telegram sends live-location movement and stopping as edits. A stopped
         # update can omit live_period; a static pin has no editable coordinates.
         if edited and message.content_type == ContentType.LOCATION:
-            return
-        info = await self.ensure_connection(message.business_connection_id)
-        if not info:
-            return
-        owner_id = info["owner_id"]
+            return None
+        route = await self.ensure_connection(message.business_connection_id)
+        if route is None:
+            return None
+        owner_id = route.owner_id
+        operation = "edit" if edited else "message"
+        if route.mode is ArchiveWriteMode.VAULT:
+            # Observe only the actual private participant, not arbitrary replied/forwarded authors.
+            if message.from_user and not message.from_user.is_bot and message.from_user.id == message.chat.id:
+                self.database.touch_business_chat(
+                    message.business_connection_id, message.chat.id, message.date.timestamp()
+                )
+            result = await self._capture_vault(message, owner_id=owner_id, edited=edited, update_id=update_id)
+            return self._report_vault_capture(result, operation)
+        if route.mode is not ArchiveWriteMode.LEGACY:
+            return self._report_vault_capture(VaultCaptureResult.DENIED, operation)
+
         if message.from_user and message.from_user.id != owner_id and not message.from_user.is_bot:
             self.database.touch_business_chat(message.business_connection_id, message.chat.id, message.date.timestamp())
         owner = self.repository.owner(owner_id)
         if not owner or not owner["enabled"] or owner["paused"]:
-            return
-        title = (
-            " ".join(part for part in (message.chat.first_name, message.chat.last_name) if part)
-            or message.chat.title
-            or str(message.chat.id)
-        )
-        for item in (message, message.reply_to_message):
-            if (
-                item is None
-                or item.chat.id != message.chat.id
-                or item.sender_business_bot
-                or item.message_id <= 0
-                or item.business_connection_id not in {None, message.business_connection_id}
-            ):
-                continue
-            if self.repository.author_excluded(item.from_user.id if item.from_user else None):
-                continue
-            sent_at = item.date.timestamp()
-            edited_at = item.edit_date
-            if isinstance(edited_at, datetime):
-                edited_at = edited_at.timestamp()
-            from_reply = item is message.reply_to_message
-            if from_reply and edited_at is not None and item.content_type == ContentType.LOCATION:
-                continue
-            payload = message_payload(item)
-            message_id = self.repository.ingest(
-                owner_id=owner_id,
-                connection_id=message.business_connection_id,
-                source_chat_id=message.chat.id,
-                title=title[:250],
-                username=message.chat.username or "",
-                telegram_id=item.message_id,
-                sent_at=sent_at,
-                changed_at=edited_at if edited_at is not None else sent_at,
-                outgoing=bool(item.from_user and item.from_user.id == owner_id),
-                sender_id=item.from_user.id if item.from_user else None,
-                media_group=item.media_group_id,
-                payload=payload,
-                captured_from_reply=from_reply,
-                edited_update=item.edit_date is not None if from_reply else edited,
-                update_id=None if from_reply else update_id,
-            )
-            if message_id and payload["media"] and (payload["ephemeral"] or from_reply):
+            return None
+        for item in captured_messages(
+            message,
+            owner_id=owner_id,
+            edited=edited,
+            update_id=update_id,
+            author_excluded=self.repository.author_excluded,
+        ):
+            message_id = self.repository.ingest(**item)
+            payload = item["payload"]
+            if message_id and payload["media"] and (payload["ephemeral"] or item["captured_from_reply"]):
                 self._urgent_ready.set()
+        return None
 
-    async def deleted(self, event) -> None:
+    async def deleted(self, event, *, update_id: int | None = None) -> VaultCaptureResult | None:
         if (
             event.chat.type != "private"
             or not self.settings.business_enabled
             or (self.settings.business_chats and event.chat.id not in self.settings.business_chats)
         ):
-            return
-        info = await self.ensure_connection(event.business_connection_id)
-        if info:
-            title = " ".join(part for part in (event.chat.first_name, event.chat.last_name) if part) or str(
-                event.chat.id
-            )
-            self.repository.delete_messages(
-                info["owner_id"],
-                event.business_connection_id,
-                event.chat.id,
-                event.message_ids,
-                title,
-                event.chat.username or "",
-            )
-
-    def web_button(self, text: str | None = None, *, chat_id: int = 0, message_id: int = 0):
-        if not self.config.public_url:
             return None
-        return InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text=text or T.text("ARCHIVE_SERVICE_OPEN_ARCHIVE"),
-                        web_app=WebAppInfo(
-                            url=self.config.public_url
-                            + (
-                                f"/?chat={chat_id}&message={message_id}"
-                                if message_id
-                                else f"/?chat={chat_id}"
-                                if chat_id
-                                else "/"
-                            )
-                        ),
-                    )
-                ]
-            ]
+        route = await self.ensure_connection(event.business_connection_id)
+        if route is None:
+            return None
+        title = " ".join(part for part in (event.chat.first_name, event.chat.last_name) if part) or str(event.chat.id)
+        if route.mode is ArchiveWriteMode.VAULT:
+            result = await self._delete_vault(event, route.owner_id, title, update_id)
+            return self._report_vault_capture(result, "delete")
+        if route.mode is not ArchiveWriteMode.LEGACY:
+            return self._report_vault_capture(VaultCaptureResult.DENIED, "delete")
+        self.repository.delete_messages(
+            route.owner_id,
+            event.business_connection_id,
+            event.chat.id,
+            event.message_ids,
+            title,
+            event.chat.username or "",
+        )
+        return None
+
+    async def _delete_vault(self, event, owner_id: int, title: str, update_id: int | None) -> VaultCaptureResult:
+        routing = self._ingress
+        if (
+            routing is None
+            or routing.delete_vault is None
+            or type(update_id) is not int
+            or update_id <= 0
+            or not 1 <= len(event.message_ids) <= 100
+            or any(type(value) is not int or value <= 0 for value in event.message_ids)
+        ):
+            return VaultCaptureResult.UNSUPPORTED
+        outcomes = set()
+        try:
+            with self._vault_authorization(owner_id, event.business_connection_id) as authorize:
+                authorize(None)
+                async with asyncio.timeout(routing.text_timeout_seconds):
+                    for telegram_id in dict.fromkeys(event.message_ids):
+                        item = CapturedDeletion(
+                            owner_id,
+                            event.business_connection_id,
+                            event.chat.id,
+                            telegram_id,
+                            title[:250],
+                            event.chat.username or "",
+                            update_id,
+                        )
+                        outcomes.add(await routing.delete_vault(item, authorize))
+        except VaultCaptureDenied:
+            return VaultCaptureResult.DENIED
+        except TimeoutError:
+            return VaultCaptureResult.TIMEOUT
+        except Exception:
+            return VaultCaptureResult.FAILED
+        for result in (VaultCaptureResult.UNRESOLVED, VaultCaptureResult.STORED, VaultCaptureResult.REPEATED):
+            if result in outcomes:
+                return result
+        return VaultCaptureResult.FAILED
+
+    def web_button(
+        self, text: str | None = None, *, chat_id: int = 0, message_id: int = 0
+    ) -> InlineKeyboardMarkup | None:
+        return archive_button(
+            self.config.public_url, text, chat_id=chat_id if chat_id or message_id else None, message_id=message_id
         )
 
     def start(self) -> None:
@@ -412,7 +589,7 @@ class ArchiveService:
                         if delay:
                             self.repository.task_status(identifier, "pending", delay=delay)
                             return
-                        await self._notify(task, owner)
+                        await self._notifications.send(task, owner, public_url=self.config.public_url)
                     elif task["kind"] in {"media", "prefetch"}:
                         media_id = task["payload"]["media_id"]
                         if media_id in self._media_in_flight:
@@ -480,162 +657,6 @@ class ArchiveService:
             self.repository.task_status(identifier, "failed", code=code)
             self.repository.record_error(code)
             logger.error("archive_task=%s kind=%s code=%s", identifier, task["kind"], code)
-
-    async def _notify(self, task: dict, owner: dict):
-        if not owner["notify_enabled"] or owner["paused"]:
-            return
-        event_ids = task["payload"]["event_ids"]
-        rows = [
-            self.repository.db.execute(
-                "SELECT e.*,c.title,c.muted,COALESCE(v.body,m.body) AS body,v.payload AS version_payload FROM archive_events e JOIN archive_chats c ON c.id=e.chat_id LEFT JOIN archive_messages m ON m.id=e.message_id LEFT JOIN archive_versions v ON v.id=e.version_id AND v.owner_id=e.owner_id WHERE e.owner_id=? AND e.id=?",
-                (owner["owner_id"], event),
-            ).fetchone()
-            for event in event_ids
-        ]
-        notices = {
-            "edited": ("notify_edits", T.text("ARCHIVE_SERVICE_MESSAGE_EDITED")),
-            "deleted": ("notify_deletes", T.text("ARCHIVE_SERVICE_MESSAGE_DELETED")),
-            "unknown_deleted": ("notify_deletes", T.text("ARCHIVE_SERVICE_UNKNOWN_DELETION")),
-            "keyword": ("notify_keywords", T.text("ARCHIVE_SERVICE_KEYWORD_MATCH")),
-            "reply_media": ("notify_enabled", T.text("ARCHIVE_SERVICE_EPHEMERAL")),
-            "view_once": ("notify_enabled", T.text("ARCHIVE_SERVICE_VIEW_ONCE")),
-            "protected_media": ("notify_enabled", T.text("ARCHIVE_SERVICE_PROTECTED_ATTACHMENT")),
-        }
-        rows = [
-            row
-            for row in rows
-            if row and not row["muted"] and row["kind"] in notices and owner[notices[row["kind"]][0]]
-        ]
-        if not rows:
-            return
-        # Coalesce pending deletion notices from this chat into the current request.
-        batch_ids = [task["id"]]
-        if rows[0]["kind"] in {"deleted", "unknown_deleted"}:
-            more = self.repository.db.execute(
-                "SELECT * FROM archive_tasks WHERE owner_id=? AND kind='notify' AND status='pending' AND available_at<=? ORDER BY id LIMIT 100",
-                (owner["owner_id"], time.time() + 1),
-            ).fetchall()
-            for pending in more:
-                events = json.loads(pending["payload"])["event_ids"]
-                candidates = [
-                    self.repository.db.execute(
-                        "SELECT e.*,c.title,c.muted,COALESCE(v.body,m.body) AS body FROM archive_events e JOIN archive_chats c ON c.id=e.chat_id LEFT JOIN archive_messages m ON m.id=e.message_id LEFT JOIN archive_versions v ON v.id=e.version_id AND v.owner_id=e.owner_id WHERE e.owner_id=? AND e.id=?",
-                        (owner["owner_id"], event),
-                    ).fetchone()
-                    for event in events
-                ]
-                if candidates and all(
-                    row and row["chat_id"] == rows[0]["chat_id"] and row["kind"] in {"deleted", "unknown_deleted"}
-                    for row in candidates
-                ):
-                    rows.extend(candidates)
-                    batch_ids.append(pending["id"])
-        kind = rows[0]["kind"]
-        title = notices[kind][1]
-        if len(rows) > 1:
-            title = T.text("ARCHIVE_SERVICE_DELETED_COUNT").format(value1=len(rows))
-        elif (
-            kind in {"reply_media", "view_once"}
-            and not self.repository.db.execute(
-                "SELECT 1 FROM archive_media WHERE owner_id=? AND message_id=? AND ephemeral=1",
-                (owner["owner_id"], rows[0]["message_id"]),
-            ).fetchone()
-        ):
-            title = T.text(
-                "ARCHIVE_SERVICE_VIEW_ONCE_UNAVAILABLE"
-                if kind == "view_once"
-                else "ARCHIVE_SERVICE_EPHEMERAL_UNAVAILABLE"
-            )
-        text = T.text("ARCHIVE_SERVICE_NOTIFICATION_HEADER").format(
-            title=html.escape(title), chat=html.escape(rows[0]["title"])
-        )
-        if not owner["hide_content"]:
-            if kind == "edited":
-                text += self._edit_notice(rows[0], owner["owner_id"])
-            else:
-                previews = [html.escape(row["body"].strip()[:500]) for row in rows[:4] if (row["body"] or "").strip()]
-                if previews:
-                    text += "\n\n" + "\n\n".join(previews)
-        if kind == "keyword":
-            text += "\n" + html.escape(
-                T.text("ARCHIVE_REASON_MATCHES").format(words=", ".join(json.loads(rows[0]["payload"])["matches"]))
-            )
-        buttons = []
-        if self.config.public_url and kind != "keyword":
-            buttons.append(
-                [
-                    InlineKeyboardButton(
-                        text=T.text("ARCHIVE_SERVICE_OPEN_ARCHIVE"),
-                        web_app=WebAppInfo(
-                            url=f"{self.config.public_url}/?chat={rows[0]['chat_id']}"
-                            + (f"&message={rows[0]['message_id']}" if len(rows) == 1 and rows[0]["message_id"] else "")
-                        ),
-                    )
-                ]
-            )
-        for job_id in batch_ids:
-            self.repository.task_status(job_id, "sending")
-        try:
-            await self.bot.send_message(
-                owner["owner_id"],
-                text,
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None,
-            )
-        except TelegramRetryAfter as error:
-            for job_id in batch_ids:
-                self.repository.task_status(job_id, "pending", code="rate_limit", delay=error.retry_after + 1)
-            raise
-        except (TelegramNetworkError, TelegramServerError, TimeoutError, asyncio.CancelledError):
-            for job_id in batch_ids:
-                self.repository.task_status(job_id, "uncertain", code="notification_uncertain")
-            raise
-        except TelegramAPIError:
-            for job_id in batch_ids:
-                self.repository.task_status(job_id, "failed", code="notification_rejected")
-            raise
-        for job_id in batch_ids[1:]:
-            self.repository.task_status(job_id, "done")
-
-    def _edit_notice(self, row, owner_id: int) -> str:
-        previous = self.repository.previous_version(owner_id, row["message_id"], row["version_id"])
-        current_payload = json.loads(row["version_payload"] or "{}")
-        previous_payload = json.loads(previous["payload"]) if previous else {}
-        before = previous["body"] if previous else ""
-        after = row["body"] or ""
-        prefix = tail = 0
-        if previous and before != after:
-            prefix = len(os.path.commonprefix((before, after)))
-            tail = len(os.path.commonprefix((before[prefix:][::-1], after[prefix:][::-1])))
-        start = max(0, prefix - 80)
-        before_span = (prefix, len(before) - tail) if previous and before != after else (0, 0)
-        after_span = (prefix, len(after) - tail) if previous and before != after else (0, 0)
-        return T.text("ARCHIVE_SERVICE_EDIT_COMPARISON").format(
-            before=self._edit_preview(before, previous_payload, start, before_span)
-            if previous
-            else html.escape(T.text("ARCHIVE_SERVICE_PREVIOUS_MISSING")),
-            after=self._edit_preview(after, current_payload, start, after_span),
-        )
-
-    @staticmethod
-    def _edit_preview(body: str, payload: dict, start: int, changed: tuple[int, int]) -> str:
-        end = min(len(body), start + 320)
-        left, right = max(start, changed[0]), min(end, changed[1])
-        excerpt = html.escape(body[start:end])
-        if left < right:
-            excerpt = (
-                html.escape(body[start:left])
-                + "<b>"
-                + html.escape(body[left:right])
-                + "</b>"
-                + html.escape(body[right:end])
-            )
-        if start:
-            excerpt = "…" + excerpt
-        if end < len(body):
-            excerpt += "…"
-        names = ", ".join(item["filename"] for item in payload.get("media", []))
-        return "\n".join(filter(None, (excerpt, html.escape(names[:120])))) or T.text("ARCHIVE_SERVICE_EMPTY_PREVIEW")
 
     async def _save_media(self, task: dict, owner: dict):
         prefetch = task["kind"] == "prefetch"
@@ -1033,7 +1054,7 @@ class ArchiveService:
 
     async def _export(self, task: dict, owner: dict) -> dict:
         owner_id = owner["owner_id"]
-        if not self.repository.export_authorized(owner_id, task["id"]):
+        if not self.legacy_archive_available(owner_id) or not self.repository.export_authorized(owner_id, task["id"]):
             raise MediaError(T.text("ARCHIVE_SERVICE_EXPORT_INVALIDATED"), code="export_invalidated")
         folder = self.safe_path(Path("exports") / str(owner_id) / uuid.uuid4().hex, self.exports)
         with self.scratch.directory(EXPORT_BYTES) if self.scratch else nullcontext(folder) as workspace:
@@ -1048,7 +1069,11 @@ class ArchiveService:
         sent = 0
 
         def authorize():
-            if stopped.is_set() or not self.repository.export_authorized(owner_id, task["id"]):
+            if (
+                stopped.is_set()
+                or not self.legacy_archive_available(owner_id)
+                or not self.repository.export_authorized(owner_id, task["id"])
+            ):
                 stopped.set()
                 raise MediaError(T.text("ARCHIVE_SERVICE_EXPORT_INVALIDATED"), code="export_invalidated")
 
@@ -1172,6 +1197,66 @@ class ArchiveService:
             for path, owner, identifier, size in rows
         }
 
+    def cleanup_deleted_media(self, owner_id: int, media: dict) -> None:
+        """Remove only unreferenced files from a committed attachment deletion."""
+        db = self.repository.db
+        identifier = media.get("id")
+        if db.in_transaction or media.get("owner_id") != owner_id or not isinstance(identifier, str):
+            return
+        try:
+            ref = BlobRef(owner_id, identifier, 0)
+        except (TypeError, ValueError):
+            return
+        if (
+            identifier in self._media_in_flight
+            or db.execute("SELECT 1 FROM archive_media WHERE id=?", (identifier,)).fetchone()
+        ):
+            return
+
+        # A pinned promotion can leave a canonical blob before local_path is committed.
+        for parent in (self.blobs, self.prefetch_cache):
+            try:
+                path = self._media_path(media, parent)
+            except (OSError, ValueError):
+                logger.warning("archive_cleanup deferred_local_file")
+                continue
+            self._cleanup_deleted_path(owner_id, path, parent)
+
+        legacy = media.get("local_path")
+        if self.protected is None and isinstance(legacy, str) and legacy != ref.relative:
+            try:
+                path = self.safe_path(legacy, self.blobs / str(owner_id))
+            except (OSError, ValueError):
+                logger.warning("archive_cleanup deferred_local_file")
+                return
+            self._cleanup_deleted_path(owner_id, path, self.blobs)
+
+    def _cleanup_deleted_path(self, owner_id: int, path: Path, parent: Path) -> None:
+        directory = parent / str(owner_id)
+        if path.parent != directory:
+            return
+        identifier = path.name.split(".", 1)[0]
+        if identifier in self._media_in_flight:
+            return
+        relative = path.relative_to(self.root).as_posix()
+        # Older rows can share a local filename; preserve a live canonical location as well.
+        if self.repository.db.execute(
+            "SELECT 1 FROM archive_media WHERE local_path=? OR (owner_id=? AND id=?) LIMIT 1",
+            (relative, owner_id, identifier),
+        ).fetchone():
+            return
+        if self._unlink_orphan(path, directory):
+            self.previews.forget(path)
+
+    def _unlink_orphan(self, path: Path, parent: Path) -> bool:
+        try:
+            self.safe_path(path.relative_to(self.root), parent).unlink(missing_ok=True)
+        except (OSError, ValueError):
+            # Leave it unindexed for the same maintenance sweep, without exposing a path.
+            logger.warning("archive_cleanup deferred_local_file")
+            return False
+        return True
+
     def cleanup_owner_blobs(self, owner_id: int):
         folder = self.blobs / str(owner_id)
         known = self._retained_blob_paths(owner_id)
@@ -1198,7 +1283,7 @@ class ArchiveService:
                 and path.name.split(".", 1)[0] not in self._media_in_flight
                 and (path.parent.name, path.name) not in known
             ):
-                self.safe_path(path.relative_to(self.root), self.prefetch_cache).unlink(missing_ok=True)
+                self._unlink_orphan(path, self.prefetch_cache)
 
     def _maintain_prefetch_cache(self, now: float, *, reconcile: bool = False) -> None:
         rows = self.repository.db.execute(
@@ -1327,14 +1412,17 @@ class ArchiveService:
         self._maintain_prefetch_cache(now)
         known = self._retained_blob_paths()
         for path in self.blobs.glob("*/*"):
-            if (
-                path.is_file()
-                and not path.is_symlink()
-                and path.relative_to(self.root).as_posix() not in known
-                and path.name.split(".", 1)[0] not in self._media_in_flight
-                and path.stat().st_mtime < now - 3600
-            ):
-                self.safe_path(path.relative_to(self.root), self.blobs).unlink()
+            try:
+                if (
+                    path.is_file()
+                    and not path.is_symlink()
+                    and path.relative_to(self.root).as_posix() not in known
+                    and path.name.split(".", 1)[0] not in self._media_in_flight
+                    and path.stat().st_mtime < now - 3600
+                ):
+                    self._unlink_orphan(path, self.blobs)
+            except OSError:
+                continue
         self.previews.forget_missing()
         for parent in (self.exports, self.uploads):
             for path in parent.glob("*/*"):

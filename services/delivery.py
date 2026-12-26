@@ -22,7 +22,7 @@ from core import texts as T
 from core.errors import MediaError, MissingAsset
 from core.models import Asset, Destination, Job, MediaBundle
 from core.scheduling import upload_timeout
-from services.access import sender_permitted
+from services.access import business_delivery_permitted, job_origin_permitted, sender_permitted
 from services.comments import comment_caption
 from services.cookies import job_permitted
 from storage.database import Database
@@ -103,11 +103,7 @@ class TelegramDelivery:
 
     def permitted(self, destination: Destination) -> bool:
         if destination.business_id:
-            return (
-                self.settings.business_enabled
-                and (not self.settings.business_chats or destination.chat_id in self.settings.business_chats)
-                and self.database.business_can_send(destination.business_id, destination.chat_id)
-            )
+            return business_delivery_permitted(self.settings, self.database, destination)
         if destination.chat_id < 0:
             return self.database.group_enabled(destination.chat_id, self.settings.groups_enabled)
         return True
@@ -117,12 +113,12 @@ class TelegramDelivery:
             await self.bot.send_message(**target_options(destination), text=text, reply_markup=markup)
 
     def cached(self, job: Job) -> MediaBundle | None:
-        if not job_permitted(self.settings, job):
+        if not job_permitted(self.settings, job) or not job_origin_permitted(self.settings, self.database, job):
             return None
         return self.database.get_delivery_cache(self.bot.id, job.cache_key, job.mode)
 
     def _check_send(self, job: Job) -> float:
-        if not job_permitted(self.settings, job):
+        if not job_permitted(self.settings, job) or not job_origin_permitted(self.settings, self.database, job):
             raise MediaError(T.text("SERVICES_DELIVERY_PERMISSION_REVOKED"), code="permission_revoked")
         remaining = self.database.request_remaining(job.id, self.settings.request_timeout)
         if remaining <= 0:
@@ -178,6 +174,7 @@ class TelegramDelivery:
             raise MediaError("", code="business_standby")
         if (
             not job_permitted(self.settings, job)
+            or not job_origin_permitted(self.settings, self.database, job)
             or not self.permitted(job.destination)
             or not await sender_permitted(self.bot, self.database, job.destination)
         ):
@@ -250,8 +247,10 @@ class TelegramDelivery:
                     )
                     budget = min(2.0, self.database.request_remaining(job.id, self.settings.request_timeout))
                     async with asyncio.timeout(budget):
-                        if self.permitted(job.destination) and await sender_permitted(
-                            self.bot, self.database, job.destination
+                        if (
+                            self.permitted(job.destination)
+                            and job_origin_permitted(self.settings, self.database, job)
+                            and await sender_permitted(self.bot, self.database, job.destination)
                         ):
                             await self.bot.send_message(
                                 **options,

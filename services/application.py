@@ -9,11 +9,20 @@ from typing import TYPE_CHECKING
 from aiogram import Bot
 from aiogram.types import BusinessConnection, Message
 
+from archive.intake import ArchiveIngressRouting
 from archive.service import ArchiveService
 from config import Settings
 from core import texts as T
-from core.models import CacheScope, DeliveryMode, Destination, RenderOptions
-from services.access import sender_permitted
+from core.errors import MediaError
+from core.models import CHAT_TOOL_DOWNLOAD_PREFIX, CacheScope, DeliveryMode, Destination, RenderOptions
+from services.access import (
+    business_requester_permitted,
+    chat_tool_route_permitted,
+    confirmed_business_peer,
+    sender_permitted,
+    strict_business_owner,
+)
+from services.chat_tools.runtime import ChatTools
 from services.cookies import private_scope
 from services.delivery import TelegramDelivery
 from services.http import PublicHttp
@@ -41,6 +50,8 @@ class Application:
         executor: MediaExecutor | None = None,
         media_root: Path | None = None,
         blob_store: "ProtectedBlobStore | None" = None,
+        archive_ingress: ArchiveIngressRouting | None = None,
+        private_archive_default: bool = False,
     ):
         if settings.storage_mode == "sqlcipher":
             from archive.encrypted_blobs import EncryptedBlobs
@@ -53,9 +64,21 @@ class Application:
         self.inline_videos = InlineVideos(settings, database, bot, self.pipeline)
         self.queue = JobQueue(settings, database, self.pipeline, self.delivery)
         self.archive = ArchiveService(
-            settings, database, bot, blob_store=blob_store, media_admission=self.pipeline.admission
+            settings,
+            database,
+            bot,
+            blob_store=blob_store,
+            media_admission=self.pipeline.admission,
+            ingress=archive_ingress,
         )
+        if private_archive_default:
+            from archive.private_vault_default import default_ingress
+
+            if archive_ingress is not None:
+                raise ValueError("Default private archive needs one trusted composition")
+            self.archive._ingress = default_ingress(self.archive.repository.db)
         self.accepting = True
+        self.chat_tools = ChatTools(self) if settings.chat_tools_enabled else None
 
     def telegram_language(self, user, *, private: bool = False) -> str:
         owner = self.archive.repository.owner(user.id) if user and private else None
@@ -69,6 +92,8 @@ class Application:
             bool(connection.rights and connection.rights.can_reply),
         )
         self.archive.connection_changed(connection)
+        if self.chat_tools is not None:
+            self.chat_tools.connection_changed(connection.id)
 
     async def destination(self, message: Message) -> Destination | None:
         if not message.from_user or message.from_user.is_bot or message.sender_business_bot:
@@ -85,13 +110,24 @@ class Application:
                 info = self.database.connection_info(identifier)
             if not info or not info["enabled"] or not info["can_reply"]:
                 return None
-            if info["owner_id"] != message.from_user.id:
+            owner = info["owner_id"]
+            strict = strict_business_owner(self.settings, owner)
+            if owner != message.from_user.id:
+                if strict and not confirmed_business_peer(
+                    message, owner, message.chat.id, identifier, current_update=True
+                ):
+                    return None
                 self.database.touch_business_chat(identifier, message.chat.id, message.date.timestamp())
-            else:
+            if not business_requester_permitted(
+                self.settings, owner, message.chat.id, message.from_user.id, message.message_thread_id
+            ):
+                return None
+            if owner == message.from_user.id:
                 # Outgoing messages do not extend Telegram's incoming-message window.
                 reply = message.reply_to_message
-                if reply and reply.from_user and reply.from_user.id != info["owner_id"] and not reply.from_user.is_bot:
-                    self.database.touch_business_chat(identifier, message.chat.id, reply.date.timestamp())
+                if reply and reply.from_user and reply.from_user.id != owner and not reply.from_user.is_bot:
+                    if not strict or confirmed_business_peer(reply, owner, message.chat.id, identifier):
+                        self.database.touch_business_chat(identifier, message.chat.id, reply.date.timestamp())
                 if not self.database.business_can_send(identifier, message.chat.id):
                     return None
         elif message.chat.type in {"group", "supergroup"}:
@@ -121,11 +157,24 @@ class Application:
         mode: DeliveryMode | None = None,
         direct: bool = False,
         inline_ticket: str | None = None,
+        from_chat_tool: bool = False,
     ) -> tuple[int, list[str]]:
+        if from_chat_tool:
+            if direct or inline_ticket:
+                raise ValueError("Chat Tools downloads must use the public chat-scoped queue")
+            if not chat_tool_route_permitted(self.settings, self.database, destination):
+                raise MediaError(T.text("SERVICES_DELIVERY_PERMISSION_REVOKED"), code="permission_revoked")
         errors: list[str] = []
         requests = []
+        prefix = CHAT_TOOL_DOWNLOAD_PREFIX if from_chat_tool else "message:"
         seen: set[str] = set()
         connection = self.database.connection_info(destination.business_id) if destination.business_id else None
+        if (
+            connection
+            and strict_business_owner(self.settings, connection["owner_id"])
+            and not self.delivery.permitted(destination)
+        ):
+            return 0, []
         scope, subject = (
             ("group", destination.chat_id)
             if destination.chat_id < 0
@@ -149,7 +198,7 @@ class Application:
             if link.cache_key not in seen:
                 seen.add(link.cache_key)
                 request_key = (
-                    f"message:{destination.business_id}:{destination.chat_id}:{destination.message_id}:{link.cache_key}"
+                    f"{prefix}{destination.business_id}:{destination.chat_id}:{destination.message_id}:{link.cache_key}"
                 )
                 requests.append((request_key, link.url, cache_scope.media_key(render.cache_key(link.cache_key))))
         if not self.accepting:

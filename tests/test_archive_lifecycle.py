@@ -552,6 +552,14 @@ class ArchiveIsolationTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             response = await self.client.get(f"/api/stats?chat={foreign_chat}", headers=headers)
             self.assertEqual(response.status, 404)
 
+            response = await self.client.get(
+                f"/api/stats?group=day&chat={own_chat}&owner_id={foreign}", headers=headers
+            )
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual((await response.json())["messages"]["current"]["total"], len(own_events))
+            response = await self.client.get(f"/api/stats?group=week&chat={foreign_chat}", headers=headers)
+            self.assertEqual(response.status, 404)
+
         response = await self.client.post("/api/pin", headers=self.sessions[10], json={"new_pin": "123456"})
         self.assertEqual(response.status, 200)
         response = await self.client.post(

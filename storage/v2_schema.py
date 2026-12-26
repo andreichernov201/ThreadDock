@@ -1,5 +1,7 @@
 """Shared v2 schema additions and validation for offline legacy data."""
 
+import re
+
 STORAGE_BINDING = "encrypted_storage_binding_v2"
 
 REPLY_DDL = (
@@ -91,7 +93,15 @@ TABLES = frozenset(
         "telegram_files",
     ]
 )
-OPTIONAL = frozenset({"archive_vault_topic_attempts"})
+CHAT_SOUND_DDL = """
+CREATE TABLE IF NOT EXISTS chat_tool_sounds (
+ bot_id INTEGER NOT NULL CHECK(bot_id>0), owner_id INTEGER NOT NULL CHECK(owner_id>0),
+ clip_id TEXT NOT NULL CHECK(length(clip_id)=20), title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 64),
+ file_id TEXT NOT NULL CHECK(length(file_id) BETWEEN 1 AND 512), created_at INTEGER NOT NULL,
+ PRIMARY KEY(bot_id,owner_id,clip_id)
+)
+"""
+OPTIONAL = frozenset({"archive_vault_topic_attempts", "archive_media_removals", "chat_tool_sounds"})
 # Before export permissions and durable replies landed, none of these tables existed.
 EARLY_V2_MISSING = frozenset({"archive_export_grants", "inline_tickets", "reply_jobs"})
 
@@ -124,6 +134,40 @@ def _check_grant_parents(db) -> None:
     )
 
 
+def _check_sound_library(db) -> None:
+    # This optional table holds owner-selected references, not private archive
+    # objects. Accept only the reviewed standalone schema and bounded records.
+    objects = [
+        tuple(row)
+        for row in db.execute(
+            "SELECT type,name,sql FROM legacy.sqlite_schema WHERE tbl_name='chat_tool_sounds' ORDER BY type,name"
+        )
+    ]
+    expected = CHAT_SOUND_DDL.replace(" IF NOT EXISTS ", " ", 1).strip()
+    _require_legacy(
+        objects
+        == [
+            ("index", "sqlite_autoindex_chat_tool_sounds_1", None),
+            ("table", "chat_tool_sounds", expected),
+        ]
+    )
+    limits = {}
+    for index, (bot, owner, identifier, title, file_id, created) in enumerate(
+        db.execute("SELECT bot_id,owner_id,clip_id,title,file_id,created_at FROM legacy.chat_tool_sounds")
+    ):
+        _require_legacy(index < 2000)
+        _require_legacy(type(bot) is int and bot > 0 and type(owner) is int and owner > 0)
+        _require_legacy(isinstance(identifier, str) and re.fullmatch(r"[a-f0-9]{20}", identifier))
+        _require_legacy(isinstance(title, str) and 1 <= len(title.strip()) <= 64 and "\0" not in title)
+        _require_legacy(
+            isinstance(file_id, str) and 1 <= len(file_id) <= 512 and file_id.isascii() and file_id.isprintable()
+        )
+        _require_legacy(type(created) is int and created > 0)
+        scope = (bot, owner)
+        limits[scope] = limits.get(scope, 0) + 1
+        _require_legacy(limits[scope] <= 50)
+
+
 def validate_legacy_source(db) -> frozenset[str]:
     _require_legacy(db.execute("PRAGMA legacy.user_version").fetchone() == (2,))
     _require_legacy(db.execute("PRAGMA legacy.integrity_check").fetchall() == [("ok",)])
@@ -136,6 +180,8 @@ def validate_legacy_source(db) -> frozenset[str]:
     )
     present = frozenset(tables)
     _require_legacy(present <= TABLES | OPTIONAL)
+    if "chat_tool_sounds" in present:
+        _check_sound_library(db)
     missing = TABLES - present
     _require_legacy(not missing or missing == EARLY_V2_MISSING)
     if missing:

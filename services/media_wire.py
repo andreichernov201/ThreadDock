@@ -17,6 +17,8 @@ from core.scheduling import INTERACTIVE_TIMEOUT, MAX_REQUEST_TIMEOUT
 from services.links import VideoLink
 
 OFFLINE = "offline-preview-v1"
+OFFLINE_CHAT = "offline-chat-tools-v1"
+CHAT_OPERATIONS = {"chat_transform", "chat_extra"}
 HEADER_LIMIT = 1024 * 1024
 CHUNK = 64 * 1024
 IDLE = 6
@@ -30,8 +32,9 @@ EXTENSIONS = {
 LIMITS = {"max_download_bytes": 2**40, "max_upload_bytes": 2_000_000_000, "max_duration": 10**9, "max_photos": 1000}
 ERRORS = frozenset(
     """
-media_error file_too_large duration_limit photo_count disk_full processing_timeout worker_unavailable
-conversion_failed invalid_output live_unsupported permission_revoked source_rate_limited no_audio timeout
+apify_public_unverified apify_budget apify_rate_limited apify_invalid_response apify_unavailable apify_uncertain
+media_error file_too_large input_file_too_large duration_limit photo_count disk_full processing_timeout worker_unavailable
+conversion_failed invalid_output invalid_range round_duration live_unsupported permission_revoked source_rate_limited no_audio timeout
 encoder_unavailable format_unavailable gallery_metadata instagram_embed_missing invalid_media invalid_image no_video
 photo_metadata photo_metadata_missing source_blocked source_temporary source_http extractor_failed authentication download_failed unavailable private restricted unsupported unsupported_url
 """.split()

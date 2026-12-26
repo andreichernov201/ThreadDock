@@ -1,0 +1,46 @@
+# Synthetic disposable stand ONLY, after candidate + protected. Never append to production.
+name: threaddock-vault-test
+services:
+  bot:
+    image: ghcr.io/andreichernov201/threaddock/core-vault-candidate@sha256:${VAULT_CORE_SHA256:?Pinned candidate digest required}
+    environment:
+      PRIVATE_VAULT_PROFILE: /run/threaddock-vault/profile.json
+      PRIVATE_VAULT_PROFILE_SHA256: ${VAULT_PROFILE_SHA256:?Complete private profile SHA256 required}
+    volumes:
+      - type: bind
+        source: ${VAULT_REHEARSAL_ROOT:?Disposable private root required}/archive
+        target: /var/lib/threaddock-vault/archive
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${VAULT_REHEARSAL_ROOT}/witness
+        target: /var/lib/threaddock-vault/witness
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${VAULT_REHEARSAL_ROOT}/checkpoint
+        target: /run/threaddock-vault/checkpoint
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${VAULT_REHEARSAL_ROOT}/profile.json
+        target: /run/threaddock-vault/profile.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${VAULT_REHEARSAL_ROOT}/keys/author.key
+        target: /run/threaddock-vault/keys/author.key
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${VAULT_REHEARSAL_ROOT}/keys/routing.key
+        target: /run/threaddock-vault/keys/routing.key
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${VAULT_REHEARSAL_ROOT}/keys/authority.key
+        target: /run/threaddock-vault/keys/authority.key
+        read_only: true
+        bind: {create_host_path: false}
+volumes:
+  candidate-data:
+    name: threaddock-vault-test-data
+    external: true

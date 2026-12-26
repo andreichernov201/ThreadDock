@@ -7,6 +7,8 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
+JAVASCRIPT_TYPES = {"text/javascript", "application/javascript"}
+
 
 def check_public_app(origin: str) -> None:
     parsed = urlsplit(origin)
@@ -14,19 +16,24 @@ def check_public_app(origin: str) -> None:
         raise ValueError("Set ARCHIVE_DOMAIN or an HTTPS ARCHIVE_PUBLIC_URL")
     origin = origin.rstrip("/")
 
-    def read(path):
+    def read(path, content_types=None):
         expected = origin + path
         with urlopen(expected, timeout=15) as response:
             if response.url != expected:
                 raise ValueError("Mini App returned a different HTTPS URL")
+            if content_types and response.headers.get_content_type() not in content_types:
+                raise ValueError(f"Unexpected content type for Mini App asset {path}")
             return response.read(2 * 1024 * 1024)
 
     if json.loads(read("/healthz")).get("ok") is not True:
         raise ValueError("Public archive health check failed")
     if b"/assets/app.js" not in read("/"):
         raise ValueError("Mini App HTML is unavailable")
-    if b"/api/events" not in read("/assets/app.js"):
+    entry = read("/assets/app.js", JAVASCRIPT_TYPES)
+    if b"/api/events" not in entry or b'"./archive-api.js"' not in entry:
         raise ValueError("Mini App JavaScript is unavailable")
+    if b"export function createArchiveClient" not in read("/assets/archive-api.js", JAVASCRIPT_TYPES):
+        raise ValueError("Mini App API module is unavailable")
     try:
         read("/api/session")
     except HTTPError as error:

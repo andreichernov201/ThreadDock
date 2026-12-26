@@ -15,6 +15,7 @@ from aiogram.types import (
 
 from archive.analytics import statistics_for
 from archive.exports import FORMATS
+from archive.private_vault_default import permits_legacy
 from core import texts as T
 from services.application import Application
 
@@ -26,12 +27,28 @@ async def author_policy(message: Message, app: Application):
     if not message.from_user or message.from_user.is_bot:
         return
     excluded = (message.text or "").split()[0].split("@")[0] == "/optout"
-    owners = app.archive.repository.set_author_optout(message.from_user.id, excluded)
+    try:
+        owners = app.archive.repository.set_author_optout(message.from_user.id, excluded)
+    except ValueError as error:
+        if str(error) != T.ARCHIVE_REPOSITORY_PRIVATE_ERASURE_PENDING:
+            raise
+        await message.answer(T.text("ARCHIVE_REPOSITORY_PRIVATE_ERASURE_PENDING"))
+        return
+    app.archive.author_policy_changed(message.from_user.id)
     for owner_id in owners:
         app.archive.invalidate_export(owner_id)
     for owner_id in owners:
         async with app.archive.owner_lock(owner_id):
             app.archive.cleanup_owner_blobs(owner_id)
+    if excluded and app.archive.repository.private_erasure_pending():
+        request = app.archive._ingress.request_vault_author_erasure if app.archive._ingress else None
+        if request is not None:
+            try:
+                request(message.from_user.id)
+            except Exception:
+                pass  # The committed exclusion and fence remain pending.
+        await message.answer(T.text("ARCHIVE_REPOSITORY_PRIVATE_ERASURE_PENDING"))
+        return
     await message.answer(T.text("ARCHIVE_AUTHOR_OPTOUT") if excluded else T.text("ARCHIVE_AUTHOR_OPTIN"))
 
 
@@ -47,8 +64,8 @@ async def archive_edit(message: Message, app: Application, event_update: Update)
 
 
 @router.deleted_business_messages()
-async def archive_deleted(event: BusinessMessagesDeleted, app: Application):
-    await app.archive.deleted(event)
+async def archive_deleted(event: BusinessMessagesDeleted, app: Application, event_update: Update):
+    await app.archive.deleted(event, update_id=event_update.update_id)
 
 
 @router.message(
@@ -61,8 +78,14 @@ async def archive_command(message: Message, app: Application):
     owner = repository.ensure_owner(message.from_user.id, message.from_user.language_code or "ru")
     arguments = (message.text or "").split()
     command = arguments[0].split("@")[0]
+    if command in {"/delete_me", "/export"} and not app.archive.legacy_archive_available(owner["owner_id"]):
+        await message.answer(T.text("ARCHIVE_REPOSITORY_PRIVATE_LEGACY_ONLY"), reply_markup=app.archive.web_button())
+        return
     if owner["pin_hash"] and command != "/archive":
         await message.answer(T.text("HANDLERS_ARCHIVE_PIN_REQUIRED"), reply_markup=app.archive.web_button())
+        return
+    if command in {"/archive", "/archive_on", "/pause"} and not permits_legacy(repository.db, owner["owner_id"]):
+        await message.answer(T.text("ARCHIVE_REPOSITORY_PRIVATE_PENDING"), reply_markup=app.archive.web_button())
         return
     if command == "/archive_on":
         if not owner["enabled"]:
@@ -163,6 +186,9 @@ async def archive_consent(query: CallbackQuery, app: Application):
         return
     if action not in {"on", "cancel"} or not owner or not app.archive.consume_consent_prompt(owner, nonce):
         await query.answer(T.text("HANDLERS_ARCHIVE_CONSENT_EXPIRED"), show_alert=True)
+        return
+    if action == "on" and not permits_legacy(app.archive.repository.db, user.id):
+        await query.answer(T.text("ARCHIVE_REPOSITORY_PRIVATE_PENDING"), show_alert=True)
         return
     if action == "on" and not owner["enabled"]:
         app.archive.repository.update_owner(user.id, {"enabled": True, "paused": False})

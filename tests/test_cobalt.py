@@ -29,8 +29,8 @@ from services.cobalt_wire import (
 from services.egress import CobaltConnect, CobaltGateway, Gateway, cobalt_host
 from services.http import DownloadBudget, PublicHttp
 from services.links import normalize_url
+from services.local_media import LocalMedia
 from services.network import SafeProxy
-from services.pipeline import LocalMedia
 from services.resources import Pressure
 from tests.support import DatabaseFixture
 from tests.test_handlers import incoming
@@ -271,7 +271,7 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         with (
             patch("services.instagram.InstagramEmbed.entries") as old_route,
             patch("services.ytdlp.YtDlpAdapter.download") as old_video,
-            self.assertLogs("services.pipeline", level="INFO") as logs,
+            self.assertLogs("services.media_stages", level="INFO") as logs,
         ):
             bot, row = await self.telegram()
         old_route.assert_not_called()
@@ -326,10 +326,10 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         backup = MediaBundle(self.root, POST, "Instagram", "fixture", Asset("fixture.mp4", "video"))
         media.gallery.render_entries = AsyncMock(return_value=backup)
         short = normalize_url(SHARE)
-        self.assertEqual(await media._resolve_short(short), short)
+        self.assertEqual(await media.resolve(short), short)
         http.resolve.assert_not_awaited()
         self.assertEqual(
-            await media._prepare_local(short, self.root, RenderOptions(), False, CacheScope("public")),
+            await media.prepare(short, self.root, RenderOptions(), False, CacheScope("public")),
             backup,
         )
         http.resolve.assert_awaited_once()
@@ -383,7 +383,7 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             media.instagram.entries = AsyncMock(return_value=[("https://direct.example/fixture.mp4", {})])
             media.gallery.render_entries = AsyncMock(return_value=backup)
             self.assertEqual(
-                await media._prepare_local(normalize_url(URL), self.root, RenderOptions(), False, CacheScope("public")),
+                await media.prepare(normalize_url(URL), self.root, RenderOptions(), False, CacheScope("public")),
                 backup,
             )
             media.instagram.entries.assert_awaited_once()
@@ -404,7 +404,7 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 {"status": "error", "error": {"code": value}}, status=status, headers=headers
             )
             with self.assertRaises(MediaError) as raised:
-                await media._prepare_local(normalize_url(URL), self.root, RenderOptions(), False, CacheScope("public"))
+                await media.prepare(normalize_url(URL), self.root, RenderOptions(), False, CacheScope("public"))
             self.assertEqual(raised.exception.code, code)
             if status == 429:
                 self.assertEqual(raised.exception.retry_after, 9 if headers else 60)
@@ -429,7 +429,7 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             return_value=MediaBundle(self.root, POST, "Instagram", "fixture", Asset("partial.mp4", "video"))
         )
         with self.assertRaises(MediaError) as raised:
-            await media._prepare_local(normalize_url(URL), self.root, RenderOptions(), False, CacheScope("public"))
+            await media.prepare(normalize_url(URL), self.root, RenderOptions(), False, CacheScope("public"))
         self.assertEqual(raised.exception.code, "unavailable")
         media.gallery.download.assert_awaited_once()
         media.instagram.entries.assert_not_called()

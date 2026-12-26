@@ -1,65 +1,26 @@
 const { chromium } = require("playwright");
-const http = require("node:http");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
 const os = require("node:os");
+const { startHttpFixture } = require("./support_private_vault_http.cjs");
+const { mediaDeletionSmoke } = require("./archive_media_delete_ui.cjs");
 
 (async () => {
     const { createArchiveFixture } = await import("./archive_fixture.mjs");
-    const root = path.resolve("archive/web");
-    const webSource = await fs.readFile("archive/web.py", "utf8");
-    const csp = webSource.match(/"Content-Security-Policy": "([^"]+)"/)[1];
     const sampleDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "td-playback-"));
     async function mediaSample(name, ...args) {
         const output = path.join(sampleDirectory, name);
         execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", ...args, output], { timeout: 10000 });
         return fs.readFile(output);
     }
-    const types = {
-        ".html": "text/html",
-        ".js": "text/javascript",
-        ".css": "text/css",
-        ".svg": "image/svg+xml",
-        ".woff2": "font/woff2",
-    };
-    const server = http.createServer(async (req, res) => {
-        const name = new URL(req.url, "http://localhost").pathname.replace(
-            /^\/assets\//,
-            "/",
-        );
-        const file = name === "/" ? "index.html" : name.slice(1);
-        if (
-            ![
-                "index.html",
-                "app.js",
-                "playback.js",
-                "videojs-10.9.0.js",
-                "style.css",
-                "texts.js",
-                "statistics.js",
-                "icon.svg",
-                "onest-cyrillic.woff2",
-                "onest-latin.woff2",
-            ].includes(file)
-        ) {
-            res.writeHead(404).end();
-            return;
-        }
-        try {
-            res.writeHead(200, {
-                "Content-Type": types[path.extname(file)],
-                "Content-Security-Policy": csp,
-            });
-            res.end(await fs.readFile(path.join(root, file)));
-        } catch {
-            res.writeHead(500).end();
-        }
-    });
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    let browser;
+    let server, browser;
     try {
+        server = await startHttpFixture({}, {
+            module: "tests.legacy_ui_fixture",
+            python: process.env.THREADDOCK_TEST_PYTHON || "python3",
+        });
         browser = await chromium.launch({
             ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
                 ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE }
@@ -73,18 +34,26 @@ const os = require("node:os");
         const errors = [];
         page.on("pageerror", (error) => errors.push(error.message));
         await page.route("https://telegram.org/**", (route) => route.abort());
-        const url = "http://127.0.0.1:" + server.address().port + "/";
+        const url = server.origin + "/";
         const guest = await browser.newPage();
         await guest.route("https://telegram.org/**", (route) => route.abort());
-        await guest.goto(url + "?demo=1");
+        const home = await guest.goto(url + "?demo=1");
+        assert.equal(home.status(), 200);
+        const csp = home.headers()["content-security-policy"];
+        assert.ok(csp, "Legacy archive response is missing its content security policy");
+        const directives = csp.split(";").map((part) => part.trim());
+        assert.ok(directives.includes("script-src 'self' https://telegram.org"));
+        assert.ok(directives.includes("media-src 'self' blob:"));
+        assert.ok(directives.includes("object-src 'none'"));
         await guest.getByRole("heading", { name: "ThreadDock" }).waitFor();
         assert.equal(await guest.locator(".event-row").count(), 0);
         assert.equal((await guest.request.get(url + "assets/demo.js")).status(), 404);
+        assert.equal((await guest.request.get(url + "private-vault")).status(), 404);
         await guest.close();
         const fixture = createArchiveFixture();
         await fixture.request("/api/settings", { body: { timezone_auto: true, enabled: false } });
         const requests = [];
-        let failActivation = true;
+        let failActivation = true, chatsGate;
         await page.addInitScript(() => {
             window.Telegram = { WebApp: { initData: "fixture", ready() {}, expand() {}, onEvent() {} } };
         });
@@ -92,6 +61,7 @@ const os = require("node:os");
             const req = route.request();
             const pathname = new URL(req.url()).pathname;
             requests.push(pathname);
+            if (pathname === "/api/chats" && chatsGate) await chatsGate;
             if (pathname === "/api/settings" && req.postDataJSON()?.enabled === true &&
                 req.postDataJSON()?.consent) {
                 if (failActivation) {
@@ -145,6 +115,10 @@ const os = require("node:os");
         await page.locator("#archive-chat").waitFor();
         assert.equal(await page.locator("#archive-chat").inputValue(), "1");
         assert.match(await page.locator("#archive-chat option:checked").innerText(), /@anna_demo/);
+        // A selected conversation is resolved by the directory before its timeline is fetched.
+        const photoEvent = page.locator('.event-row[data-id="8"]');
+        const photoLabel = photoEvent.locator(".event-line strong");
+        assert.equal(await photoLabel.textContent(), "Анна К. · @anna_demo");
         await page.goto(url + "?demo=1");
         await page.locator(".event-row").first().waitFor();
         assert.equal(await activation.count(), 0);
@@ -154,7 +128,16 @@ const os = require("node:os");
         await storage.getByRole("button", { name: "Сохранить" }).click();
         await activation.waitFor();
         await page.reload();
+        // The unfiltered feed is independent: its first row must already contain the handle.
+        const pendingChats = Promise.withResolvers();
+        chatsGate = pendingChats.promise;
         await activate.click();
+        try {
+            assert.equal(await photoLabel.textContent(), "Анна К. · @anna_demo");
+        } finally {
+            pendingChats.resolve();
+            chatsGate = undefined;
+        }
         await page.locator(".event-row").first().waitFor();
         assert(await page.locator(".feed-day").count() > 0);
         assert.equal(await page.locator(".sidebar").isVisible(), false);
@@ -162,7 +145,6 @@ const os = require("node:os");
         await screenshot("mobile-feed");
         assert.equal(await page.locator(".archive-feed [data-action='delete-event']").count(), 0);
         assert.equal(await page.locator(".archive-feed .media-attachment, .archive-feed img").count(), 0);
-        const photoEvent = page.locator('.event-row[data-id="8"]');
         assert(await photoEvent.locator(".event-avatar .event-mark.edited").isVisible());
         assert.match(await photoEvent.locator(".event-line strong").innerText(), /@anna_demo/);
         const preview = photoEvent.locator(".event-text");
@@ -1004,7 +986,7 @@ const os = require("node:os");
         let releaseAuth, failAuth = true, failFeed = true, failSave = true, profileDeleted = false;
         const authGate = new Promise((resolve) => { releaseAuth = resolve; });
         const profile = {
-            id: 76, kind: "profile", category: "profile", chat_id: 1, chat_title: "Анна",
+            id: 76, kind: "profile", category: "profile", chat_id: 1, chat_title: "Анна", username: "",
             occurred_at: Math.floor(Date.now() / 1000), payload: { before: { title: "Анна" }, after: { title: "Анна С." } },
         };
         await states.route("**/api/**", async (route) => {
@@ -1057,6 +1039,7 @@ const os = require("node:os");
         await screenshot("mobile-no-results", states);
         await states.locator('[data-action="clear-search"]').click();
         const profileRow = states.locator('.event-row[data-id="76"]');
+        assert.equal(await profileRow.locator(".event-line strong").textContent(), "Анна");
         await profileRow.click();
         await states.locator("dialog[open]").getByText("Анна С.", { exact: true }).waitFor();
         const removeProfile = states.locator('dialog[open] [data-action="delete-event"]');
@@ -1110,14 +1093,18 @@ const os = require("node:os");
         }));
         await screenshot("mobile-calendar-keyboard", states);
         await states.close();
+        await mediaDeletionSmoke(browser, url, samples[1], screenshot, errors);
         assert.deepEqual(errors, []);
-        console.log("UI_CHECK_PASSED 320–1200px, keyboard and contrast, event details, media playback, recovery states, session isolation");
+        console.log("UI_CHECK_PASSED 320–1200px, keyboard and contrast, event details, media playback and deletion, recovery states, session isolation");
     } finally {
         try {
             await browser?.close();
         } finally {
-            server.close();
-        await fs.rm(sampleDirectory, { recursive: true, force: true });
+            try {
+                await server?.close();
+            } finally {
+                await fs.rm(sampleDirectory, { recursive: true, force: true });
+            }
         }
     }
 })().catch((error) => {

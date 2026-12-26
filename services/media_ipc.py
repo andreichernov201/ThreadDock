@@ -6,15 +6,22 @@ import uuid
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from config import Settings
 from core import texts as T
 from core.errors import MediaError
 from core.models import Asset, MediaBundle, RenderOptions
 from services import media_wire as wire
+from services.chat_tools import conversion_wire
 from services.cookies import remote_profile
 from services.links import VideoLink
 from services.preview import PREVIEW_BYTES, VIDEO_FORMATS
+
+if TYPE_CHECKING:
+    from services.chat_tools.conversion import ConversionRequest
+    from services.chat_tools.extra_wire import ExtraRequest, ExtraResult
+
 
 _deadline = ContextVar("media_deadline", default=None)
 
@@ -76,9 +83,19 @@ class RemoteMedia:
         client.sockets = (client.socket,)
         return client
 
+    @classmethod
+    def offline_chat_tools(cls, settings: Settings, *, admission: asyncio.BoundedSemaphore | None = None):
+        client = cls(settings, admission=admission)
+        client.profile = wire.OFFLINE_CHAT
+        client.socket = settings.chat_tools_socket
+        client.sockets = (client.socket,)
+        return client
+
     @asynccontextmanager
     async def _request(self, op: str, request: dict, source: Path | None = None):
-        if self.profile == wire.OFFLINE and op != "preview":
+        if (self.profile == wire.OFFLINE and op != "preview") or (
+            (self.profile == wire.OFFLINE_CHAT) != (op in wire.CHAT_OPERATIONS)
+        ):
             raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="permission_revoked")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wire.operation_timeout(op, self.timeout)
@@ -91,7 +108,12 @@ class RemoteMedia:
             async with asyncio.timeout_at(deadline), self.admission or nullcontext():
                 if loop.time() >= deadline:
                     raise TimeoutError
-                reader, writer = await self._connect(attempt)
+                if request.get("apify") is True:
+                    wire.check(not self.profile and op == "prepare")
+                    # Keep the optional paid route on its configured main worker.
+                    reader, writer = await connect(self.socket, attempt, self.profile)
+                else:
+                    reader, writer = await self._connect(attempt)
                 try:
                     if source:
                         request["size"] = wire.file_size(source, self.limits["max_download_bytes"])
@@ -110,7 +132,12 @@ class RemoteMedia:
                         if kind == "upload":
                             wire.fields(body)
                             wire.check(pending is not None)
-                            await wire.send_file(writer, pending, request["size"], private=op == "preview")
+                            await wire.send_file(
+                                writer,
+                                pending,
+                                request["size"],
+                                private=op in {"preview", "chat_transform", "chat_extra"},
+                            )
                             pending = None
                             continue
                         if kind == "error":
@@ -149,7 +176,13 @@ class RemoteMedia:
             return target
 
     async def prepare(
-        self, link: VideoLink, directory: Path, *, render: RenderOptions, prefer_tiktok_page: bool
+        self,
+        link: VideoLink,
+        directory: Path,
+        *,
+        render: RenderOptions,
+        prefer_tiktok_page: bool,
+        apify: bool = False,
     ) -> MediaBundle:
         params = {
             "url": link.url,
@@ -157,6 +190,8 @@ class RemoteMedia:
             "live_limit": render.live_limit,
             "prefer_tiktok_page": prefer_tiktok_page,
         }
+        if apify:
+            params["apify"] = True
         if not self.profile and self.public_prepare_source_bytes > self.limits["max_download_bytes"]:
             params["source_limit_bytes"] = self.public_prepare_source_bytes
         async with self._request("prepare", params) as (reader, body):
@@ -188,3 +223,28 @@ class RemoteMedia:
                 wire.check(await reader.readexactly(32) == hashlib.sha256(data).digest())
             wire.check(not data or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"))
             return data
+
+    async def chat_transform(
+        self, request: "ConversionRequest", source: Path, directory: Path
+    ) -> conversion_wire.ConversionResult:
+        wire.check(self.profile == wire.OFFLINE_CHAT)
+        source_size = wire.file_size(source, self.limits["max_download_bytes"])
+        async with self._request("chat_transform", conversion_wire.encode_request(request), source) as (reader, body):
+            result = conversion_wire.decode_result(
+                body, directory, self.limits["max_upload_bytes"], request, source_size
+            )
+            if result.path is not None:
+                await wire.receive_file(reader, result.path, result.details.size)
+                conversion_wire.check_file(result)
+        return result
+
+    async def extra(self, request: "ExtraRequest", directory: Path, source: Path | None = None) -> "ExtraResult":
+        from services.chat_tools import extra_wire
+
+        wire.check(self.profile == wire.OFFLINE_CHAT and request.needs_source == (source is not None))
+        async with self._request("chat_extra", extra_wire.encode_request(request), source) as (reader, body):
+            result = extra_wire.decode_result(request, body, directory, self.limits["max_upload_bytes"])
+            if result.path is not None:
+                await wire.receive_file(reader, result.path, result.size)
+                extra_wire.validate_file(request, result)
+        return result

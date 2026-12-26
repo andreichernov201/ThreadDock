@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import logging
+import os
 from contextlib import nullcontext
 
 from aiogram import Bot, Dispatcher
@@ -9,16 +10,17 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter, TelegramServerError
 from aiogram.types import ErrorEvent
 
+from archive.private_vault_default import vault_started
 from archive.web import start_web_server
 from config import load_settings
 from core import texts as T
 from core.logging import configure_logging
-from handlers import archive, business, callbacks, commands, inline_video, links, preferences, start
+from handlers import archive, business, callbacks, chat_tools, commands, inline_video, links, preferences, start
 from services.application import Application
 from services.http import PublicHttp
 from services.processes import process_limits
 from services.runtime import check_configuration, validate_runtime
-from services.telegram_setup import configure_telegram, localize_update
+from services.telegram_setup import configure_telegram, localize_update, verify_bot_username
 from storage.lock import InstanceLock
 
 logger = logging.getLogger(__name__)
@@ -39,8 +41,10 @@ async def main() -> None:
             else AiohttpSession()
         )
         bot = Bot(settings.token, session=session)
+        vault = None
         try:
             identity = await bot.get_me()
+            verify_bot_username(settings.expected_bot_username, identity.username)
             database.bind_bot(identity.id)
             webhook = await bot.get_webhook_info()
             if webhook.url:
@@ -51,9 +55,26 @@ async def main() -> None:
                 else nullcontext() as http
             ):
                 app = Application(
-                    settings, database, bot, http, blob_store=storage.blobs, media_root=storage.media_root
+                    settings,
+                    database,
+                    bot,
+                    http,
+                    blob_store=storage.blobs,
+                    media_root=storage.media_root,
+                    private_archive_default=True,
                 )
                 app.archive.bot_username = identity.username or ""
+                profile = os.environ.get("PRIVATE_VAULT_PROFILE", "")
+                pin = os.environ.get("PRIVATE_VAULT_PROFILE_SHA256", "")
+                if vault_started(database.connection) and not (profile and pin):
+                    raise RuntimeError("An activated Private Vault requires its pinned profile")
+                if profile or pin:
+                    from archive.private_vault_runtime import prepare_runtime
+
+                    # Explicitly prepared profile must validate; never catch failures and operate a different archive.
+                    vault = prepare_runtime(app.archive, profile_path=profile, profile_sha256=pin)
+                    if vault is None:
+                        raise RuntimeError("The prepared Private Vault did not open")
                 dispatcher = Dispatcher(app=app)
 
                 dispatcher.update.outer_middleware(localize_update)
@@ -66,6 +87,7 @@ async def main() -> None:
                     commands.router,
                     callbacks.router,
                     business.router,
+                    chat_tools.router,
                     links.router,
                 )
 
@@ -91,7 +113,7 @@ async def main() -> None:
                     return True
 
                 await configure_telegram(bot, app.archive.config)
-                web_runner = await start_web_server(app.archive)
+                web_runner = await start_web_server(app.archive, vault=vault)
                 app.queue.start()
                 app.inline_videos.start()
                 app.archive.start()
@@ -122,11 +144,15 @@ async def main() -> None:
                     polling.cancel()
                     ingestion_failed.cancel()
                     await asyncio.gather(polling, return_exceptions=True)
+                    if app.chat_tools is not None:
+                        await app.chat_tools.close()
                     await app.inline_videos.close()
                     await app.queue.close()
                     await app.archive.close()
                     await web_runner.cleanup()
         finally:
+            if vault is not None:
+                vault.close()
             await bot.session.close()
             database.close()
 

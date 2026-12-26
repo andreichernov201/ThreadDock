@@ -1,0 +1,96 @@
+rule_files:
+  - threaddock.rules.yml
+evaluation_interval: 1m
+tests:
+  - name: Current Core fails and recovers
+    interval: 1m
+    input_series:
+      - series: 'threaddock_monitor_collected_timestamp_seconds{job="threaddock",instance="fixture"}'
+        values: "0+60x6"
+      - series: 'threaddock_ready{job="threaddock",instance="fixture"}'
+        values: "1 0 0 0 0 0 1"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ThreadDockCoreUnready
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ThreadDockCoreUnready
+        exp_alerts:
+          - exp_labels: {job: threaddock, instance: fixture, severity: critical}
+            exp_annotations: {summary: ThreadDock Core is not ready}
+      - eval_time: 6m
+        alertname: ThreadDockCoreUnready
+        exp_alerts: []
+  - name: Stale snapshot suppresses every workload and receipt alert
+    interval: 1m
+    input_series:
+      - series: 'threaddock_monitor_collected_timestamp_seconds{job="threaddock",instance="fixture"}'
+        values: "0+0x20"
+      # Neither another job nor another instance may make the stale source fresh.
+      - series: 'threaddock_monitor_collected_timestamp_seconds{job="other",instance="fixture"}'
+        values: "0+60x20"
+      - series: 'threaddock_monitor_collected_timestamp_seconds{job="threaddock",instance="other"}'
+        values: "0+60x20"
+      - series: 'threaddock_ready{job="threaddock",instance="fixture"}'
+        values: "0+0x20"
+      - series: 'threaddock_monitor_workers_ready{job="threaddock",instance="fixture"}'
+        values: "0+0x20"
+      - series: 'threaddock_oldest_queued_seconds{job="threaddock",instance="fixture"}'
+        values: "200+0x20"
+      - series: 'threaddock_jobs{job="threaddock",instance="fixture",queue="jobs",state="failed"}'
+        values: "0+1x20"
+      - series: 'threaddock_jobs{job="threaddock",instance="fixture",queue="jobs",state="uncertain"}'
+        values: "1+0x20"
+      - series: 'threaddock_monitor_host_memory_available_bytes{job="threaddock",instance="fixture"}'
+        values: "1048576+0x20"
+      - series: 'threaddock_disk_free_bytes{job="threaddock",instance="fixture"}'
+        values: "1048576+0x20"
+      - series: 'threaddock_monitor_backup_snapshot_timestamp_seconds{job="threaddock",instance="fixture"}'
+        values: "0+0x20"
+      - series: 'threaddock_monitor_restore_verified_timestamp_seconds{job="threaddock",instance="fixture"}'
+        values: "0+0x20"
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: ThreadDockMetricsStale
+        exp_alerts:
+          - exp_labels: {job: threaddock, instance: fixture, severity: warning}
+            exp_annotations: {summary: ThreadDock metrics stopped updating}
+      - {eval_time: 16m, alertname: ThreadDockCoreUnready, exp_alerts: []}
+      - {eval_time: 16m, alertname: ThreadDockWorkerUnready, exp_alerts: []}
+      - {eval_time: 16m, alertname: ThreadDockQueueWaiting, exp_alerts: []}
+      - {eval_time: 16m, alertname: ThreadDockJobsFailed, exp_alerts: []}
+      - {eval_time: 16m, alertname: ThreadDockDeliveryUncertain, exp_alerts: []}
+      - {eval_time: 16m, alertname: ThreadDockHostMemoryLow, exp_alerts: []}
+      - {eval_time: 16m, alertname: ThreadDockDataDiskLow, exp_alerts: []}
+      - {eval_time: 16m, alertname: ThreadDockOffsiteBackupOld, exp_alerts: []}
+      - {eval_time: 16m, alertname: ThreadDockRestoreDrillOld, exp_alerts: []}
+  - name: Fresh labelled queue and opt-in receipt checks still alert
+    interval: 1m
+    input_series:
+      - series: 'threaddock_monitor_collected_timestamp_seconds{job="threaddock",instance="fixture"}'
+        values: "0+60x16"
+      - series: 'threaddock_oldest_queued_seconds{job="threaddock",instance="fixture"}'
+        values: "200+0x16"
+      - series: 'threaddock_jobs{job="threaddock",instance="fixture",queue="jobs",state="uncertain"}'
+        values: "1+0x16"
+      - series: 'threaddock_monitor_backup_snapshot_timestamp_seconds{job="threaddock",instance="fixture"}'
+        values: "0+0x16"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ThreadDockQueueWaiting
+        exp_alerts:
+          - exp_labels: {job: threaddock, instance: fixture, severity: warning}
+            exp_annotations: {summary: The oldest downloader job has been waiting over two minutes}
+      - eval_time: 5m
+        alertname: ThreadDockDeliveryUncertain
+        exp_alerts:
+          - exp_labels: {job: threaddock, instance: fixture, queue: jobs, state: uncertain, severity: warning}
+            exp_annotations: {summary: "A Telegram delivery needs review; do not resend automatically"}
+      - eval_time: 10m
+        alertname: ThreadDockOffsiteBackupOld
+        exp_alerts:
+          - exp_labels: {job: threaddock, instance: fixture, severity: warning}
+            exp_annotations: {summary: No confirmed offsite snapshot within the last 26 hours}
+      - eval_time: 10m
+        alertname: ThreadDockRestoreDrillOld
+        exp_alerts: []

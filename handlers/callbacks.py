@@ -3,8 +3,8 @@ from aiogram.types import CallbackQuery, Message
 
 from core import texts as T
 from core.errors import MediaError
-from core.models import Destination
-from services.access import sender_permitted
+from core.models import CHAT_TOOL_DOWNLOAD_PREFIX, Destination
+from services.access import chat_tool_route_permitted, sender_permitted
 from services.application import Application
 from services.cookies import media_permitted
 
@@ -43,8 +43,16 @@ async def media_action(query: CallbackQuery, app: Application) -> None:
     destination = Destination(
         row["chat_id"], row["message_id"], query.from_user.id, row["thread_id"], row["business_id"]
     )
+    from_chat_tool = row["request_key"].startswith(CHAT_TOOL_DOWNLOAD_PREFIX)
     if (
         not app.accepting
+        or (
+            from_chat_tool
+            and (
+                query.from_user.id != row["requester_id"]
+                or not chat_tool_route_permitted(app.settings, app.database, destination)
+            )
+        )
         or not media_permitted(app.settings, destination, row["cache_key"])
         or not app.delivery.permitted(destination)
         or not await sender_permitted(app.bot, app.database, destination)

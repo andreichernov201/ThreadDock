@@ -26,20 +26,23 @@ def video_post_id(url: str) -> str | None:
     return match[1] if match else None
 
 
+def embed_post(page: str, expected_id: str) -> dict:
+    match = re.search(r'"contextJSON"\s*:\s*', page)
+    if match is None:
+        raise ValueError
+    value, _ = json.JSONDecoder().raw_decode(page[match.end() :])
+    data = json.loads(value) if isinstance(value, str) else value
+    media = data["gql_data"]["shortcode_media"]
+    if not isinstance(media, dict) or media.get("shortcode") != expected_id or media.get("is_private"):
+        raise ValueError
+    return media
+
+
 def parse_embed(page: str, expected_id: str, maximum: int) -> list[tuple[str, dict]]:
     """Read the declared post, never a suggested video or its cover image."""
     gallery = False
     try:
-        match = re.search(r'"contextJSON"\s*:\s*', page)
-        if match is None:
-            raise ValueError
-        value, _ = json.JSONDecoder().raw_decode(page[match.end() :])
-        data = json.loads(value) if isinstance(value, str) else value
-        media = data["gql_data"]["shortcode_media"]
-        if not isinstance(media, dict) or media.get("shortcode") != expected_id:
-            raise ValueError
-        if media.get("is_private"):
-            raise ValueError
+        media = embed_post(page, expected_id)
         sidecar = media.get("edge_sidecar_to_children")
         gallery = sidecar is not None or media.get("is_video") is False
         if sidecar is not None:

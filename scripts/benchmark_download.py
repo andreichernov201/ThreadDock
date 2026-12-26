@@ -93,10 +93,10 @@ async def measure(rounds: int, delay: float) -> dict:
             database = Database(root / "jobs.sqlite3", root)
             try:
                 pipeline = MediaPipeline(settings, database, None)
-                pipeline.comments.resolve = resolve
-                pipeline.photos.download = direct
-                pipeline.video.download = download
-                pipeline.tools.compatible_video = convert
+                pipeline.local.comments.resolve = resolve
+                pipeline.local.photos.download = direct
+                pipeline.local.video.download = download
+                pipeline.local.tools.compatible_video = convert
                 await pipeline.fetch(canonical.url)
                 started = time.monotonic()
                 await pipeline.fetch(short)

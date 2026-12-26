@@ -783,6 +783,28 @@ small,
 .media-info .badge {
   margin-inline-end: 8px;
 }
+.gallery-media-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 4px 8px;
+}
+.gallery-media-actions .text-button {
+  margin-inline-end: auto;
+  min-block-size: 44px;
+}
+.media-delete-icon {
+  color: var(--red);
+  min-inline-size: 44px;
+  min-block-size: 44px;
+}
+.media-attachment-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
 .analytics-grid {
   display: grid;
   grid-template-columns: 1.5fr 1fr;

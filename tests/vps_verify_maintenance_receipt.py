@@ -84,3 +84,32 @@ class ReceiptTest(unittest.TestCase):
         data = b'{"schema":"prior",' + json.dumps(self.doc).encode()[1:]
         with self.assertRaises(ValueError):
             self.verify(*self.sign(data))
+
+    def test_exact_fresh_operator_signed_refresh_report_only(self):
+        pins = verifier.RefreshPins(
+            "1" * 40, "2" * 40, "a" * 64, "b" * 64, "c" * 64, 10, 7, 1, 2, hashlib.sha256(self.key).hexdigest()
+        )
+        report = {
+            "schema": "threaddock-protected-refresh-verified-v1",
+            "snapshot_sha256": "c" * 64,
+            "source_sha256": "e" * 64,
+            "storage_generation": 7,
+            "database_version": 1,
+            "attachment_version": 2,
+            "promoted": 0,
+        }
+        record = verifier.refresh_record(pins, report, 15)
+        raw, sig = self.sign(json.dumps(record).encode())
+        self.assertEqual(
+            verifier.verify_refresh_receipt(raw, sig, self.key, pins, now=16), hashlib.sha256(raw).hexdigest()
+        )
+        for field in ("previous", "candidate", "nonce", "manifest_sha256", "schema"):
+            bad, signature = self.sign(json.dumps({**record, field: "tampered"}).encode())
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verifier.verify_refresh_receipt(bad, signature, self.key, pins, now=16)
+        with self.assertRaises(ValueError):
+            verifier.verify_refresh_receipt(raw, sig, self.key, pins, now=3700)
+        with self.assertRaises(ValueError):
+            verifier.verify_refresh_receipt(raw, sig, self.key, replace(pins, operator_key_sha256="f" * 64), now=16)
+        with self.assertRaises(ValueError):
+            verifier.refresh_record(pins, {**report, "storage_generation": 8}, 15)

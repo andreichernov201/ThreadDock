@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.release_images import PLANS
+from scripts.release_images import ISOLATED_CI_PLAN
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMIT = "a" * 40
@@ -53,7 +53,7 @@ class TransferTests(unittest.TestCase):
         self.tool("git", 'test "$*" = "rev-parse HEAD"\necho "$CHECKOUT"\n')
         mappings = []
         self.sbom = []
-        for index, (role, (target, *_)) in enumerate(PLANS["isolated"].items(), 1):
+        for index, (role, (target, *_)) in enumerate(ISOLATED_CI_PLAN.items(), 1):
             mappings.append(f"threaddock:{target}) id={str(index) * 64} ;;")
             path = self.root / f"{target}.cdx.json"
             path.write_text(json.dumps({"bomFormat": "CycloneDX", "components": [{"name": role}]}))
@@ -100,11 +100,34 @@ class TransferTests(unittest.TestCase):
     def test_export_and_reload_same_set(self):
         proof = self.invoke("seal", self.pin)
         self.assertEqual(
-            self.archive.read_text().splitlines(), ["threaddock:" + spec[0] for spec in PLANS["isolated"].values()]
+            self.archive.read_text().splitlines(), ["threaddock:" + spec[0] for spec in ISOLATED_CI_PLAN.values()]
         )
         self.assertIn("transfer verified", self.invoke("load", proof))
         self.assertTrue(self.loaded.exists())
         self.invoke("seal", self.pin, ok=False)  # never overwrite an old archive
+
+    def test_main_ci_receipt_binds_the_original_push_to_a_later_dispatch(self):
+        push = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}
+        self.invoke("pin", ok=False, **(push | {"GITHUB_REF": "refs/heads/release/4.5"}))
+        self.invoke("seal", self.pin, ok=False, **(push | {"GITHUB_RUN_ATTEMPT": "2"}))
+        proof = self.invoke("seal", self.pin, **push)
+        file = self.root / "runtime-proof.txt"
+        file.write_text(proof + "\n", encoding="ascii")
+        dispatch = push | {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_RUN_ID": "789"}
+        self.invoke("load-main-ci", "999", ok=False, **dispatch)
+        self.invoke("load-main-ci", "123", ok=False, **push)
+        self.invoke("load-main-ci", "123", ok=False, **(dispatch | {"GITHUB_RUN_ATTEMPT": "2"}))
+        self.assertFalse(self.loaded.exists())
+        self.assertIn("transfer verified", self.invoke("load-main-ci", "123", **dispatch))
+        self.assertTrue(self.loaded.exists())
+        self.loaded.unlink()
+        for path in (self.archive, self.sbom[-1], file):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                self.invoke("load-main-ci", "123", ok=False, **dispatch)
+                path.write_bytes(original)
+                self.assertFalse(self.loaded.exists())
 
     def test_pr_rehearsal_checks_proof_then_removes_only_the_pinned_ci_tags(self):
         proof = self.invoke("seal", self.pin)

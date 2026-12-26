@@ -76,6 +76,10 @@ def message_payload(message: Message) -> dict:
     }
 
 
+def version_search_text(payload: dict) -> str:
+    return payload["body"] + " " + " ".join(item["filename"] for item in payload["media"])
+
+
 def visible_content(payload: dict) -> tuple:
     return payload["body"], tuple(sorted((item["kind"], item["unique_id"]) for item in payload["media"]))
 

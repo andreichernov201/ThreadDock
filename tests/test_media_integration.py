@@ -372,22 +372,22 @@ class FFmpegIntegrationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             timeout=20,
         )
         pipeline = MediaPipeline(self.settings, self.database, None)
-        pipeline.tools = self.tools
-        pipeline.tools.extract_audio = AsyncMock(wraps=self.tools.extract_audio)
-        pipeline.video.download = AsyncMock(return_value=(source, "Fixture"))
+        pipeline.local.tools = self.tools
+        pipeline.local.tools.extract_audio = AsyncMock(wraps=self.tools.extract_audio)
+        pipeline.local.video.download = AsyncMock(return_value=(source, "Fixture"))
         url = "https://youtu.be/fixture"
         video = await pipeline.fetch(url)
-        pipeline.tools.extract_audio.assert_not_awaited()
+        pipeline.local.tools.extract_audio.assert_not_awaited()
         self.assertTrue((await self.tools.probe(video.video.path(video.directory))).audio_codec)
         audio = await pipeline.fetch(url, audio=True)
         info = await self.tools.probe(audio.audio.path(audio.directory))
         self.assertEqual(info.video_codec, "")
         self.assertEqual(info.audio_codec, "aac")
         self.assertAlmostEqual(info.duration, 1, delta=0.1)
-        pipeline.tools.extract_audio.assert_awaited_once()
-        pipeline.video.download.assert_awaited_once()
+        pipeline.local.tools.extract_audio.assert_awaited_once()
+        pipeline.local.video.download.assert_awaited_once()
         self.assertEqual(await pipeline.fetch(url, audio=True), audio)
-        self.assertEqual(pipeline.tools.extract_audio.await_count, 1)
+        self.assertEqual(pipeline.local.tools.extract_audio.await_count, 1)
 
     async def test_webp_with_jpeg_extension_is_still_converted_for_telegram(self):
         source = self.fixture("source.webp", "red")

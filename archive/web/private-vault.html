@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="color-scheme" content="dark">
+    <title>ThreadDock · Private Vault</title>
+    <link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/style.css">
+    <script type="module" src="/private-vault/assets/vault-client.mjs"
+      integrity="__VAULT_CLIENT_SRI__"></script>
+  </head>
+  <body>
+    <main class="main" data-private-vault-candidate>
+      <header class="topbar">
+        <h1>Private Vault</h1>
+      </header>
+      <p id="vault-status" role="status" aria-live="polite"
+        data-result="starting" data-copy="STARTING">Проверяю вход…</p>
+      <section class="panel" id="vault-scope" hidden>
+        <h2 data-copy="SCOPE">Переписки для Private Vault</h2>
+        <p data-copy="SCOPE_HELP">Проверьте точные ID переписок. Бот получает обычные сообщения до шифрования; временно сохраняет зашифрованный контекст для правок и удалений. Автор может запретить сохранение через /optout.</p>
+        <ul id="vault-scope-chats"></ul>
+        <p id="vault-scope-unavailable" data-copy="SCOPE_UNAVAILABLE" hidden>Не удалось подтвердить выбранные переписки.</p>
+        <label><input id="vault-scope-confirm" type="checkbox"> <span data-copy="SCOPE_CONFIRM">Подтверждаю перечисленные переписки</span></label>
+      </section>
+      <section class="panel" id="vault-access" hidden>
+        <h2 data-copy="ACCESS">Доступ к архиву</h2>
+        <button id="vault-open" class="button primary" type="button"
+          data-copy="OPEN" hidden>Открыть архив</button>
+        <form id="vault-unlock" hidden>
+          <label for="vault-pin" data-copy="PIN">PIN архива</label>
+          <input id="vault-pin" type="password" inputmode="numeric"
+            pattern="[0-9]{6,12}" maxlength="12"
+            autocomplete="off" required>
+          <button class="button primary" type="submit"
+            data-copy="OPEN">Открыть архив</button>
+        </form>
+        <button id="vault-create" class="button primary" type="button"
+          data-copy="CREATE" hidden>Создать ключи</button>
+        <form id="vault-restore" hidden>
+          <label for="vault-backup" data-copy="FILE">Зашифрованная копия</label>
+          <input id="vault-backup" type="file"
+            accept=".age,application/octet-stream" required>
+          <label for="vault-code" data-copy="CODE">Код восстановления</label>
+          <input id="vault-code" type="password" maxlength="128"
+            autocomplete="off" spellcheck="false" required>
+          <button class="button primary" type="submit"
+            data-copy="RESTORE">Восстановить ключи</button>
+        </form>
+        <button id="vault-signout" class="button subtle" type="button"
+          data-copy="SIGNOUT" hidden>Выйти и забыть устройство</button>
+      </section>
+      <section class="panel" id="vault-copy" hidden>
+        <h2 data-copy="RECOVERY">Копия для восстановления</h2>
+        <p
+          data-copy="KEEP_COPY">Храните файл и код отдельно. Без них и без устройства с ключами архив не открыть.</p>
+        <output id="vault-recovery-code"></output>
+        <p><a id="vault-save" class="button" download="private-vault-recovery.age"
+          data-copy="SAVE">Скачать зашифрованную копию</a></p>
+        <button id="vault-copy-saved" class="button primary" type="button"
+          data-copy="SAVED" hidden>Я сохранил файл и код</button>
+        <button id="vault-copy-hide" class="button subtle" type="button"
+          data-copy="HIDE">Скрыть копию и код</button>
+      </section>
+      <section class="panel" id="vault-settings" hidden>
+        <h2 data-copy="CAPTURE">Сохранение сообщений</h2>
+        <p id="vault-capture-status"></p>
+        <label for="vault-retention" id="vault-retention-label"
+          data-copy="RETENTION">Срок хранения</label>
+        <select id="vault-retention">
+          <option value="3600" data-copy="HOUR">1 час</option>
+          <option value="86400" data-copy="DAY" selected>1 день</option>
+          <option value="604800" data-copy="WEEK">7 дней</option>
+          <option value="2592000" data-copy="MONTH">30 дней</option>
+        </select>
+        <button id="vault-capture" class="button primary"
+          type="button"></button>
+      </section>
+      <section class="panel" id="timeline" hidden>
+        <h2 data-copy="TIMELINE">Лента архива</h2>
+        <label for="timeline-search"
+          data-copy="SEARCH">Поиск по загруженным записям</label>
+        <input id="timeline-search" type="search" autocomplete="off"
+          maxlength="200">
+        <p>
+          <button id="timeline-next" class="button" type="button"></button>
+          <button id="timeline-clear" class="button subtle" type="button"
+            data-copy="CLEAR">Очистить экран</button>
+          <button id="timeline-lock" class="button subtle" type="button"
+            data-copy="LOCK">Закрыть архив</button>
+        </p>
+        <p id="timeline-status" role="status" aria-live="polite"></p>
+        <ol id="timeline-list"></ol>
+        <section id="timeline-details" aria-label="Версии сообщения"
+          data-label="VERSIONS"></section>
+      </section>
+      <dialog id="vault-media">
+        <form
+          method="dialog"><button class="button" type="submit" data-copy="CLOSE">Закрыть</button></form>
+        <p id="vault-media-status" class="archive-media-status" role="status"
+          aria-live="polite"></p>
+        <div id="vault-media-body" class="archive-media-stage"></div>
+      </dialog>
+      <noscript>Для открытия Private Vault нужен JavaScript.</noscript>
+    </main>
+  </body>
+</html>
