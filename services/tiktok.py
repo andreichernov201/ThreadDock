@@ -17,7 +17,14 @@ from services.http import DeclaredSizeExceeded, PublicHttp
 from services.links import VideoLink
 from services.media import MediaTools
 from services.processes import directory_size
-from services.tiktok_live import public_live_photos, public_video_urls, video_candidates
+from services.tiktok_live import (
+    NONPUBLIC_FIELDS,
+    SlideMotion,
+    public_live_photos,
+    public_video_urls,
+    slide_motion,
+    video_candidates,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +43,7 @@ class PhotoPost:
     title: str
     images: tuple[tuple[str, ...], ...]
     music: tuple[str, ...]
-    motion: tuple[tuple[str, ...], ...] = ()
+    motion: tuple[SlideMotion, ...] = ()
     story: bool = False
     identifier: str = ""
     is_public: bool = True
@@ -79,15 +86,6 @@ def _urls(value) -> tuple[str, ...]:
     return ()
 
 
-def photo_motion_urls(image: dict) -> tuple[str, ...]:
-    if not isinstance(image, dict):
-        return ()
-    video = image.get("video") or image.get("livePhoto") or image.get("live_photo") or {}
-    if isinstance(video, dict):
-        video = video.get("playAddr") or video.get("play_addr") or video.get("videoURL") or video
-    return _urls(image.get("videoURL") or image.get("video_url") or image.get("livePhotoVideo") or video)
-
-
 def parse_photo_page(html: str, expected_id: str | None = None) -> PhotoPost | None:
     parser = _PageState()
     parser.feed(html)
@@ -117,10 +115,10 @@ def parse_photo_page(html: str, expected_id: str | None = None) -> PhotoPost | N
                         str(node.get("desc") or "TikTok Photo Mode")[:500],
                         candidates,
                         _urls(music.get("playUrl") or music.get("play_url")),
-                        tuple(photo_motion_urls(image) for image in images),
+                        tuple(slide_motion(image) for image in images),
                         bool(node.get("story") or node.get("is_story")),
                         identifier,
-                        not any(node.get(key) for key in ("privateItem", "is_private", "forFriend", "secret")),
+                        not any(node.get(key) for key in NONPUBLIC_FIELDS),
                     )
                 stack.extend(reversed(list(node.values())))
             elif isinstance(node, list):
@@ -263,9 +261,19 @@ class TikTokPhotos:
 
     async def render_post(self, link: VideoLink, directory: Path, post: PhotoPost) -> MediaBundle:
         try:
-            if self.settings.tiktok_live_photos and post.is_public and post.identifier and not any(post.motion):
-                motion = await public_live_photos(self.http, post.identifier, post.images)
-                post = replace(post, motion=motion or post.motion, motion_pending=motion is None)
+            if len(post.images) > self.settings.max_photos:
+                raise MediaError(T.SERVICES_TIKTOK_TOO_MANY_PHOTOS, code="photo_count")
+            motion = post.motion or (SlideMotion(),) * len(post.images)
+            if (
+                self.settings.tiktok_live_photos
+                and post.is_public
+                and post.identifier
+                and any(not slide.urls for slide in motion)
+            ):
+                extra = await public_live_photos(self.http, post.identifier, post.images)
+                if extra is not None:
+                    motion = tuple(slide.merge(fallback) for slide, fallback in zip(motion, extra, strict=True))
+                post = replace(post, motion=motion, motion_pending=extra is None or post.motion_pending)
             return await self._render_post(link, directory, post)
         except MediaError as error:
             raise PhotoModeError(
@@ -310,14 +318,18 @@ class TikTokPhotos:
             raise MediaError(T.SERVICES_TIKTOK_PHOTO_POST_TOO_LARGE, code="file_too_large")
         originals = []
         motion_paths = {}
-        motion_pending = post.motion_pending
+        incomplete = False
         for index, image in enumerate(images):
-            urls = post.motion[index] if index < len(post.motion) else ()
+            slide = post.motion[index] if index < len(post.motion) else SlideMotion()
             asset = Asset(image.name, "photo")
-            if urls:
+            if slide.urls:
                 source = directory / f"live-{index:03}.mp4"
                 try:
-                    await self._download_candidates(urls, source, self.settings.max_download_bytes)
+                    remaining = self.settings.max_download_bytes - directory_size(directory)
+                    if remaining <= 0:
+                        raise MediaError(T.SERVICES_TIKTOK_PHOTO_POST_TOO_LARGE, code="file_too_large")
+                    async with asyncio.timeout(self.settings.download_timeout):
+                        await self._download_candidates(slide.urls, source, remaining)
                     motion, _ = await self.media.compatible_video(source, directory)
                     digest = await asyncio.to_thread(_content_digest, motion.path(directory))
                     target = directory / f"motion-{index:03}-{digest}.mp4"
@@ -333,11 +345,18 @@ class TikTokPhotos:
                     )
                     motion_paths[index] = target
                 except (MediaError, TimeoutError) as error:
-                    motion_pending = True
+                    incomplete = True
                     logger.info("optional_tiktok_motion code=%s", getattr(error, "code", "timeout"))
+                finally:
+                    source.unlink(missing_ok=True)
+            elif slide.declared:
+                incomplete = True
             originals.append(asset)
         video, has_audio = None, False
-        if music and not post.story and not re.search(r"/stor(?:y|ies)(?:/|$)", link.url):
+        if incomplete:
+            logger.info("tiktok_photo_motion incomplete=true playable=%s slides=%s", len(motion_paths), len(images))
+        slideshow = music or (motion_paths and len(images) > 1)
+        if slideshow and not incomplete and not post.story and not re.search(r"/stor(?:y|ies)(?:/|$)", link.url):
             try:
                 if motion_paths:
                     video, has_audio = await self.media.slideshow(images, music, directory, motion=motion_paths)
@@ -360,5 +379,5 @@ class TikTokPhotos:
             tuple(originals),
             audio_asset,
             has_audio,
-            motion_pending=motion_pending,
+            motion_pending=post.motion_pending or incomplete,
         )
