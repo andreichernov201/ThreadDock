@@ -14,6 +14,7 @@ from storage.downloader_privacy import JOBS, erase_downloads
 PROTOCOL = "threaddock.privacy.v1"
 PREFIX = "/api/private-vault/v2/privacy"
 PENDING = "privacy_erase/"
+HISTORY_TRANSFER = "privacy_history_transfer/"
 
 
 def exclusions(service, owner, chat=None, exclude=None):
@@ -46,6 +47,11 @@ def exclusions(service, owner, chat=None, exclude=None):
 
 
 def require_idle(runtime, owner):
+    try:
+        if guard := getattr(runtime, "assert_no_history_stages", None):
+            guard()
+    except VaultAccessDenied:
+        raise web.HTTPConflict() from None
     db = runtime.service.repository.db
     params = {"id": owner}
     if (
@@ -60,6 +66,8 @@ def require_idle(runtime, owner):
 
 def finish_erasure(runtime, owner):
     """Repeatable after a crash. Never recreate the user or drop an existing opt-out."""
+    if guard := getattr(runtime, "assert_no_history_stages", None):
+        guard()
     service = runtime.service
     db = service.repository.db
     sealed = runtime.db
@@ -95,7 +103,7 @@ def finish_erasure(runtime, owner):
         if path.exists():
             remove_directory(path, root)
     with db:
-        db.execute("DELETE FROM state WHERE key=?", (PENDING + str(owner),))
+        db.execute("DELETE FROM state WHERE key IN (?,?)", (PENDING + str(owner), HISTORY_TRANSFER + str(owner)))
 
 
 def recover_erasures(runtime):

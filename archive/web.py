@@ -951,6 +951,9 @@ def create_web_app(
         from archive.account_privacy import privacy_routes
 
         app.add_routes(privacy_routes(vault_access, runtime))
+        from archive.private_vault_transfer import transfer_status_routes
+
+        app.add_routes(transfer_status_routes(vault_access, runtime))
 
         @routes.post("/api/private-vault/v2/pin")
         async def account_pin(request):

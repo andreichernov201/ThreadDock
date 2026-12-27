@@ -30,6 +30,39 @@ class ProtectedRefreshTests(unittest.TestCase):
             "x-worker": {"image": image},
         }
 
+    def test_account_vault_requires_independent_pin_from_exact_reviewed_predecessor(self):
+        current = "28ad580a4e5b5a9cd4ffbccd1990adeb1cffc56a"
+        previous = "2f99f4fa79a8b1c7b449608da7549879d8faf217"
+        self.assertEqual(refresh.REVIEWED_PREDECESSORS, {previous, current})
+        refresh.require_vault_checkpoint_pin(current, "a" * 64)
+        refresh.require_vault_checkpoint_pin(previous, None)
+        for release, rejected in ((current, None), (current, "a" * 63), (previous, "a" * 64)):
+            with self.subTest(release=release, rejected=rejected), self.assertRaises(ValueError):
+                refresh.require_vault_checkpoint_pin(release, rejected)
+
+    def test_account_vault_allows_only_reviewed_runtime_and_unchanged_store(self):
+        old, new = Path("/releases/old"), Path("/releases/new")
+        files = {
+            old / "archive/vault_runtime.py": b"old-runtime",
+            new / "archive/vault_runtime.py": b"reviewed-runtime",
+            old / "prototypes/private_vault/sqlite_store.py": b"same-store",
+            new / "prototypes/private_vault/sqlite_store.py": b"same-store",
+        }
+        pin = refresh.hashlib.sha256(files[new / "archive/vault_runtime.py"]).hexdigest()
+        with (
+            patch.object(refresh, "REVIEWED_ACCOUNT_RUNTIME_SHA256S", {pin}),
+            patch.object(refresh, "_file", side_effect=lambda path, *_args, **_kw: files[path]),
+        ):
+            refresh.require_account_vault_compatibility(old, new)
+            files[new / "archive/vault_runtime.py"] = b"unreviewed-runtime"
+            with self.assertRaises(ValueError):
+                refresh.require_account_vault_compatibility(old, new)
+            files[new / "archive/vault_runtime.py"] = b"old-runtime"
+            refresh.require_account_vault_compatibility(old, new)
+            files[new / "prototypes/private_vault/sqlite_store.py"] = b"different-store"
+            with self.assertRaises(ValueError):
+                refresh.require_account_vault_compatibility(old, new)
+
     def test_compare_ignores_only_pinned_image_and_release_specific_caddy_path(self):
         old = Path("/releases/old")
         new = Path("/releases/new")
@@ -350,6 +383,41 @@ class ProtectedRefreshPublicationTests(unittest.TestCase):
         self.assertIn(("resume-identical", self.before), self.events)
         self.assert_runtime(self.previous)
 
+    def test_apify_token_preflight_refusal_leaves_live_writer_untouched(self):
+        directory = self.protected / "apify-egress"
+        with (
+            patch.object(refresh.apify, "profile_directory", side_effect=[None, directory]),
+            patch.object(refresh.apify, "runtime_model", side_effect=lambda model, _: model),
+            patch.object(refresh.apify, "validate_roundtrip"),
+            patch.object(refresh, "verify_runtime_config", side_effect=ValueError("Invalid token metadata")),
+        ):
+            status, _, error = self.run_apply()
+        self.assertEqual(status, 1)
+        self.assertIn("Invalid token metadata", error)
+        self.assertFalse(self.events)
+        self.assertFalse(self.marker.exists())
+        self.assert_runtime(self.previous)
+
+    def test_apify_opt_in_change_after_snapshot_resumes_original_writer(self):
+        directory = self.protected / "apify-egress"
+        with (
+            patch.object(refresh.apify, "profile_directory", side_effect=[None, directory]),
+            patch.object(refresh.apify, "runtime_model", side_effect=lambda model, _: model),
+            patch.object(refresh.apify, "validate_roundtrip"),
+            patch.object(
+                refresh,
+                "verify_runtime_config",
+                side_effect=[refresh.apify.RuntimeConfig(True)] * 2 + [refresh.apify.RuntimeConfig()],
+            ),
+        ):
+            status, out, error = self.run_apply()
+        self.assertEqual(status, 1, error)
+        self.assertIn("reverted-to-prior-images-before-writes", out)
+        self.assertIn("Apify settings or mounts changed during maintenance", error)
+        self.assertIn(("resume-identical", self.before), self.events)
+        self.assertNotIn(("start", self.after), self.events)
+        self.assert_runtime(self.previous)
+
     def test_failure_after_possible_write_fences_candidate_without_downgrade(self):
         self.failure = "candidate-start"
         status, out, err = self.run_apply()
@@ -447,6 +515,9 @@ class DormantConfigurationTests(unittest.TestCase):
         for values in (
             {"ENABLE_CHAT_TOOLS": "true", "CHAT_TOOLS_OWNER_IDS": "123"},
             {"APIFY_ALLOWED_USER_IDS": "123"},
+            {"APIFY_API_TOKEN": "fixture-token"},
+            {"APIFY_API_TOKEN_FILE": "/not-for-core"},
+            {"MEDIA_APIFY_SOCKET": "/not-for-core"},
             {"CHAT_TOOLS_TEST_OWNER_IDS": "0"},
             {"ENABLE_CHAT_TOOLS": "${ACTIVATE}"},
             {"ENABLE_CHAT_TOOLS": ""},

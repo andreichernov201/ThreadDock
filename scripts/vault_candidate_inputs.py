@@ -27,6 +27,7 @@ RUNTIME = frozenset(
 MIGRATION = frozenset({"migration_import", "migration_rehearsal", "migration_saved_bytes", "migration_source"})
 ACCOUNT_RUNTIME = RUNTIME | MIGRATION
 CLIENT_FILES = {"vault-client.mjs", "licenses.txt", "manifest.json"}
+SHARED_ARCHIVE_TEXT = "archive_texts.js"
 FORBIDDEN = ("age", "age-keygen", "ffmpeg", "ffprobe", "yt-dlp", "gallery-dl", "deno", "uv")
 
 
@@ -71,7 +72,7 @@ def prepare_age(archive, target):
         raise
 
 
-def verify_client(path, pin, sources=None):
+def verify_client(path, pin, sources=None, *, archive_texts=None):
     from archive.private_vault_candidate import CandidateAssets
 
     require(set(p.name for p in path.iterdir()) == CLIENT_FILES, "Unexpected browser artifact")
@@ -83,9 +84,22 @@ def verify_client(path, pin, sources=None):
             "Candidate lockfile changed",
         )
         require(isinstance(model["sources"], dict) and len(model["sources"]) >= 20, "Missing client source receipts")
+        require(SHARED_ARCHIVE_TEXT in model["sources"], "Missing shared archive text receipt")
+        require(
+            archive_texts is not None
+            and archive_texts.is_absolute()
+            and archive_texts.resolve(strict=True) == archive_texts,
+            "Expected the explicitly pinned archive text source",
+        )
         for name, expected in model["sources"].items():
-            require(bool(re.fullmatch(r"(?:browser/)?[a-z_]+\.mjs", name)), "Invalid client source path")
-            require(digest(file_bytes(sources / name, 1024**2)) == expected, "Candidate source changed")
+            if name == SHARED_ARCHIVE_TEXT:
+                # The builder stages this one existing archive asset under a
+                # fixed module name. Never treat manifest paths as host paths.
+                source = archive_texts
+            else:
+                require(bool(re.fullmatch(r"(?:browser/)?[a-z_]+\.mjs", name)), "Invalid client source path")
+                source = sources / name
+            require(digest(file_bytes(source, 1024**2)) == expected, "Candidate source changed")
     return assets
 
 
@@ -181,6 +195,7 @@ def main():
     client.add_argument("path", type=Path)
     client.add_argument("pin")
     client.add_argument("sources", type=Path)
+    client.add_argument("--archive-texts", required=True, type=Path)
     runtime = sub.add_parser("install-runtime")
     runtime.add_argument("source", type=Path)
     runtime.add_argument("target", type=Path)
@@ -192,7 +207,7 @@ def main():
     if args.command == "prepare-age":
         prepare_age(args.archive, args.target)
     elif args.command == "check-client":
-        verify_client(args.path, args.pin, args.sources)
+        verify_client(args.path, args.pin, args.sources, archive_texts=args.archive_texts)
     elif args.command == "install-runtime":
         install_runtime(args.source, args.target, ACCOUNT_RUNTIME if args.account else RUNTIME)
     elif args.command == "verify-account":

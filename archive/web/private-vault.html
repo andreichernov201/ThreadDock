@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport"
-      content="width=device-width, initial-scale=1, viewport-fit=cover">
+      content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
     <meta name="color-scheme" content="dark">
     <title>ThreadDock · Архив</title>
     <link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
@@ -12,7 +12,7 @@
       integrity="__VAULT_CLIENT_SRI__"></script>
   </head>
   <body>
-    <main class="main" data-private-vault-candidate>
+    <div class="main" data-private-vault-candidate>
       <header class="topbar">
         <svg class="vault-symbol" viewBox="0 0 32 32" width="32" height="32"
           fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -24,6 +24,7 @@
       </header>
       <p id="vault-status" role="status" aria-live="polite"
         data-result="starting" data-copy="STARTING">Проверяю вход…</p>
+      <section class="panel" id="vault-history-transfer" hidden></section>
       <section class="panel" id="vault-scope" hidden>
         <h2 data-copy="SCOPE">Переписки для архива</h2>
         <p
@@ -127,6 +128,6 @@
         <div id="vault-media-body" class="archive-media-stage"></div>
       </dialog>
       <noscript>Для открытия архива нужен JavaScript.</noscript>
-    </main>
+    </div>
   </body>
 </html>

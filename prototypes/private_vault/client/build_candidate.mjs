@@ -31,10 +31,17 @@ const LICENSES = "licenses.txt";
 const CSP =
     "default-src 'none'; script-src 'self'; connect-src 'self'; object-src 'none'; " +
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const SHARED_ARCHIVE_TEXT = "archive_texts.js";
 const MODULES = [
+    SHARED_ARCHIVE_TEXT,
     "account_keys.mjs",
     "attachment_http.mjs",
     "browser/account_pin.mjs",
+    "browser/archive_data.mjs",
+    "browser/archive_icons.mjs",
+    "browser/archive_scan.mjs",
+    "browser/archive_transfer.mjs",
+    "browser/archive_ui.mjs",
     "browser/candidate.mjs",
     "browser/candidate_launch.mjs",
     "browser/candidate_media.mjs",
@@ -129,10 +136,12 @@ async function stageSources(work) {
     await mkdir(join(work, "browser"));
     const base = await realpath(CLIENT);
     for (const file of [...MODULES, "package.json", "package-lock.json"]) {
-        const source = join(CLIENT, file);
+        const source = file === SHARED_ARCHIVE_TEXT
+            ? join(REPOSITORY, "archive", "web", "texts.js")
+            : join(base, file);
         if (
             !(await lstat(source)).isFile() ||
-            await realpath(source) !== join(base, file)
+            await realpath(source) !== source
         ) {
             throw new Error(`The build input is not a regular file: ${file}`);
         }

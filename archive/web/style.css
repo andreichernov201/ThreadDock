@@ -2957,3 +2957,44 @@ dialog[open] {
 [data-account] #vault-settings[data-active=yes] button {
   grid-column: 1 / -1;
 }
+
+/* Account Vault reuses the pre-0.5 archive shell and its responsive tab bar.
+   Before authorization this root keeps the dedicated PIN/enrollment view. */
+.main[data-account].vault-layout-open {
+  padding: 0;
+  max-width: none;
+}
+.vault-layout-open > .topbar {
+  display: none;
+}
+[data-account] .vault-archive-shell .topbar {
+  justify-content: space-between;
+}
+[data-account] .vault-archive-shell .archive-search input,
+[data-account] .vault-archive-shell .archive-search select,
+[data-account] .vault-archive-shell .feed-period input {
+  margin: 0;
+}
+[data-account] .vault-archive-shell .archive-search select {
+  width: auto;
+  max-width: 100%;
+}
+.vault-archive-shell .event-avatar {
+  flex-shrink: 0;
+}
+.vault-archive-shell .version pre,
+.vault-archive-shell .record-content pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.vault-archive-shell .load-more {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+}
+.vault-archive-shell .load-more p:empty {
+  display: none;
+}
+.vault-archive-shell:has(#vault-history-transfer:not([hidden]):not([data-state="transferred"])) [data-empty-feed] {
+  display: none;
+}

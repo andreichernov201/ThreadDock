@@ -1,5 +1,6 @@
 """Read a bounded owner projection from the existing synthetic SQLCipher archive."""
 
+import hashlib
 import json
 from dataclasses import dataclass
 from math import floor, isfinite
@@ -12,6 +13,7 @@ from archive.reconnect import version_order
 
 SOURCE_MARKER = "private_vault_migration_fixture"
 SOURCE_FORMAT = "threaddock.private-vault.legacy-metadata.v1"
+HISTORICAL_FORMAT = "threaddock.private-vault.historical-event.v1"
 _DAY = 86400
 _MAX_RELATED = 128
 
@@ -49,6 +51,16 @@ class LegacyVersion:
     expires_at: int | None
     capture: CapturedMessage
     saved_media: tuple[LegacySavedMedia, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class HistoricalEvent:
+    """An event from Core, not a received Telegram message or an inferred author."""
+
+    source_id: int
+    expires_at: int | None
+    policy_subject: int
+    capture: dict
 
 
 _OWNED_TABLES = ("archive_messages", "archive_versions", "archive_events", "archive_media")
@@ -114,7 +126,20 @@ _UNSUPPORTED = (
 def _json_object(raw: str) -> dict:
     if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_RECORD_BYTES:
         raise MigrationRefused("An archived payload is outside the rehearsal size limit")
-    value = json.loads(raw)
+
+    def unique_object(pairs):
+        value = dict(pairs)
+        if len(pairs) != len(value):
+            raise MigrationRefused("Duplicate archived payload field")
+        return value
+
+    def reject_constant(_):
+        raise MigrationRefused("Non-finite archived payload value")
+
+    try:
+        value = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    except (json.JSONDecodeError, RecursionError):
+        raise MigrationRefused("Invalid archived payload") from None
     if not isinstance(value, dict):
         raise MigrationRefused("An archived payload does not match the record format")
     return value
@@ -141,11 +166,30 @@ def _deadline(message, source_days: int, approved_seconds: int | None, now: int)
     return min(deadlines) if deadlines else None
 
 
+def _identifier(value) -> bool:
+    return type(value) is int and 0 < value < 2**52
+
+
+def _text(value, maximum, minimum=0):
+    return isinstance(value, str) and minimum <= len(value.encode("utf-16-le")) // 2 <= maximum
+
+
+def _profile_fields(value):
+    return (
+        isinstance(value, dict) and set(value) == {"title", "username"} and all(_text(value[key], 500) for key in value)
+    )
+
+
 class LegacyArchive:
-    def __init__(self, source, *, saved_bytes: bool = False, shared_owner_state: bool = False):
+    def __init__(
+        self, source, *, saved_bytes: bool = False, shared_owner_state: bool = False, historical_events: bool = False
+    ):
         self._source = source
         self._saved_bytes = saved_bytes
         self._shared_owner_state = shared_owner_state
+        if historical_events and not shared_owner_state:
+            raise MigrationRefused("Historical event transfer requires the shared owner state")
+        self._historical_events = historical_events
 
     def verify_copy(self) -> None:
         marker = self._source.execute("SELECT value FROM state WHERE key=?", (SOURCE_MARKER,)).fetchone()
@@ -176,6 +220,12 @@ class LegacyArchive:
         # Standalone rehearsal bundles must still reject unsupported side tables.
         additional = _SHARED_ONLY if self._shared_owner_state else _STANDALONE_ONLY
         for reason, query in _UNSUPPORTED + additional:
+            if self._historical_events:
+                if reason == "missing archived version or author":
+                    query += """ AND NOT EXISTS (SELECT 1 FROM archive_events e
+                        WHERE e.owner_id=m.owner_id AND e.message_id=m.id AND e.kind='unknown_deleted')"""
+                elif reason == "chat events without a message":
+                    query += " AND kind!='profile'"
             if self._source.execute(query + " LIMIT 1", (owner_id,)).fetchone() is not None:
                 raise MigrationRefused(f"The selected owner has unsupported {reason}")
         condition = (
@@ -195,15 +245,24 @@ class LegacyArchive:
                 else "with unsupported attachment copies or pending attachment transfer"
             )
             raise MigrationRefused(f"The selected owner has retained media {action}")
+        historical = self.historical_inventory(owner_id) if self._historical_events else ScopeCounts()
         totals, retained = [], []
         for table in _OWNED_TABLES:
             totals.append(
                 self._source.execute(f"SELECT count(*) FROM {table} WHERE owner_id=?", (owner_id,)).fetchone()[0]
             )
+            if self._historical_events:
+                if table == "archive_messages":
+                    totals[-1] -= historical.messages
+                elif table == "archive_events":
+                    totals[-1] -= historical.events
             if table == "archive_messages":
                 owner_rows = "FROM archive_messages m WHERE m.owner_id=?"
             else:
                 owner_rows = f"FROM {table} r JOIN archive_messages m ON (m.id,m.owner_id)=(r.message_id,r.owner_id) WHERE r.owner_id=?"
+            if self._historical_events:
+                owner_rows += """ AND NOT EXISTS (SELECT 1 FROM archive_events e
+                    WHERE e.owner_id=m.owner_id AND e.message_id=m.id AND e.kind='unknown_deleted')"""
             retained.append(
                 self._source.execute(f"SELECT count(*) {owner_rows} AND {RETAINED_MESSAGE}", (owner_id,)).fetchone()[0]
             )
@@ -222,6 +281,15 @@ class LegacyArchive:
                 raise MigrationRefused("An archived message has too many linked events")
             event = dict(row)
             event["payload"] = _json_object(event["payload"])
+            if self._historical_events and (
+                not _identifier(event["id"])
+                or (event["version_id"] is not None and not _identifier(event["version_id"]))
+                or event["kind"]
+                not in {"new", "edited", "deleted", "keyword", "view_once", "reply_media", "protected_media"}
+                or type(event["occurred_at"]) not in (int, float)
+                or not 0 < event["occurred_at"] <= 253402300799
+            ):
+                raise MigrationRefused("Unverified linked event shape")
             events.append(event)
         media = []
         saved = []
@@ -247,21 +315,169 @@ class LegacyArchive:
             media.append(item)
         return events, media, tuple(saved)
 
+    def _historical_rows(self, owner_id):
+        # Existence of an event name is not proof of its meaning. Every candidate
+        # must match the exact legacy writer's shape, including missing content.
+        rows = self._source.execute(
+            """SELECT e.id AS event_id,e.owner_id,e.chat_id,e.message_id,e.version_id,e.kind,e.occurred_at,
+                      e.payload,e.dedupe,c.owner_id AS chat_owner,c.telegram_id AS peer,c.connection_id,
+                      c.title,c.username,c.excluded,m.id AS known_message,m.owner_id AS message_owner,
+                      m.chat_id AS message_chat,m.telegram_id,m.sender_id,m.sent_at,m.deleted_at,m.edited_at,
+                      m.outgoing,m.favorite,m.body,m.current_hash,m.media_group_id,m.reply_to
+               FROM archive_events e LEFT JOIN archive_chats c ON c.id=e.chat_id
+               LEFT JOIN archive_messages m ON m.id=e.message_id
+               WHERE e.owner_id=? AND e.kind IN ('unknown_deleted','profile')
+               ORDER BY e.occurred_at,e.id""",
+            (owner_id,),
+        )
+        for row in rows:
+            peer, at = row["peer"], row["occurred_at"]
+            if (
+                row["chat_owner"] != owner_id
+                or not _identifier(peer)
+                or peer == owner_id
+                or not _identifier(row["chat_id"])
+                or not _identifier(row["event_id"])
+                or row["excluded"]
+                or not _text(row["connection_id"], 512, minimum=1)
+                or not self._source.execute(
+                    "SELECT 1 FROM archive_connection_details WHERE connection_id=? AND owner_id=?",
+                    (row["connection_id"], owner_id),
+                ).fetchone()
+                or self._source.execute(
+                    "SELECT 1 FROM connections WHERE id=? AND owner_id!=?",
+                    (row["connection_id"], owner_id),
+                ).fetchone()
+                or not _text(row["title"], 500)
+                or not _text(row["username"], 500)
+                or type(at) not in (int, float)
+                or not 0 < at <= 253402300799
+                or row["version_id"] is not None
+                or self._source.execute(
+                    "SELECT 1 FROM archive_author_optouts WHERE sender_id IN (?,?)", (owner_id, peer)
+                ).fetchone()
+            ):
+                raise MigrationRefused("Unverified historical event scope")
+            payload = _json_object(row["payload"])
+            if row["kind"] == "unknown_deleted":
+                if (
+                    not _identifier(row["known_message"])
+                    or row["message_owner"] != owner_id
+                    or row["message_chat"] != row["chat_id"]
+                    or not _identifier(row["telegram_id"])
+                    or row["sender_id"] is not None
+                    or row["sent_at"] != at
+                    or row["deleted_at"] != at
+                    or row["edited_at"] is not None
+                    or row["outgoing"] != 0
+                    or row["body"] != ""
+                    or row["current_hash"] != ""
+                    or row["media_group_id"] is not None
+                    or row["reply_to"] is not None
+                    or payload != {}
+                    or row["dedupe"] != f"deleted:{row['message_id']}"
+                    or self._source.execute(
+                        """SELECT 1 FROM archive_versions WHERE message_id=? UNION ALL
+                           SELECT 1 FROM archive_media WHERE message_id=? UNION ALL
+                           SELECT 1 FROM archive_events WHERE message_id=? AND id!=? LIMIT 1""",
+                        (row["message_id"], row["message_id"], row["message_id"], row["event_id"]),
+                    ).fetchone()
+                ):
+                    raise MigrationRefused("Unverified legacy unknown-deletion shape")
+            else:
+                if (
+                    row["message_id"] is not None
+                    or set(payload) != {"before", "after"}
+                    or not all(_profile_fields(payload[key]) for key in ("before", "after"))
+                    or payload["before"] == payload["after"]
+                ):
+                    raise MigrationRefused("Unverified legacy profile change")
+                final = payload["after"]
+                digest = hashlib.sha256((final["title"] + final["username"]).encode()).hexdigest()
+                if row["dedupe"] != f"profile:{row['chat_id']}:{digest}:{int(at // 60)}":
+                    raise MigrationRefused("Unverified profile event provenance")
+            yield row, payload
+
+    def historical_inventory(self, owner_id: int) -> ScopeCounts:
+        if not self._historical_events:
+            return ScopeCounts()
+        messages = events = 0
+        for row, _ in self._historical_rows(owner_id):
+            events += 1
+            messages += row["kind"] == "unknown_deleted"
+        return ScopeCounts(messages=messages, events=events)
+
+    def standalone_events(self, owner_id: int, *, retention_seconds: int | None, now: int):
+        """Project validated historical events. Policy subject is the known private-chat peer."""
+        if not self._historical_events:
+            return
+        scope = self._source.execute(
+            "SELECT enabled,retention_days FROM archive_owners WHERE owner_id=?", (owner_id,)
+        ).fetchone()
+        if scope is None or not _flag(scope["enabled"]) or not 0 <= scope["retention_days"] <= 3650:
+            raise MigrationRefused("The source owner does not have a supported archive")
+        for source, payload in self._historical_rows(owner_id):
+            at = source["occurred_at"]
+            unknown = source["kind"] == "unknown_deleted"
+            favorite = _flag(source["favorite"]) if unknown else False
+            deadline = _deadline({"sent_at": at, "favorite": favorite}, scope["retention_days"], retention_seconds, now)
+            detail = {
+                "format": HISTORICAL_FORMAT,
+                "kind": source["kind"],
+                "source_event_id": source["event_id"],
+                "source_chat_row_id": source["chat_id"],
+                "occurred_at": at,
+                "telegram_id": source["telegram_id"] if unknown else None,
+                "source_message_id": source["message_id"] if unknown else None,
+                "favorite": favorite,
+                "profile": payload if not unknown else None,
+            }
+            for subject in ("chat", "message"):
+                identifier = detail[f"source_{subject}_row_id" if subject == "chat" else "source_message_id"]
+                aliases = self._source.execute(
+                    f"SELECT old_id FROM archive_{subject}_aliases WHERE owner_id=? AND {subject}_id=? ORDER BY old_id LIMIT 129",
+                    (owner_id, identifier),
+                ).fetchall()
+                if len(aliases) > 128 or any(not _identifier(item[0]) for item in aliases):
+                    raise MigrationRefused("Too many historical event aliases")
+                detail[f"{subject}_aliases"] = [alias[0] for alias in aliases]
+            yield HistoricalEvent(
+                source["event_id"],
+                deadline,
+                source["peer"],
+                {
+                    "owner_id": owner_id,
+                    "connection_id": source["connection_id"],
+                    "source_chat_id": source["peer"],
+                    "title": source["title"],
+                    "username": source["username"],
+                    "historical_event": detail,
+                },
+            )
+
     def versions(self, owner_id: int, *, retention_seconds: int | None, now: int):
         scope = self._source.execute(
             "SELECT enabled,retention_days FROM archive_owners WHERE owner_id=?", (owner_id,)
         ).fetchone()
         if scope is None or not _flag(scope["enabled"]) or not 0 <= scope["retention_days"] <= 3650:
             raise MigrationRefused("The source owner does not have a supported archive")
+        ordinary_only = (
+            """AND NOT EXISTS (SELECT 1 FROM archive_events e
+            WHERE e.owner_id=m.owner_id AND e.message_id=m.id AND e.kind='unknown_deleted')"""
+            if self._historical_events
+            else ""
+        )
         messages = self._source.execute(
             f"""SELECT m.id,m.telegram_id,m.sender_id,m.sent_at,m.edited_at,m.deleted_at,m.outgoing,m.favorite,
                       m.media_group_id,m.chat_id,c.telegram_id AS source_chat_id,c.connection_id,c.title,c.username
                FROM archive_messages m JOIN archive_chats c ON c.id=m.chat_id AND c.owner_id=m.owner_id
-               WHERE m.owner_id=? AND {RETAINED_MESSAGE} ORDER BY m.id""",
+               WHERE m.owner_id=? AND {RETAINED_MESSAGE} {ordinary_only} ORDER BY m.id""",
             (owner_id,),
         )
         for message in messages:
             original_id = message["id"]
+            if self._historical_events and not all(_identifier(message[key]) for key in ("id", "chat_id")):
+                raise MigrationRefused("An archived source identifier is outside the timeline contract")
             deadline = _deadline(message, scope["retention_days"], retention_seconds, now)
             events, media, saved = self._related(owner_id, original_id)
             by_media = {(item["unique_id"], item["kind"]): item for item in media}
@@ -272,6 +488,8 @@ class LegacyArchive:
             )
             for index, version in enumerate(versions):
                 payload = _json_object(version["payload"])
+                if self._historical_events and not _identifier(version["id"]):
+                    raise MigrationRefused("An archived version identifier is outside the timeline contract")
                 if (
                     "legacy_import" in payload
                     or not isinstance(version["body"], str)
@@ -303,6 +521,11 @@ class LegacyArchive:
                     "deleted_at": message["deleted_at"],
                     "edited_at": message["edited_at"],
                 }
+                if self._historical_events:
+                    # Each event is discoverable in the window containing its
+                    # actual version, even if the latest source version has
+                    # not been loaded. The latest version keeps the full receipt.
+                    imported["version_events"] = [event for event in events if event["version_id"] == version["id"]]
                 if index == 0:
                     imported.update(events=events, media_metadata=media)
                 yield LegacyVersion(

@@ -1,4 +1,5 @@
 import time
+from contextlib import nullcontext
 
 from aiogram import F, Router
 from aiogram.dispatcher.event.bases import UNHANDLED
@@ -15,6 +16,7 @@ from aiogram.types import (
 
 from archive.analytics import statistics_for
 from archive.exports import FORMATS
+from archive.import_staging import author_erasure_pending as stage_erasure_pending
 from archive.private_vault_default import permits_legacy
 from core import texts as T
 from services.application import Application
@@ -27,21 +29,28 @@ async def author_policy(message: Message, app: Application):
     if not message.from_user or message.from_user.is_bot:
         return
     excluded = (message.text or "").split()[0].split("@")[0] == "/optout"
-    if vault := getattr(app.archive, "vault_runtime", None):
-        vault.author_policy(message.from_user.id, excluded)
+    vault = getattr(app.archive, "vault_runtime", None)
+    transfer = getattr(vault, "history_transfer", None)
+    guard = transfer.erasure_guard(message.from_user.id, excluded) if transfer else nullcontext()
     try:
-        owners = app.archive.repository.set_author_optout(message.from_user.id, excluded)
-    except ValueError as error:
-        if str(error) != T.ARCHIVE_REPOSITORY_PRIVATE_ERASURE_PENDING:
+        async with guard as recorded:
+            if vault:
+                vault.author_policy(message.from_user.id, excluded)
+            owners = app.archive.repository.set_author_optout(message.from_user.id, excluded)
+            app.archive.author_policy_changed(message.from_user.id)
+            affected = owners | set(recorded or ())
+            for owner_id in affected:
+                app.archive.invalidate_export(owner_id)
+            for owner_id in affected:
+                async with app.archive.owner_lock(owner_id):
+                    app.archive.cleanup_owner_blobs(owner_id)
+    except (ValueError, OSError) as error:
+        if str(error) != T.ARCHIVE_REPOSITORY_PRIVATE_ERASURE_PENDING and not stage_erasure_pending(
+            app.archive.repository.db
+        ):
             raise
         await message.answer(T.text("ARCHIVE_REPOSITORY_PRIVATE_ERASURE_PENDING"))
         return
-    app.archive.author_policy_changed(message.from_user.id)
-    for owner_id in owners:
-        app.archive.invalidate_export(owner_id)
-    for owner_id in owners:
-        async with app.archive.owner_lock(owner_id):
-            app.archive.cleanup_owner_blobs(owner_id)
     if excluded and app.archive.repository.private_erasure_pending():
         request = app.archive._ingress.request_vault_author_erasure if app.archive._ingress else None
         if request is not None:
@@ -254,6 +263,9 @@ async def vault_selected(message: Message, app: Application):
 async def archive_action(query: CallbackQuery, app: Application):
     if not isinstance(query.message, Message) or query.message.chat.id != query.from_user.id:
         await query.answer(T.text("HANDLERS_ARCHIVE_PRIVATE_ARCHIVE_REQUIRED"), show_alert=True)
+        return
+    if getattr(app.archive, "vault_runtime", None):
+        await query.answer(T.text("ARCHIVE_VAULT_LOCAL"), show_alert=True)
         return
     parts = (query.data or "").split(":")
     if len(parts) != 3 or not parts[2].isdigit():

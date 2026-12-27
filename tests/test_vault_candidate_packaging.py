@@ -108,11 +108,59 @@ class VaultCandidatePackaging(unittest.TestCase):
             with self.assertRaises(ValueError):
                 inputs.verify_client(path, receipt(raw)["sha256"])
 
+    def test_rehearsal_client_receipt_checks_the_exact_shared_archive_text_source(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work).resolve()
+            path, sources = root / "assets", root / "client"
+            path.mkdir()
+            sources.mkdir()
+            archive_texts = root / "archive/web/texts.js"
+            archive_texts.parent.mkdir(parents=True)
+            shared = b"export const texts = {};"
+            archive_texts.write_bytes(shared)
+            lock = b"synthetic lockfile"
+            (sources / "package-lock.json").write_bytes(lock)
+            receipts = {}
+            for letter in "abcdefghijklmnopqrst":
+                name = f"module_{letter}.mjs"
+                raw = f"export const {letter} = 1;".encode()
+                (sources / name).write_bytes(raw)
+                receipts[name] = receipt(raw)["sha256"]
+            receipts[inputs.SHARED_ARCHIVE_TEXT] = receipt(shared)["sha256"]
+            assets = {"vault-client.mjs": b"export{};", "licenses.txt": b"synthetic license"}
+            for name, raw in assets.items():
+                (path / name).write_bytes(raw)
+
+            def verify(source_receipts=receipts):
+                model = {
+                    "format": "threaddock.private-vault.browser-candidate.v1",
+                    "files": {name: receipt(raw) for name, raw in assets.items()},
+                    "package_lock_sha256": receipt(lock)["sha256"],
+                    "sources": source_receipts,
+                }
+                raw = json.dumps(model).encode()
+                (path / "manifest.json").write_bytes(raw)
+                inputs.verify_client(path, receipt(raw)["sha256"], sources, archive_texts=archive_texts)
+
+            verify()
+            archive_texts.write_bytes(b"modified source")
+            with self.assertRaisesRegex(ValueError, "Candidate source changed"):
+                verify()
+            archive_texts.write_bytes(shared)
+            for name in ("../archive_texts.js", "browser/archive_texts.js", "other.js"):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Invalid client source path"):
+                    verify(receipts | {name: receipt(shared)["sha256"]})
+            without_shared = dict(receipts)
+            del without_shared[inputs.SHARED_ARCHIVE_TEXT]
+            with self.assertRaisesRegex(ValueError, "Missing shared archive text receipt"):
+                verify(without_shared)
+
     def test_distinct_image_role_release_exclusion(self):
         dockerfile = (ROOT / "Dockerfile").read_text()
         base, distinct = dockerfile.split("FROM core-isolated AS core-vault-candidate", 1)
         self.assertIn("'age', 'uv'", base)
         self.assertIn("/opt/threaddock-vault/bin/age", distinct)
+        self.assertIn("--archive-texts /app/archive/web/texts.js", distinct)
         self.assertNotIn("vault", " ".join(ISOLATED_CI_PLAN))
         self.assertNotIn("vault", json.dumps(PLANS))
         # The production/staging workflows cannot select the extra role.

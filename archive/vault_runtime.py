@@ -14,6 +14,14 @@ from secrets import token_bytes
 from uuid import uuid4
 
 from archive.blobs import sync_directory
+from archive.import_staging import (
+    AUTHOR_ERASURE,
+    author_erasure_pending,
+    reconcile_stages,
+    require_no_stages,
+    verified_author_plan,
+    verify_author_cleanup,
+)
 from archive.intake import ArchiveWriteMode
 from archive.private_vault_candidate import CandidateAssets
 from archive.private_vault_enrollment import VaultAccessDenied
@@ -68,6 +76,8 @@ class ConnectedOwners:
         self.database = database
 
     def mode_for(self, owner_id):
+        if self.database is not None and author_erasure_pending(self.database.connection):
+            return None
         if type(owner_id) is int and 0 < owner_id < 2**52:
             return ArchiveWriteMode.VAULT
         return None
@@ -106,6 +116,8 @@ class OwnerClear(StoppedOwnerErasureRequests):
 
     def confirm(self, actor, confirmation, *, now):
         runtime = self.runtime
+        if guard := getattr(runtime, "assert_no_history_stages", None):
+            guard()
         if runtime.service._vault_connections_in_flight:
             raise VaultAccessDenied("Wait for capture completion")
         operation = super().confirm(actor, confirmation, now=now)
@@ -125,6 +137,7 @@ class VaultRuntime:
             raise RuntimeError("Missing Vault attachment sealer")
         self.assets = CandidateAssets.load(assets, manifest_sha256=(assets / "manifest.sha256").read_text().strip())
         self.service = service
+        self.history_transfer = None
         base = service.settings.data_dir.resolve() / "private-vault"
         fresh = not base.exists()
         binding = None
@@ -187,6 +200,14 @@ class VaultRuntime:
                 sync_directory(base)
                 sync_directory(base.parent)
             self.head = PinnedPilotHead(self.checkpoint, self.witness)
+            # Startup runs under InstanceLock. Reap only authenticated scratch
+            # owners before reconciling destination links or replaying erasure.
+            reconcile_stages(base.parent, self.author_key, self.witness.lineage)
+            with self.witness.fence(expected=self.head()) as head:
+                head.require_applied(self.db, self.author_key)
+            self.store.reconcile_attachments_stopped(self.files)
+            if service.database is not None:
+                self.recover_history_author_erasures()
 
             cohort = ConnectedOwners(service.database)
             self.stack = PairedVaultPilot(
@@ -203,7 +224,6 @@ class VaultRuntime:
                 quota_bytes=service.config.storage_bytes,
                 permits=cohort.permits,
             )
-            self.store.reconcile_attachments_stopped(self.files)
             self.clear = OwnerClear(self)
             if service.database is not None:
                 from archive.account_privacy import recover_erasures
@@ -238,7 +258,37 @@ class VaultRuntime:
     def pin(self, head):
         _publish(self.checkpoint, json.dumps(asdict(head)).encode())
 
+    def recover_history_author_erasures(self):
+        db = self.service.repository.db
+        rows = db.execute("SELECT key,value FROM state WHERE key GLOB ? LIMIT 17", (AUTHOR_ERASURE + "*",)).fetchall()
+        if len(rows) > 16:
+            raise VaultAccessDenied("Too many pending author erasures")
+        for key, raw in rows:
+            sender = int(key.removeprefix(AUTHOR_ERASURE))
+            if not 0 < sender < 2**52:
+                raise VaultAccessDenied("Invalid pending author erasure")
+            plan = json.loads(raw)
+            expected = verified_author_plan(plan)
+            # Do not infer completion from an advanced or unfinished witness.
+            # Such an interruption retains the Core fence for manual reconciliation.
+            if self.head() != expected:
+                raise VaultAccessDenied("Pending author erasure requires reconciliation")
+            with self.witness.fence(expected=expected) as head:
+                head.require_marker(self.db)
+            self.author_policy(sender, True)
+            owners = self.service.repository.set_author_optout(sender, True)
+            self.service.author_policy_changed(sender)
+            for owner in set(plan["owners"]) | owners:
+                self.service.cleanup_owner_blobs(owner)
+            verify_author_cleanup(self.service, plan)
+            with db:
+                db.execute("DELETE FROM state WHERE key=?", (key,))
+
+    def assert_no_history_stages(self):
+        require_no_stages(self.files.root.parents[2])
+
     def erase(self, kind, sender=None):
+        self.assert_no_history_stages()
         now = int(time.time())
         with self.witness.fence(expected=self.head()) as head:
             args = (
@@ -283,10 +333,16 @@ class VaultRuntime:
         return bool(due)
 
     async def maintain(self):
-        while not self.service.stopping.is_set():
-            try:
-                more = await self.expire_batch(int(time.time()))
-            except (OSError, sqlite3.Error, VaultAccessDenied, ValueError):
-                logging.getLogger(__name__).warning("archive_expiry unavailable")
-                more = False
-            await self.service._idle(0.25 if more else 15)
+        try:
+            while not self.service.stopping.is_set():
+                if self.history_transfer is not None:
+                    self.history_transfer.kick()
+                try:
+                    more = await self.expire_batch(int(time.time()))
+                except (OSError, sqlite3.Error, VaultAccessDenied, ValueError):
+                    logging.getLogger(__name__).warning("archive_expiry unavailable")
+                    more = False
+                await self.service._idle(0.25 if more else 15)
+        finally:
+            if self.history_transfer is not None:
+                await self.history_transfer.close()

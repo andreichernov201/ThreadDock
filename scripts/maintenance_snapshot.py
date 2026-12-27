@@ -24,7 +24,11 @@ SOURCE_CHECK = r'''test -s /source/threaddock.sqlite3
 unexpected=$(find /source -xdev \( ! -type d ! -type f -o -type f -links +1 \) -print -quit)
 test -z "$unexpected"'''
 ESTIMATE = SOURCE_CHECK + "\ndu -sbx /source | cut -f1"
-ENCRYPT = SOURCE_CHECK + "\ntar --one-file-system --numeric-owner -cpf - -C /source . | age -R /recipients.txt"
+TAR = "--one-file-system --numeric-owner -cpf - -C /source . | age -R /recipients.txt"
+ENCRYPT = SOURCE_CHECK + "\ntar " + TAR
+# The canonical Vault attachment path exceeds GNU tar's 100-byte name field.
+# USTAR carries it in the prefix field without an untrusted extension member.
+VAULT_ENCRYPT = SOURCE_CHECK + "\ntar --format=ustar " + TAR
 
 
 def _command(volume: str, image: str, recipients: Path, action: str) -> list[str]:
@@ -95,6 +99,7 @@ def snapshot(
     destination: Path,
     prove_quiescence: Callable[[], bool],
     reserve_bytes: int = 256 * 1024**2,
+    account_vault: bool = False,
 ) -> str:
     """Return ciphertext SHA-256; caller must hold common lock until return.
 
@@ -158,7 +163,9 @@ def snapshot(
             output_path = Path(scratch) / "snapshot"
             with output_path.open("x+b") as output:
                 _local_run(
-                    _command(volume, verified_backup_image, recipient_path, ENCRYPT),
+                    _command(
+                        volume, verified_backup_image, recipient_path, VAULT_ENCRYPT if account_vault else ENCRYPT
+                    ),
                     stdin=subprocess.DEVNULL,
                     stdout=output,
                     stderr=subprocess.DEVNULL,

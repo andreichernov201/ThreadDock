@@ -124,6 +124,7 @@ class PrivateVaultHTTPAccess:
         self._owner_requests = RequestLimits(capacity=OWNER_BURST, per_minute=12)
         self._view_requests = RequestLimits(capacity=16, per_minute=30) if account_mode else None
         self._account_requests = RequestLimits(capacity=6, per_minute=12)
+        self._history_status_requests = RequestLimits(capacity=4, per_minute=12) if account_mode else None
         self._scopes = _SessionScopes()
 
     def admit_owner(self, owner_id: int) -> None:
@@ -145,6 +146,13 @@ class PrivateVaultHTTPAccess:
             "threaddock.private-vault.attachment-stream.v1",
         }:
             limits = self._view_requests
+        if (
+            self._history_status_requests
+            and request.path == "/api/private-vault/v2/history-transfer/status"
+            and protocol == "threaddock.private-vault.history-transfer.v1"
+            and not fields
+        ):
+            limits = self._history_status_requests
         delay = self._all_requests.retry_after(0) or limits.retry_after(owner_id)
         if delay:
             raise web.HTTPTooManyRequests(headers={"Retry-After": str(delay)})

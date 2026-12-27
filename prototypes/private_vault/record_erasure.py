@@ -3,10 +3,9 @@
 import sqlite3
 from dataclasses import dataclass
 
-from archive.private_vault import OPAQUE_ID
+from archive.private_vault import MAX_SELECTED_RECORDS, OPAQUE_ID
 from archive.private_vault_enrollment import VaultAccessDenied
 from archive.private_vault_media import CiphertextFile
-from archive.private_vault_record_erasure_http import MAX_SELECTED_RECORDS
 from prototypes.private_vault.owner_erasure import OwnerVaultReset, owner_reset_selection
 
 OWNER_RECORD_ERASURE = "paired-vault-erase-records"

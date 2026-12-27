@@ -56,6 +56,69 @@ async def operation(fixture: AttachmentReadFixture, body: dict) -> dict:
         fixture.add(owner, record_id(1), TEXT_MARKER, born=now, live=True)
         fixture.add(owner, record_id(2), ERASE_MARKER, born=now + 1, live=True, author=ERASED_AUTHOR)
         await fixture.add_attachment(owner, AUDIO_RECORD, born=now + 92)
+    elif action == "historical":
+        from archive.private_vault import PrivateVaultWriter
+        from prototypes.private_vault.migration_source import LegacyArchive
+
+        now = int(time.time())
+        state = fixture.vault.paired_status(owner)
+        while now <= state.capture_after:
+            await asyncio.sleep(0.1)
+            now = int(time.time())
+        repository = fixture.service.repository
+        # The actual legacy writers produce the only allowed event shapes.
+        repository.update_owner(owner, {"enabled": True})
+        peer = 9123
+        repository.save_connection("historical-fixture", owner, False, {}, connected_at=now)
+        with repository.db:
+            chat = repository._capture_chat(owner, "historical-fixture", peer, "Before", "before", now)
+            repository._update_chat_profile(chat, "After", "after", now, None)
+        with patch("archive.repository.time.time", return_value=now):
+            repository.delete_messages(owner, "historical-fixture", peer, [701], "After", "after")
+        with repository.db:
+            message = repository.db.execute(
+                "SELECT id FROM archive_messages WHERE owner_id=? AND telegram_id=?", (owner, 701)
+            ).fetchone()[0]
+            repository.favorite(owner, message, True)
+            repository.db.execute("UPDATE archive_tasks SET status='done'")
+        events = LegacyArchive(repository.db, shared_owner_state=True, historical_events=True)
+        recipient = fixture.vault.paired_recipients_for_capture(owner).record
+        writer = PrivateVaultWriter(fixture.sealer, fixture.vault.paired_writes())
+        for event in events.standalone_events(owner, retention_seconds=state.retention_seconds, now=now):
+            ref = recipient.record_ref(record_id(event.source_id + 100), event.expires_at)
+            permit = fixture.vault.prepare_author(ref, event.policy_subject, now)
+            writer.publish(writer.prepare(recipient, ref, event.capture, now=now), now=now, author=permit)
+    elif action == "multi-page-history":
+        from archive.private_vault import PrivateVaultWriter
+        from prototypes.private_vault.timeline_rehearsal import capture
+
+        now = int(time.time())
+        while now <= fixture.vault.paired_status(owner).capture_after:
+            await asyncio.sleep(0.1)
+            now = int(time.time())
+        count = body.get("records", 275)
+        if count not in {275, 788}:
+            raise ValueError("Invalid fixture history count")
+        # Opaque cursor keys are independent of event chronology; in this one
+        # real message group the original is on page one and its edit is last.
+        ranks = [(index * 73) % count for index in range(count)]
+        last = ranks.index(count - 1)
+        ranks[-1], ranks[last] = ranks[last], ranks[-1]
+        recipient = fixture.vault.paired_recipients_for_capture(owner).record
+        retention = fixture.vault.paired_status(owner).retention_seconds
+        writer = PrivateVaultWriter(fixture.sealer, fixture.vault.paired_writes())
+        for index, rank in enumerate(ranks):
+            marker = f"Scoped history {rank:03}"
+            identifier = record_id(1000 + index)
+            if rank not in {0, count - 1}:
+                fixture.add(owner, identifier, marker, born=now + rank, live=True)
+                continue
+            edited = rank == count - 1
+            value = capture(owner, marker, index + 1, edited=edited, fixture_time=now + 90)
+            value["changed_at"] = now + rank
+            ref = recipient.record_ref(identifier, now + retention)
+            permit = fixture.vault.prepare_author(ref, owner, now)
+            writer.publish(writer.prepare(recipient, ref, value, now=now), now=now, author=permit)
     elif action == "erase-author":
         fixture.erase_author(ERASED_AUTHOR)
     elif action == "revoke":

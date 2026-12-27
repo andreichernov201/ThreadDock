@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import logging
 from contextlib import nullcontext
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -59,6 +60,13 @@ async def main() -> None:
 
                 vault = VaultRuntime(app.archive)
                 app.archive.use_vault(vault)
+                if app.archive.config.live_history_transfer:
+                    from archive.private_vault_transfer import LiveHistoryTransfers
+                    from archive.vault_migrate import source_connection
+
+                    vault.history_transfer = LiveHistoryTransfers(
+                        vault, open_source=lambda: source_connection(settings, storage), age=Path("/opt/vault/age")
+                    )
                 app.archive.bot_username = identity.username or ""
                 dispatcher = Dispatcher(app=app)
 

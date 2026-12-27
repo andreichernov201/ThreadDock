@@ -10,6 +10,7 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts import isolated_production_apify as apify
 from scripts.isolated_production_cobalt import cobalt_sockets
 from scripts.isolated_production_edge import PRODUCTION_OVERLAY, check_production_edge
 from scripts.isolated_release import COMPOSE_DIRECTORY
@@ -112,6 +113,36 @@ class ProtectedProductionEdgeTests(unittest.TestCase):
         self.assertEqual(services["media"]["mem_limit"], self.production["services"]["media"]["mem_limit"])
         with self.assertRaises(ValueError):
             prepare_model(ROOT, {**digests, "DOCKER_HOST": "tcp://unexpected"}, host)
+
+    def test_production_apify_delta_roundtrips_with_real_compose(self):
+        base = public_source_budget(cobalt_sockets(self.production))
+        model = apify.runtime_model(base, ROOT / "apify-egress-placeholder")
+
+        def render(*args, data):
+            return subprocess.check_output(
+                ["docker", *args],
+                input=data,
+                cwd=ROOT,
+                env={
+                    "PATH": os.environ["PATH"],
+                    "HOME": str(ROOT),
+                    "DOCKER_HOST": "unix://" + str(ROOT / "nonexistent-daemon.sock"),
+                    "COMPOSE_DISABLE_ENV_FILE": "1",
+                },
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+
+        apify.validate_roundtrip(ROOT, model, render)
+        self.assertEqual(model["volumes"], base["volumes"])
+        self.assertEqual(
+            [
+                role
+                for role, service in model["services"].items()
+                if any(mount.get("target") == apify.SECRET_MOUNT for mount in service.get("volumes", []))
+            ],
+            ["egress"],
+        )
 
     def test_isolated_https_preserves_old_certs_without_exposing_core(self):
         self.verify(self.production)

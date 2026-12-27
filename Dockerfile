@@ -118,6 +118,7 @@ RUN --network=none PYTHONPATH=/app python -B /usr/share/threaddock-tesseract/che
 FROM node:24-bookworm-slim AS account-client
 WORKDIR /src
 COPY LICENSE ./
+COPY archive/web/texts.js archive/web/texts.js
 COPY prototypes/private_vault/client/ prototypes/private_vault/client/
 WORKDIR /src/prototypes/private_vault/client
 RUN mkdir /vault && npm ci --ignore-scripts --include=dev --include=optional --no-audit --no-fund
@@ -187,6 +188,7 @@ RUN --network=none --mount=type=bind,source=prototypes/private_vault,target=/tmp
     rm -r /app/prototypes/private_vault \
     && python -B -m scripts.vault_candidate_inputs install-runtime /tmp/vault-prototypes /app/prototypes/private_vault \
     && python -B -m scripts.vault_candidate_inputs check-client /opt/threaddock-vault/client "$VAULT_CLIENT_MANIFEST_SHA256" /tmp/vault-prototypes/client \
+        --archive-texts /app/archive/web/texts.js \
     && chmod 0555 /opt/threaddock-vault/client \
     && chmod -R go-w /opt/threaddock-vault \
     && install -d -o 10001 -g 10001 -m 0700 /run/threaddock-vault /run/threaddock-vault/keys \
@@ -207,9 +209,16 @@ COPY pyproject.toml uv.lock ./
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
     uv lock --check --offline --no-python-downloads \
     && uv sync --frozen --only-group crypto-lab --no-install-project --no-build --no-python-downloads
-COPY scripts/backup.py scripts/restore.py scripts/protected_backup.py scripts/protected_migrate.py scripts/
+COPY scripts/backup.py scripts/restore.py scripts/protected_backup.py scripts/protected_migrate.py scripts/verify_maintenance_receipt.py scripts/
 COPY core/paths.py core/
 COPY archive/blobs.py archive/categories.py archive/encrypted_blobs.py archive/
+COPY archive/private_vault.py archive/private_vault_enrollment.py archive/private_vault_media.py \
+    archive/private_vault_pairs.py archive/private_vault_retention.py archive/
+COPY prototypes/private_vault/attachment_store.py prototypes/private_vault/author_policy.py \
+    prototypes/private_vault/backup.py prototypes/private_vault/durable_sqlite.py \
+    prototypes/private_vault/erasure_authority.py prototypes/private_vault/erasure_types.py \
+    prototypes/private_vault/owner_erasure.py prototypes/private_vault/record_erasure.py \
+    prototypes/private_vault/sqlite_store.py prototypes/private_vault/
 COPY storage/keys.py storage/cipher.py storage/v2_schema.py storage/
 ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1
 USER 10001:10001
@@ -219,6 +228,7 @@ RUN --network=none age --version \
     && python -B -m scripts.restore --help >/dev/null \
     && python -B -m scripts.protected_backup --help >/dev/null \
     && python -B -m scripts.protected_migrate --help >/dev/null \
+    && python -B -c "from prototypes.private_vault.erasure_authority import SQLiteErasureWitness; from prototypes.private_vault.backup import ErasureCheckpoint" \
     && python -B -c "import sqlcipher3; from storage.keys import CoreKeys, FileKeyProvider, KeyID; from archive.encrypted_blobs import EncryptedBlobs; assert sqlcipher3.connect(':memory:').execute('PRAGMA cipher_version').fetchone()[0]" \
     && python -B -c "import shutil; from importlib.util import find_spec; assert not any(map(shutil.which, ('ffmpeg', 'ffprobe', 'yt-dlp', 'gallery-dl', 'deno', 'uv'))); assert not any(map(find_spec, ('aiogram', 'yt_dlp', 'gallery_dl', 'worker', 'storage.database', 'archive.service', 'main')))"
 CMD ["python", "-B", "-m", "scripts.backup", "--help"]
