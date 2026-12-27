@@ -15,6 +15,8 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
 
+from core.instagram_apify import APIFY_DAILY_MAX
+from scripts import isolated_production_apify as apify
 from scripts import maintenance_snapshot
 from scripts.activate_protected_production import COMMIT_LABEL, MODEL_LABEL, _paths, compose_sha256
 from scripts.begin_protected_release import BASE, COMMIT, HEX, _directory, _file, _sync, _unique
@@ -130,6 +132,7 @@ def running(release, model, images, volume, restart_policy="unless-stopped"):
                 len(data) == 1 and (data[0]["Type"], data[0].get("Name"), data[0]["RW"]) == ("volume", volume, True),
                 "Core is not using the active protected data volume",
             )
+        apify.verify_live_mounts(model, service, mounts)
         ids.append(container)
     return ids
 
@@ -210,10 +213,11 @@ DORMANT_FLAGS = ("ENABLE_CHAT_TOOLS", "ENABLE_PRIVATE_VAULT")
 DORMANT_IDS = ("CHAT_TOOLS_OWNER_IDS", "CHAT_TOOLS_TEST_OWNER_IDS", "APIFY_ALLOWED_USER_IDS")
 DORMANT_VAULT = ("PRIVATE_VAULT_PROFILE", "PRIVATE_VAULT_PROFILE_SHA256")
 DORMANT_PROBE = """
+import re
 from dotenv import dotenv_values
 values = dotenv_values('/app/.env', interpolate=False)
 flags = ('ENABLE_CHAT_TOOLS', 'ENABLE_PRIVATE_VAULT')
-ids = ('CHAT_TOOLS_OWNER_IDS', 'CHAT_TOOLS_TEST_OWNER_IDS', 'APIFY_ALLOWED_USER_IDS')
+ids = ('CHAT_TOOLS_OWNER_IDS', 'CHAT_TOOLS_TEST_OWNER_IDS')
 vault = ('PRIVATE_VAULT_PROFILE', 'PRIVATE_VAULT_PROFILE_SHA256')
 if any(values.get(key) is not None and values[key].strip().lower() not in ('0', 'false', 'no') for key in flags):
     raise SystemExit(1)
@@ -221,7 +225,24 @@ if any((values.get(key) or '').strip() for key in ids):
     raise SystemExit(1)
 if any(values.get(key) not in (None, '') for key in vault):
     raise SystemExit(1)
-print('protected-dormant-config-ok')
+if any((values.get(key) or '').strip() for key in ('APIFY_API_TOKEN', 'APIFY_API_TOKEN_FILE', 'MEDIA_APIFY_SOCKET')):
+    raise SystemExit(1)
+owners_raw = (values.get('APIFY_ALLOWED_USER_IDS') or '').strip()
+owners = [value.strip() for value in owners_raw.split(',') if value.strip()]
+allowed = globals().get('ALLOW_APIFY', False)
+if owners_raw and not (
+    allowed and 1 <= len(owners) <= 64
+    and all(re.fullmatch(r'[1-9][0-9]{0,18}', user) and int(user) < 2**63 for user in owners)
+    and len(set(owners)) == len(owners)
+):
+    raise SystemExit(1)
+daily = values.get('APIFY_DAILY_RUNS', '10')
+if not (
+    isinstance(daily, str) and re.fullmatch(r'[1-9][0-9]?', daily.strip())
+    and int(daily) <= globals().get('APIFY_DAILY_MAX', 20)
+):
+    raise SystemExit(1)
+print('protected-apify-config-active' if owners else 'protected-dormant-config-ok')
 """
 
 
@@ -234,13 +255,9 @@ def require_dormant(model):
     )
 
 
-def verify_dormant_config(model, core_env):
-    # The protected .env is a separate host bind, not Compose environment.
-    # Validate that source inside the already verified candidate image, with no
-    # network, DB/keys, writeable volume or log driver. The host sees only PASS.
-    require_dormant(model)
-    require("," not in str(core_env) and '"' not in str(core_env), "Unsupported core env bind path")
-    output = docker(
+def offline_config_probe(image, user, source, target, script):
+    require(not any(ch in str(source) for ch in ',"\r\n'), "Unsupported config bind path")
+    return docker(
         "run",
         "--rm",
         "--pull",
@@ -261,20 +278,62 @@ def verify_dormant_config(model, core_env):
         "--memory-swap",
         "128m",
         "--user",
-        "10001:10001",
+        user,
         "--ulimit",
         "core=0:0",
         "--mount",
-        f"type=bind,source={core_env},target=/app/.env,readonly",
+        f"type=bind,source={source},target={target},readonly",
         "--entrypoint",
         "python",
-        model["services"]["bot"]["image"],
+        image,
         "-B",
         "-c",
-        DORMANT_PROBE,
+        script,
         timeout=30,
     )
-    require(output == b"protected-dormant-config-ok\n", "Protected dormant configuration probe failed")
+
+
+def runtime_config_probe(allow_apify):
+    return f"ALLOW_APIFY = {allow_apify}; APIFY_DAILY_MAX = {APIFY_DAILY_MAX}\n" + DORMANT_PROBE
+
+
+def verify_runtime_config(model, core_env, directory=None):
+    """Retain mount identity privately, never the token or allowlist values."""
+    require_dormant(model)
+    core_stamp = apify.mount_stamp(core_env) if directory is not None else b""
+    output = offline_config_probe(
+        model["services"]["bot"]["image"],
+        "10001:10001",
+        core_env,
+        "/app/.env",
+        runtime_config_probe(directory is not None),
+    )
+    enabled = directory is not None and output == b"protected-apify-config-active\n"
+    require(enabled or output == b"protected-dormant-config-ok\n", "Protected configuration probe failed")
+    if directory is None:
+        return apify.RuntimeConfig()
+    require(apify.mount_stamp(core_env) == core_stamp, "Core config changed during preflight")
+    apify.check_directory(directory)
+    output = offline_config_probe(
+        model["services"]["egress"]["image"],
+        apify.EGRESS_USER,
+        directory,
+        apify.SECRET_MOUNT,
+        apify.token_probe(enabled),
+    )
+    return apify.RuntimeConfig(enabled, core_stamp, apify.token_stamp(output))
+
+
+def report_apify_socket(enabled):
+    if enabled:
+        try:
+            # Empty connect checks the actual mounted socket from media; no
+            # request bytes, public links, token or paid Actor invocation.
+            docker("exec", f"{PROJECT}-media-1", "python", "-B", "-c", apify.SOCKET_PROBE, timeout=5)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            print("protected-refresh-apify-socket-unavailable", flush=True)
+        else:
+            print("protected-refresh-apify-socket-ready", flush=True)
 
 
 def update_attempt(marker, record):
@@ -377,6 +436,27 @@ def resume_original(release, model, images, volume, expected_bot, origin):
                 raise
             time.sleep(2)
     wait_for_public_app(origin, release)
+
+
+def host_runtime(protected, volume):
+    policy = json.loads(_file(protected / "runtime-policy.json", 8192), object_pairs_hook=_unique)
+    recipients = BASE / "shared/backup-age/recipients.txt"
+    public_recipients = _file(recipients, 8192, private=False)
+    origin = _file(BASE / "shared/web-origin", 1024, private=False).decode("ascii").strip()
+    require(origin.startswith("https://"), "Expected the established HTTPS origin")
+    auth, _ = _authorization(policy["authorized"], protected)
+    host = HostPins(
+        volume,
+        policy["storage_generation"],
+        policy["database_version"],
+        policy["attachment_version"],
+        protected / "core.env",
+        protected / "keys",
+        recipients,
+        origin[8:],
+        policy["caddy_sha256"],
+    )
+    return host, auth, origin, public_recipients
 
 
 def require_reviewed_upgrade(previous, candidate):
@@ -503,11 +583,7 @@ def refresh(
             )
         else:
             require(os.path.lexists(marker), "No unresolved refresh exists")
-        policy = json.loads(_file(protected / "runtime-policy.json", 8192), object_pairs_hook=_unique)
-        recipients = BASE / "shared/backup-age/recipients.txt"
-        public_recipients = _file(recipients, 8192, private=False)
-        origin = _file(BASE / "shared/web-origin", 1024, private=False).decode("ascii").strip()
-        require(origin.startswith("https://"), "Expected the established HTTPS origin")
+        host, auth, origin, public_recipients = host_runtime(protected, volume)
         maintenance = json.loads(_file(protected / "maintenance-policy.json", 8192), object_pairs_hook=_unique)
         require(maintenance["candidate_volume"] == volume, "Protected volume differs from host policy")
         require(HEX.fullmatch(maintenance["operator_key_sha256"]), "Missing pinned independent operator key")
@@ -515,28 +591,19 @@ def refresh(
             hashlib.sha256(public_recipients).hexdigest() == maintenance["recipient_sha256"],
             "Public age recipients differ from host policy",
         )
-        auth, _ = _authorization(policy["authorized"], protected)
-        host = HostPins(
-            volume,
-            policy["storage_generation"],
-            policy["database_version"],
-            policy["attachment_version"],
-            protected / "core.env",
-            protected / "keys",
-            recipients,
-            origin[8:],
-            policy["caddy_sha256"],
-        )
         old = prepare_model(previous, old_digests, host, authorized=auth)
-        new = prepare_model(candidate, new_digests, host, authorized=auth)
+        new_base = prepare_model(candidate, new_digests, host, authorized=auth)
         _paths(old, previous)
-        _paths(new, candidate)
+        _paths(new_base, candidate)
         require(
-            set(old["services"]) == set(new["services"]) == {*RUNTIME, "caddy", "backup"},
+            set(old["services"]) == set(new_base["services"]) == {*RUNTIME, "caddy", "backup"},
             "Refresh requires the supported public-worker layout",
         )
-        require(topology(old, previous) == topology(new, candidate), "Runtime topology differs")
-        require_dormant(new)
+        require(topology(old, previous) == topology(new_base, candidate), "Runtime topology differs")
+        require_dormant(new_base)
+        old = apify.runtime_model(old, apify.profile_directory(previous, protected))
+        apify_directory = None if abort_before_write else apify.profile_directory(candidate, protected)
+        new = apify.runtime_model(new_base, apify_directory)
         caddy = inspect("caddy")
         caddy_ref = old["services"]["caddy"]["image"]
         images = image_ids({*old_packet["images"].values(), *new_packet["images"].values(), caddy_ref})
@@ -571,6 +638,10 @@ def refresh(
         holders = docker("ps", "--no-trunc", "--quiet", "--filter", f"volume={volume}").decode().splitlines()
         require(holders == [bot], "Unexpected live holder of the protected volume")
         public_check(origin, previous)
+        runtime_config = apify.RuntimeConfig()
+        if apify_directory is not None:
+            apify.validate_roundtrip(candidate, new, docker)
+            runtime_config = verify_runtime_config(new_base, host.core_env, apify_directory)
         print("protected-refresh-preflight-ok", flush=True)
         if not apply:
             return
@@ -614,7 +685,10 @@ def refresh(
                 docker("container", "stop", "--time", "45", bot, timeout=65)
                 phase = "dormant candidate configuration preflight"
                 require(quiescent(), "Old Core did not stop cleanly")
-                verify_dormant_config(new, host.core_env)
+                require(
+                    verify_runtime_config(new_base, host.core_env, apify_directory) == runtime_config,
+                    "Apify settings or mounts changed during maintenance",
+                )
                 require(quiescent(), "Old Core state changed during configuration verification")
                 phase = "snapshot protected volume"
                 digest = maintenance_snapshot.snapshot(
@@ -651,7 +725,10 @@ def refresh(
                     "Unexpected writer after offsite verification",
                 )
                 phase = "dormant candidate configuration"
-                verify_dormant_config(new, host.core_env)
+                require(
+                    verify_runtime_config(new_base, host.core_env, apify_directory) == runtime_config,
+                    "Apify settings or mounts changed during maintenance",
+                )
                 require(quiescent(), "Old Core state changed during configuration verification")
                 phase = "candidate write admission"
                 # Conservative barrier: a failed Compose start may nevertheless have
@@ -704,6 +781,7 @@ def refresh(
                 print("protected-refresh-reverted-to-prior-images-before-writes", flush=True)
                 raise
         print(f"protected-refresh-active {candidate.name}", flush=True)
+        report_apify_socket(runtime_config.enabled)
 
 
 def main():

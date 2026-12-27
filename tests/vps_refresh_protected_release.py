@@ -383,6 +383,41 @@ class ProtectedRefreshPublicationTests(unittest.TestCase):
         self.assertIn(("resume-identical", self.before), self.events)
         self.assert_runtime(self.previous)
 
+    def test_apify_token_preflight_refusal_leaves_live_writer_untouched(self):
+        directory = self.protected / "apify-egress"
+        with (
+            patch.object(refresh.apify, "profile_directory", side_effect=[None, directory]),
+            patch.object(refresh.apify, "runtime_model", side_effect=lambda model, _: model),
+            patch.object(refresh.apify, "validate_roundtrip"),
+            patch.object(refresh, "verify_runtime_config", side_effect=ValueError("Invalid token metadata")),
+        ):
+            status, _, error = self.run_apply()
+        self.assertEqual(status, 1)
+        self.assertIn("Invalid token metadata", error)
+        self.assertFalse(self.events)
+        self.assertFalse(self.marker.exists())
+        self.assert_runtime(self.previous)
+
+    def test_apify_opt_in_change_after_snapshot_resumes_original_writer(self):
+        directory = self.protected / "apify-egress"
+        with (
+            patch.object(refresh.apify, "profile_directory", side_effect=[None, directory]),
+            patch.object(refresh.apify, "runtime_model", side_effect=lambda model, _: model),
+            patch.object(refresh.apify, "validate_roundtrip"),
+            patch.object(
+                refresh,
+                "verify_runtime_config",
+                side_effect=[refresh.apify.RuntimeConfig(True)] * 2 + [refresh.apify.RuntimeConfig()],
+            ),
+        ):
+            status, out, error = self.run_apply()
+        self.assertEqual(status, 1, error)
+        self.assertIn("reverted-to-prior-images-before-writes", out)
+        self.assertIn("Apify settings or mounts changed during maintenance", error)
+        self.assertIn(("resume-identical", self.before), self.events)
+        self.assertNotIn(("start", self.after), self.events)
+        self.assert_runtime(self.previous)
+
     def test_failure_after_possible_write_fences_candidate_without_downgrade(self):
         self.failure = "candidate-start"
         status, out, err = self.run_apply()
@@ -480,6 +515,9 @@ class DormantConfigurationTests(unittest.TestCase):
         for values in (
             {"ENABLE_CHAT_TOOLS": "true", "CHAT_TOOLS_OWNER_IDS": "123"},
             {"APIFY_ALLOWED_USER_IDS": "123"},
+            {"APIFY_API_TOKEN": "fixture-token"},
+            {"APIFY_API_TOKEN_FILE": "/not-for-core"},
+            {"MEDIA_APIFY_SOCKET": "/not-for-core"},
             {"CHAT_TOOLS_TEST_OWNER_IDS": "0"},
             {"ENABLE_CHAT_TOOLS": "${ACTIVATE}"},
             {"ENABLE_CHAT_TOOLS": ""},
