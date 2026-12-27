@@ -175,6 +175,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("bash scripts/check-cobalt-image.sh --export", cobalt)
         self.assertNotRegex(cobalt, r"id-token:|packages: write|secrets\.")
         self.assertIn("needs: [release, cobalt-build]", publish)
+        self.assertIn(
+            "!cancelled() && needs.release.result == 'success' && needs.cobalt-build.result == 'success' &&",
+            publish.split("permissions:", 1)[0],
+        )
         self.assertLess(publish.index("sha256sum --strict --check SHA256SUMS"), publish.index("docker/login-action"))
         self.assertLess(publish.index("docker load -i cobalt.tar"), publish.index("docker push"))
         self.assertIn("cosign verify-attestation", publish)
