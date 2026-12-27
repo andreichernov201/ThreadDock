@@ -27,6 +27,22 @@ function mountCandidate(root) {
   const privacy = account ? mountPrivacy(el, {
     run, login: () => login, state: () => vault.status(), locale: () => locale, end: accessLost, report,
     openSettings: () => timeline.openSettings?.(),
+    preference(value) {
+      run(async (signal) => {
+        const session = login.session;
+        const result = await postVaultJSON("/api/private-vault/v2/preferences", {
+          session, signal, data: { protocol: "threaddock.account.preferences.v1", init_data: session.init_data, auto_lock: value },
+        });
+        signal.throwIfAborted();
+        if (result?.ok !== true) throw new Error();
+        if (login.hasPin && value < login.autoLock) {
+          clearTimeout(pinTimer);
+          pinTimer = setTimeout(lockArchive, Math.max(0, lockStarted + value * 1000 - performance.now()));
+        }
+        login.autoLock = value;
+        report("ready", "READY");
+      });
+    },
   }) : null;
   const timelineOptions = { exclude: privacy?.exclude, media, locale: () => locale, lock: lockArchive };
   const timeline = account
@@ -36,12 +52,13 @@ function mountCandidate(root) {
     locale: () => locale, accessLost, changed: () => timeline.refresh(),
   }) : null;
 
-  let pinTimer;
+  let pinTimer, lockStarted;
   function scheduleLock() {
+    lockStarted = performance.now();
     clearTimeout(pinTimer);
     if (account && login.hasPin) pinTimer = setTimeout(lockArchive, login.autoLock * 1000);
   }
-  const pinPanel = account ? mountPin(el("vault-erase"), {
+  const pinPanel = account ? mountPin(privacy.pin, {
     run, login: () => login,
     changed(hasPin) {
       login.hasPin = hasPin;

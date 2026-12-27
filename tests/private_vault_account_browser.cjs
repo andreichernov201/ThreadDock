@@ -101,6 +101,11 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     await other.locator("#archive-vault-details .record-toolbar button").click();
     await tab(other, "settings").click();
     await screenshot(other, "settings");
+    await other.locator("#vault-auto_lock").selectOption("900");
+    await other.locator("#vault-auto_lock:enabled").waitFor();
+    assert.equal(await other.locator("#vault-auto_lock").inputValue(), "900");
+    await other.setViewportSize({width: 1080, height: 812});
+    await screenshot(other, "settings-desktop");
     await other.locator("#vault-erase").click();
     await other.locator("#vault-cancel").click();
     assert.equal(await other.locator("#vault-confirm").isVisible(), false);
@@ -180,6 +185,7 @@ test("Vault authorization binds Telegram, CSRF, revocation and concurrent PIN at
   const { server, browser } = await accountFixture();
   try {
     const page = await browser.newPage();
+    page.on("response", r => {if(r.status()>=400) console.log(r.status(),new URL(r.url()).pathname)});
     const post = (path, data, headers = {}) => page.request.post(server.origin + "/api/" + path, { data, headers });
     async function assertion(owner, options = {}) {
       return (await server.send({ op: "launch", owner, ...options })).assertion;
@@ -319,6 +325,7 @@ test("the old feed projects real encrypted legacy events, order, chat filters an
     const rows = page.locator("#archive-vault-feed .event-row");
     await rows.nth(1).waitFor();
     assert.equal(await rows.count(), 2);
+    await rows.first().getByText("Бот не получил содержимое сообщения.", { exact: true }).waitFor();
     assert.ok((await rows.first().innerText()).includes("Бот не получил содержимое сообщения."));
     await screenshot(page, "history-events");
     await page.setViewportSize({ width: 1080, height: 812 });

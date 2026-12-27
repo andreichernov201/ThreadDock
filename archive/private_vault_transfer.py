@@ -5,6 +5,7 @@ import hmac
 import json
 import logging
 import time
+from collections import Counter
 from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import asdict, dataclass, replace
 from uuid import uuid4
@@ -30,6 +31,7 @@ ACTION = "copy-history-with-previous-retention"
 _MAX_WAITING = 16
 _JOB_SECONDS = 45 * 60
 _LOG = logging.getLogger(__name__)
+_REFUSALS: Counter[str] = Counter()
 
 
 def transfer_status(source, vault, owner: int) -> str:
@@ -277,6 +279,7 @@ class LiveHistoryTransfers:
 
     async def _run(self, owner, job):
         from archive.vault_migrate import LiveImport, migrate
+        from prototypes.private_vault.migration_source import MigrationRefused
 
         running = replace(job, phase="working")
         budget = monitor = None
@@ -369,7 +372,13 @@ class LiveHistoryTransfers:
                 raise
             self._replace(owner, running, replace(running, phase="blocked"))
         except Exception as error:
-            _LOG.info("archive_transfer blocked code=%s", type(error).__name__)
+            code = (
+                error.code.value
+                if isinstance(error, MigrationRefused)
+                else ("access_changed" if isinstance(error, VaultAccessDenied) else "transfer_error")
+            )
+            _REFUSALS[code] += 1
+            _LOG.warning("archive_transfer blocked code=%s count=%d", code, _REFUSALS[code])
             self._replace(owner, running if self._current_job(owner, running) else job, replace(job, phase="blocked"))
         else:
             self._replace(owner, running, None)

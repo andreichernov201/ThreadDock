@@ -61,6 +61,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   const connection = element("div", "connection-banner");
   const nav = element("nav", "bottom-nav");
   const pages = Object.fromEntries(Object.keys(tabs).map((key) => [key, element("section", "vault-" + key)]));
+  pages.settings.classList.add("settings-grid");
   pages.feed.classList.add("archive-feed");
   const controls = element("div", "filters");
   const searchForm = element("div", "archive-search");

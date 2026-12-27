@@ -54,7 +54,13 @@ from prototypes.private_vault.migration_saved_bytes import (
     _verify_source_blob,
     saved_receipt_bytes,
 )
-from prototypes.private_vault.migration_source import SOURCE_FORMAT, LegacyArchive, MigrationRefused, ScopeInventory
+from prototypes.private_vault.migration_source import (
+    SOURCE_FORMAT,
+    LegacyArchive,
+    MigrationRefused,
+    RefusalCode,
+    ScopeInventory,
+)
 from prototypes.private_vault.sqlite_store import SQLiteVaultStore
 from storage.cipher import SqlCipher
 
@@ -188,7 +194,7 @@ def _import_order(value) -> bool:
         or value.get("format") != SOURCE_FORMAT
         or not _safe_integer(value.get("position_from_latest"), 0)
         or "sequence" not in value
-        or (value["sequence"] is not None and not _safe_integer(value["sequence"], 0))
+        or (value["sequence"] is not None and not _safe_integer(value["sequence"]))
     ):
         return False
     if value["position_from_latest"] == 0:
@@ -225,7 +231,7 @@ def _check_imported_view(capture: CapturedMessage) -> None:
         or not all(_media_item(item) for item in media)
         or not _import_order(payload.get("legacy_import"))
     ):
-        raise MigrationRefused("An archived version is outside the private timeline contract")
+        raise MigrationRefused("An archived version is outside the private timeline contract", code=RefusalCode.VIEW)
 
 
 class _ImportRecords:

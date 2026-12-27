@@ -2822,9 +2822,6 @@ dialog[open] {
   justify-content: space-between;
   gap: 10px;
 }
-[data-account] #vault-settings[data-active=yes] h2 {
-  display: none;
-}
 [data-account] #vault-settings[data-active=yes] p {
   color: var(--green);
 }
@@ -2997,4 +2994,75 @@ dialog[open] {
 }
 .vault-archive-shell:has(#vault-history-transfer:not([hidden]):not([data-state="transferred"])) [data-empty-feed] {
   display: none;
+}
+.vault-archive-shell .vault-settings {
+  gap: 16px;
+  padding-bottom: 20px;
+}
+[data-account] .vault-settings .panel {
+  margin: 0;
+  padding: clamp(16px, 4vw, 24px);
+  min-width: 0;
+}
+[data-account] .vault-settings h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  grid-column: 1 / -1;
+  font-size: 17px;
+  letter-spacing: -0.02em;
+  margin: 0;
+}
+.vault-settings h2 svg {
+  color: var(--accent);
+  width: 20px;
+  height: 20px;
+}
+[data-account] .vault-settings :is(#privacy-chats, #privacy-chats + section) {
+  grid-column: 1 / -1;
+  width: 100%;
+}
+#privacy-chats + section:empty {
+  display: none;
+}
+[data-account] .vault-preferences label {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  color: var(--ink);
+  font-size: 14px;
+  margin-top: 12px;
+}
+[data-account] .vault-preferences select {
+  margin: 0;
+  width: auto;
+}
+[data-account] .vault-security {
+  display: grid;
+  gap: 8px;
+  margin-block: 4px 12px;
+}
+.vault-security > div:empty {
+  display: none;
+}
+[data-account] .vault-security + h2 {
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+  margin-bottom: 4px;
+}
+[data-account] .vault-security + h2 svg {
+  color: var(--red);
+}
+.vault-archive-shell .event-row {
+  line-height: 1.45;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .vault-archive-shell :is(.button, .bottom-nav button, .filter, .event-row) {
+    transition: background-color 160ms ease, color 160ms ease, transform 120ms
+      ease;
+  }
+  .vault-archive-shell :is(.button, .filter, .event-row):active {
+    transform: scale(0.985);
+  }
 }

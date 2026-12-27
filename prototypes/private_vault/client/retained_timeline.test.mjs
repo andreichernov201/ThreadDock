@@ -87,7 +87,7 @@ test("equal-second live edits use update order, imports use their exact source p
     changed_at: 110,
     update_id: 8,
   });
-  const source = (position, update_id, record_id) =>
+  const source = (position, update_id, record_id, sequence = -1 - position) =>
     version(record_id, {
       edited_update: true,
       changed_at: 110,
@@ -96,7 +96,7 @@ test("equal-second live edits use update order, imports use their exact source p
         ...original.payload,
         legacy_import: {
           format: "threaddock.private-vault.legacy-metadata.v1",
-          sequence: 10,
+          sequence,
           position_from_latest: position,
           ...(position === 0 && { media_metadata: [] }),
         },
@@ -114,6 +114,9 @@ test("equal-second live edits use update order, imports use their exact source p
     "imported-new",
     "imported-old",
   ]);
+  for (const invalid of [false, "1", 1.5, 2 ** 53, -(2 ** 53)]) {
+    assert.throws(() => source(0, 10, "bad-sequence", invalid));
+  }
   assert.throws(() => source(-1, 10, "bad-import"));
 });
 

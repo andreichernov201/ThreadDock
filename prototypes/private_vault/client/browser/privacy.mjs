@@ -1,8 +1,11 @@
+import { catalogs } from "../archive_texts.js";
+import { archiveIcon } from "./archive_icons.mjs";
 import { removeAccountKeys } from "../account_keys.mjs";
 import { postVaultJSON } from "../vault_http.mjs";
 
 const words = {
   ru: {
+    data: "Удаление данных", lock: "Автоблокировка с PIN", seconds: " с",
     chats: "Исключённые чаты", allow: "Вернуть", exclude: "Не сохранять этот чат",
     hint: "Чтобы исключить чат, откройте его сообщение в ленте. Ранее сохранённые записи останутся до истечения срока.",
     remove: "Удалить мои данные", cancel: "Отмена",
@@ -11,6 +14,7 @@ const words = {
     partial: "Данные бота удалены. Telegram не подтвердил очистку своей копии ключей.",
   },
   en: {
+    data: "Delete data", lock: "Auto-lock with PIN", seconds: " s",
     chats: "Excluded chats", allow: "Include", exclude: "Exclude this chat",
     hint: "Open a message in your timeline to exclude its chat. Saved entries will stay until they expire.",
     remove: "Delete my data", cancel: "Cancel",
@@ -20,7 +24,7 @@ const words = {
   },
 };
 
-export function mountPrivacy(el, { run, login, state, locale, end, report, openSettings }) {
+export function mountPrivacy(el, { run, login, state, locale, end, report, openSettings, preference }) {
   const button = (id) => {
     const node = document.createElement("button");
     node.id = "privacy-" + id;
@@ -33,7 +37,19 @@ export function mountPrivacy(el, { run, login, state, locale, end, report, openS
   const warning = document.createElement("p");
   dialog.id = "privacy-dialog";
   dialog.append(warning, cancel, approve);
-  el("vault-erase").before(chats, list);
+  const preferences = document.createElement("section");
+  preferences.className = "vault-preferences";
+  const heading = document.createElement("h2"), deletion = document.createElement("h2");
+  const row = document.createElement("label"), label = document.createElement("span");
+  const timer = document.createElement("select");
+  timer.id = "vault-auto_lock";
+  timer.onchange = () => preference(Number(timer.value));
+  row.append(label, timer);
+  preferences.append(heading, row);
+  const pin = document.createElement("section");
+  pin.className = "vault-security";
+  el("vault-erase").before(preferences, pin, deletion);
+  el("vault-settings").append(chats, list);
   el("vault-erase").after(remove, dialog);
   let token;
   const t = () => words[locale()];
@@ -88,6 +104,7 @@ export function mountPrivacy(el, { run, login, state, locale, end, report, openS
     }
   }, "ERASE_FAILED");
   return {
+    pin,
     exclude(row, chat) {
       if (!(chat > 0)) return;
       const action = button("exclude");
@@ -104,6 +121,19 @@ export function mountPrivacy(el, { run, login, state, locale, end, report, openS
       dialog.close();
     },
     render(phase, busy) {
+      preferences.hidden = pin.hidden = phase !== "ready";
+      deletion.hidden = phase !== "ready";
+      if (phase === "ready") {
+        const c = catalogs[locale()], duration = login().autoLock;
+        heading.replaceChildren(archiveIcon("shield"), c.PRIVACY_AND_SECURITY);
+        deletion.replaceChildren(archiveIcon("trash"), t().data);
+        label.textContent = t().lock;
+        const values = [...new Set([60, 300, 900, 1800, duration])].sort((a, b) => a - b);
+        timer.replaceChildren(...values.map((n) =>
+          new Option(n % 60 ? n + t().seconds : n / 60 + c.MINUTE_UNIT, String(n))));
+        timer.value = String(duration);
+        timer.disabled = busy;
+      }
       chats.hidden = list.hidden = phase !== "ready";
       remove.hidden = !["ready", "empty", "unavailable"].includes(phase);
       el("account-controls").hidden = remove.hidden;

@@ -26,14 +26,14 @@ from scripts.protected_cutover_fence import WRITES_ALLOWED, locked_cutover
 from scripts.release_images import compose_environment
 from scripts.resume_protected_release import _authorization
 from scripts.verify_maintenance_receipt import (
-    ACCOUNT_VAULT_PREDECESSOR,
+    ACCOUNT_VAULT_PREDECESSORS,
     RefreshPins,
     valid_refresh_checkpoint_pin,
     verify_refresh_receipt,
 )
 
 # Exact reviewed predecessors. A future storage format requires its own admission.
-REVIEWED_PREDECESSORS = frozenset({"2f99f4fa79a8b1c7b449608da7549879d8faf217", ACCOUNT_VAULT_PREDECESSOR})
+REVIEWED_PREDECESSORS = frozenset({"2f99f4fa79a8b1c7b449608da7549879d8faf217", *ACCOUNT_VAULT_PREDECESSORS})
 # Separately reviewed persistence-compatible Account Vault runtime files.
 # A matching operational/UI hotfix may extend lifecycle hooks, never silently
 # admit an unreviewed runtime edit or a different sealed schema.
@@ -548,7 +548,7 @@ def refresh(
     require_reviewed_upgrade(previous, candidate)
     if not abort_before_write:
         require_vault_checkpoint_pin(before, vault_checkpoint_sha256)
-    if before == ACCOUNT_VAULT_PREDECESSOR and not abort_before_write:
+    if before in ACCOUNT_VAULT_PREDECESSORS and not abort_before_write:
         require_account_vault_compatibility(previous, candidate)
     with locked_cutover(BASE) as fence:
         require(current.resolve(strict=True) == previous, "Active release changed")
@@ -698,7 +698,7 @@ def refresh(
                     recipient_sha256=maintenance["recipient_sha256"],
                     destination=backup,
                     prove_quiescence=quiescent,
-                    account_vault=before == ACCOUNT_VAULT_PREDECESSOR,
+                    account_vault=before in ACCOUNT_VAULT_PREDECESSORS,
                 )
                 captured = int(time.time())
                 record.update(snapshot_sha256=digest, snapshot_created_at=captured, phase="awaiting-offsite")

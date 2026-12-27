@@ -65,7 +65,7 @@ function importedHistory(payload) {
   if (
     !item || item.format !== legacyFormat || !Number.isSafeInteger(item.position_from_latest) ||
     item.position_from_latest < 0 ||
-    !(item.sequence === null || Number.isSafeInteger(item.sequence) && item.sequence >= 0)
+    !(item.sequence === null || Number.isSafeInteger(item.sequence))
   ) {
     throw new Error("Invalid imported private timeline position");
   }

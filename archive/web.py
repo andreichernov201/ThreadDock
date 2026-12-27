@@ -376,6 +376,7 @@ def create_web_app(
             "user": {"id": user["id"], "first_name": user.get("first_name", "")},
         }
         if runtime is not None:
+            result["language"] = T.normalize_language(user.get("language_code") or owner["language"])
             result["auto_lock"] = owner["auto_lock"]
         elif body.get("include_session") is True:
             result["session"] = session_payload(owner, result["locked"])
@@ -954,6 +955,26 @@ def create_web_app(
         from archive.private_vault_transfer import transfer_status_routes
 
         app.add_routes(transfer_status_routes(vault_access, runtime))
+
+        @routes.post("/api/private-vault/v2/preferences")
+        async def account_preferences(request):
+            actor, _, body = await vault_access.authorize(
+                request, protocol="threaddock.account.preferences.v1", fields={"auto_lock"}
+            )
+            seconds = body["auto_lock"]
+            if type(seconds) is not int or not 30 <= seconds <= 3600:
+                raise web.HTTPBadRequest()
+            vault_access.recheck(request, actor)
+            # Never extend an unlocked session, including on another device.
+            with repository.db:
+                repository.db.execute(
+                    "UPDATE archive_owners SET auto_lock=? WHERE owner_id=?", (seconds, actor.owner_id)
+                )
+                repository.db.execute(
+                    "UPDATE archive_sessions SET unlocked_until=min(unlocked_until,?) WHERE owner_id=?",
+                    (time.time() + seconds, actor.owner_id),
+                )
+            return web.json_response({"ok": True})
 
         @routes.post("/api/private-vault/v2/pin")
         async def account_pin(request):
