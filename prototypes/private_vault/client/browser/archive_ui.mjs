@@ -176,6 +176,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   }
 
   function closeDetails() {
+    if (selected) media.close();
     selected = undefined;
     if (dialog.open) dialog.close();
     details.replaceChildren();
@@ -239,7 +240,12 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     const excerpt = event.version?.body || (event.kind === "profile" ? c.PROFILE_UPDATE :
       event.kind === "unknown_deleted" ? c.UNKNOWN_MESSAGE : mediaNames.length ? "" : c.SERVICE_MESSAGE);
     if (excerpt) body.append(element("span", "event-text", excerpt));
-    if (mediaNames.length) body.append(element("span", "event-attachment-type", mediaNames.join(" · ")));
+    if (mediaNames.length) {
+      const type = element("span", "event-attachment-type");
+      const kind = event.version.media[0].kind;
+      type.append(archiveIcon(mediaIcons[kind] ?? kind), element("span", "", mediaNames.join(" · ")));
+      body.append(type);
+    }
     control.append(avatar, body);
     if (event.favorite) {
       const star = element("span", "event-star");
@@ -293,9 +299,9 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     return section;
   }
 
-  function play(version, index, filename) {
+  function play(version, index, filename, inline) {
     const view = model;
-    if (view?.canPlay(version.id, index)) media.open((signal) => view.media(version.id, index, signal), filename);
+    if (view?.canPlay(version.id, index)) media.open((signal) => view.media(version.id, index, signal), filename, inline);
   }
 
   function showGallery(data) {
@@ -396,7 +402,13 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       content.append(comparison);
     } else if (event.version?.body) content.append(element("pre", "", event.version.body));
     else if (!event.version?.media?.length) content.append(element("p", "muted", c.UNKNOWN_MESSAGE));
-    details.append(content);
+    const preview = element("div", "record-preview");
+    details.append(preview, content);
+    // Only the clicked version may open automatically. Never borrow a
+    // different revision's attachment when this one has no verified link.
+    const current = event.version;
+    const first = current?.media.findIndex((_, index) => model.canPlay(current.id, index)) ?? -1;
+    if (first >= 0) play(current, first, current.media[first].filename, preview);
     const group = data.groups.get(event.group_id);
     const versions = group?.versions ?? [];
     if (versions.length > 1 || versions.some((version) => version.media.length)) {
@@ -411,7 +423,12 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
           const item = button(filename, "media-attachment", mediaIcons[kind] ?? kind);
           item.disabled = !model.canPlay(version.id, index);
           if (item.disabled) item.title = c.VAULT_ARCHIVE_UNAVAILABLE;
-          item.onclick = () => play(version, index, filename);
+          item.onclick = () => {
+            if (version.id === current?.id) details.insertBefore(preview, content);
+            else item.after(preview);
+            play(version, index, filename, preview);
+            preview.scrollIntoView({ block: "nearest" });
+          };
           card.append(item);
         });
         details.append(card);

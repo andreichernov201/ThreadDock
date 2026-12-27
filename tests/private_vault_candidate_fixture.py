@@ -56,6 +56,28 @@ async def operation(fixture: AttachmentReadFixture, body: dict) -> dict:
         fixture.add(owner, record_id(1), TEXT_MARKER, born=now, live=True)
         fixture.add(owner, record_id(2), ERASE_MARKER, born=now + 1, live=True, author=ERASED_AUTHOR)
         await fixture.add_attachment(owner, AUDIO_RECORD, born=now + 92)
+    elif action == "inline-media":
+        import subprocess
+
+        now = int(time.time())
+        while now <= fixture.vault.paired_status(owner).capture_after:
+            await asyncio.sleep(0.1)
+            now = int(time.time())
+        for index, (kind, mime, options) in enumerate(
+            (
+                ("voice", "audio/ogg", ["-t", "1", "-c:a", "libopus", "-f", "ogg"]),
+                ("photo", "image/png", ["-frames:v", "1", "-c:v", "png", "-f", "image2pipe"]),
+                ("video", "video/webm", ["-t", "1", "-c:v", "libvpx", "-f", "webm"]),
+            )
+        ):
+            source = "anullsrc=r=48000:cl=mono" if kind == "voice" else "testsrc2=s=160x96:r=5"
+            data = subprocess.check_output(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source, *options, "pipe:1"],
+                timeout=10,
+            )
+            await fixture.add_attachment(
+                owner, 20 + index, born=now + 91 + index, sample=(kind, "sample." + mime.split("/")[1], mime, data)
+            )
     elif action == "historical":
         from archive.private_vault import PrivateVaultWriter
         from prototypes.private_vault.migration_source import LegacyArchive

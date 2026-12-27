@@ -114,24 +114,24 @@ class AttachmentReadFixture(CiphertextReadFixture):
         self.erasure_checkpoint = receipt.checkpoint
         self.authority = self.vault.author_checkpoint()
 
-    async def add_attachment(self, owner_id, number=1, *, ordinary=True, born=None):
+    async def add_attachment(self, owner_id, number=1, *, ordinary=True, born=None, sample=None):
         from prototypes.private_vault.timeline_rehearsal import capture
 
         now = self.now if born is None else born
-        data = fixture_audio()
+        kind, filename, mime, data = sample or ("audio", MEDIA_FILENAME, MEDIA_TYPE, fixture_audio())
         writer_port = self.vault.paired_writes()
         peers = self.vault.paired_recipients_for_capture(owner_id)
         item = capture(owner_id, "Synthetic private attachment", number, edited=False, fixture_time=now)
         retention = self.vault.paired_status(owner_id).retention_seconds
         parent = peers.record.record_ref(record_id(number), int(item["sent_at"]) + retention)
         child = peers.attachment.record_ref(record_id(number + 100), parent.expires_at)
-        media = Attachment(owner_id, parent.record_id, MEDIA_FILENAME, MEDIA_TYPE, len(data), protected=not ordinary)
+        media = Attachment(owner_id, parent.record_id, filename, mime, len(data), protected=not ordinary)
         item["payload"]["media"] = [
             {
                 "attachment_id": child.record_id,
-                "kind": "audio",
+                "kind": kind,
                 "filename": media.filename,
-                "mime_type": MEDIA_TYPE,
+                "mime_type": mime,
                 "size": len(data),
             }
         ]

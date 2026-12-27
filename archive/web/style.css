@@ -1886,7 +1886,7 @@ dialog[data-view=record] {
   border: 0;
   width: min(600px,calc(100% - 32px));
 }
-dialog[data-view=record] #modal-content {
+dialog[data-view=record] :is(#modal-content, #archive-vault-details) {
   padding: 18px 20px 28px;
 }
 .record-toolbar {
@@ -3062,4 +3062,33 @@ dialog[open] {
   .vault-archive-shell :is(.button, .filter, .event-row):active {
     transform: scale(0.985);
   }
+}
+.vault-archive-shell .event-row .event-attachment-type {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.vault-archive-shell .event-attachment-type .icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.vault-archive-shell .event-attachment-type span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.record-preview:not(:empty) {
+  margin-block: 14px;
+  min-width: 0;
+}
+.record-preview :is(.archive-media-status, .archive-media-stage):empty {
+  display: none;
+}
+.record-preview .archive-media-stage {
+  grid-template-columns: minmax(0, 1fr);
+  overflow: hidden;
+}
+.record-preview :is(audio, video, img) {
+  min-width: 0;
+  width: 100%;
 }

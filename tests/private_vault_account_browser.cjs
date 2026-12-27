@@ -98,9 +98,17 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     await other.locator("#vault-media button").click();
     await other.locator("#vault-media-body audio").waitFor({ state: "detached" });
     await tab(other, "feed").click();
-    await other.getByRole("button", { name: /Synthetic private attachment/ }).click();
+    const attachmentRow = other.getByRole("button", { name: /Synthetic private attachment/ });
+    await attachmentRow.locator(".event-attachment-type svg").waitFor();
+    await attachmentRow.click();
+    await other.waitForFunction(() => document.querySelector("#archive-vault-details audio")?.readyState >= 1);
+    const audio = await other.locator("#archive-vault-details audio").elementHandle();
+    assert.ok(await audio.evaluate((node) => node.controls && node.paused));
+    assert.ok(await other.locator("#vault-media").isHidden());
+    await screenshot(other, "inline-audio");
     await other.locator("#archive-vault-details").getByRole("button", { name: /synthetic-private-placeholder\.wav/ }).waitFor();
     await other.locator("#archive-vault-details .record-toolbar button").click();
+    assert.ok(await audio.evaluate((node) => node.paused && !node.hasAttribute("src")));
     await tab(other, "settings").click();
     await screenshot(other, "settings");
     await other.locator("#vault-auto_lock").selectOption("900");
@@ -309,6 +317,45 @@ test("history transfer uses the signed account session and leaves new entries vi
     await page.getByRole("button", { name: /Synthetic candidate visible history/ }).waitFor();
     await page.locator('#vault-history-transfer[data-state="transferred"]').waitFor({ timeout: 10000 });
     await page.getByRole("button", { name: /Synthetic candidate visible history/ }).waitFor();
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
+
+test("encrypted photos, videos and voice notes open in the feed detail and release their URLs on close", async () => {
+  const { server, browser, open, screenshot } = await accountFixture();
+  try {
+    const first = await open(375);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    await server.send({ op: "inline-media", owner: 41 });
+    const page = await open(320);
+    const rows = page.locator("#archive-vault-feed .event-row");
+    await rows.nth(2).waitFor();
+    await page.evaluate(() => {
+      const revoke = URL.revokeObjectURL.bind(URL);
+      window.revoked = new Set();
+      URL.revokeObjectURL = (url) => { window.revoked.add(url); revoke(url); };
+    });
+    for (const [index, tag] of ["video", "img", "audio"].entries()) {
+      await rows.nth(index).click();
+      const selector = "#archive-vault-details .record-preview " + tag;
+      await page.waitForFunction((selector) => {
+        const node = document.querySelector(selector);
+        if (node instanceof HTMLAudioElement) return node.readyState >= 1;
+        return node && (node.naturalWidth || node.videoWidth) === 160;
+      }, selector);
+      const player = page.locator(selector);
+      const url = await player.getAttribute("src");
+      assert.ok(url.startsWith("blob:"));
+      if (tag !== "img") assert.ok(await player.evaluate((node) => node.controls && node.paused));
+      await screenshot(page, "inline-" + tag);
+      await page.keyboard.press("Escape");
+      await player.waitFor({state:"detached"});
+      assert.ok(await page.evaluate((url) => window.revoked.has(url), url));
+    }
   } finally {
     await browser.close();
     await server.close();
