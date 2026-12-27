@@ -188,6 +188,7 @@ RUN --network=none --mount=type=bind,source=prototypes/private_vault,target=/tmp
     rm -r /app/prototypes/private_vault \
     && python -B -m scripts.vault_candidate_inputs install-runtime /tmp/vault-prototypes /app/prototypes/private_vault \
     && python -B -m scripts.vault_candidate_inputs check-client /opt/threaddock-vault/client "$VAULT_CLIENT_MANIFEST_SHA256" /tmp/vault-prototypes/client \
+        --archive-texts /app/archive/web/texts.js \
     && chmod 0555 /opt/threaddock-vault/client \
     && chmod -R go-w /opt/threaddock-vault \
     && install -d -o 10001 -g 10001 -m 0700 /run/threaddock-vault /run/threaddock-vault/keys \
