@@ -39,6 +39,7 @@ const MODULES = [
     "browser/account_pin.mjs",
     "browser/archive_data.mjs",
     "browser/archive_icons.mjs",
+    "browser/archive_scan.mjs",
     "browser/archive_transfer.mjs",
     "browser/archive_ui.mjs",
     "browser/candidate.mjs",

@@ -349,3 +349,39 @@ test("the old feed projects real encrypted legacy events, order, chat filters an
     await server.close();
   }
 });
+
+test("the complete signed feed sorts 275 retained rows by event time, not encrypted cursor order", async () => {
+  const { server, browser, open, screenshot } = await accountFixture();
+  try {
+    const first = await open(375);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    await server.send({ op: "multi-page-history", owner: 41 });
+    const dataRequests = [];
+    const page = await open(375, async (page) => page.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/api/private-vault/v2/timeline/page") {
+        const { protocol, vault_id, key_epoch, cursor, limit, ...rest } = request.postDataJSON();
+        assert.equal(typeof rest.init_data, "string");
+        assert.deepEqual(Object.keys(rest), ["init_data"]);
+        dataRequests.push({ protocol, vault_id, key_epoch, cursor, limit });
+      }
+    }));
+    const rows = page.locator("#archive-vault-feed .event-text");
+    await rows.nth(274).waitFor({ timeout: 30000 });
+    assert.equal(await rows.count(), 275);
+    const expected = Array.from({ length: 275 }, (_, index) => "Scoped history " + String(274 - index).padStart(3, "0"));
+    assert.deepEqual(await rows.allTextContents(), expected);
+    assert.ok(dataRequests.length >= 9);
+    await screenshot(page, "history-complete-275");
+    await page.getByRole("button", { name: "Поиск", exact: true }).click();
+    await page.locator("#global-search").fill("Scoped history 000");
+    assert.deepEqual(await rows.allTextContents(), ["Scoped history 000"]);
+    await tab(page, "stats").click();
+    assert.equal(await page.locator(".vault-stats .insight-metric strong").first().innerText(), "275");
+    assert.ok(await page.locator(".vault-stats .insight-note").innerText().then((text) => text.includes("по всем доступным")));
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});

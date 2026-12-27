@@ -429,6 +429,7 @@ export function createPairedVaultSession(
         context: current.context,
         keyPair: activeKeys.recordKeyPair,
         recordRecipient: current.recipients.record,
+        accountWindow: account,
         readPage: timelineHttp({
           context: current.context,
           session: activeSession,

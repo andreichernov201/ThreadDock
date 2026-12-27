@@ -88,6 +88,15 @@ async def operation(fixture: AttachmentReadFixture, body: dict) -> dict:
             ref = recipient.record_ref(record_id(event.source_id + 100), event.expires_at)
             permit = fixture.vault.prepare_author(ref, event.policy_subject, now)
             writer.publish(writer.prepare(recipient, ref, event.capture, now=now), now=now, author=permit)
+    elif action == "multi-page-history":
+        now = int(time.time())
+        while now <= fixture.vault.paired_status(owner).capture_after:
+            await asyncio.sleep(0.1)
+            now = int(time.time())
+        for index in range(275):
+            # An opaque record cursor does not encode the event's chronology.
+            rank = (index * 73) % 275
+            fixture.add(owner, record_id(1000 + index), f"Scoped history {rank:03}", born=now + rank, live=True)
     elif action == "erase-author":
         fixture.erase_author(ERASED_AUTHOR)
     elif action == "revoke":

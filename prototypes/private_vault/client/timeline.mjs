@@ -3,14 +3,20 @@ import { searchTimeline, timelineEvents, timelineGroups, timelineVersion, viewWi
 import {
   readTimelinePage,
   TIMELINE_PAGE_SIZE,
+  TIMELINE_CIPHERTEXT_BYTES,
   TimelineAccessLost,
+  TimelineRateLimited,
   timelineScope,
   TimelineWindowExpired,
 } from "./timeline_page.mjs";
 import { isOpaqueId } from "./vault_format.mjs";
 import { ciphertextBytes, publicKeyFingerprint } from "./vault_wire.mjs";
 
-const maxPages = 8;
+const pairedPages = 8;
+const accountPages = 32;
+// Even if every page is full, the owner view never keeps more than this
+// encoded-size equivalent of decrypted entries plus bounded object overhead.
+const accountWindowBytes = 6 * 1024 * 1024;
 const unixSeconds = () => Math.floor(Date.now() / 1000);
 
 // Only freshly sealed ordinary capture links have the exact same expiry and epochs as their parent.
@@ -28,7 +34,7 @@ function ordinaryLinks(ref, payload, accepts) {
 // The adapter is already bound to the verified account. It receives only the
 // page cursor and limit. Search and message details do not call the adapter.
 export async function openPrivateTimeline(
-  { context, recordRecipient, keyPair, readPage, readMedia, now = unixSeconds },
+  { context, recordRecipient, keyPair, readPage, readMedia, accountWindow = false, now = unixSeconds },
 ) {
   const scope = timelineScope(context);
   const initialKeys = { publicKey: keyPair.publicKey, privateKey: keyPair.privateKey };
@@ -39,7 +45,7 @@ export async function openPrivateTimeline(
   const fingerprint = await publicKeyFingerprint(publicKey);
   let keys = initialKeys;
   let adapter = readPage, mediaAdapter = readMedia;
-  let operation, cursor = null, complete = false, pages = 0;
+  let operation, cursor = null, complete = false, pages = 0, bytes = 0;
   let seen = new Set([null]);
   const versions = new Map();
   const aliases = new Map();
@@ -51,15 +57,24 @@ export async function openPrivateTimeline(
     seenRecords.clear();
     cursor = start;
     complete = false;
-    pages = 0;
+    pages = bytes = 0;
     seen = new Set([start]);
   }
 
-  function cancel() {
+  function interrupt() {
     const pending = operation;
     operation = undefined;
-    clearWindow();
     pending?.abort();
+  }
+
+  function cancel() {
+    interrupt();
+    clearWindow();
+  }
+
+  function windowFull() {
+    return pages >= (accountWindow ? accountPages : pairedPages) ||
+      (accountWindow && bytes > accountWindowBytes - TIMELINE_CIPHERTEXT_BYTES);
   }
 
   function lock() {
@@ -88,7 +103,7 @@ export async function openPrivateTimeline(
     if (!keys) return { status: "locked" };
     if (operation) return { status: "busy" };
     if (complete) return { status: "complete" };
-    if (pages >= maxPages) return { status: "window_full" };
+    if (windowFull()) return { status: "window_full" };
     const pending = new AbortController();
     operation = pending;
     const activeKeys = keys;
@@ -143,13 +158,15 @@ export async function openPrivateTimeline(
       complete = cursor === null;
       if (!complete) seen.add(cursor);
       pages++;
-      return { status: "loaded", opened, omitted, more: !complete, windowFull: pages >= maxPages && !complete };
+      bytes += incoming.records.reduce((sum, row) => sum + row.ciphertext.length, 0);
+      return { status: "loaded", opened, omitted, more: !complete, windowFull: windowFull() && !complete };
     } catch (error) {
       if (!current()) return { status: "cancelled" };
       if (error instanceof TimelineAccessLost) {
         lock();
         return { status: "locked" };
       }
+      if (error instanceof TimelineRateLimited) return { status: "rate_limited" };
       if (error instanceof TimelineWindowExpired) {
         clearWindow();
         return { status: "reset" };
@@ -177,6 +194,7 @@ export async function openPrivateTimeline(
   return Object.freeze({
     next,
     cancel,
+    interrupt,
     lock,
     media,
     canPlay: (id, index) => Boolean(playable(id, index)),
@@ -188,10 +206,10 @@ export async function openPrivateTimeline(
       return earliest;
     },
     get canAdvanceWindow() {
-      return Boolean(keys && !operation && !complete && pages >= maxPages);
+      return Boolean(keys && !operation && !complete && windowFull());
     },
     nextWindow() {
-      if (!keys || operation || complete || pages < maxPages) return false;
+      if (!keys || operation || complete || !windowFull()) return false;
       clearWindow(cursor);
       return true;
     },

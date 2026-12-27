@@ -5,6 +5,7 @@ export const TIMELINE_PAGE_FORMAT = "threaddock.private-vault.timeline-page.v1";
 export const TIMELINE_PAGE_SIZE = 32;
 const pageFields = ["format", "owner_id", "vault_id", "key_epoch", "cursor", "next_cursor", "records"];
 export const TIMELINE_CIPHERTEXT_BYTES = 512 * 1024;
+export class TimelineRateLimited extends Error {}
 export class TimelineAccessLost extends Error {}
 export class TimelineWindowExpired extends Error {}
 
