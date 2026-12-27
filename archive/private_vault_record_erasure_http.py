@@ -5,7 +5,7 @@ from typing import Protocol
 
 from aiohttp import web
 
-from archive.private_vault import OPAQUE_ID
+from archive.private_vault import MAX_SELECTED_RECORDS, OPAQUE_ID
 from archive.private_vault_enrollment import VerifiedVaultSession
 from archive.private_vault_http_access import PrivateVaultHTTPAccess, vault_operation
 from archive.private_vault_owner_erasure_http import ClearVaultContext
@@ -13,7 +13,6 @@ from archive.private_vault_owner_erasure_http import ClearVaultContext
 PROTOCOL = "threaddock.private-vault.erase-selected-records.v1"
 PREFIX = "/api/private-vault/v2/erase-selected-records"
 ACTION = "erase-selected-saved-records"
-MAX_SELECTED_RECORDS = 256
 
 
 def selected_record_ids(values: object) -> tuple[str, ...]:

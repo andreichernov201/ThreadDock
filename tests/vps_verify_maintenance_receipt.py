@@ -113,3 +113,36 @@ class ReceiptTest(unittest.TestCase):
             verifier.verify_refresh_receipt(raw, sig, self.key, replace(pins, operator_key_sha256="f" * 64), now=16)
         with self.assertRaises(ValueError):
             verifier.refresh_record(pins, {**report, "storage_generation": 8}, 15)
+
+    def test_vault_refresh_requires_independent_checkpoint_even_with_valid_v1_signature(self):
+        pins = verifier.RefreshPins(
+            "1" * 40, "2" * 40, "a" * 64, "b" * 64, "c" * 64, 10, 7, 1, 2, hashlib.sha256(self.key).hexdigest()
+        )
+        report = {
+            "schema": verifier.REFRESH_REPORT,
+            "snapshot_sha256": pins.snapshot_sha256,
+            "source_sha256": "e" * 64,
+            "storage_generation": pins.storage_generation,
+            "database_version": pins.database_version,
+            "attachment_version": pins.attachment_version,
+            "promoted": 0,
+        }
+        with self.assertRaises(ValueError):
+            replace(pins, previous=verifier.ACCOUNT_VAULT_PREDECESSOR)
+        legacy = verifier.refresh_record(pins, report, 15)
+        vault = replace(pins, previous=verifier.ACCOUNT_VAULT_PREDECESSOR, vault_checkpoint_sha256="d" * 64)
+        with self.assertRaises(ValueError):
+            verifier.verify_refresh_receipt(*self.sign(json.dumps(legacy).encode()), self.key, vault, now=16)
+        with self.assertRaises(ValueError):
+            verifier.refresh_record(vault, report, 15)
+        report.update(schema=verifier.VAULT_REFRESH_REPORT, vault_checkpoint_sha256=vault.vault_checkpoint_sha256)
+        signed = verifier.refresh_record(vault, report, 15)
+        raw, sig = self.sign(json.dumps(signed).encode())
+        self.assertEqual(signed["schema"], verifier.VAULT_REFRESH_SCHEMA)
+        self.assertEqual(
+            verifier.verify_refresh_receipt(raw, sig, self.key, vault, now=16), hashlib.sha256(raw).hexdigest()
+        )
+        with self.assertRaises(ValueError):
+            verifier.verify_refresh_receipt(
+                raw, sig, self.key, replace(vault, vault_checkpoint_sha256="f" * 64), now=16
+            )

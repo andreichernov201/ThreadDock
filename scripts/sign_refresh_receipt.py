@@ -19,6 +19,7 @@ def main():
         parser.add_argument("--" + name, required=True)
     for name in ("snapshot-created-at", "storage-generation", "database-version", "attachment-version"):
         parser.add_argument("--" + name, type=int, required=True)
+    parser.add_argument("--vault-checkpoint-sha256", help="Digest of the independently held current Vault checkpoint")
     parser.add_argument("--openssl", default="openssl", help="OpenSSL 3, not system LibreSSL")
     parser.add_argument(
         "--verified-offline",
@@ -65,6 +66,7 @@ def main():
             args.database_version,
             args.attachment_version,
             args.operator_key_sha256,
+            vault_checkpoint_sha256=args.vault_checkpoint_sha256,
         )
         receipt = refresh_record(pins, json.loads(raw, object_pairs_hook=_unique), int(time.time()))
         _publish_receipt(

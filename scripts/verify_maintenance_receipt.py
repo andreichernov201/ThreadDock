@@ -145,6 +145,15 @@ def verify_maintenance_receipt(
 
 REFRESH_SCHEMA = "threaddock-protected-refresh-offsite-v1"
 REFRESH_REPORT = "threaddock-protected-refresh-verified-v1"
+VAULT_REFRESH_SCHEMA = "threaddock-protected-vault-refresh-offsite-v2"
+VAULT_REFRESH_REPORT = "threaddock-protected-vault-refresh-verified-v2"
+ACCOUNT_VAULT_PREDECESSOR = "28ad580a4e5b5a9cd4ffbccd1990adeb1cffc56a"
+
+
+def valid_refresh_checkpoint_pin(previous: str, checkpoint_sha256: str | None) -> bool:
+    if previous != ACCOUNT_VAULT_PREDECESSOR:
+        return checkpoint_sha256 is None
+    return isinstance(checkpoint_sha256, str) and HEX.fullmatch(checkpoint_sha256) is not None
 
 
 @dataclass(frozen=True)
@@ -159,12 +168,14 @@ class RefreshPins:
     database_version: int
     attachment_version: int
     operator_key_sha256: str
+    vault_checkpoint_sha256: str | None = None
 
     def __post_init__(self):
         if (
             not re.fullmatch(r"[0-9a-f]{40}", self.previous)
             or not re.fullmatch(r"[0-9a-f]{40}", self.candidate)
             or self.previous == self.candidate
+            or not valid_refresh_checkpoint_pin(self.previous, self.vault_checkpoint_sha256)
             or not all(
                 HEX.fullmatch(v)
                 for v in (self.manifest_sha256, self.nonce, self.snapshot_sha256, self.operator_key_sha256)
@@ -190,6 +201,10 @@ def refresh_record(pins: RefreshPins, report: dict, verified_at: int) -> dict:
         "database_version": pins.database_version,
         "attachment_version": pins.attachment_version,
     }
+    schema = REFRESH_SCHEMA
+    if pins.vault_checkpoint_sha256 is not None:
+        schema = VAULT_REFRESH_SCHEMA
+        expected.update(schema=VAULT_REFRESH_REPORT, vault_checkpoint_sha256=pins.vault_checkpoint_sha256)
     if (
         not isinstance(report, dict)
         or set(report) != set(expected) | {"source_sha256", "promoted"}
@@ -203,7 +218,7 @@ def refresh_record(pins: RefreshPins, report: dict, verified_at: int) -> dict:
     ):
         raise ValueError("Protected refresh verification report does not match local pins")
     return {
-        "schema": REFRESH_SCHEMA,
+        "schema": schema,
         "previous": pins.previous,
         "candidate": pins.candidate,
         "manifest_sha256": pins.manifest_sha256,

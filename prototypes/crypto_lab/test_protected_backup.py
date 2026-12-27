@@ -5,18 +5,24 @@ import hashlib
 import io
 import json
 import os
+import shlex
+import shutil
+import sqlite3
 import subprocess
 import tarfile
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from prototypes.crypto_lab import backup_image as drill
 from prototypes.crypto_lab import migration_rehearsal as migration
+from scripts import maintenance_snapshot
 from scripts import protected_backup as backup
 from storage.keys import KeyID
 
@@ -174,16 +180,24 @@ class SealedWorkingCopy(unittest.TestCase):
         with patch.object(backup.os, "statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
             return backup.seal(self.args)
 
-    def test_verify_raw_refresh_stream_against_independent_digest_and_generation(self):
-        snapshot = self.shared / "refresh.tar.age"
+    def refresh_args(self, name="refresh"):
+        snapshot = self.shared / f"{name}.tar.age"
         root = self.source.parent.parent / "scratch"
-        root.mkdir(mode=0o700)
-        raw = subprocess.check_output(
-            ["tar", "--one-file-system", "--numeric-owner", "-cpf", "-", "-C", self.source, "."]
+        root.mkdir(mode=0o700, exist_ok=True)
+        action = (
+            maintenance_snapshot.VAULT_ENCRYPT
+            if (self.source / "private-vault").exists()
+            else maintenance_snapshot.ENCRYPT
         )
-        snapshot.write_bytes(drill.age(["age", "-R", self.shared / "recipients"], raw))
+        # Exercise the exact shell pipeline used by the Backup image, with the
+        # two container mount paths replaced by disposable synthetic inputs.
+        action = action.replace("/source", shlex.quote(str(self.source))).replace(
+            "/recipients.txt", shlex.quote(str(self.shared / "recipients"))
+        )
+        with snapshot.open("xb") as out:
+            subprocess.run(["bash", "-e", "-o", "pipefail", "-c", action], stdout=out, check=True, timeout=15)
         snapshot.chmod(0o400)
-        args = SimpleNamespace(
+        return SimpleNamespace(
             source=snapshot,
             identity=self.private / "identity",
             recipients=self.shared / "recipients",
@@ -194,7 +208,12 @@ class SealedWorkingCopy(unittest.TestCase):
             storage_generation=drill.STORAGE_GENERATION,
             database_version=drill.VERSION,
             attachment_version=drill.VERSION,
+            current_checkpoint=None,
         )
+
+    def test_verify_raw_refresh_stream_against_independent_digest_and_generation(self):
+        args = self.refresh_args()
+        root, snapshot = args.scratch, args.source
         with (
             patch.object(backup.shutil, "disk_usage", return_value=SimpleNamespace(free=0)),
             patch.object(backup.tempfile, "TemporaryFile") as encrypted_temp,
@@ -241,6 +260,110 @@ class SealedWorkingCopy(unittest.TestCase):
         self.assertFalse(list(root.iterdir()))
         self.assertEqual(hashlib.sha256(snapshot.read_bytes()).hexdigest(), args.sha256)
 
+    def test_raw_account_vault_requires_current_witness_and_rejects_erasure_rollback(self):
+        from archive.config import ArchiveSettings
+        from archive.private_vault import SealedRecord
+        from archive.private_vault_media import CiphertextFile
+        from archive.vault_runtime import VaultRuntime
+        from prototypes.private_vault.attachment_store import StagedAttachment, StoredAttachment
+        from prototypes.private_vault.erasure_authority import ErasureAuthorityError
+
+        asset = self.source.parent / "assets"
+        asset.mkdir()
+        (asset / "manifest.sha256").write_text("0" * 64)
+        age = Path(shutil.which("age")).resolve()
+        core_keys = drill.core_keys(self.keys, self.source)
+        with closing(core_keys.open_existing(self.source / backup.DATABASE)) as core:
+            service = SimpleNamespace(
+                settings=SimpleNamespace(data_dir=self.source),
+                bot=SimpleNamespace(id=11),
+                config=ArchiveSettings(),
+                database=SimpleNamespace(connection=core),
+                repository=SimpleNamespace(db=core),
+            )
+            with patch("archive.vault_runtime.CandidateAssets.load", return_value=None):
+                runtime = VaultRuntime(service, age=age, assets=asset)
+            with closing(runtime.db) as db:
+                # A fixture-produced first account and new recorded item coexist with legacy data.
+                vault, author = runtime.store.ensure_pair(10).vault_id, 23
+                public = (self.shared / "recipients").read_text().strip()
+                with db:
+                    db.execute(
+                        "UPDATE private_vaults SET public_key=?,key_epoch=1,consent_epoch=1,capture_enabled=1, "
+                        "retention_seconds=300 WHERE vault_id=?",
+                        (public, vault),
+                    )
+                recipient = runtime.store.recipient_for_capture(10)
+                ref = recipient.record_ref(uuid4().hex, 301)
+                capture = drill.age(["age", "-r", public], b"synthetic new post-cutover record")
+                runtime.store.append(
+                    SealedRecord(ref, capture), now=1, author=runtime.store.prepare_author(ref, author, 1)
+                )
+                ciphertext = drill.age(["age", "-r", public], b"synthetic new post-cutover attachment")
+                attachment = StoredAttachment(
+                    recipient.record_ref(uuid4().hex, 301),
+                    ref.record_id,
+                    CiphertextFile(len(ciphertext), hashlib.sha256(ciphertext).hexdigest()),
+                )
+                staged = runtime.files.root / f"stage-{uuid4().hex}.part"
+                staged.touch(mode=0o600)
+                staged.write_bytes(ciphertext)
+                runtime.store.append_attachment(StagedAttachment(attachment, staged), runtime.files, now=1)
+                staged.unlink()
+                with db:
+                    db.execute("INSERT INTO private_vault_imports VALUES(?,?,?)", (vault, b"a" * 32, b"b" * 32))
+        checkpoint = self.private / "current.json"
+        checkpoint.write_bytes(runtime.checkpoint.read_bytes())
+        checkpoint.chmod(0o600)
+        old = self.refresh_args("with-account")
+        with self.assertRaises(ValueError):
+            backup.verify_refresh(old)
+        old.current_checkpoint = checkpoint
+        report = backup.verify_refresh(old)
+        self.assertEqual(report["schema"], backup.VAULT_REFRESH_REPORT)
+        self.assertEqual(report["vault_checkpoint_sha256"], hashlib.sha256(checkpoint.read_bytes()).hexdigest())
+        self.assertEqual(report["promoted"], 1)
+        self.assertEqual(runtime.files.path(attachment).read_bytes(), ciphertext)
+
+        # The offline copy takes history from the same raw Core generation, but
+        # authority from a separate checkpoint. A newer erasure invalidates the old backup.
+        live = self.source / "private-vault"
+        with (
+            closing(core_keys.open_existing(self.source / backup.DATABASE)) as core,
+            patch("archive.vault_runtime.CandidateAssets.load", return_value=None),
+        ):
+            service.database.connection = core
+            service.repository.db = core
+            latest = VaultRuntime(service, age=age, assets=asset)
+            with closing(latest.db):
+                self.assertEqual(latest.account_wrap(10), runtime.account_wrap(10))
+                latest.author_policy(author, True)
+        checkpoint.write_bytes(latest.checkpoint.read_bytes())
+        with self.assertRaises(ValueError):
+            backup.verify_refresh(old)
+        self.assertFalse(latest.files.path(attachment).exists())
+        current = self.refresh_args("after-erasure")
+        current.current_checkpoint = checkpoint
+        self.assertEqual(backup.verify_refresh(current)["schema"], backup.VAULT_REFRESH_REPORT)
+        with closing(core_keys.open_existing(self.source / backup.DATABASE)) as core, core:
+            core.execute("INSERT INTO state VALUES ('privacy_history_erasure_pending/23','fixture')")
+        pending = self.refresh_args("pending-history-erasure")
+        pending.current_checkpoint = checkpoint
+        with self.assertRaises(ValueError):
+            backup.verify_refresh(pending)
+        with closing(core_keys.open_existing(self.source / backup.DATABASE)) as core, core:
+            core.execute("DELETE FROM state WHERE key='privacy_history_erasure_pending/23'")
+
+        # Recompute the ciphertext digest after altering the authenticated witness.
+        # Valid age and SQLite structure cannot replace valid erasure evidence.
+        with closing(sqlite3.connect(live / "witness/erasure.sqlite3")) as witness, witness:
+            witness.execute("UPDATE events SET mac=zeroblob(32) WHERE number=0")
+        damaged = self.refresh_args("damaged-witness")
+        damaged.current_checkpoint = checkpoint
+        with self.assertRaises(ErasureAuthorityError):
+            backup.verify_refresh(damaged)
+        self.assertFalse(list(old.scratch.iterdir()))
+
     def test_refresh_tar_rejects_noncanonical_entries_and_never_extracts_diagnostics(self):
         def stream(extra):
             target = io.BytesIO()
@@ -262,6 +385,8 @@ class SealedWorkingCopy(unittest.TestCase):
             ("./threaddock.sqlite3-wal", tarfile.REGTYPE, b"bad"),
             ("./threaddock.sqlite3", tarfile.REGTYPE, b"duplicate"),
             ("./archive", tarfile.SYMTYPE, b""),
+            ("././@LongLink", tarfile.GNUTYPE_LONGNAME, b"./private-vault/archive/objects/untrusted"),
+            ("./archive", tarfile.XHDTYPE, b"path=private-vault/archive/objects/untrusted"),
         ):
             with self.subTest(name=name), tempfile.TemporaryDirectory(dir=self.source.parent) as output:
                 with self.assertRaises((ValueError, tarfile.TarError)):

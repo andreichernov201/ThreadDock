@@ -23,11 +23,24 @@ from scripts.prepare_protected_production import PROJECT, HostPins, prepare_mode
 from scripts.protected_cutover_fence import WRITES_ALLOWED, locked_cutover
 from scripts.release_images import compose_environment
 from scripts.resume_protected_release import _authorization
-from scripts.verify_maintenance_receipt import RefreshPins, verify_refresh_receipt
+from scripts.verify_maintenance_receipt import (
+    ACCOUNT_VAULT_PREDECESSOR,
+    RefreshPins,
+    valid_refresh_checkpoint_pin,
+    verify_refresh_receipt,
+)
 
-# This implementation was reviewed specifically for the active protected 0.4.5
-# schema. A future upgrade must name and test its exact current predecessor.
-REVIEWED_PREDECESSORS = frozenset({"2f99f4fa79a8b1c7b449608da7549879d8faf217"})
+# Exact reviewed predecessors. A future storage format requires its own admission.
+REVIEWED_PREDECESSORS = frozenset({"2f99f4fa79a8b1c7b449608da7549879d8faf217", ACCOUNT_VAULT_PREDECESSOR})
+# Separately reviewed persistence-compatible Account Vault runtime files.
+# A matching operational/UI hotfix may extend lifecycle hooks, never silently
+# admit an unreviewed runtime edit or a different sealed schema.
+REVIEWED_ACCOUNT_RUNTIME_SHA256S = frozenset(
+    {
+        # Reviewed migration/lifecycle runtime from 8a64d4fcc414110a06be810066e9dc2b8ddb4a6f.
+        "5d1ca17c6dd99e78342213f3c278bedaa696afbd126f217de15d3fccf10bfec2",
+    }
+)
 
 WORKERS = ("egress", "media", "preview")
 RUNTIME = (*WORKERS, "bot")
@@ -425,11 +438,38 @@ def refresh_status(before, after, packet_hash):
         )
 
 
-def refresh(before, after, packet_hash, *, apply, offsite_timeout=1200, abort_before_write=False):
+def require_vault_checkpoint_pin(previous, checkpoint_sha256):
+    require(
+        valid_refresh_checkpoint_pin(previous, checkpoint_sha256),
+        "Account Vault refresh requires its independently held current checkpoint digest",
+    )
+
+
+def require_account_vault_compatibility(previous, candidate):
+    path = Path("archive/vault_runtime.py")
+    old, new = (_file(release / path, 1024**2, private=False) for release in (previous, candidate))
+    require(
+        old == new or hashlib.sha256(new).hexdigest() in REVIEWED_ACCOUNT_RUNTIME_SHA256S,
+        "Account Vault runtime differs from the reviewed implementations; review compatibility first",
+    )
+    path = Path("prototypes/private_vault/sqlite_store.py")
+    require(
+        _file(previous / path, 1024**2, private=False) == _file(candidate / path, 1024**2, private=False),
+        "Account Vault storage schema differs; review compatibility first",
+    )
+
+
+def refresh(
+    before, after, packet_hash, *, apply, offsite_timeout=1200, abort_before_write=False, vault_checkpoint_sha256=None
+):
     releases = BASE / "releases"
     previous, candidate = releases / before, releases / after
     current = BASE / "current"
     require_reviewed_upgrade(previous, candidate)
+    if not abort_before_write:
+        require_vault_checkpoint_pin(before, vault_checkpoint_sha256)
+    if before == ACCOUNT_VAULT_PREDECESSOR and not abort_before_write:
+        require_account_vault_compatibility(previous, candidate)
     with locked_cutover(BASE) as fence:
         require(current.resolve(strict=True) == previous, "Active release changed")
         record = fence._read()
@@ -560,6 +600,8 @@ def refresh(before, after, packet_hash, *, apply, offsite_timeout=1200, abort_be
             "phase": "prewrite",
             "snapshot": backup.name,
         }
+        if vault_checkpoint_sha256 is not None:
+            record["vault_checkpoint_sha256"] = vault_checkpoint_sha256
         update_attempt(marker, record)
         candidate_target = str(candidate.relative_to(BASE))
         with tempfile.TemporaryDirectory(dir=BASE, ignore_cleanup_errors=True) as scratch:
@@ -582,6 +624,7 @@ def refresh(before, after, packet_hash, *, apply, offsite_timeout=1200, abort_be
                     recipient_sha256=maintenance["recipient_sha256"],
                     destination=backup,
                     prove_quiescence=quiescent,
+                    account_vault=before == ACCOUNT_VAULT_PREDECESSOR,
                 )
                 captured = int(time.time())
                 record.update(snapshot_sha256=digest, snapshot_created_at=captured, phase="awaiting-offsite")
@@ -599,6 +642,7 @@ def refresh(before, after, packet_hash, *, apply, offsite_timeout=1200, abort_be
                     host.database_version,
                     host.attachment_version,
                     maintenance["operator_key_sha256"],
+                    vault_checkpoint_sha256=vault_checkpoint_sha256,
                 )
                 receipt_hash = wait_for_offsite(receipt_dir, pins, offsite_timeout)
                 require(quiescent(), "Old Core state changed during offsite verification")
@@ -681,13 +725,15 @@ def main():
         default=1200,
         help="Time to await freshly signed offsite restore receipt (60–1500 seconds)",
     )
+    parser.add_argument("--vault-checkpoint-sha256", help="Digest of the independently held current Vault checkpoint")
     args = parser.parse_args()
     require(
         COMMIT.fullmatch(args.previous)
         and COMMIT.fullmatch(args.candidate)
         and args.previous != args.candidate
         and HEX.fullmatch(args.verified_manifest_sha256)
-        and 60 <= args.offsite_timeout <= 1500,
+        and 60 <= args.offsite_timeout <= 1500
+        and (not (args.status or args.abort_before_write) or args.vault_checkpoint_sha256 is None),
         "Invalid release pins",
     )
 
@@ -707,6 +753,7 @@ def main():
             apply=args.apply,
             offsite_timeout=args.offsite_timeout,
             abort_before_write=args.abort_before_write,
+            vault_checkpoint_sha256=args.vault_checkpoint_sha256,
         )
     except ValueError as error:
         parser.exit(1, f"Protected refresh refused: {error}\n")

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -33,6 +34,7 @@ from scripts.backup import (
 )
 from scripts.backup import fingerprint as fingerprint
 from scripts.restore import MAX_BYTES, require_current_checkpoint
+from scripts.verify_maintenance_receipt import REFRESH_REPORT, VAULT_REFRESH_REPORT, _unique
 from storage.keys import CoreKeys, FileKeyProvider, KeyID, _private_directory
 
 MAX_FILES = 50_000
@@ -558,7 +560,7 @@ def verify(args, key, signature) -> dict:
 
 
 def unpack_refresh(stream, root: Path) -> dict[str, tuple[int, bytes]]:
-    """The GNU tar stream used by maintenance_snapshot, not a signed sealed generation."""
+    """Read the fixed-header maintenance tar (including USTAR prefixes), never extensions."""
     files = {}
     seen = set()
     remaining = min(MAX_BYTES, max(0, shutil.disk_usage(root).free - 256 * 1024**2))
@@ -619,18 +621,78 @@ def unpack_refresh(stream, root: Path) -> dict[str, tuple[int, bytes]]:
     raise ValueError("Excessive members")
 
 
-def verify_refresh(args) -> dict:
-    """Verify an offline protected refresh backup using only the two Core keys.
+def _verify_refresh_vault(root: Path, keys: CoreKeys, independent: bytes | None) -> str | None:
+    """Prove the account Vault copy matches an independently retained erasure head."""
+    with closing(keys.open_existing(root / DATABASE, readonly=True)) as core:
+        binding = core.execute("SELECT value FROM state WHERE key='private_vault_lineage'").fetchone()
+        pending = core.execute(
+            """SELECT 1 FROM state WHERE key GLOB 'privacy_erase/*'
+            OR key GLOB 'privacy_history_erasure_pending/*' LIMIT 1"""
+        ).fetchone()
+    base = root / "private-vault"
+    if not base.exists():
+        require(binding is None and independent is None and pending is None)
+        return None
+    require(independent is not None and binding is not None and pending is None)
 
-    This is not a signed sealed backup or a launch/rollback authorization.
-    Caller independently pins the fresh digest, storage generation and key versions.
-    """
+    from archive.private_vault import AGE_MAGIC
+    from prototypes.private_vault.backup import DATABASE as VAULT_DATABASE
+    from prototypes.private_vault.backup import OBJECTS, ErasureCheckpoint, _read_file
+    from prototypes.private_vault.backup import _inventory as vault_inventory
+    from prototypes.private_vault.erasure_authority import SQLiteErasureWitness
+
+    archive, authority, control = (base / name for name in ("archive", "witness", "control"))
+    require(not any(control.glob("import-*")))
+    with _read_file(control / "latest.json") as source:
+        require(hmac.compare_digest(source.read(513), independent))
+    checkpoint = ErasureCheckpoint(**json.loads(independent, object_pairs_hook=_unique))
+    with _read_file(control / "routing.bin") as source:
+        material = source.read(113)
+    with _read_file(control / "account.bin") as source:
+        account = source.read(33)
+    with _read_file(control / "bot") as source:
+        bot = source.read(17)
+    require(
+        len(material) == 112
+        and len(account) == 32
+        and len({material[:32], material[32:64], material[64:96], account}) == 4
+        and re.fullmatch(rb"[1-9][0-9]{0,15}", bot)
+        and int(bot) < 2**52
+        and material[96:].hex() == binding[0] == checkpoint.lineage
+    )
+
+    witness = SQLiteErasureWitness(authority, archive, lineage=checkpoint.lineage, authority_key=material[32:64])
+    uri = (archive / VAULT_DATABASE).as_uri() + "?mode=ro&immutable=1"
+    with (
+        witness.read_guard(expected=checkpoint) as guard,
+        guard.fence() as head,
+        closing(sqlite3.connect(uri, uri=True)) as db,
+    ):
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA temp_store=MEMORY")
+        head.require_applied(db, material[:32])
+        for item in vault_inventory(db).attachments:
+            # vault_files already checked the full size/digest for this object.
+            with _read_file(archive / OBJECTS / item.object_name) as source:
+                require(source.read(len(AGE_MAGIC)) == AGE_MAGIC and source.read(1))
+    return hashlib.sha256(independent).hexdigest()
+
+
+def verify_refresh(args) -> dict:
+    """Verify an offline refresh copy. Never admit writes or restore a working database."""
     private(args.scratch)
+    current_checkpoint = getattr(args, "current_checkpoint", None)
     paths = (args.source, args.identity, args.recipients)
+    if current_checkpoint is not None:
+        paths += (current_checkpoint,)
     require(len(set(paths)) == len(paths) and args.source.name.endswith(".tar.age"))
     for path in paths:
         require(not path.is_relative_to(args.scratch) and not path.is_relative_to(args.key_directory))
         require(not args.scratch.is_relative_to(path.parent))
+    independent = None
+    if current_checkpoint is not None:
+        with _pinned(current_checkpoint, 512) as stream:
+            independent = stream.read(513)
     require(re.fullmatch(r"[0-9a-f]{64}", args.sha256) and re.fullmatch(r"[0-9a-f]{64}", args.recipient_sha256))
     public = recipient(args.recipients, pinned=True)
     require(hmac.compare_digest(hashlib.sha256(public).hexdigest(), args.recipient_sha256))
@@ -683,13 +745,14 @@ def verify_refresh(args) -> dict:
         # and cached attachment, rejecting unknown/orphaned files. Cache promotion
         # happens only on that disposable copy, never on the backup or writer.
         promoted = _prepare_copy(original, canonical, files, keys)
+        checkpoint_sha256 = _verify_refresh_vault(canonical, keys, independent)
         for name, (entry_size, entry_digest) in files.items():
             path = original / name
             require(regular(path, entry_size) == entry_size)
             with path.open("rb") as stream:
                 require(transfer(stream, None, entry_size) == entry_digest and not stream.read(1))
-        return {
-            "schema": "threaddock-protected-refresh-verified-v1",
+        report = {
+            "schema": REFRESH_REPORT,
             "snapshot_sha256": digest.hex(),
             "source_sha256": fingerprint(files),
             "storage_generation": args.storage_generation,
@@ -697,6 +760,9 @@ def verify_refresh(args) -> dict:
             "attachment_version": args.attachment_version,
             "promoted": promoted,
         }
+        if checkpoint_sha256 is not None:
+            report.update(schema=VAULT_REFRESH_REPORT, vault_checkpoint_sha256=checkpoint_sha256)
+        return report
 
 
 def _quarantine_inputs(args) -> bytes:
@@ -831,6 +897,9 @@ def main():
         "verify-refresh", allow_abbrev=False, help="Verify only a fresh offline protected refresh tar, never activate"
     )
     refresh.add_argument("source", type=Path)
+    refresh.add_argument(
+        "--current-checkpoint", type=Path, help="Independently retained current Account Vault checkpoint"
+    )
     for option in ("identity", "recipients", "key-directory", "scratch"):
         refresh.add_argument("--" + option, type=Path, required=True)
     for option in ("sha256", "recipient-sha256"):
@@ -871,6 +940,7 @@ def main():
         RuntimeError,
         tarfile.TarError,
         sqlcipher3.Error,
+        sqlite3.Error,
         InvalidSignature,
         InvalidTag,
     ):
