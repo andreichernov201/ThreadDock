@@ -116,3 +116,34 @@ test("equal-second live edits use update order, imports use their exact source p
   ]);
   assert.throws(() => source(-1, 10, "bad-import"));
 });
+
+test("canonical imported event projection retains source chronology without guessing versions", async () => {
+  const { timelineEvents } = await import("./timeline_entry.mjs");
+  const metadata = (id, version, kind, occurred_at) => ({ id, version_id: version, kind, occurred_at, payload: {} });
+  const first = metadata(11, 1, "new", 100), edit = metadata(12, 2, "edited", 105);
+  const deletion = metadata(13, 2, "deleted", 105);
+  const source = (position, version_id, events) => version("source-" + version_id, {
+    update_id: null, changed_at: version_id === 2 ? 105 : 100, edited_update: version_id === 2,
+    payload: {
+      ...original.payload, body: version_id === 2 ? "After" : "Before",
+      legacy_import: {
+        format: "threaddock.private-vault.legacy-metadata.v1",
+        sequence: version_id, position_from_latest: position, message: 7, chat: 2, version: version_id,
+        favorite: true, version_events: events,
+        ...(position === 0 && { events: [first, edit, deletion], media_metadata: [] }),
+      },
+    },
+  });
+  const old = source(1, 1, [first]), latest = source(0, 2, [edit, deletion]);
+  const aliases = new Map([[old.message, old.view.id]]);
+  let canonical = timelineEvents(timelineGroups([latest], aliases));
+  assert.deepEqual(canonical.map((event) => [event.source_event_id, event.kind]), [[13,"deleted"],[12,"edited"],[11,"new"]]);
+  assert.equal(canonical[1].before, null);
+  assert.equal(canonical[2].version, null);
+  assert.equal(canonical[2].version_missing, true);
+  canonical = timelineEvents(timelineGroups([old, latest], aliases));
+  assert.equal(canonical[1].before.body, "Before");
+  assert.equal(canonical[1].after.body, "After");
+  assert.equal(canonical[2].version.body, "Before");
+  assert.ok(canonical.every((event) => event.favorite));
+});
