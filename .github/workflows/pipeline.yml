@@ -841,7 +841,10 @@ jobs:
   cobalt-publish:
     name: Sign and publish the isolated release Cobalt
     needs: [release, cobalt-build]
+    # Promotion intentionally skips the original build jobs. Check the
+    # direct producers explicitly instead of inheriting the default success().
     if: >-
+      !cancelled() && needs.release.result == 'success' && needs.cobalt-build.result == 'success' &&
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
       github.repository == 'andreichernov201/ThreadDock' &&
       github.event.sender.id == 109844848 && github.actor == 'andreichernov201' && github.triggering_actor == 'andreichernov201' &&
