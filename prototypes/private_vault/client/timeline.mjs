@@ -1,5 +1,5 @@
 import { publicRecordKey, readHpkeMessage } from "./hpke_vault.mjs";
-import { searchTimeline, timelineGroups, timelineVersion } from "./timeline_entry.mjs";
+import { searchTimeline, timelineEvents, timelineGroups, timelineVersion, viewWithMedia } from "./timeline_entry.mjs";
 import {
   readTimelinePage,
   TIMELINE_PAGE_SIZE,
@@ -110,11 +110,16 @@ export async function openPrivateTimeline(
           });
           if (!current()) return { status: "cancelled" };
           const version = timelineVersion(row.ref, capture);
+          if (version.view.historical_event) {
+            version.mediaLinks = [];
+            staged.push(version);
+            continue;
+          }
           version.mediaLinks = mediaAdapter ? ordinaryLinks(row.ref, capture.payload, mediaAdapter.accepts) : [];
           if (mediaAdapter?.account) {
             const saved = version.view.saved_attachments;
             const source = saved ?? capture.payload.media;
-            if (saved?.length) version.view = Object.freeze({ ...version.view, media: saved });
+            if (saved?.length) version.view = viewWithMedia(version.view, saved);
             version.mediaLinks = source.map((item) => {
               const attachmentId = saved ? item.id : item.attachment_id;
               const { protected: protectedMedia, ephemeral } = saved ? item : capture.payload;
@@ -182,6 +187,9 @@ export async function openPrivateTimeline(
       }
       return earliest;
     },
+    get canAdvanceWindow() {
+      return Boolean(keys && !operation && !complete && pages >= maxPages);
+    },
     nextWindow() {
       if (!keys || operation || complete || pages < maxPages) return false;
       clearWindow(cursor);
@@ -189,6 +197,12 @@ export async function openPrivateTimeline(
     },
     search(query = "") {
       return keys && typeof query === "string" ? searchTimeline(groups(), query) : [];
+    },
+    snapshot() {
+      return keys ? groups() : [];
+    },
+    events() {
+      return keys ? timelineEvents(groups()) : [];
     },
     details(id) {
       return keys ? groups().find((group) => group.id === id) ?? null : null;

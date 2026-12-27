@@ -17,6 +17,7 @@ class ArchiveSettings:
     media_download_bytes: int = 20_000_000
     storage_bytes: int = 20 * 1024**3
     operators: frozenset[int] = frozenset()
+    live_history_transfer: bool = False
 
     @classmethod
     def from_environment(cls):
@@ -53,4 +54,5 @@ class ArchiveSettings:
             storage_bytes=storage,
             media_download_bytes=media_limit,
             operators=operators,
+            live_history_transfer=os.getenv("ARCHIVE_LIVE_HISTORY_TRANSFER") == "1",
         )

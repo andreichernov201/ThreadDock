@@ -1,0 +1,228 @@
+"""Owner admission and recovery for a running, protected history import."""
+
+import asyncio
+import time
+from contextlib import closing
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
+
+from aiohttp.test_utils import TestClient, TestServer
+
+from archive.config import ArchiveSettings
+from archive.intake import ArchiveWriteMode
+from archive.private_vault_candidate import CandidateAssets, PrivateVaultCandidateWeb
+from archive.private_vault_enrollment import VerifiedVaultSession
+from archive.private_vault_paired_http import PairedPrivateVaultWeb
+from archive.private_vault_transfer import ACTION, PREFIX, PROTOCOL, LiveHistoryTransfers
+from archive.repository import ArchiveRepository
+from archive.telegram_identity import TelegramEnvironment, TelegramIdentity, TelegramIdentityError
+from archive.vault_runtime import VaultRuntime
+from archive.web import create_web_app
+from prototypes.private_vault.age_sealer import AgeSealer
+from prototypes.private_vault.rehearsal import NOW, actor
+from storage.database import Database
+from tests.test_archive import signed_data
+from tests.test_private_vault_saved_migration import SavedMigrationFixture
+
+
+class LiveTransferTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
+    def queue(self, clock=lambda: NOW):
+        return LiveHistoryTransfers(
+            self.runtime,
+            open_source=lambda: self.cipher.open_existing(self.source, readonly=True),
+            age=self.age.executable,
+            clock=clock,
+        )
+
+    def connected_vault(self):
+        db = self.enterContext(closing(Database(self.source, self.source.parent, cipher=self.cipher)))
+        service = SimpleNamespace(
+            repository=ArchiveRepository(db),
+            database=db,
+            protected=self.blobs,
+            stopping=asyncio.Event(),
+            settings=SimpleNamespace(data_dir=self.root, token="fixture-server-key"),
+            bot=SimpleNamespace(id=11),
+            config=ArchiveSettings(),
+            _ingress_mode=lambda _owner: ArchiveWriteMode.VAULT,
+        )
+        with db.connection:
+            db.connection.execute("UPDATE archive_owners SET retention_days=0 WHERE owner_id=1")
+        assets = self.root / "assets"
+        assets.mkdir()
+        (assets / "manifest.sha256").write_text("0" * 64)
+        with patch("archive.vault_runtime.CandidateAssets.load", return_value=None):
+            self.runtime = VaultRuntime(service, age=self.age.executable, assets=assets)
+        service.vault_runtime = self.runtime
+        self.addCleanup(self.runtime.db.close)
+        self.store = self.runtime.store
+        self.enrollment = self.runtime.stack.pairing.enrollment
+        self.identities[1] = self.root / "live-owner.age-key"
+        self.enroll(1)
+        return service
+
+    def protected_source_rows(self):
+        source = self.runtime.service.repository.db
+        return tuple(
+            [tuple(row) for row in source.execute(f"SELECT * FROM archive_{name} ORDER BY id")]
+            for name in ("messages", "versions", "events", "media")
+        )
+
+    async def test_signed_request_queue_is_idempotent_and_does_not_pause_capture(self):
+        service = self.connected_vault()
+        queue = self.runtime.history_transfer = self.queue()
+        self.addAsyncCleanup(queue.close)
+        before, enrollment = self.protected_source_rows(), self.store.paired_status(1)
+        claims = {owner: signed_data(service.settings.token, user_id=owner) for owner in (1, 2)}
+
+        def synthetic(raw, *, bot_id, environment=TelegramEnvironment.PRODUCTION):
+            for owner, assertion in claims.items():
+                if raw == assertion and environment is TelegramEnvironment.PRODUCTION:
+                    return TelegramIdentity(bot_id, owner, int(time.time()), environment)
+            raise TelegramIdentityError("Fixture signature rejected")
+
+        self.enterContext(patch("archive.web.verify_telegram_identity", side_effect=synthetic))
+        self.enterContext(patch("archive.private_vault_http_access.verify_telegram_identity", side_effect=synthetic))
+        candidate = PrivateVaultCandidateWeb(
+            CandidateAssets(b"", b"", b"", ""), SimpleNamespace(view=lambda _: None), None
+        )
+        app = create_web_app(service, paired_vault=PairedPrivateVaultWeb(self.enrollment), vault_candidate=candidate)
+        async with TestClient(TestServer(app)) as client:
+            credentials = {}
+            for owner, init_data in claims.items():
+                async with client.post("/api/auth", json={"init_data": init_data}) as response:
+                    self.assertEqual(response.status, 200)
+                    login = await response.json()
+                    credentials[owner] = {
+                        "Authorization": "Bearer " + login["token"],
+                        "X-CSRF-Token": login["csrf"],
+                    }
+
+            async def submit(path, owner=1, *, identity=None, expected=200, **fields):
+                body = {"protocol": PROTOCOL, "init_data": claims[identity or owner]} | fields
+                async with client.post(PREFIX + path, json=body, headers=credentials[owner]) as response:
+                    self.assertEqual(response.status, expected)
+                    return await response.json()
+
+            self.assertEqual(await submit("/status"), {"status": "pending", "can_start": True})
+            self.assertIsNone(queue._task)
+            await submit("/start", owner=2, identity=1, action=ACTION, expected=401)
+            await submit("/start", owner=1, owner_id=2, action=ACTION, expected=400)
+            await submit("/start", owner=1, action="start", expected=400)
+            self.assertIsNone(queue._task)
+            self.assertEqual(await submit("/start", action=ACTION, expected=202), {"status": "queued"})
+            await queue._task
+            self.assertEqual(await submit("/status"), {"status": "transferred", "can_start": False})
+            self.assertEqual(await submit("/start", action=ACTION), {"status": "transferred"})
+        self.assertEqual(self.protected_source_rows(), before)
+        self.assertEqual(self.blob_sha(), self.expected_blob_sha)
+        self.assertTrue(enrollment.capture_enabled)
+        self.assertEqual(self.store.paired_status(1), enrollment)
+        self.assertEqual(self.runtime.db.execute("SELECT count(*) FROM private_vault_imports").fetchone()[0], 1)
+        self.assertEqual(self.runtime.db.execute("SELECT count(*) FROM private_vault_attachments").fetchone()[0], 1)
+        self.assertIsNone(
+            self.runtime.db.execute("SELECT DISTINCT expires_at FROM private_vault_records_v2").fetchone()[0]
+        )
+
+    async def test_restarts_resume_approval_but_changed_consent_blocks_publication(self):
+        self.connected_vault()
+        first = self.queue()
+        self.assertEqual(first.approve(actor(1, "transfer"), NOW), "queued")
+        await first.close()
+        resumed = self.queue()
+        self.addAsyncCleanup(resumed.close)
+        self.assertEqual(resumed.status(1), "queued")
+        seal = AgeSealer.seal_stream
+
+        async def change(sealer, *args, **kwargs):
+            self.runtime.pause(1)
+            return await seal(sealer, *args, **kwargs)
+
+        with patch.object(AgeSealer, "seal_stream", change):
+            resumed.kick()
+            await resumed._task
+        self.assertEqual(resumed.status(1), "blocked")
+        self.assertIsNone(self.runtime.db.execute("SELECT 1 FROM private_vault_imports").fetchone())
+        self.assertIsNone(self.runtime.db.execute("SELECT 1 FROM private_vault_records_v2").fetchone())
+        self.assertFalse(list(self.runtime.files.root.glob("*.age")))
+
+        self.assertEqual(resumed.approve(actor(1, "transfer"), NOW), "queued")
+        await resumed._task
+        self.assertEqual(resumed.status(1), "transferred")
+
+    async def test_cancelled_staging_resumes_without_leaving_published_objects(self):
+        self.connected_vault()
+        queue = self.queue()
+        entered = asyncio.Event()
+
+        async def hold(*_args, **_kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        with patch.object(AgeSealer, "seal_stream", hold):
+            self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "queued")
+            async with asyncio.timeout(5):
+                await entered.wait()
+            self.assertEqual(queue.status(1), "working")
+            await queue.close()
+        self.assertIsNone(self.runtime.db.execute("SELECT 1 FROM private_vault_imports").fetchone())
+        self.assertFalse(list(self.runtime.files.root.glob("*.age")))
+        self.assertFalse(list(self.root.glob(".td-vault-import-*")))
+        resumed = self.queue()
+        self.addAsyncCleanup(resumed.close)
+        resumed.kick()
+        await resumed._task
+        self.assertEqual(resumed.status(1), "transferred")
+        self.assertEqual(self.runtime.db.execute("SELECT count(*) FROM private_vault_imports").fetchone()[0], 1)
+
+    async def test_expiry_during_live_staging_prevents_publication(self):
+        service = self.connected_vault()
+        with service.repository.db:
+            service.repository.db.execute("UPDATE archive_owners SET retention_days=1 WHERE owner_id=1")
+        deadline = NOW - 30 + 86400
+        now = deadline - 2
+        queue = self.queue(lambda: now)
+        self.addAsyncCleanup(queue.close)
+        old = self.protected_source_rows()
+        seal = AgeSealer.seal_stream
+
+        async def just_expired(sealer, *args, **kwargs):
+            nonlocal now
+            receipt = await seal(sealer, *args, **kwargs)
+            now = deadline
+            return receipt
+
+        with patch.object(AgeSealer, "seal_stream", just_expired):
+            self.assertEqual(queue.approve(VerifiedVaultSession(1, "1" * 64, now + 60), now), "queued")
+            await queue._task
+        self.assertEqual(queue.status(1), "blocked")
+        self.assertEqual(self.protected_source_rows(), old)
+        self.assertIsNone(self.runtime.db.execute("SELECT 1 FROM private_vault_records_v2").fetchone())
+        self.assertFalse(list(self.runtime.files.root.glob("*.age")))
+
+    async def test_changed_erasure_head_blocks_staging_and_optout_cannot_reimport(self):
+        service = self.connected_vault()
+        queue = self.queue()
+        self.addAsyncCleanup(queue.close)
+        seal = AgeSealer.seal_stream
+
+        async def change_head(sealer, *args, **kwargs):
+            self.runtime.author_policy(987654321, True)
+            return await seal(sealer, *args, **kwargs)
+
+        with patch.object(AgeSealer, "seal_stream", change_head):
+            self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "queued")
+            await queue._task
+        self.assertEqual(queue.status(1), "blocked")
+        self.assertIsNone(self.runtime.db.execute("SELECT 1 FROM private_vault_imports").fetchone())
+        self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "queued")
+        await queue._task
+        self.assertEqual(queue.status(1), "transferred")
+        author = service.repository.db.execute("SELECT sender_id FROM archive_messages WHERE owner_id=1").fetchone()[0]
+        self.runtime.author_policy(author, True)
+        service.repository.set_author_optout(author, True)
+        self.assertIsNone(self.runtime.db.execute("SELECT 1 FROM private_vault_records_v2").fetchone())
+        self.assertFalse(list(self.runtime.files.root.glob("*.age")))
+        self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "transferred")
+        self.assertIsNone(self.runtime.db.execute("SELECT 1 FROM private_vault_records_v2").fetchone())

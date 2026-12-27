@@ -10,6 +10,10 @@ const words = {
     edit: "Правка",
     deleted: "Удалено в Telegram",
     originalMissing: "Исходная версия не получена.",
+    unknownDeleted: "Удалено, содержимое не получено",
+    profileChanged: "Изменение профиля",
+    before: "До",
+    after: "После",
     message: "Сообщение",
     play: "Открыть",
     cleared: "Экран очищен. Записи в хранилище не удалены.",
@@ -29,6 +33,10 @@ const words = {
     edit: "Edit",
     deleted: "Deleted in Telegram",
     originalMissing: "The original version was not received.",
+    unknownDeleted: "Deleted, contents not received",
+    profileChanged: "Profile changed",
+    before: "Before",
+    after: "After",
     message: "Message",
     play: "Open",
     cleared: "Display cleared. Stored records were not deleted.",
@@ -48,6 +56,16 @@ function element(tag, text) {
   const node = document.createElement(tag);
   node.textContent = text;
   return node;
+}
+
+function eventLabel(version, t) {
+  return t({
+    deleted: "deleted", edit: "edit", unknown_deleted: "unknownDeleted", profile: "profileChanged",
+  }[version.kind] ?? "message");
+}
+
+function profileText(part) {
+  return [part.title, part.username ? "@" + part.username : ""].filter(Boolean).join(" ");
 }
 
 function badges(version, t) {
@@ -90,10 +108,14 @@ export function timelinePanel(root, accessLost, { media, exclude, locale = () =>
       const time = element("time", displayTime[locale()].format(changed));
       time.dateTime = changed.toISOString();
       row.append(
-        element("h3", t(version.kind === "deleted" ? "deleted" : version.kind === "edit" ? "edit" : "message")),
+        element("h3", eventLabel(version, t)),
         time,
         element("p", version.body),
       );
+      if (version.profile) {
+        row.append(element("p", t("before") + ": " + profileText(version.profile.before)),
+          element("p", t("after") + ": " + profileText(version.profile.after)));
+      }
       if (version.original_missing) row.append(element("p", t("originalMissing")));
       const flags = badges(version, t);
       if (flags) row.append(element("p", flags));
@@ -121,7 +143,8 @@ export function timelinePanel(root, accessLost, { media, exclude, locale = () =>
     for (const row of model?.search(search.value) ?? []) {
       const li = element("li", "");
       const account = root.closest("[data-account]");
-      const label = row.latest.kind === "deleted" ? t("deleted") : row.latest.body || row.latest.title;
+      const label = row.latest.historical_event || row.latest.kind === "deleted"
+        ? eventLabel(row.latest, t) : row.latest.body || row.latest.title;
       const button = element("button", label.slice(0, 160));
       button.type = "button";
       button.addEventListener("click", () => {

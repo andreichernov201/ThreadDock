@@ -151,6 +151,139 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         self.assertIn(file, list(vault_files(self.root)))
         self.scan_no_plaintext((self.root / "private-vault").rglob("*"))
 
+    async def test_preserving_legacy_retention_neither_truncates_nor_changes_new_capture(self):
+        from archive.vault_migrate import migrate
+
+        # The fixture has a 60-second new capture setting; the old owner kept history indefinitely.
+        with closing(self.cipher.open_existing(self.source)) as source, source:
+            source.execute("UPDATE archive_owners SET retention_days=0 WHERE owner_id=1")
+        snapshot = self.migration.source_fingerprint(self.source)
+        runtime = self.runtime()
+        self.store = runtime.store
+        self.enrollment = runtime.stack.pairing.enrollment
+        self.identities[1] = self.root / "another.age-key"
+        self.enroll(1)
+        runtime.pause(1)
+        state = runtime.store.paired_status(1)
+
+        async def run(approve=None, *, preserve=True, verify=False, now=NOW + 120):
+            with closing(self.cipher.open_existing(self.source, readonly=True)) as source:
+                return await migrate(
+                    source,
+                    self.blobs,
+                    runtime,
+                    self.age,
+                    1,
+                    approve,
+                    clock=lambda: now,
+                    approve_source=plan["source"] if approve else None,
+                    preserve_legacy_retention=preserve,
+                    verify=verify,
+                )
+
+        with self.assertRaisesRegex(ValueError, "past its allowed retention"):
+            await run(preserve=False)
+        plan = await run()
+        unrelated_stage = runtime.files.root / ("stage-" + "0" * 32 + ".part")
+        unrelated_stage.write_bytes(b"fixture representing another operation")
+        with self.assertRaisesRegex(ValueError, "Source changed"):
+            await run(plan["recipient"], preserve=False, now=NOW)
+        self.assertFalse(list(runtime.files.root.glob("*.age")))
+        self.assertTrue(unrelated_stage.is_file())
+        runtime.db.execute(
+            """CREATE TEMP TRIGGER fail_import_receipt BEFORE INSERT ON private_vault_imports
+               BEGIN SELECT RAISE(ABORT, 'fixture commit failure'); END"""
+        )
+        with self.assertRaisesRegex(ValueError, "independent erasure witness is unavailable"):
+            await run(plan["recipient"])
+        self.assertFalse(list(runtime.files.root.glob("*.age")))
+        self.assertFalse(runtime.db.execute("SELECT 1 FROM private_vault_records_v2").fetchone())
+        self.assertTrue(unrelated_stage.is_file())
+        runtime.db.execute("DROP TRIGGER fail_import_receipt")
+        self.assertTrue((await run(plan["recipient"]))["published"])
+        self.assertTrue((await run(verify=True))["verified"])
+        self.assertTrue(unrelated_stage.is_file())
+        self.assertIsNone(runtime.db.execute("SELECT DISTINCT expires_at FROM private_vault_records_v2").fetchone()[0])
+        (published,) = runtime.files.root.glob("*.age")
+        self.assertEqual(published.stat().st_nlink, 1)
+        with self.assertRaisesRegex(ValueError, "Missing or changed attachment|verification failed"):
+            await run(preserve=False, verify=True, now=NOW)
+        self.assertEqual(runtime.store.paired_status(1), state)
+        self.assertEqual(self.migration.source_fingerprint(self.source), snapshot)
+        self.assertEqual(self.blob_sha(), self.expected_blob_sha)
+
+    async def test_historical_events_publish_without_inventing_a_sender_or_message(self):
+        import sqlite3
+
+        from archive.repository import ArchiveRepository
+        from archive.vault_migrate import migrate
+        from storage.database import Database
+
+        with closing(Database(self.source, self.source.parent, cipher=self.cipher)) as database:
+            repo = ArchiveRepository(database)
+            chat = next(iter(database.connection.execute("SELECT * FROM archive_chats WHERE owner_id=1")))
+            peer = chat["telegram_id"]
+            repo.save_connection(chat["connection_id"], 1, True, {"can_reply": True})
+            with patch("archive.repository.time.time", return_value=NOW - 10):
+                self.assertEqual(repo.delete_messages(1, chat["connection_id"], peer, [987654321], chat["title"]), 1)
+            with database.connection:
+                repo._update_chat_profile(chat, "Updated profile", "profile_new", NOW - 8, 999)
+                database.connection.execute("UPDATE archive_tasks SET status='done'")
+            database.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            database.connection.execute("PRAGMA journal_mode=DELETE")
+        snapshot = self.migration.source_fingerprint(self.source)
+
+        runtime = self.runtime()
+        self.store = runtime.store
+        self.enrollment = runtime.stack.pairing.enrollment
+        self.identities[1] = self.root / "another.age-key"
+        self.enroll(1)
+        runtime.pause(1)
+
+        async def run(approve=None, *, include=True, verify=False):
+            with closing(self.cipher.open_existing(self.source, readonly=True)) as source:
+                return await migrate(
+                    source,
+                    self.blobs,
+                    runtime,
+                    self.age,
+                    1,
+                    approve,
+                    clock=lambda: NOW,
+                    approve_source=plan["source"] if approve else None,
+                    preserve_legacy_retention=True,
+                    include_historical_events=include,
+                    verify=verify,
+                )
+
+        with self.assertRaisesRegex(ValueError, "missing archived version or author"):
+            await run(include=False)
+        plan = await run()
+        self.assertEqual(plan["historical_events"], {"messages": 1, "versions": 0, "events": 2, "media_metadata": 0})
+        self.assertTrue((await run(plan["recipient"]))["published"])
+        self.assertTrue((await run(verify=True))["verified"])
+        decoded = {}
+        for row in runtime.db.execute("SELECT * FROM private_vault_records_v2"):
+            reference = RecordRef(*row[:6])
+            capture = self.decrypt(1, row[6], reference.seal_info(1))["capture"]
+            if detail := capture.get("historical_event"):
+                self.assertNotIn("sender_id", capture)
+                self.assertNotIn("telegram_id", capture)
+                decoded[detail["kind"]] = detail
+        self.assertEqual(set(decoded), {"unknown_deleted", "profile"})
+        self.assertEqual(decoded["unknown_deleted"]["telegram_id"], 987654321)
+        self.assertIsNone(decoded["profile"]["telegram_id"])
+        self.assertEqual(decoded["profile"]["profile"]["after"]["title"], "Updated profile")
+        runtime.author_policy(peer, True)
+        row_count = runtime.db.execute("SELECT count(*) FROM private_vault_records_v2").fetchone()[0]
+        self.assertLessEqual(row_count, plan["inventory"]["retained"]["versions"])
+        self.assertRaises(
+            sqlite3.IntegrityError,
+            runtime.db.execute,
+            "INSERT INTO private_vault_imports SELECT * FROM private_vault_imports",
+        )
+        self.assertEqual(self.migration.source_fingerprint(self.source), snapshot)
+
     async def test_policy_reopens_and_lost_control_fails_closed(self):
         runtime = self.runtime()
         runtime.author_policy(21, True)

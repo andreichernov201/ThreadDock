@@ -18,7 +18,7 @@ function mountCandidate(root) {
   const account = root.hasAttribute("data-account");
   let locale = (globalThis.navigator.language || "").startsWith("ru") ? "ru" : "en";
   let login, vault, operation, recoveryURL, expiry;
-  let confirmation, renderedScope;
+  let confirmation, renderedScope, historyTransfer;
   let pin = false, ended = false;
   const text = (key) => candidateText(locale, key);
   const media = candidateMedia(el("vault-media"), text, accessLost);
@@ -60,6 +60,7 @@ function mountCandidate(root) {
     const phase = state?.phase;
     const available = Boolean(vault && !ended);
     const busy = Boolean(operation);
+    el("vault-history-transfer").hidden = !account || !available || pin || historyTransfer !== "pending";
     const review = Boolean(state?.reviewRequired && available && !pin && ["empty", "ready"].includes(phase) && !state?.capture);
     const identity = review ? `${phase}:${state.scope?.scope_digest || ""}` : undefined;
     if (identity !== renderedScope) {
@@ -142,7 +143,7 @@ function mountCandidate(root) {
     const pending = operation;
     operation = undefined;
     pending?.abort();
-    confirmation = undefined;
+    confirmation = historyTransfer = undefined;
     el("vault-confirm").close();
     vault?.closeView();
     timeline.hide();
@@ -202,9 +203,28 @@ function mountCandidate(root) {
     if (account) el("timeline-next").click();
   }
 
+  async function refreshHistoryStatus(signal) {
+    if (!account) return;
+    try {
+      const session = login.session;
+      const result = await postVaultJSON("/api/private-vault/v2/history-transfer/status", {
+        session,
+        signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]),
+        data: { protocol: "threaddock.private-vault.history-transfer.v1", init_data: session.init_data },
+      });
+      signal.throwIfAborted();
+      historyTransfer = result.status;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof VaultHTTPError && [401, 423].includes(error.status)) throw error;
+      // An unavailable status must not stop opening the new archive.
+      historyTransfer = undefined;
+    }
+  }
+
   async function openDevice(signal, interactive = false) {
     clearCopy();
-    const state = await vault.open({ interactive });
+    const [state] = await Promise.all([vault.open({ interactive }), refreshHistoryStatus(signal)]);
     signal.throwIfAborted();
     if (state.phase === "ready") {
       await showTimeline(signal);

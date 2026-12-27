@@ -14,6 +14,7 @@ from storage.downloader_privacy import JOBS, erase_downloads
 PROTOCOL = "threaddock.privacy.v1"
 PREFIX = "/api/private-vault/v2/privacy"
 PENDING = "privacy_erase/"
+HISTORY_TRANSFER = "privacy_history_transfer/"
 
 
 def exclusions(service, owner, chat=None, exclude=None):
@@ -95,7 +96,7 @@ def finish_erasure(runtime, owner):
         if path.exists():
             remove_directory(path, root)
     with db:
-        db.execute("DELETE FROM state WHERE key=?", (PENDING + str(owner),))
+        db.execute("DELETE FROM state WHERE key IN (?,?)", (PENDING + str(owner), HISTORY_TRANSFER + str(owner)))
 
 
 def recover_erasures(runtime):

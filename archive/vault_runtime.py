@@ -125,6 +125,7 @@ class VaultRuntime:
             raise RuntimeError("Missing Vault attachment sealer")
         self.assets = CandidateAssets.load(assets, manifest_sha256=(assets / "manifest.sha256").read_text().strip())
         self.service = service
+        self.history_transfer = None
         base = service.settings.data_dir.resolve() / "private-vault"
         fresh = not base.exists()
         binding = None
@@ -283,10 +284,16 @@ class VaultRuntime:
         return bool(due)
 
     async def maintain(self):
-        while not self.service.stopping.is_set():
-            try:
-                more = await self.expire_batch(int(time.time()))
-            except (OSError, sqlite3.Error, VaultAccessDenied, ValueError):
-                logging.getLogger(__name__).warning("archive_expiry unavailable")
-                more = False
-            await self.service._idle(0.25 if more else 15)
+        try:
+            while not self.service.stopping.is_set():
+                if self.history_transfer is not None:
+                    self.history_transfer.kick()
+                try:
+                    more = await self.expire_batch(int(time.time()))
+                except (OSError, sqlite3.Error, VaultAccessDenied, ValueError):
+                    logging.getLogger(__name__).warning("archive_expiry unavailable")
+                    more = False
+                await self.service._idle(0.25 if more else 15)
+        finally:
+            if self.history_transfer is not None:
+                await self.history_transfer.close()

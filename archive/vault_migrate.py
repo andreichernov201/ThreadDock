@@ -5,22 +5,30 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
+import shutil
 import sqlite3
+import tempfile
 import time
+from collections.abc import Callable
 from contextlib import aclosing, closing
-from dataclasses import asdict, astuple
+from dataclasses import asdict, astuple, dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
 
-from archive.blobs import LocalBlobStore
+from archive.blobs import LocalBlobStore, sync_directory
 from archive.config import ArchiveSettings
-from archive.private_vault import AGE_MAGIC, PrivateVaultWriter, VaultRecipient, key_fingerprint
-from archive.private_vault_media import Attachment
+from archive.private_vault import AGE_MAGIC, PrivateVaultWriter, RecordRef, VaultRecipient, key_fingerprint
+from archive.private_vault_default import author_erasure_pending
+from archive.private_vault_enrollment import VaultState
+from archive.private_vault_media import Attachment, CiphertextFile
 from archive.vault_runtime import VaultRuntime
 from config import load_settings
 from prototypes.private_vault.age_sealer import AgeSealer
+from prototypes.private_vault.attachment_store import CiphertextFiles, StoredAttachment
 from prototypes.private_vault.author_policy import AuthorLedger
+from prototypes.private_vault.backup import ErasureCheckpoint
 from prototypes.private_vault.hpke_sealer import HpkeSealer
 from prototypes.private_vault.migration_import import _check_imported_view
 from prototypes.private_vault.migration_rehearsal import _checked_versions
@@ -28,6 +36,17 @@ from prototypes.private_vault.migration_saved_bytes import _all_legacy_blocks
 from prototypes.private_vault.migration_source import LegacyArchive, MigrationRefused
 from services.secure_storage import RuntimeStorage
 from storage.lock import InstanceLock
+
+
+@dataclass(frozen=True, slots=True)
+class LiveImport:
+    """An authenticated job's current binding, not an operator override."""
+
+    state: VaultState
+    head: ErasureCheckpoint
+    require_current: Callable[[], None]
+    require_source: Callable[[object], None]
+    require_commit: Callable[[], None]
 
 
 def source_connection(settings, storage):
@@ -50,7 +69,9 @@ def _update(mac, value):
 class ImportReceipt:
     """Compare two passes without keeping plaintext, private keys or a row-ID map."""
 
-    def __init__(self, runtime, state, fingerprint):
+    def __init__(
+        self, runtime, state, fingerprint, *, preserve_legacy_retention=False, include_historical_events=False
+    ):
         self.vault = state.vault_id
         self.key = hmac.digest(runtime.author_key, b"ThreadDock/import/v2/" + self.vault.encode(), "sha256")
         self.source = hmac.new(self.key, b"source", "sha256")
@@ -58,14 +79,20 @@ class ImportReceipt:
         _update(
             self.source, (fingerprint, state.owner_id, state.key_epoch, state.consent_epoch, state.retention_seconds)
         )
+        if preserve_legacy_retention:
+            _update(self.source, "preserve-legacy-retention-v1")
+        if include_historical_events:
+            _update(self.source, "include-historical-events-v1")
 
     def identity(self, kind, source_id):
         return UUID(bytes=hmac.digest(self.key, f"{kind}/{source_id}".encode(), "sha256")[:16], version=4).hex
 
-    async def stream(self, blobs, ref):
+    async def stream(self, blobs, ref, live=None):
         size = 0
         async with aclosing(_all_legacy_blocks(blobs, ref)) as blocks:
             async for block in blocks:
+                if live and size % (4 * 1024**2) == 0:
+                    live.require_current()
                 self.source.update(block)
                 size += len(block)
                 yield block
@@ -101,49 +128,104 @@ def _context(source, owner, imported):
             imported[f"{subject}_aliases"] = [alias[0] for alias in aliases]
 
 
-def _publish(runtime, state, pending, receipt, clock, expected_head):
+def _publish(runtime, state, pending, staged_files, receipt, clock, expected_head):
     db = runtime.db
-    with runtime.witness.fence(expected=expected_head) as head, db:
-        db.execute("BEGIN IMMEDIATE")
-        head.require_applied(db, runtime.author_key)
-        if runtime.store.paired_status(state.owner_id) != state:
-            raise MigrationRefused("Changed enrollment")
-        db.executemany(
-            "INSERT INTO private_vault_records_v2 VALUES(?,?,?,?,?,?,?,?)", pending.execute("SELECT * FROM records")
-        )
-        db.executemany(
-            "INSERT INTO private_vault_attachments VALUES(?,?,?,?,?,?,?,?,?)", pending.execute("SELECT * FROM objects")
-        )
-        db.executemany(
-            "INSERT INTO private_vault_ordinary_captures(vault_id,record_id) VALUES(?,?)",
-            pending.execute("SELECT v,r FROM objects"),
-        )
-        # The receipt commits with the rows. A pre-commit crash leaves only
-        # unindexed ciphertext, swept under the instance lock on the next start.
-        db.execute(
-            "INSERT INTO private_vault_imports VALUES(?,?,?)",
-            (state.vault_id, receipt.source.digest(), receipt.archive.digest()),
-        )
-        if pending.execute(
-            "SELECT 1 FROM records WHERE e<=? LIMIT 1", (max(int(clock()), head.expiry_through),)
-        ).fetchone():
-            raise MigrationRefused("Retention elapsed while importing")
+    installed = []
+    try:
+        with runtime.witness.fence(expected=expected_head) as head, db:
+            db.execute("BEGIN IMMEDIATE")
+            head.require_applied(db, runtime.author_key)
+            if runtime.store.paired_status(state.owner_id) != state:
+                raise MigrationRefused("Changed enrollment")
+            if pending.execute(
+                "SELECT 1 FROM records WHERE e<=? LIMIT 1", (max(int(clock()), head.expiry_through),)
+            ).fetchone():
+                raise MigrationRefused("Retention elapsed while importing")
+            existing_bytes = db.execute(
+                "SELECT coalesce(sum(ciphertext_size),0) FROM private_vault_attachments"
+            ).fetchone()[0]
+            added_bytes = pending.execute("SELECT coalesce(sum(s),0) FROM objects").fetchone()[0]
+            if existing_bytes + added_bytes > runtime.service.config.storage_bytes:
+                raise MigrationRefused("Attachment quota changed")
+            db.executemany(
+                "INSERT INTO private_vault_records_v2 VALUES(?,?,?,?,?,?,?,?)", pending.execute("SELECT * FROM records")
+            )
+            for vault, record, parent, key, consent, fingerprint, expiry, size, digest in pending.execute(
+                "SELECT * FROM objects"
+            ):
+                stored = StoredAttachment(
+                    RecordRef(vault, record, key, consent, fingerprint, expiry), parent, CiphertextFile(size, digest)
+                )
+                source = staged_files.verified_path_length(stored)
+                destination = runtime.files.path(stored)
+                os.link(source, destination, follow_symlinks=False)
+                installed.append((vault, record, destination))
+                source.unlink()
+            if installed:
+                sync_directory(runtime.files.root)
+            db.executemany(
+                "INSERT INTO private_vault_attachments VALUES(?,?,?,?,?,?,?,?,?)",
+                pending.execute("SELECT * FROM objects"),
+            )
+            db.executemany(
+                "INSERT INTO private_vault_ordinary_captures(vault_id,record_id) VALUES(?,?)",
+                pending.execute("SELECT v,r FROM objects"),
+            )
+            # Readers only see linked files after this receipt and all rows commit.
+            db.execute(
+                "INSERT INTO private_vault_imports VALUES(?,?,?)",
+                (state.vault_id, receipt.source.digest(), receipt.archive.digest()),
+            )
+    except BaseException:
+        for vault, record, path in installed:
+            # Never sweep a different owner's object or remove an indexed file if
+            # the database cannot tell us whether commit succeeded.
+            if not db.execute(
+                "SELECT 1 FROM private_vault_attachments WHERE vault_id=? AND record_id=?", (vault, record)
+            ).fetchone():
+                path.unlink()
+        if installed:
+            sync_directory(runtime.files.root)
+        raise
 
 
 async def migrate(
-    source, blobs, runtime, age, owner, approval=None, clock=time.time, *, approve_source=None, verify=False
+    source,
+    blobs,
+    runtime,
+    age,
+    owner,
+    approval=None,
+    clock=time.time,
+    *,
+    approve_source=None,
+    verify=False,
+    preserve_legacy_retention=False,
+    include_historical_events=False,
+    live: LiveImport | None = None,
 ):
+    if live:
+        if approval is not None or approve_source is not None or verify or live.state.owner_id != owner:
+            raise MigrationRefused("Conflicting live import approval")
+        live.require_current()
+        preserve_legacy_retention = include_historical_events = True
     if not source.execute("PRAGMA query_only").fetchone()[0]:
         raise MigrationRefused("Read-only source required")
     source.execute("BEGIN")
-    if (
+    if live:
+        live.require_source(source)
+    # A running import uses an already open, pinned SQLCipher source and
+    # verifies its owner projection. Never scan the whole live database.
+    if live is None and (
         source.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok"
         or source.execute("PRAGMA foreign_key_check").fetchone()
     ):
         raise MigrationRefused("Invalid archive")
     state = runtime.store.paired_status(owner)
-    if not state or not state.key_pair or state.capture_enabled or not state.consent_epoch:
-        raise MigrationRefused("Confirm the keys and pause capture first")
+    if not state or not state.key_pair or not state.consent_epoch or (live is None and state.capture_enabled):
+        raise MigrationRefused("The selected archive is not ready for import")
+    if live and live.state != state:
+        raise MigrationRefused("Changed enrollment")
     db = runtime.db
     if (runtime.checkpoint.parent / ("import-" + state.vault_id)).exists():
         raise MigrationRefused("Legacy import requires manual reconciliation")
@@ -154,116 +236,178 @@ async def migrate(
         raise MigrationRefused("No committed import" if verify else "Already imported, use --verify")
     if source.execute("SELECT 1 FROM state WHERE key=?", (f"privacy_erase/{owner}",)).fetchone():
         raise MigrationRefused("Account removal is pending")
+    if author_erasure_pending(source):
+        raise MigrationRefused("Author erasure reconciliation is pending")
+    now = int(clock())
+    if source.execute(
+        """SELECT 1 FROM archive_owners o JOIN archive_current_connections c ON c.owner_id=o.owner_id
+           JOIN archive_connection_details d ON d.connection_id=c.connection_id AND d.owner_id=o.owner_id
+           WHERE o.owner_id=? AND o.auto_delete_disconnected=1 AND d.enabled=0
+           AND (d.disconnected_at IS NULL OR d.disconnected_at<=?)""",
+        (owner, now - 7 * 86400),
+    ).fetchone():
+        raise MigrationRefused("Disconnected archive cleanup is due")
     expected_head = runtime.head()
+    if live and expected_head != live.head:
+        raise MigrationRefused("Changed erasure head")
     with runtime.witness.fence(expected=expected_head) as head:
         head.require_applied(db, runtime.author_key)
-        if head.reset_for(state.vault_id):
-            raise MigrationRefused("History was cleared")
-    legacy = LegacyArchive(source, saved_bytes=True, shared_owner_state=True)
+        if head.reset_for(state.vault_id) or head.erasures_for(state.vault_id):
+            raise MigrationRefused("History was erased")
+    legacy = LegacyArchive(
+        source, saved_bytes=True, shared_owner_state=True, historical_events=include_historical_events
+    )
     counts = legacy.inventory(owner)
-    if not counts.retained.versions:
-        raise MigrationRefused("No retained versions")
+    historical = legacy.historical_inventory(owner)
+    if not (counts.retained.versions or historical.events):
+        raise MigrationRefused("No retained versions or historical events")
+    if live and counts.retained.versions + historical.events > 20_000:
+        raise MigrationRefused("Live import exceeds the bounded record count")
     pair = state.key_pair
     fingerprint = key_fingerprint(pair.record_key + "/" + pair.attachment_key)
-    publish = approval is not None
-    if (approve_source is not None) != publish or (publish and (approval != fingerprint or verify)):
+    publish = approval is not None or live is not None
+    if live is None and ((approve_source is not None) != publish or (publish and (approval != fingerprint or verify))):
         raise MigrationRefused("Invalid approvals")
-    receipt = ImportReceipt(runtime, state, fingerprint)
+    receipt = ImportReceipt(
+        runtime,
+        state,
+        fingerprint,
+        preserve_legacy_retention=preserve_legacy_retention,
+        include_historical_events=include_historical_events,
+    )
     ledger = AuthorLedger(db, runtime.author_key)
     writer = PrivateVaultWriter(HpkeSealer(), runtime.store)
     scope = (owner, state.vault_id, state.key_epoch, state.consent_epoch)
     record, media = (VaultRecipient(*scope, key) for key in (pair.record_key, pair.attachment_key))
-    now = int(clock())
     used = db.execute("SELECT coalesce(sum(ciphertext_size),0) FROM private_vault_attachments").fetchone()[0]
     limits = runtime.service.config
-    versions = _checked_versions(legacy, record, counts, retention_seconds=state.retention_seconds, now=now)
-    # Only ciphertext and opaque lookup fields enter the temporary database.
-    with closing(sqlite3.connect("", isolation_level=None)) as pending:
+    historical_limit = None if preserve_legacy_retention else state.retention_seconds
+    versions = _checked_versions(legacy, record, counts, retention_seconds=historical_limit, now=now)
+    # Import staging is separate from the live object directory and stays
+    # on the same filesystem for atomic, no-overwrite publication.
+    with (
+        tempfile.TemporaryDirectory(prefix=".td-vault-import-", dir=runtime.files.root.parents[2]) as staging,
+        closing(sqlite3.connect(Path(staging) / "pending.sqlite3", isolation_level=None)) as pending,
+    ):
+        staged_files = CiphertextFiles(Path(staging) / "objects") if publish else None
         pending.executescript("""CREATE TABLE records(v,r,k,c,f,e,b,a);
                            CREATE TABLE objects(v,r,p,k,c,f,e,s,h);""")
-        try:
-            for _, version in versions:
-                ref = record.record_ref(receipt.identity("record", version.source_id), version.expires_at)
-                capture = version.capture
-                permit = ledger.permit(ref, capture["sender_id"], int(capture["sent_at"]))
-                tag = ledger.authorize_record(ref, permit)
-                imported = capture["payload"]["legacy_import"]
-                _context(source, owner, imported)
-                _update(receipt.source, (version.expires_at, capture))
-                for old, item in zip(version.saved_media, imported.get("media_metadata", ()), strict=True):
-                    child = media.record_ref(receipt.identity("attachment", old.source.identifier), ref.expires_at)
-                    metadata = Attachment(
-                        owner, ref.record_id, old.filename, old.mime_type, old.source.size, old.protected, old.ephemeral
-                    )
-                    if old.source.size > limits.media_download_bytes or (
-                        not verify and used + old.source.size > limits.storage_bytes
-                    ):
-                        raise MigrationRefused("Attachment quota exceeded")
-                    stream = receipt.stream(blobs, old.source)
-                    if publish:
-                        async with runtime.files.stage(
-                            media,
-                            child,
-                            metadata,
-                            stream,
-                            age,
-                            now=now,
-                            max_bytes=limits.media_download_bytes,
-                            timeout=120,
-                        ) as staged:
-                            runtime.files.install(staged, required_prefix=AGE_MAGIC)
-                            obj = staged.attachment
-                    else:
-                        async for _ in stream:
-                            pass
-                        obj = runtime.store.get_attachment(owner, child.record_id, now=now) if verify else None
-                    if publish or verify:
-                        if not obj or obj.ref != child or obj.parent_id != ref.record_id:
-                            raise MigrationRefused("Missing or changed attachment")
-                        runtime.files.verify(obj)
-                        row = (
-                            child.vault_id,
-                            child.record_id,
-                            ref.record_id,
-                            *astuple(child)[2:],
-                            obj.receipt.size,
-                            obj.receipt.sha256,
-                        )
-                        receipt.attachment(row)
-                        if publish:
-                            pending.execute("INSERT INTO objects VALUES(?,?,?,?,?,?,?,?,?)", row)
-                    used += obj.receipt.size if obj else old.source.size
-                    if not verify and used > limits.storage_bytes:
-                        raise MigrationRefused("Attachment quota exceeded")
-                    item.update(copied_bytes=True, attachment_record_id=child.record_id)
-                _check_imported_view(capture)
-                if verify:
-                    row = db.execute(
-                        "SELECT * FROM private_vault_records_v2 WHERE vault_id=? AND record_id=?",
-                        (ref.vault_id, ref.record_id),
-                    ).fetchone()
-                    if not row or tuple(row[:6]) != astuple(ref) or row[7] != tag:
-                        raise MigrationRefused("Missing or changed record")
-                    receipt.record(row)
-                else:
-                    sealed = writer.prepare(record, ref, capture, now=now)
-                    if publish:
-                        row = (*astuple(ref), sealed.ciphertext, tag)
-                        pending.execute("INSERT INTO records VALUES(?,?,?,?,?,?,?,?)", row)
-                        receipt.record(row)
+
+        sealed_bytes = 0
+
+        def prepare_record(ref, capture, tag):
+            nonlocal sealed_bytes
             if verify:
-                if not hmac.compare_digest(receipt.source.digest(), committed[0]) or not hmac.compare_digest(
-                    receipt.archive.digest(), committed[1]
+                row = db.execute(
+                    "SELECT * FROM private_vault_records_v2 WHERE vault_id=? AND record_id=?",
+                    (ref.vault_id, ref.record_id),
+                ).fetchone()
+                if not row or tuple(row[:6]) != astuple(ref) or row[7] != tag:
+                    raise MigrationRefused("Missing or changed record")
+                receipt.record(row)
+            else:
+                sealed = writer.prepare(record, ref, capture, now=now)
+                sealed_bytes += len(sealed.ciphertext)
+                if live and sealed_bytes > 256 * 1024**2:
+                    raise MigrationRefused("Live import exceeds the bounded metadata budget")
+                if publish:
+                    row = (*astuple(ref), sealed.ciphertext, tag)
+                    pending.execute("INSERT INTO records VALUES(?,?,?,?,?,?,?,?)", row)
+                    receipt.record(row)
+
+        for index, version in versions:
+            if live and (index == 1 or index % 32 == 0):
+                await asyncio.sleep(0)
+                live.require_current()
+                if shutil.disk_usage(staging).free < 512 * 1024**2:
+                    raise MigrationRefused("Insufficient disk reserve for live import")
+            ref = record.record_ref(receipt.identity("record", version.source_id), version.expires_at)
+            capture = version.capture
+            permit = ledger.permit(ref, capture["sender_id"], int(capture["sent_at"]))
+            tag = ledger.authorize_record(ref, permit)
+            imported = capture["payload"]["legacy_import"]
+            _context(source, owner, imported)
+            _update(receipt.source, (version.expires_at, capture))
+            for old, item in zip(version.saved_media, imported.get("media_metadata", ()), strict=True):
+                child = media.record_ref(receipt.identity("attachment", old.source.identifier), ref.expires_at)
+                metadata = Attachment(
+                    owner, ref.record_id, old.filename, old.mime_type, old.source.size, old.protected, old.ephemeral
+                )
+                if old.source.size > limits.media_download_bytes or (
+                    not verify and used + old.source.size > limits.storage_bytes
                 ):
-                    raise MigrationRefused("Import verification failed")
-            if publish:
-                if not hmac.compare_digest(receipt.source.hexdigest(), approve_source):
-                    raise MigrationRefused("Source changed")
-                _publish(runtime, state, pending, receipt, clock, expected_head)
-        finally:
-            if publish:
-                runtime.store.reconcile_attachments_stopped(runtime.files)
-    return {
+                    raise MigrationRefused("Attachment quota exceeded")
+                if live and shutil.disk_usage(staging).free < old.source.size + 512 * 1024**2:
+                    raise MigrationRefused("Insufficient disk reserve for live import")
+                stream = receipt.stream(blobs, old.source, live)
+                if publish:
+                    async with staged_files.stage(
+                        media,
+                        child,
+                        metadata,
+                        stream,
+                        age,
+                        now=now,
+                        max_bytes=limits.media_download_bytes,
+                        timeout=120,
+                    ) as staged:
+                        staged_files.install(staged, required_prefix=AGE_MAGIC)
+                        obj = staged.attachment
+                else:
+                    async for _ in stream:
+                        pass
+                    obj = runtime.store.get_attachment(owner, child.record_id, now=now) if verify else None
+                if publish or verify:
+                    if not obj or obj.ref != child or obj.parent_id != ref.record_id:
+                        raise MigrationRefused("Missing or changed attachment")
+                    (staged_files if publish else runtime.files).verify(obj)
+                    row = (
+                        child.vault_id,
+                        child.record_id,
+                        ref.record_id,
+                        *astuple(child)[2:],
+                        obj.receipt.size,
+                        obj.receipt.sha256,
+                    )
+                    receipt.attachment(row)
+                    if publish:
+                        pending.execute("INSERT INTO objects VALUES(?,?,?,?,?,?,?,?,?)", row)
+                used += obj.receipt.size if obj else old.source.size
+                if not verify and used > limits.storage_bytes:
+                    raise MigrationRefused("Attachment quota exceeded")
+                item.update(copied_bytes=True, attachment_record_id=child.record_id)
+            _check_imported_view(capture)
+            prepare_record(ref, capture, tag)
+        historical_count = placeholder_count = 0
+        for event in legacy.standalone_events(owner, retention_seconds=historical_limit, now=now):
+            if live and historical_count % 32 == 0:
+                await asyncio.sleep(0)
+                live.require_current()
+            detail = event.capture["historical_event"]
+            observed = int(detail["occurred_at"])
+            if not ledger.status(owner).permits(observed):
+                raise MigrationRefused("Historical event erase policy changed")
+            ref = record.record_ref(receipt.identity("historical-event", event.source_id), event.expires_at)
+            permit = ledger.permit(ref, event.policy_subject, observed)
+            tag = ledger.authorize_record(ref, permit)
+            _update(receipt.source, ("historical-event", event.expires_at, event.policy_subject, event.capture))
+            prepare_record(ref, event.capture, tag)
+            historical_count += 1
+            placeholder_count += detail["kind"] == "unknown_deleted"
+        if (historical_count, placeholder_count) != (historical.events, historical.messages):
+            raise MigrationRefused("The historical inventory changed")
+        if verify:
+            if not hmac.compare_digest(receipt.source.digest(), committed[0]) or not hmac.compare_digest(
+                receipt.archive.digest(), committed[1]
+            ):
+                raise MigrationRefused("Import verification failed")
+        if publish:
+            if live:
+                live.require_commit()
+            elif not hmac.compare_digest(receipt.source.hexdigest(), approve_source):
+                raise MigrationRefused("Source changed")
+            _publish(runtime, state, pending, staged_files, receipt, clock, expected_head)
+    result = {
         "inventory": asdict(counts),
         "statistics_left_in_core": {
             name: source.execute(f"SELECT count(*) FROM archive_stat_{name} WHERE owner_id=?", (owner,)).fetchone()[0]
@@ -274,6 +418,9 @@ async def migrate(
         "published": publish or verify,
         "verified": verify,
     }
+    if include_historical_events:
+        result["historical_events"] = asdict(historical)
+    return result
 
 
 def main():
@@ -282,6 +429,16 @@ def main():
     parser.add_argument("--approve-recipient")
     parser.add_argument("--approve-source")
     parser.add_argument("--verify", action="store_true")
+    parser.add_argument(
+        "--preserve-legacy-retention",
+        action="store_true",
+        help="Keep the old retention policy for imported history, not the policy for new entries.",
+    )
+    parser.add_argument(
+        "--include-historical-events",
+        action="store_true",
+        help="Also migrate verified legacy deletion placeholders and profile events.",
+    )
     args = parser.parse_args()
     if bool(args.approve_recipient) != bool(args.approve_source) or (args.verify and args.approve_recipient):
         parser.error("Use --verify alone or provide both approvals for publication")
@@ -316,6 +473,8 @@ def main():
                         args.approve_recipient,
                         approve_source=args.approve_source,
                         verify=args.verify,
+                        preserve_legacy_retention=args.preserve_legacy_retention,
+                        include_historical_events=args.include_historical_events,
                     )
                 )
                 print(json.dumps(report))
