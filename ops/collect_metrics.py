@@ -1,0 +1,238 @@
+"""Publish a local, aggregate ThreadDock snapshot; no listener or archive mount."""
+
+import argparse
+import os
+import re
+import select
+import stat
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+MAX_OUTPUT = 8192
+CONTAINER = re.compile(r"[0-9a-f]{64}")
+PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
+NUMBER = re.compile(r"-?[0-9]{1,19}(?:\.[0-9]{1,9})?")
+WORKERS = ("media", "preview", "egress")
+DOCKER = ("/usr/bin/docker", "--host", "unix:///var/run/docker.sock")
+
+# Pass only the fixed health CLI schema across the container boundary.
+SCALARS = {
+    "ready",
+    "heartbeat_age_seconds",
+    "oldest_queued_seconds",
+    "prepared_total",
+    "telegram_hits_total",
+    "retried_total",
+    "disk_free_bytes",
+    "memory_current_bytes",
+    "memory_budget_bytes",
+    "cpu_psi_percent",
+    "io_psi_percent",
+    "memory_psi_percent",
+    "oom_total",
+    "oom_kill_total",
+    "usage_usec_total",
+    "throttled_usec_total",
+    "nr_throttled_total",
+}
+QUEUES = {
+    "jobs": ("queued", "running", "ready", "sending", "failed", "uncertain"),
+    "archive_tasks": ("pending", "running", "sending", "failed", "uncertain"),
+    "reply_jobs": ("queued", "uploading", "sending", "failed", "uncertain"),
+}
+CORE_SERIES = frozenset(
+    {f"threaddock_{name}" for name in SCALARS}
+    | {f'threaddock_jobs{{queue="{queue}",state="{state}"}}' for queue, states in QUEUES.items() for state in states}
+    | {f'threaddock_phase_samples{{phase="{phase}"}}' for phase in ("prepare", "deliver")}
+    | {
+        f'threaddock_phase_seconds{{phase="{phase}",quantile="{quantile}"}}'
+        for phase in ("prepare", "deliver")
+        for quantile in ("0.5", "0.95", "0.99")
+    }
+)
+
+
+def docker(*args: str) -> tuple[int, str]:
+    """Bound time and output even if a container prints unexpected content."""
+    deadline = time.monotonic() + 5
+    with subprocess.Popen(
+        (*DOCKER, *args),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+    ) as process:
+        assert process.stdout is not None
+        output = bytearray()
+        try:
+            while True:
+                ready, _, _ = select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))
+                if not ready:
+                    raise TimeoutError
+                block = os.read(process.stdout.fileno(), MAX_OUTPUT + 1 - len(output))
+                if not block:
+                    break
+                output.extend(block)
+                if len(output) > MAX_OUTPUT:
+                    raise ValueError("Docker output too large")
+            return process.wait(timeout=max(0, deadline - time.monotonic())), output.decode("ascii")
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def health_samples(status: int, output: str) -> dict[str, str]:
+    accepted = {}
+    for line in output.splitlines():
+        series, _, value = line.partition(" ")
+        if series not in CORE_SERIES:
+            continue
+        if series in accepted or not NUMBER.fullmatch(value):
+            raise ValueError("Invalid health output")
+        accepted[series] = value
+    if status not in (0, 1) or accepted.get("threaddock_ready") != str(1 - status):
+        raise ValueError("Missing or inconsistent readiness")
+    return accepted
+
+
+def project_services(project: str) -> dict[str, list[str]]:
+    status, output = docker(
+        "ps",
+        "--no-trunc",
+        "--filter",
+        f"label=com.docker.compose.project={project}",
+        "--format",
+        '{{.ID}}\t{{.Label "com.docker.compose.service"}}\t{{.Label "com.docker.compose.oneoff"}}',
+    )
+    if status:
+        raise ValueError("Cannot list containers")
+    services = {name: [] for name in ("bot", *WORKERS)}
+    for line in output.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 3 or not CONTAINER.fullmatch(fields[0]):
+            raise ValueError("Invalid container list")
+        ident, service, oneoff = fields
+        if service in services and oneoff.lower() != "true":
+            services[service].append(ident)
+    return services
+
+
+def worker_healthy(ids: list[str]) -> bool:
+    if len(ids) != 1:
+        return False
+    try:
+        # Never inspect the environment, mounts or arguments.
+        return docker(
+            "container", "inspect", "--format", "{{if .State.Health}}{{.State.Health.Status}}{{end}}", ids[0]
+        ) == (
+            0,
+            "healthy\n",
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def timestamp_receipt(path: Path, now: int) -> int:
+    """Only trust a local root/operator-owned, immutable-to-others time receipt."""
+    try:
+        # O_NONBLOCK also stops a misconfigured FIFO from holding up the probe.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                return 0
+            raw = handle.read(32)
+        if re.fullmatch(rb"[1-9][0-9]{0,11}\n?", raw):
+            epoch = int(raw)
+            if epoch <= now:
+                return epoch
+    except OSError:
+        pass
+    return 0
+
+
+def host_memory() -> dict[str, int]:
+    try:
+        content = Path("/proc/meminfo").read_text(encoding="ascii")
+    except (OSError, ValueError):
+        return {}
+    values = {}
+    for field in ("MemAvailable", "MemTotal"):
+        match = re.search(rf"^{field}:\s+([0-9]+) kB$", content, re.MULTILINE)
+        if match:
+            values[field] = int(match[1]) * 1024
+    return {
+        f"threaddock_monitor_host_memory_{name}_bytes": values[field]
+        for name, field in (("available", "MemAvailable"), ("total", "MemTotal"))
+        if field in values
+    }
+
+
+def collect(project: str, workers: tuple[str, ...], receipts: Path | None, now: int) -> dict[str, str | int]:
+    samples: dict[str, str | int] = {
+        "threaddock_monitor_collected_timestamp_seconds": now,
+        "threaddock_monitor_probe_ok": 0,
+        "threaddock_ready": 0,
+    }
+    samples.update(host_memory())
+    if receipts is not None:
+        for name in ("backup_snapshot", "restore_verified"):
+            samples[f"threaddock_monitor_{name}_timestamp_seconds"] = timestamp_receipt(receipts / name, now)
+    if workers:
+        samples["threaddock_monitor_workers_ready"] = 0
+    try:
+        services = project_services(project)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return samples
+    if workers:
+        samples["threaddock_monitor_workers_ready"] = int(all(worker_healthy(services[name]) for name in workers))
+    if len(services["bot"]) == 1:
+        try:
+            samples.update(
+                health_samples(
+                    *docker("exec", "--workdir", "/app", services["bot"][0], "python", "-B", "health.py", "--metrics")
+                )
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return samples
+        samples["threaddock_monitor_probe_ok"] = 1
+    return samples
+
+
+def write_snapshot(path: Path, samples: dict[str, str | int]) -> None:
+    fd, temporary = tempfile.mkstemp(prefix=".threaddock-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as output:
+            for series, value in sorted(samples.items()):
+                output.write(f"{series} {value}\n")
+            os.fchmod(output.fileno(), 0o640)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--project", default="threaddock")
+    parser.add_argument("--worker", action="append", choices=WORKERS, default=[])
+    parser.add_argument("--receipts", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if not PROJECT.fullmatch(args.project) or not args.output.is_absolute() or args.output.suffix != ".prom":
+        parser.error("Use a Compose project name and an absolute .prom output path")
+    if args.receipts is not None and not args.receipts.is_absolute():
+        parser.error("Use an absolute receipt directory")
+    try:
+        write_snapshot(
+            args.output,
+            collect(args.project, tuple(dict.fromkeys(args.worker)), args.receipts, int(time.time())),
+        )
+    except OSError:
+        parser.exit(1, "Cannot write the metrics snapshot.\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

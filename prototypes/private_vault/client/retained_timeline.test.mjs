@@ -1,0 +1,118 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { timelineGroups, timelineVersion } from "./timeline_entry.mjs";
+
+const scope = {
+  vault_id: "8f21c6ff32e447099cd605813a6852aa",
+  expires_at: 300,
+};
+const original = {
+  connection_id: "fixture connection",
+  source_chat_id: 17,
+  title: "Synthetic chat",
+  telegram_id: 42,
+  sent_at: 100,
+  changed_at: 100,
+  outgoing: false,
+  edited_update: false,
+  captured_from_reply: false,
+  update_id: 1,
+  payload: {
+    body: "Synthetic original",
+    media: [],
+    protected: false,
+    ephemeral: false,
+    temporary_kind: null,
+  },
+};
+
+function version(record_id, value = {}) {
+  return timelineVersion({ ...scope, record_id }, { ...original, ...value });
+}
+
+test("deletion stays in the same history and sorts ahead of the live version", () => {
+  const received = version("original");
+  const edit = version("edited", {
+    changed_at: 110,
+    update_id: 2,
+    edited_update: true,
+  });
+  const deleted = version("deleted", {
+    changed_at: 110,
+    update_id: 3,
+    deleted_update: true,
+    payload: { ...original.payload, body: "" },
+  });
+  const [history] = timelineGroups(
+    [received, edit, deleted],
+    new Map([[received.message, received.view.id]]),
+  );
+  assert.deepEqual(history.versions.map((row) => row.kind), [
+    "deleted",
+    "edit",
+    "new",
+  ]);
+  assert.equal(history.versions[0].body, "");
+  assert.equal(history.versions.at(-1).body, original.payload.body);
+});
+
+test("only an authenticated edit can mark an original as missing", () => {
+  const row = version("edited", {
+    changed_at: 110,
+    edited_update: true,
+    original_missing: true,
+  });
+  assert.equal(row.view.original_missing, true);
+  assert.throws(() => version("new", { original_missing: true }));
+  assert.throws(() =>
+    version("edit", {
+      edited_update: true,
+      original_missing: true,
+      update_id: null,
+    })
+  );
+  assert.throws(() =>
+    version("broken", { deleted_update: true, edited_update: true })
+  );
+});
+
+test("equal-second live edits use update order, imports use their exact source position", () => {
+  const oldest = version("z-oldest", {
+    edited_update: true,
+    changed_at: 110,
+    update_id: 7,
+  });
+  const latest = version("a-latest", {
+    edited_update: true,
+    changed_at: 110,
+    update_id: 8,
+  });
+  const source = (position, update_id, record_id) =>
+    version(record_id, {
+      edited_update: true,
+      changed_at: 110,
+      update_id,
+      payload: {
+        ...original.payload,
+        legacy_import: {
+          format: "threaddock.private-vault.legacy-metadata.v1",
+          sequence: 10,
+          position_from_latest: position,
+          ...(position === 0 && { media_metadata: [] }),
+        },
+      },
+    });
+  const importedOld = source(1, 99, "imported-old");
+  const importedNew = source(0, 9, "imported-new");
+  const [history] = timelineGroups(
+    [oldest, importedOld, latest, importedNew],
+    new Map([[oldest.message, oldest.view.id]]),
+  );
+  assert.deepEqual(history.versions.map((row) => row.id), [
+    "a-latest",
+    "z-oldest",
+    "imported-new",
+    "imported-old",
+  ]);
+  assert.throws(() => source(-1, 10, "bad-import"));
+});

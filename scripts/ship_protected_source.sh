@@ -63,10 +63,14 @@ if data.get("profile") != "isolated" or data.get("commit") != release:
   printf '%s\n' 'protected-source-staged'
 }
 
-[[ $# == 4 ]] || refuse
-sha=$1 expected_manifest_hash=$2 manifest=$3 bundle=$4
+[[ $# == 4 || $# == 5 ]] || refuse
+sha=$1 expected_manifest_hash=$2 manifest=$3 bundle=$4 previous=${5:--}
 [[ "$sha" =~ ^[a-f0-9]{40}$ && "$expected_manifest_hash" =~ ^[a-f0-9]{64}$ ]] || refuse
 [[ "${GITHUB_SHA:-}" == "$sha" && "$(git rev-parse --verify HEAD)" == "$sha" ]] || refuse
+if [[ "$previous" != - ]]; then
+  [[ "$previous" =~ ^[a-f0-9]{40}$ && "$previous" != "$sha" ]] || refuse
+  git merge-base --is-ancestor "$previous" "$sha" || refuse
+fi
 [[ -f "$manifest" && ! -L "$manifest" && -f "$bundle" && ! -L "$bundle" ]] || refuse
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
@@ -91,12 +95,12 @@ extractor=$(git show "$sha:scripts/preflight_staged_source.py") || refuse
 [[ -n "$extractor" ]] || refuse
 printf -v extractor_arg '%q' "$extractor"
 remote="$(declare -f file_hash receive_protected)"$'\n''receive_protected "$@"'$'\n'
-remote+="python3 -B -c $extractor_arg \"\$1\" \"\$2\" \"\$3\" \"\$4\""
+remote+="python3 -B -c $extractor_arg \"\$1\" \"\$2\" \"\$3\" \"\$4\" \"\$8\""
 # POSIX single-quote the fixed program for the login shell. Parameters are validated hashes/lengths.
 remote=${remote//\'/\'\\\'\'}
 reply=$(
   cat -- "$scratch/source.tar.gz" "$scratch/release-images.json" "$scratch/release-images.sigstore.json" |
-    timeout 240s "${SSH_TARGET[@]}" "bash -c '$remote' bash $sha $source_hash $expected_manifest_hash $bundle_hash $source_size $manifest_size $bundle_size" \
+    timeout 240s "${SSH_TARGET[@]}" "bash -c '$remote' bash $sha $source_hash $expected_manifest_hash $bundle_hash $source_size $manifest_size $bundle_size $previous" \
       2>/dev/null
 ) || refuse
 [[ "$reply" == $'protected-source-staged\nprotected-checkout-ready' ]] || refuse

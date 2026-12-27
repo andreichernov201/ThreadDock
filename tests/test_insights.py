@@ -1,15 +1,46 @@
 import time
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from archive.analytics import statistics_for
 from archive.dashboard import dashboard_for
+from archive.reporting import ReportPeriod, ReportScope, StatisticsReader
 from archive.schema import migrate
 from archive.timezones import date_bounds
 from tests.test_archive import ArchiveFixture
 
 
 class InsightTests(ArchiveFixture, unittest.TestCase):
+    def test_reports_read_without_a_connection_on_the_calling_repository(self):
+        owner = self.repo.update_owner(10, {"timezone_name": "America/Los_Angeles"})
+        dates = ("2026-03-08", "2026-03-08")
+        start, end = date_bounds(owner, *dates)
+        first = self.ingest(telegram_id=2, at=start + 100)
+        self.ingest(telegram_id=3, at=start + 160, outgoing=True, sender_id=10)
+        self.ingest(telegram_id=4, at=start + 280)
+        self.ingest(owner=20, at=start + 110, body="Other owner")
+        chat = self.repo.message(10, first)["chat_id"]
+        reader = Mock(spec_set=StatisticsReader, wraps=self.repo.reports)
+        source = SimpleNamespace(
+            reports=reader, owner=self.repo.owner, chat=self.repo.chat, chat_id_for=self.repo.chat_id_for
+        )
+        before = self.repo.db.total_changes
+        overview = statistics_for(source, 10, start=start, end=end, chat_id=chat)
+        dashboard = dashboard_for(source, owner, dates=dates, chat_id=chat, group="hour")
+
+        scope = ReportScope(10, chat, "America/Los_Angeles", 0)
+        reader.overview.assert_called_once_with(scope, ReportPeriod(start, end, start - (end - start)))
+        reader.dashboard.assert_called_once_with(scope, ReportPeriod(start, end, start - 86400), hourly=True)
+        self.assertEqual(self.repo.db.total_changes, before)
+        self.assertEqual(overview["totals"]["messages"], 3)
+        self.assertEqual(overview["reply_sample"], 2)
+        self.assertEqual(overview["reply_median_seconds"], 90)
+        self.assertEqual(overview["insights"]["responses"]["incoming"]["median_seconds"], 120)
+        self.assertEqual(overview["insights"]["responses"]["outgoing"]["median_seconds"], 60)
+        self.assertEqual(dashboard["messages"]["current"]["total"], 3)
+        self.assertEqual(len(dashboard["series"]), 23)
+
     def test_dashboard_groups_keep_calendar_and_event_totals_across_dst(self):
         owner = self.repo.update_owner(10, {"timezone_name": "America/Los_Angeles"})
         first = "2026-03-08"

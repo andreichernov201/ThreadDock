@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 
 from aiohttp import web
 
+from core import texts as T
 from core.errors import MediaError
 from core.models import Asset, CacheScope, MediaBundle, RenderOptions
 from handlers.links import handle_links
@@ -29,8 +30,8 @@ from services.cobalt_wire import (
 from services.egress import CobaltConnect, CobaltGateway, Gateway, cobalt_host
 from services.http import DownloadBudget, PublicHttp
 from services.links import normalize_url
+from services.local_media import LocalMedia
 from services.network import SafeProxy
-from services.pipeline import LocalMedia
 from services.resources import Pressure
 from tests.support import DatabaseFixture
 from tests.test_handlers import incoming
@@ -271,7 +272,7 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         with (
             patch("services.instagram.InstagramEmbed.entries") as old_route,
             patch("services.ytdlp.YtDlpAdapter.download") as old_video,
-            self.assertLogs("services.pipeline", level="INFO") as logs,
+            self.assertLogs("services.media_stages", level="INFO") as logs,
         ):
             bot, row = await self.telegram()
         old_route.assert_not_called()
@@ -317,6 +318,28 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.posts), 1)
         self.assertFalse(self.downloads)
 
+    async def test_share_login_denial_prompts_for_a_direct_link_without_retry_or_fallback(self):
+        self.metadata = web.json_response(
+            {"status": "error", "error": {"code": "error.api.link.login_required"}},
+            status=400,
+        )
+        with (
+            patch("services.http.PublicHttp.resolve", new_callable=AsyncMock) as resolve,
+            patch("services.instagram.InstagramEmbed.entries", new_callable=AsyncMock) as embed,
+            patch("services.ytdlp.YtDlpAdapter.download", new_callable=AsyncMock) as video,
+            patch("services.gallery.GalleryAdapter.download", new_callable=AsyncMock) as gallery,
+        ):
+            bot, row = await self.telegram(SHARE)
+        for alternate in (resolve, embed, video, gallery):
+            alternate.assert_not_awaited()
+        bot.send_video.assert_not_awaited()
+        bot.send_message.assert_awaited_once()
+        self.assertEqual(bot.send_message.await_args.kwargs["text"], T.DOWNLOAD_INSTAGRAM_DIRECT_LINK)
+        self.assertIsNone(bot.send_message.await_args.kwargs["reply_markup"])
+        self.assertEqual((row["status"], row["error_code"]), ("failed", "instagram_share_login_required"))
+        self.assertEqual(len(self.posts), 1)
+        self.assertFalse(self.downloads)
+
     async def test_disconnected_relay_may_use_the_old_resolver_before_any_cobalt_request(self):
         http = PublicHttp()
         http.resolve = AsyncMock(return_value=POST)
@@ -326,10 +349,10 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         backup = MediaBundle(self.root, POST, "Instagram", "fixture", Asset("fixture.mp4", "video"))
         media.gallery.render_entries = AsyncMock(return_value=backup)
         short = normalize_url(SHARE)
-        self.assertEqual(await media._resolve_short(short), short)
+        self.assertEqual(await media.resolve(short), short)
         http.resolve.assert_not_awaited()
         self.assertEqual(
-            await media._prepare_local(short, self.root, RenderOptions(), False, CacheScope("public")),
+            await media.prepare(short, self.root, RenderOptions(), False, CacheScope("public")),
             backup,
         )
         http.resolve.assert_awaited_once()
@@ -383,7 +406,7 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             media.instagram.entries = AsyncMock(return_value=[("https://direct.example/fixture.mp4", {})])
             media.gallery.render_entries = AsyncMock(return_value=backup)
             self.assertEqual(
-                await media._prepare_local(normalize_url(URL), self.root, RenderOptions(), False, CacheScope("public")),
+                await media.prepare(normalize_url(URL), self.root, RenderOptions(), False, CacheScope("public")),
                 backup,
             )
             media.instagram.entries.assert_awaited_once()
@@ -404,7 +427,7 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 {"status": "error", "error": {"code": value}}, status=status, headers=headers
             )
             with self.assertRaises(MediaError) as raised:
-                await media._prepare_local(normalize_url(URL), self.root, RenderOptions(), False, CacheScope("public"))
+                await media.prepare(normalize_url(URL), self.root, RenderOptions(), False, CacheScope("public"))
             self.assertEqual(raised.exception.code, code)
             if status == 429:
                 self.assertEqual(raised.exception.retry_after, 9 if headers else 60)
@@ -429,7 +452,7 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             return_value=MediaBundle(self.root, POST, "Instagram", "fixture", Asset("partial.mp4", "video"))
         )
         with self.assertRaises(MediaError) as raised:
-            await media._prepare_local(normalize_url(URL), self.root, RenderOptions(), False, CacheScope("public"))
+            await media.prepare(normalize_url(URL), self.root, RenderOptions(), False, CacheScope("public"))
         self.assertEqual(raised.exception.code, "unavailable")
         media.gallery.download.assert_awaited_once()
         media.instagram.entries.assert_not_called()

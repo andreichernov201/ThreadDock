@@ -20,13 +20,16 @@ import sqlcipher3 as sql
 from aiohttp.test_utils import TestClient, TestServer
 from cryptography.exceptions import InvalidTag
 
+from archive.analytics import statistics_for
 from archive.auth import token_hash
 from archive.blobs import BLOCK_BYTES, BlobRef, LocalBlobStore
+from archive.dashboard import dashboard_for
 from archive.exports import bundle_export, write_export
 from archive.previews import VideoPreviews
 from archive.protected import EXPORT_BYTES, SCRATCH_BYTES
 from archive.repository import ArchiveRepository
 from archive.service import ArchiveService
+from archive.timezones import date_bounds
 from archive.web import create_web_app
 from prototypes.crypto_lab.blobs import PREFIX, TAG, EncryptedBlobs, copy_verified
 from prototypes.crypto_lab.database import copy_stopped, encrypted_connection, verify
@@ -34,6 +37,41 @@ from tests.test_archive import ArchiveFixture
 
 
 class CipherTests(ArchiveFixture, unittest.TestCase):
+    def test_owner_reports_match_after_encrypted_restore(self):
+        dates = ("2026-03-08", "2026-03-08")
+        owner = self.repo.update_owner(10, {"timezone_name": "America/Los_Angeles"})
+        start, end = date_bounds(owner, *dates)
+        self.ingest(telegram_id=2, at=start + 15)
+        self.ingest(telegram_id=3, at=start + 75, outgoing=True, sender_id=10)
+        other = self.ingest(owner=20, at=start + 25)
+        foreign_chat = self.repo.message(20, other)["chat_id"]
+
+        def read_reports(repo):
+            return (
+                statistics_for(repo, 10, start=start, end=end),
+                dashboard_for(repo, owner, dates=dates, group="hour"),
+                statistics_for(repo, 20, start=start, end=end),
+            )
+
+        expected = read_reports(self.repo)
+        self.assertEqual(expected[0]["totals"]["messages"], 2)
+        self.assertEqual(expected[0]["reply_median_seconds"], 60)
+        self.assertEqual(expected[2]["totals"]["messages"], 1)
+        self.database.close()
+        key = secrets.token_bytes(32)
+        target = self.root / "report-copy"
+        copy_stopped(self.root / self.database_name, target, key)
+
+        with encrypted_connection(target, key) as db:
+            repo = ArchiveRepository(SimpleNamespace(connection=db))
+            changes = db.total_changes
+            self.assertEqual(read_reports(repo), expected)
+            with self.assertRaises(LookupError):
+                statistics_for(repo, 10, chat_id=foreign_chat, start=start, end=end)
+            with self.assertRaises(LookupError):
+                dashboard_for(repo, owner, chat_id=foreign_chat, dates=dates)
+            self.assertEqual(db.total_changes, changes)
+
     def test_copy_wal_fts_rotation_and_wrong_keys(self):
         message = self.ingest(archived=True, body="syntheticsearchword")
         self.ingest(20, archived=True, body="otherfixture")
@@ -980,10 +1018,12 @@ class EncryptedCoreTests(ArchiveFixture, unittest.TestCase):
         import asyncio
         import os
         from contextlib import closing
+        from functools import partial
         from unittest.mock import AsyncMock, patch
 
         import main
         from archive.encrypted_blobs import EncryptedBlobs
+        from archive.vault_runtime import VaultRuntime
         from core.models import Asset, MediaBundle
         from services.runtime import check_configuration
 
@@ -993,6 +1033,8 @@ class EncryptedCoreTests(ArchiveFixture, unittest.TestCase):
             get_webhook_info=AsyncMock(return_value=SimpleNamespace(url="")),
             session=SimpleNamespace(close=AsyncMock()),
         )
+        age = Path(os.environ["VAULT_AGE"]).resolve()
+        assets = Path(os.environ["VAULT_CANDIDATE_DIR"]).resolve()
         handlers = []
 
         async def stop_after_composition(*args):
@@ -1002,7 +1044,13 @@ class EncryptedCoreTests(ArchiveFixture, unittest.TestCase):
             self.assertEqual(app.pipeline.work.parent, self.scratch)
             self.assertEqual(app.database.data_root, self.scratch)
             self.assertEqual(app.archive.blob_store.scratch, self.scratch)
-            self.assertEqual(len(app.archive.repository.search(10, "encryptedstartup")["items"]), 1)
+            self.assertIsInstance(app.archive.vault_runtime, VaultRuntime)
+            db = app.database.connection
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM archive_search").fetchone()[0], 0)
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM archive_versions WHERE body=?", ("encryptedstartup",)).fetchone()[0],
+                1,
+            )
             directory = self.scratch / "cache" / "fixture"
             directory.mkdir()
             (directory / "video.mp4").write_bytes(b"fixture")
@@ -1021,10 +1069,11 @@ class EncryptedCoreTests(ArchiveFixture, unittest.TestCase):
                 await asyncio.gather(task, return_exceptions=True)
             raise RuntimeError("end synthetic startup")
 
-        # Keep actual tmpfs and SQLCipher; only the dedicated-mount gate is simulated.
+        # Exercise real SQLCipher and Vault startup with the CI artifacts outside the image.
         with (
             patch.dict(os.environ, self.env | {"BOT_TOKEN": self.settings.token}, clear=True),
             patch("services.secure_storage.require_media_scratch", return_value=self.scratch),
+            patch("archive.vault_runtime.VaultRuntime", partial(VaultRuntime, age=age, assets=assets)),
             patch("main.Bot", return_value=bot),
             patch("main.AiohttpSession"),
             patch("main.configure_logging"),

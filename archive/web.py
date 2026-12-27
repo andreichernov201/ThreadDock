@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
 from aiohttp import web
@@ -17,15 +18,25 @@ from archive.attachment_http import stream_attachment
 from archive.auth import AuthenticationError, hash_pin, new_token, token_hash, validate_init_data, verify_pin
 from archive.blobs import BlobRef, LocalBlobStore, StreamingBlobStore
 from archive.dashboard import dashboard_for
+from archive.detail_http import detail_routes
 from archive.exports import FORMATS
+from archive.http_params import number
 from archive.previews import VIDEO_FORMATS
+from archive.private_vault_http import PrivateVaultHTTP, PrivateVaultWeb
+from archive.private_vault_http_access import PRIVATE_VAULT_HTTP_ACCESS, PrivateVaultHTTPAccess
+from archive.private_vault_paired_http import PairedPrivateVaultHTTP, PairedPrivateVaultWeb
 from archive.protected import bound_ref
 from archive.request_limits import RequestLimits
 from archive.sessions import ArchiveLocked, current_owner
+from archive.telegram_identity import TELEGRAM_IDENTITY_MAX_AGE, TelegramIdentityError, verify_telegram_identity
+from archive.timeline_http import timeline_routes
 from archive.timezones import date_bounds
 from core import texts as T
 from core.errors import MediaError
 from services.processes import remove_directory
+
+if TYPE_CHECKING:
+    from archive.private_vault_candidate import PrivateVaultCandidateWeb
 
 ASSETS = Path(__file__).parent / "web"
 logger = logging.getLogger(__name__)
@@ -35,16 +46,6 @@ OPERATION = web.RequestKey("operation_id", str)
 def confirm_deletion(body: dict, action: str) -> None:
     if body.get("confirmation") not in (action, T.ARCHIVE_WEB_DELETE_CONFIRMATION):
         raise ValueError(T.ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED)
-
-
-def number(request, key, default=0, maximum=10**16):
-    try:
-        value = int(request.query.get(key, default))
-        if not 0 <= value <= maximum:
-            raise ValueError
-        return value
-    except (TypeError, ValueError) as error:
-        raise ValueError(T.ARCHIVE_WEB_INVALID_QUERY) from error
 
 
 def strict_object(pairs):
@@ -93,6 +94,7 @@ async def body_json(request, repository) -> dict:
 VALIDATION_MESSAGES = {
     T.ARCHIVE_AUTH_PIN_LENGTH: "pin_length",
     T.ARCHIVE_REPOSITORY_INVALID_TIMEZONE: "timezone_invalid",
+    T.ARCHIVE_REPOSITORY_PRIVATE_LEGACY_ONLY: "private_archive_legacy_only",
     T.ARCHIVE_WEB_INVALID_QUERY: "invalid_query",
     T.ARCHIVE_WEB_JSON_OBJECT_REQUIRED: "invalid_body",
     T.ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED: "confirmation_required",
@@ -133,8 +135,37 @@ def api_problem(request, status, code, message_key, fallback, *, headers=None, o
     return web.json_response(payload, status=status, headers=headers)
 
 
-def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = None) -> web.Application:
+def create_web_app(
+    service,
+    *,
+    attachment_reader: StreamingBlobStore | None = None,
+    private_vault: PrivateVaultWeb | None = None,
+    paired_vault: PairedPrivateVaultWeb | None = None,
+    vault_candidate: "PrivateVaultCandidateWeb | None" = None,
+) -> web.Application:
+    if vault_candidate is not None and paired_vault is None:
+        raise ValueError("The Vault candidate needs paired enrollment")
     repository, config = service.repository, service.config
+    vault_access = (
+        PrivateVaultHTTPAccess(
+            repository,
+            bot_id=service.bot.id,
+            account_mode=getattr(service, "vault_runtime", None) is not None,
+            admit=paired_vault.admit if paired_vault else None,
+            recheck=paired_vault.recheck if paired_vault else None,
+        )
+        if private_vault is not None or paired_vault is not None
+        else None
+    )
+
+    def require_legacy_archive(owner_id):
+        if not service.legacy_archive_available(owner_id):
+            raise ValueError(T.ARCHIVE_REPOSITORY_PRIVATE_LEGACY_ONLY)
+
+    def revoke_vault_proofs(request):
+        if vault_access is not None:
+            vault_access.revoke(request["session"]["token_hash"])
+
     # Never infer an identity from client-controlled forwarding headers.
     ingress = RequestLimits(capacity=300, per_minute=1800, max_keys=1)
     authentication = RequestLimits(capacity=60, per_minute=120, max_keys=1)
@@ -151,6 +182,21 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
         operation = uuid.uuid4().hex
         request[OPERATION] = operation
         try:
+            if getattr(service, "vault_runtime", None) is not None:
+                if (
+                    request.path.startswith("/api/")
+                    and request.path not in {"/api/auth", "/api/unlock", "/api/lock", "/api/logout"}
+                    and not request.path.startswith("/api/private-vault/v2/")
+                ):
+                    raise web.HTTPNotFound()
+                if request.path == "/private-vault" and request.method in {"GET", "HEAD"}:
+                    if request.query_string:
+                        raise web.HTTPNotFound()
+                    response = vault_candidate.index(account=True)
+                    response_headers(request, response)
+                    return response
+                if request.path.startswith("/assets/") and request.path.endswith(".js"):
+                    raise web.HTTPNotFound()
             if request.path.startswith("/api/"):
                 if request.path not in {"/api/lock", "/api/logout"}:
                     admit(ingress)
@@ -246,12 +292,15 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
 
     def response_headers(request, response):
         response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org",
+        )
         response.headers.update(
             {
                 "X-Operation-Id": request[OPERATION],
                 "X-Content-Type-Options": "nosniff",
                 "Referrer-Policy": "no-referrer",
-                "Content-Security-Policy": "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org",
                 "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
             }
         )
@@ -261,6 +310,8 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
 
     @routes.get("/")
     async def index(request):
+        if getattr(service, "vault_runtime", None) is not None:
+            return vault_candidate.index(account=True)
         return web.FileResponse(ASSETS / "index.html")
 
     @routes.get("/assets/{name}")
@@ -268,6 +319,7 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
         name = request.match_info["name"]
         if name not in {
             "app.js",
+            "archive-api.js",
             "playback.js",
             "videojs-10.9.0.js",
             "style.css",
@@ -289,6 +341,17 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
     async def authenticate(request):
         body = await body_json(request, repository)
         user = validate_init_data(body.get("init_data", ""), service.settings.token, max_age=config.init_data_ttl)
+        ttl = config.session_ttl
+        if runtime is not None:
+            # Account sessions must not outlive the signed Telegram assertion,
+            # even on /unlock or /lock where the assertion is not retransmitted.
+            try:
+                identity = verify_telegram_identity(body["init_data"], bot_id=service.bot.id)
+            except TelegramIdentityError:
+                raise web.HTTPUnauthorized() from None
+            ttl = min(ttl, identity.auth_date + TELEGRAM_IDENTITY_MAX_AGE - time.time())
+            if identity.owner_id != user["id"] or ttl <= 0:
+                raise web.HTTPUnauthorized()
         key, now = user["id"], time.monotonic()
         since, count = auth_attempts.get(key, (now, 0))
         if now - since >= 60:
@@ -303,7 +366,7 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
                 raise web.HTTPTooManyRequests(headers={"Retry-After": "1"})
         auth_attempts[key] = (since, count + 1)
         owner = repository.ensure_owner(user["id"], user.get("language_code", "ru"))
-        token, csrf = repository.create_session(user["id"], config.session_ttl)
+        token, csrf = repository.create_session(user["id"], ttl)
         result = {
             "token": token,
             "csrf": csrf,
@@ -312,7 +375,9 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
             "language": owner["language"],
             "user": {"id": user["id"], "first_name": user.get("first_name", "")},
         }
-        if body.get("include_session") is True:
+        if runtime is not None:
+            result["auto_lock"] = owner["auto_lock"]
+        elif body.get("include_session") is True:
             result["session"] = session_payload(owner, result["locked"])
         return web.json_response(result)
 
@@ -324,8 +389,16 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
             "auto_lock": owner["auto_lock"],
         }
         if not locked:
+            public_owner = repository.public_owner(owner["owner_id"])
+            if public_owner.get("private_archive_pending") and paired_vault is not None and vault_candidate is not None:
+                try:
+                    vault_access.admit_owner(owner["owner_id"])
+                except web.HTTPException:
+                    pass
+                else:
+                    public_owner["private_archive_entry"] = True
             result.update(
-                owner=repository.public_owner(owner["owner_id"]),
+                owner=public_owner,
                 connections=repository.connections(owner["owner_id"]),
                 bot_username=getattr(service, "bot_username", ""),
                 operator=owner["owner_id"] in config.operators,
@@ -363,22 +436,24 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
                 "UPDATE archive_sessions SET unlocked_until=? WHERE token_hash=? AND owner_id=?",
                 (time.time() + owner["auto_lock"], request["session"]["token_hash"], owner["owner_id"]),
             )
+        revoke_vault_proofs(request)
 
     async def check_pin(request, pin):
         owner = current_owner(request, repository)
-        reserve_attempt(owner["owner_id"])
         if owner["pin_hash"]:
+            reserve_attempt(owner["owner_id"])
             valid = await asyncio.to_thread(verify_pin, pin, owner["pin_hash"], owner["pin_salt"])
             owner = current_owner(request, repository)
             if not valid:
                 raise web.HTTPForbidden(reason="Invalid archive PIN")
-        finish_unlock(request, owner)
+        return owner
 
     @routes.post("/api/unlock")
     async def unlock(request):
         body = await body_json(request, repository)
         async with credential_lock(request):
-            await check_pin(request, body.get("pin", ""))
+            owner = await check_pin(request, body.get("pin", ""))
+            finish_unlock(request, owner)
         return web.json_response({"ok": True})
 
     @routes.post("/api/unlock-biometric")
@@ -407,6 +482,7 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
                     "UPDATE archive_sessions SET unlocked_until=0 WHERE token_hash=?",
                     (request["session"]["token_hash"],),
                 )
+            revoke_vault_proofs(request)
         return web.json_response({"ok": True})
 
     @routes.post("/api/activity")
@@ -424,17 +500,28 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
             repository.db.execute(
                 "DELETE FROM archive_sessions WHERE token_hash=?", (request["session"]["token_hash"],)
             )
+        revoke_vault_proofs(request)
         return web.json_response({"ok": True})
 
     @routes.post("/api/pin")
     async def pin(request):
-        body = await body_json(request, repository)
+        return await update_pin(request, await body_json(request, repository))
+
+    async def update_pin(request, body, actor=None):
         async with credential_lock(request):
-            await check_pin(request, body.get("current_pin", ""))
+            if actor is not None:
+                vault_access.recheck(request, actor)
+            checked = await check_pin(request, body.get("current_pin", ""))
+            if checked["pin_hash"]:
+                # An incorrect *new* PIN format is not a failed credential check.
+                with repository.db:
+                    repository.db.execute("DELETE FROM archive_unlock_limits WHERE owner_id=?", (checked["owner_id"],))
             new_pin = body.get("new_pin")
             if not isinstance(new_pin, str):
                 raise ValueError(T.ARCHIVE_AUTH_PIN_LENGTH)
             encoded, salt = await asyncio.to_thread(hash_pin, new_pin) if new_pin else (None, None)
+            if actor is not None:
+                vault_access.recheck(request, actor)
             owner, session = current_owner(request, repository), request["session"]
             with repository.db:
                 repository.db.execute(
@@ -450,6 +537,7 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
                     "UPDATE archive_sessions SET unlocked_until=? WHERE token_hash=?",
                     (time.time() + owner["auto_lock"], session["token_hash"]),
                 )
+            revoke_vault_proofs(request)
         return web.json_response({"ok": True})
 
     @routes.post("/api/biometric")
@@ -480,47 +568,6 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
             response["selected_chat"] = selected["id"] if selected else 0
         return web.json_response(response)
 
-    @routes.get("/api/events")
-    async def events(request):
-        owner = request["owner"]
-        period = None
-        try:
-            before = float(request.query["before"]) if "before" in request.query else None
-            if before is not None and not 0 <= before <= 10**11:
-                raise ValueError
-            if "date_start" in request.query or "date_end" in request.query:
-                period = date_bounds(owner, request.query["date_start"], request.query["date_end"])
-                if period[0] >= period[1]:
-                    raise ValueError
-        except (KeyError, ValueError, OverflowError) as error:
-            raise ValueError(T.ARCHIVE_WEB_INVALID_QUERY) from error
-        return web.json_response(
-            repository.events(
-                owner["owner_id"],
-                cursor=number(request, "cursor"),
-                before=before,
-                kind=request.query.get("kind", "all"),
-                chat_id=number(request, "chat"),
-                compact=request.query.get("compact") == "1",
-                include_counts=request.query.get("counts") != "0",
-                period=period,
-                query=request.query.get("q", ""),
-            )
-        )
-
-    @routes.get("/api/search")
-    async def search(request):
-        return web.json_response(
-            repository.search(
-                request["owner"]["owner_id"],
-                request.query.get("q", ""),
-                chat_id=number(request, "chat"),
-                cursor=number(request, "cursor"),
-                mode=request.query.get("kind", "all"),
-                events_only=True,
-            )
-        )
-
     @routes.post("/api/events/{id:[0-9]+}/delete")
     async def delete_event(request):
         body = await body_json(request, repository)
@@ -531,24 +578,6 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
             repository.purge_event(owner, int(request.match_info["id"]))
             service.cleanup_owner_blobs(owner)
         return web.json_response({"ok": True, **repository.deletion_status(owner)})
-
-    @routes.get("/api/chats/{id:[0-9]+}/messages")
-    async def messages(request):
-        return web.json_response(
-            repository.messages(
-                request["owner"]["owner_id"],
-                int(request.match_info["id"]),
-                cursor=number(request, "cursor"),
-                mode=request.query.get("mode", "all"),
-            )
-        )
-
-    @routes.get("/api/messages/{id:[0-9]+}")
-    async def message(request):
-        owner, identifier = request["owner"]["owner_id"], int(request.match_info["id"])
-        if not repository.retained(owner, identifier):
-            raise LookupError()
-        return web.json_response(repository.message(owner, identifier))
 
     @routes.post("/api/messages/{id:[0-9]+}/favorite")
     async def favorite(request):
@@ -602,14 +631,6 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
             )
             service.cleanup_owner_blobs(owner)
         return web.json_response({"ok": True, **repository.deletion_status(owner)})
-
-    @routes.get("/api/gallery")
-    async def gallery(request):
-        return web.json_response(
-            repository.gallery(
-                request["owner"]["owner_id"], chat_id=number(request, "chat"), cursor=number(request, "cursor")
-            )
-        )
 
     def archive_media(request):
         media = repository.media(request["owner"]["owner_id"], request.match_info["id"])
@@ -708,6 +729,18 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
             return web.Response(status=204)
         return web.Response(body=preview, content_type="image/webp")
 
+    @routes.post("/api/media/{id:[a-f0-9]{32}}/delete")
+    async def delete_media(request):
+        body = await body_json(request, repository)
+        if body != {"confirmation": "delete_media"}:
+            raise ValueError(T.ARCHIVE_WEB_DELETE_CONFIRMATION_REQUIRED)
+        owner = request["owner"]["owner_id"]
+        async with service.owner_lock(owner):
+            current_owner(request, repository)
+            media, events_removed = repository.purge_media(owner, request.match_info["id"])
+            service.cleanup_deleted_media(owner, media)
+        return web.json_response({"ok": True, "events_removed": events_removed})
+
     @routes.post("/api/media/{id:[a-f0-9]{32}}/send")
     async def send_media(request):
         return queue_media_send(request)
@@ -778,7 +811,9 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
     async def delete_stats(request):
         body = await body_json(request, repository)
         confirm_deletion(body, "reset_statistics")
-        repository.reset_statistics(request["owner"]["owner_id"])
+        owner = request["owner"]["owner_id"]
+        require_legacy_archive(owner)
+        repository.reset_statistics(owner)
         return web.json_response({"ok": True})
 
     @routes.post("/api/history/delete")
@@ -788,6 +823,7 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
         owner = request["owner"]["owner_id"]
         async with service.owner_lock(owner):
             current_owner(request, repository)
+            require_legacy_archive(owner)
             repository.clear_history(owner)
             service.cleanup_owner_blobs(owner)
         return web.json_response({"ok": True, **repository.deletion_status(owner)})
@@ -814,6 +850,7 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
         ):
             raise ValueError(T.ARCHIVE_WEB_EXPORT_FORMAT_REQUIRED)
         owner = request["owner"]["owner_id"]
+        require_legacy_archive(owner)
         if chat_id and not repository.chat(owner, chat_id):
             raise LookupError()
         task_id = repository.request_export(
@@ -853,6 +890,7 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
         owner = request["owner"]["owner_id"]
         async with service.owner_lock(owner):
             current_owner(request, repository)
+            require_legacy_archive(owner)
             repository.update_owner(owner, {"enabled": False})
             repository.purge_owner(owner)
             service.cleanup_owner_blobs(owner)
@@ -902,12 +940,48 @@ def create_web_app(service, *, attachment_reader: StreamingBlobStore | None = No
             }
         )
 
+    runtime = getattr(service, "vault_runtime", None)
+    if runtime is not None:
+        if vault_access is None or vault_candidate is None:
+            raise RuntimeError("Private Vault routes missing")
+
+        from archive.private_vault_owner_erasure_http import private_vault_clear_routes
+
+        app.add_routes(private_vault_clear_routes(vault_access, runtime.clear))
+        from archive.account_privacy import privacy_routes
+
+        app.add_routes(privacy_routes(vault_access, runtime))
+
+        @routes.post("/api/private-vault/v2/pin")
+        async def account_pin(request):
+            actor, _, body = await vault_access.authorize(
+                request, protocol="threaddock.account.pin.v1", fields={"current_pin", "new_pin"}
+            )
+            return await update_pin(request, body, actor)
+
+        @routes.post("/api/private-vault/v2/account")
+        async def account(request):
+            actor, _, _ = await vault_access.authorize(request, protocol="threaddock.account.v1", fields=set())
+            return web.json_response({"owner": actor.owner_id, "wrap": runtime.account_wrap(actor.owner_id)})
+
     app.add_routes(routes)
+    app.add_routes(timeline_routes(repository.timeline))
+    app.add_routes(detail_routes(repository.detail))
+    if vault_access is not None:
+        app[PRIVATE_VAULT_HTTP_ACCESS] = vault_access
+        if private_vault is not None:
+            app.add_routes(PrivateVaultHTTP(private_vault, vault_access).routes())
+        if paired_vault is not None:
+            app.add_routes(PairedPrivateVaultHTTP(paired_vault, vault_access).routes())
+            if vault_candidate is not None:
+                app.add_routes(vault_candidate.routes(vault_access))
     return app
 
 
 async def start_web_server(service):
-    runner = web.AppRunner(create_web_app(service), access_log=None)
+    vault = service.vault_runtime
+    app = vault.stack.web_app(service, assets=vault.assets)
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
         await web.TCPSite(runner, service.config.host, service.config.port).start()

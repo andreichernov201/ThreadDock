@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -22,9 +23,16 @@ from archive.blobs import BlobRef, new_blob, sync_directory
 from archive.categories import RETAINED_MESSAGE
 from archive.encrypted_blobs import EncryptedBlobs
 from core.paths import local_path
-from scripts.backup import DATABASE, age_environment, disposable_download_cache
+from scripts.backup import (
+    DATABASE,
+    VAULT_DIRECTORY,
+    VAULT_FILE,
+    age_environment,
+    disposable_download_cache,
+    vault_files,
+)
 from scripts.backup import fingerprint as fingerprint
-from scripts.restore import MAX_BYTES
+from scripts.restore import MAX_BYTES, require_current_checkpoint
 from storage.keys import CoreKeys, FileKeyProvider, KeyID, _private_directory
 
 MAX_FILES = 50_000
@@ -125,6 +133,7 @@ def _inventory(
                 if child.is_dir(follow_symlinks=False):
                     require(
                         DIRECTORY.fullmatch(name)
+                        or (not plaintext and VAULT_DIRECTORY.fullmatch(name))
                         or (working and WORKING_DIR.fullmatch(name))
                         or (plaintext and disposable_download_cache(name, directory=True))
                     )
@@ -134,7 +143,12 @@ def _inventory(
                     regular(path, MAX_BYTES)  # Check the entry without reading it.
                     continue
                 require(len(files) < MAX_FILES)
-                require(name == DATABASE or BLOB.fullmatch(name) or (working and WORKING_CACHE.fullmatch(name)))
+                require(
+                    name == DATABASE
+                    or BLOB.fullmatch(name)
+                    or (not plaintext and VAULT_FILE.fullmatch(name))
+                    or (working and WORKING_CACHE.fullmatch(name))
+                )
                 size = regular(path, MAX_BYTES - total)
                 total += size
                 with path.open("rb") as stream:
@@ -240,7 +254,7 @@ def unpack(stream, root: Path) -> None:
             return
         entry = tarfile.TarInfo.frombuf(block, "ascii", "strict")
         name, size = entry.name, entry.size
-        require(name == DATABASE or BLOB.fullmatch(name))
+        require(name == DATABASE or BLOB.fullmatch(name) or VAULT_FILE.fullmatch(name))
         require(0 < size <= remaining and block == header(name, size))
         remaining -= size
         path = root / name
@@ -317,8 +331,14 @@ def check_contents(root: Path, keys: CoreKeys, files, *, retained: bool = False)
         if retained:
             require_retained_media(db)
         require(not db.execute("SELECT 1 FROM archive_media_cache").fetchone())
-        require(store.verify_existing(db) == len(files) - 1)
-        remaining = set(files) - {DATABASE}
+        vault = {path.relative_to(root).as_posix() for path in vault_files(root)}
+        if vault:
+            for directory in ("", "control", "witness", "archive", "archive/objects"):
+                folder = root / "private-vault" / directory
+                folder.mkdir(mode=0o700, exist_ok=True)
+                folder.chmod(0o700)
+        remaining = set(files) - {DATABASE} - vault
+        require(store.verify_existing(db) == len(remaining))
         for owner, identifier, size in db.execute(
             "SELECT owner_id,id,size FROM archive_media WHERE local_path IS NOT NULL"
         ):
@@ -356,6 +376,9 @@ def _prepare_copy(source: Path, root: Path, files: dict, keys: CoreKeys) -> int:
             require(transfer(stream, output, size) == expected and not stream.read(1))
 
     copy(DATABASE, DATABASE)
+    for path in vault_files(source):
+        name = path.relative_to(source).as_posix()
+        copy(name, name)
     promoted = 0
     with closing(keys.open_existing(root / DATABASE)) as db:
         _check_database(db)
@@ -534,6 +557,148 @@ def verify(args, key, signature) -> dict:
     }
 
 
+def unpack_refresh(stream, root: Path) -> dict[str, tuple[int, bytes]]:
+    """The GNU tar stream used by maintenance_snapshot, not a signed sealed generation."""
+    files = {}
+    seen = set()
+    remaining = min(MAX_BYTES, max(0, shutil.disk_usage(root).free - 256 * 1024**2))
+    empty = bytes(tarfile.BLOCKSIZE)
+    for index in range(MAX_FILES * 2 + 2):
+        block = stream.read(tarfile.BLOCKSIZE)
+        if block == empty:
+            require(index > 0 and stream.read(tarfile.BLOCKSIZE) == empty and DATABASE in files)
+            # GNU tar pads to a finite blocking factor. Drain the authenticated
+            # age stream to EOF, rejecting concatenated or trailing payloads.
+            trailing = stream.read(1024**2 + 1)
+            require(len(trailing) <= 1024**2 and not any(trailing) and not stream.read(1))
+            return files
+        entry = tarfile.TarInfo.frombuf(block, "ascii", "strict")
+        require(not entry.linkname and entry.sparse is None and 0 <= entry.size <= remaining)
+        if index == 0:
+            require(entry.name == "." and entry.type == tarfile.DIRTYPE and entry.size == 0)
+            continue
+        name = entry.name.removeprefix("./")
+        require(
+            name != entry.name and name not in seen and all(part not in ("", ".", "..") for part in name.split("/"))
+        )
+        seen.add(name)
+        if entry.type == tarfile.DIRTYPE:
+            require(
+                entry.size == 0
+                and (
+                    DIRECTORY.fullmatch(name)
+                    or VAULT_DIRECTORY.fullmatch(name)
+                    or WORKING_DIR.fullmatch(name)
+                    or disposable_download_cache(name, directory=True)
+                )
+            )
+            # Diagnostics and generated download artifacts never need extraction.
+            if not disposable_download_cache(name, directory=True):
+                (root / name).mkdir(mode=0o700)
+            continue
+        require(entry.type == tarfile.REGTYPE)
+        remaining -= entry.size
+        if DIAGNOSTIC.fullmatch(name) or disposable_download_cache(name, directory=False):
+            transfer(stream, None, entry.size)
+        else:
+            require(
+                len(files) < MAX_FILES
+                and entry.size > 0
+                and (
+                    name == DATABASE
+                    or BLOB.fullmatch(name)
+                    or VAULT_FILE.fullmatch(name)
+                    or WORKING_CACHE.fullmatch(name)
+                )
+            )
+            path = root / name
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as out:
+                files[name] = (entry.size, transfer(stream, out, entry.size))
+        padding = bytes(-entry.size % tarfile.BLOCKSIZE)
+        require(stream.read(len(padding)) == padding)
+    raise ValueError("Excessive members")
+
+
+def verify_refresh(args) -> dict:
+    """Verify an offline protected refresh backup using only the two Core keys.
+
+    This is not a signed sealed backup or a launch/rollback authorization.
+    Caller independently pins the fresh digest, storage generation and key versions.
+    """
+    private(args.scratch)
+    paths = (args.source, args.identity, args.recipients)
+    require(len(set(paths)) == len(paths) and args.source.name.endswith(".tar.age"))
+    for path in paths:
+        require(not path.is_relative_to(args.scratch) and not path.is_relative_to(args.key_directory))
+        require(not args.scratch.is_relative_to(path.parent))
+    require(re.fullmatch(r"[0-9a-f]{64}", args.sha256) and re.fullmatch(r"[0-9a-f]{64}", args.recipient_sha256))
+    public = recipient(args.recipients, pinned=True)
+    require(hmac.compare_digest(hashlib.sha256(public).hexdigest(), args.recipient_sha256))
+    provider = FileKeyProvider(args.key_directory, args.scratch)
+    provider.require_only(KeyID("database", args.database_version), KeyID("attachments", args.attachment_version))
+    keys = CoreKeys.load(
+        provider,
+        database_version=args.database_version,
+        attachment_version=args.attachment_version,
+        expected_generation=args.storage_generation,
+    )
+    size = regular(args.source, MAX_BYTES)
+    # The uncompressed age stream bounds the extracted ciphertext bytes. Budget
+    # the encrypted temporary file, both restored/canonical copies, SQLCipher
+    # journal space and a reserve before creating any temporary files.
+    reserve = max(256 * 1024**2, size // 5)
+    require(shutil.disk_usage(args.scratch).free >= 4 * size + reserve)
+    with (
+        _pinned(args.source, MAX_BYTES) as source,
+        tempfile.TemporaryDirectory(dir=args.scratch, prefix="refresh-") as stage,
+        tempfile.TemporaryFile(dir=stage) as encrypted,
+    ):
+        digest = transfer(source, encrypted, size)
+        require(not source.read(1) and hmac.compare_digest(digest.hex(), args.sha256))
+        encrypted.seek(0)
+        identity = _identity(args.identity, public)
+        original = Path(stage) / "original"
+        original.mkdir(mode=0o700)
+        with subprocess.Popen(
+            ["age", "--decrypt", "-i", "-", f"/proc/self/fd/{encrypted.fileno()}"],
+            env=age_environment(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(encrypted.fileno(),),
+        ) as process:
+            with process.stdin as pipe:
+                require(pipe.write(identity) == len(identity))
+            with process.stdout as out:
+                files = unpack_refresh(out, original)
+            require(process.wait() == 0)
+        # Space may have changed since capture; refuse before duplicating any
+        # recovered data if there is not room for the copy, journal and reserve.
+        copy_size = sum(entry_size for entry_size, _ in files.values())
+        require(shutil.disk_usage(args.scratch).free >= copy_size + files[DATABASE][0] + reserve)
+        canonical = Path(stage) / "sealed"
+        canonical.mkdir(mode=0o700)
+        # Do not open the freshly restored DB in place. _prepare_copy verifies
+        # SQLCipher and FTS on a separate copy; it authenticates every permanent
+        # and cached attachment, rejecting unknown/orphaned files. Cache promotion
+        # happens only on that disposable copy, never on the backup or writer.
+        promoted = _prepare_copy(original, canonical, files, keys)
+        for name, (entry_size, entry_digest) in files.items():
+            path = original / name
+            require(regular(path, entry_size) == entry_size)
+            with path.open("rb") as stream:
+                require(transfer(stream, None, entry_size) == entry_digest and not stream.read(1))
+        return {
+            "schema": "threaddock-protected-refresh-verified-v1",
+            "snapshot_sha256": digest.hex(),
+            "source_sha256": fingerprint(files),
+            "storage_generation": args.storage_generation,
+            "database_version": args.database_version,
+            "attachment_version": args.attachment_version,
+            "promoted": promoted,
+        }
+
+
 def _quarantine_inputs(args) -> bytes:
     output = args.destination.parent
     inputs = (args.source, args.identity, args.recipients)
@@ -570,6 +735,7 @@ def _quarantine(args, key, signature, public) -> dict:
         root = Path(work) / "quarantined"
         root.mkdir(mode=0o700)
         digest = _recover(args, key, signature, root, public=public)
+        require_current_checkpoint(root, getattr(args, "current_checkpoint", None))
         sync_directory(Path(work))
         _publish_once(Path(work), args.destination)
     return {
@@ -583,6 +749,15 @@ def _quarantine(args, key, signature, public) -> dict:
 
 def run(args) -> None:
     require(sys.platform == "linux")
+    if args.command == "verify-refresh":
+        # The local verifier handles keys and plaintext chunks in process memory;
+        # never enable a core dump. The caller must enforce offline/no-swap
+        # execution (or trusted encrypted swap) on the operator's machine.
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        print(json.dumps(verify_refresh(args), sort_keys=True))
+        return
     if args.command == "seal":
         print(json.dumps(seal(args), sort_keys=True))
         return
@@ -652,11 +827,23 @@ def main():
     prepare.add_argument("--key-directory", type=Path, required=True)
     for option in ("storage-generation", "database-version", "attachment-version"):
         prepare.add_argument("--" + option, type=int, required=True)
+    refresh = commands.add_parser(
+        "verify-refresh", allow_abbrev=False, help="Verify only a fresh offline protected refresh tar, never activate"
+    )
+    refresh.add_argument("source", type=Path)
+    for option in ("identity", "recipients", "key-directory", "scratch"):
+        refresh.add_argument("--" + option, type=Path, required=True)
+    for option in ("sha256", "recipient-sha256"):
+        refresh.add_argument("--" + option, required=True)
+    for option in ("storage-generation", "database-version", "attachment-version"):
+        refresh.add_argument("--" + option, type=int, required=True)
     for name in ("inventory", "snapshot", "verify", "restore-quarantine"):
         options = {}
         if name == "restore-quarantine":
             options["help"] = "Recover to a new quarantine under an empty private parent; never activate"
         command = commands.add_parser(name, allow_abbrev=False, **options)
+        if name == "restore-quarantine":
+            command.add_argument("--current-checkpoint", type=Path)
         command.add_argument("source", type=Path)
         for option in ("generation", "storage-generation", "database-version", "attachment-version", "backup-version"):
             command.add_argument("--" + option, type=int, required=True)

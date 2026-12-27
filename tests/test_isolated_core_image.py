@@ -43,7 +43,7 @@ class IsolatedCoreImageTests(unittest.IsolatedAsyncioTestCase):
             tempfile.TemporaryDirectory() as directory,
             patch.object(image_policy, "ISOLATED_CORE", True),
             patch("services.media_ipc.connect", side_effect=FileNotFoundError) as connect,
-            patch("services.pipeline.LocalMedia._prepare_local") as local,
+            patch("services.local_media.LocalMedia.prepare") as local,
             patch("archive.previews.run_process") as render,
         ):
             settings = Settings(
@@ -52,6 +52,7 @@ class IsolatedCoreImageTests(unittest.IsolatedAsyncioTestCase):
             cache = Mock()
             cache.get_cache.return_value = None
             pipeline = MediaPipeline(settings, cache, None)
+            self.assertIsNone(pipeline.local)
             with self.assertRaises(MediaError) as caught:
                 await pipeline.fetch("https://www.youtube.com/watch?v=abcdefghijk")
             self.assertEqual(caught.exception.code, "worker_unavailable")

@@ -19,6 +19,74 @@ from scripts.verify_offsite import verify
 from tests.test_archive import ArchiveFixture
 
 
+class AttachmentErasureBackupTests(ArchiveFixture, unittest.TestCase):
+    database_name = DATABASE
+
+    def _retained_blob(self, owner, token, body):
+        message = self.ingest(owner=owner, body=body, media=[self.photo(token)], archived=True)
+        media = self.repo.message(owner, message)["media"][0]
+        path = self.service.blobs / str(owner) / media["id"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"fixture bytes")
+        self.service._store_archive_file(self.repo.media(owner, media["id"]), path)
+        return media["id"], path
+
+    def test_committed_erase_blocks_orphan_before_any_member_and_next_backup_preserves_neighbor(self):
+        from scripts import backup as legacy
+
+        selected, orphan = self._retained_blob(10, "selected", "")
+        _, neighbor = self._retained_blob(20, "neighbor", "Keep this")
+        self.repo.purge_media(10, selected)  # Simulate a crash before post-commit unlink.
+        self.database.close()
+        target = Path(self.enterContext(tempfile.TemporaryDirectory())) / "archive.tar.gz"
+        with patch.object(legacy, "_write_member", wraps=legacy._write_member) as write:
+            with self.assertRaisesRegex(ValueError, "Unindexed archive attachment"):
+                backup(self.root, target)
+            write.assert_not_called()
+        self.assertFalse(target.exists())
+        self.assertTrue(orphan.is_file())
+        orphan.unlink()
+        backup(self.root, target)
+        with tarfile.open(target) as saved:
+            self.assertNotIn(orphan.relative_to(self.root).as_posix(), saved.getnames())
+            self.assertEqual(saved.extractfile(neighbor.relative_to(self.root).as_posix()).read(), b"fixture bytes")
+
+    def test_linked_source_fails_before_sqlite_opens_database_or_sidecars(self):
+        from scripts import backup as legacy
+
+        self.database.close()
+        sandbox = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (sandbox / "other-name").hardlink_to(self.root / DATABASE)
+        target = sandbox / "output.tar.gz"
+        with patch.object(legacy, "_stopped_index") as open_index:
+            with self.assertRaisesRegex(ValueError, "Invalid database file"):
+                backup(self.root, target)
+            open_index.assert_not_called()
+        self.assertFalse(target.exists())
+
+    def test_full_scope_guard_uses_committed_wal_even_after_owner_purges_all_their_receipts(self):
+        selected, orphan = self._retained_blob(10, "wal-source", "")
+        self._retained_blob(20, "neighbor", "Keep this")
+        self.repo.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        self.repo.purge_media(10, selected)
+        self.repo.purge_owner(10)
+        self.assertIsNone(self.repo.db.execute("SELECT 1 FROM archive_media_removals LIMIT 1").fetchone())
+        sandbox = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        stopped = sandbox / "stopped"
+        shutil.copytree(self.root, stopped, ignore=shutil.ignore_patterns("*-shm"))
+        self.assertGreater((stopped / (DATABASE + "-wal")).stat().st_size, 0)
+        self.assertTrue((stopped / orphan.relative_to(self.root)).is_file())
+        target = sandbox / "new.tar.gz"
+        try:
+            with self.assertRaisesRegex(ValueError, "Unindexed archive attachment"):
+                backup(stopped, target)
+        except sqlite3.OperationalError as error:
+            if "no such vfs" not in str(error):
+                raise
+            # This platform cannot safely read the stopped WAL, so must also refuse publication.
+        self.assertFalse(target.exists())
+
+
 class BackupSafetyTests(unittest.TestCase):
     def test_controlled_update_space_preflight_never_creates_a_copy(self):
         with tempfile.TemporaryDirectory() as temporary:

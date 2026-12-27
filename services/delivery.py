@@ -22,8 +22,9 @@ from core import texts as T
 from core.errors import MediaError, MissingAsset
 from core.models import Asset, Destination, Job, MediaBundle
 from core.scheduling import upload_timeout
-from services.access import sender_permitted
-from services.comments import comment_caption
+from services.access import business_delivery_permitted, job_origin_permitted, sender_permitted
+from services.chat_activity import ChatActivity, prepare_action, upload_action
+from services.comments import media_caption
 from services.cookies import job_permitted
 from storage.database import Database
 
@@ -100,14 +101,16 @@ def sent_file_id(message, asset: Asset) -> str | None:
 class TelegramDelivery:
     def __init__(self, bot: Bot, database: Database, settings: Settings):
         self.bot, self.database, self.settings = bot, database, settings
+        self.activity = ChatActivity(bot, self.permitted)
+
+    def preparing(self, job: Job):
+        # Mirrored Business jobs can be prepared on both routes; only the chosen
+        # and permitted route should show an action when it actually uploads.
+        return self.activity.hold(job.destination, prepare_action(job.mode), enabled=not job.destination.business_id)
 
     def permitted(self, destination: Destination) -> bool:
         if destination.business_id:
-            return (
-                self.settings.business_enabled
-                and (not self.settings.business_chats or destination.chat_id in self.settings.business_chats)
-                and self.database.business_can_send(destination.business_id, destination.chat_id)
-            )
+            return business_delivery_permitted(self.settings, self.database, destination)
         if destination.chat_id < 0:
             return self.database.group_enabled(destination.chat_id, self.settings.groups_enabled)
         return True
@@ -117,12 +120,12 @@ class TelegramDelivery:
             await self.bot.send_message(**target_options(destination), text=text, reply_markup=markup)
 
     def cached(self, job: Job) -> MediaBundle | None:
-        if not job_permitted(self.settings, job):
+        if not job_permitted(self.settings, job) or not job_origin_permitted(self.settings, self.database, job):
             return None
         return self.database.get_delivery_cache(self.bot.id, job.cache_key, job.mode)
 
     def _check_send(self, job: Job) -> float:
-        if not job_permitted(self.settings, job):
+        if not job_permitted(self.settings, job) or not job_origin_permitted(self.settings, self.database, job):
             raise MediaError(T.text("SERVICES_DELIVERY_PERMISSION_REVOKED"), code="permission_revoked")
         remaining = self.database.request_remaining(job.id, self.settings.request_timeout)
         if remaining <= 0:
@@ -164,20 +167,22 @@ class TelegramDelivery:
         options = target_options(job.destination)
         options["request_timeout"] = upload_timeout(size, self._check_send(job))
         self.database.status(job.id, "sending")
-        caption_options = {"caption": comment_caption(caption), "parse_mode": None} if caption else {}
-        if len(assets) > 1:
-            return await send_group(self.bot, assets, inputs, options, caption_options)
-        options.update(caption_options)
-        result = await send_single(
-            self.bot, assets[0], inputs[0], options, title=bundle.title, markup=self.keyboard(job, bundle)
-        )
-        return [result]
+        caption_options = {"caption": caption, "parse_mode": None} if caption else {}
+        with self.activity.hold(job.destination, upload_action(assets), uploading=True, enabled=bool(size)):
+            if len(assets) > 1:
+                return await send_group(self.bot, assets, inputs, options, caption_options)
+            options.update(caption_options)
+            result = await send_single(
+                self.bot, assets[0], inputs[0], options, title=bundle.title, markup=self.keyboard(job, bundle)
+            )
+            return [result]
 
     async def deliver(self, job: Job, bundle: MediaBundle) -> None:
         if not self.database.business_delivery_allowed(job.id):
             raise MediaError("", code="business_standby")
         if (
             not job_permitted(self.settings, job)
+            or not job_origin_permitted(self.settings, self.database, job)
             or not self.permitted(job.destination)
             or not await sender_permitted(self.bot, self.database, job.destination)
         ):
@@ -201,7 +206,7 @@ class TelegramDelivery:
             started = time.monotonic()
             outcome = "error"
             try:
-                caption = bundle.comment if index == 0 and job.mode != "audio" else ""
+                caption = media_caption(bundle, job.mode) if index == 0 else ""
                 try:
                     messages = await self._send_piece(job, bundle, piece, use_cache=True, caption=caption)
                 except TelegramBadRequest as error:
@@ -250,8 +255,10 @@ class TelegramDelivery:
                     )
                     budget = min(2.0, self.database.request_remaining(job.id, self.settings.request_timeout))
                     async with asyncio.timeout(budget):
-                        if self.permitted(job.destination) and await sender_permitted(
-                            self.bot, self.database, job.destination
+                        if (
+                            self.permitted(job.destination)
+                            and job_origin_permitted(self.settings, self.database, job)
+                            and await sender_permitted(self.bot, self.database, job.destination)
                         ):
                             await self.bot.send_message(
                                 **options,

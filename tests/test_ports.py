@@ -94,15 +94,15 @@ class PortTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             (directory / "audio.m4a").write_bytes(b"track")
             return Asset("audio.m4a", "audio")
 
-        pipeline.tools.compatible_video = AsyncMock(return_value=(Asset("source.mp4", "video"), True))
-        pipeline.tools.extract_audio = AsyncMock(side_effect=audio)
-        with patch("services.pipeline.YtDlpAdapter") as local:
+        pipeline.local.tools.compatible_video = AsyncMock(return_value=(Asset("source.mp4", "video"), True))
+        pipeline.local.tools.extract_audio = AsyncMock(side_effect=audio)
+        with patch("services.local_media.YtDlpAdapter") as local:
             local.return_value.download = AsyncMock(side_effect=download)
             private = await pipeline.fetch(url, scope=scope)
             track = await pipeline.fetch(url, scope=scope, audio=True)
             local.assert_called_once_with(settings, scope=scope)
         self.assertEqual(private.directory, track.directory)
-        pipeline.tools.extract_audio.assert_awaited_once()
+        pipeline.local.tools.extract_audio.assert_awaited_once()
         self.executor.prepare.assert_not_awaited()
         self.executor.extract_audio.assert_not_awaited()
         public = await pipeline.fetch(url, scope=CacheScope.user(10))

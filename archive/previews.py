@@ -74,6 +74,9 @@ class VideoPreviews:
             self._cached.popitem(last=False)
         return data or None
 
+    def forget(self, path: Path) -> None:
+        self._cached.pop(path, None)
+
     def forget_missing(self, owner_folder: Path | None = None) -> None:
         for path in list(self._cached):
             if (owner_folder is None or path.parent == owner_folder) and not path.is_file():

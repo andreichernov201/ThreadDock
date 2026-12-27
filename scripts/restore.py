@@ -10,7 +10,7 @@ import tarfile
 from contextlib import closing
 from pathlib import Path
 
-from scripts.backup import BLOB, DATABASE, DATABASE_FILES, age_environment, pinned_media
+from scripts.backup import BLOB, DATABASE, DATABASE_FILES, VAULT_FILE, age_environment, pinned_media, vault_files
 
 MAX_BYTES = 32 * 1024**3
 
@@ -24,7 +24,11 @@ def _unpack(stream, destination: Path, max_bytes: int) -> None:
                 or entry.sparse is not None
                 or entry.pax_headers.get("ThreadDock.scope") != "full"
                 or not 0 <= entry.size <= max_bytes
-                or (entry.name not in DATABASE_FILES and not BLOB.fullmatch(entry.name))
+                or (
+                    entry.name not in DATABASE_FILES
+                    and not BLOB.fullmatch(entry.name)
+                    and not VAULT_FILE.fullmatch(entry.name)
+                )
             ):
                 raise ValueError("Invalid full backup member")
             max_bytes -= entry.size
@@ -42,6 +46,11 @@ def _unpack(stream, destination: Path, max_bytes: int) -> None:
 
 def _verify(destination: Path) -> int:
     # Open only the recovered copy. Never start the application or run migrations.
+    if list(vault_files(destination)):
+        for directory in ("", "control", "witness", "archive", "archive/objects"):
+            folder = destination / "private-vault" / directory
+            folder.mkdir(mode=0o700, exist_ok=True)
+            folder.chmod(0o700)
     uri = (destination / DATABASE).resolve().as_uri() + "?mode=rw"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
@@ -75,7 +84,32 @@ def _verify(destination: Path) -> int:
         return blobs
 
 
-def restore(source: Path, destination: Path, identity: Path, *, max_bytes: int = MAX_BYTES) -> int:
+def require_current_checkpoint(destination: Path, current_checkpoint: Path | None) -> None:
+    """Never use the checkpoint bundled with a backup as its own rollback authority."""
+    recovered = destination / "private-vault/control/latest.json"
+    if not recovered.exists() and current_checkpoint is None:
+        return
+    if (
+        current_checkpoint is None
+        or current_checkpoint.is_symlink()
+        or current_checkpoint.resolve().is_relative_to(destination.resolve())
+        or not current_checkpoint.is_file()
+        or not 1 <= current_checkpoint.stat().st_size <= 512
+        or not recovered.is_file()
+        or recovered.stat().st_size > 512
+        or recovered.read_bytes() != current_checkpoint.read_bytes()
+    ):
+        raise ValueError("Archive requires a matching independent current erasure checkpoint")
+
+
+def restore(
+    source: Path,
+    destination: Path,
+    identity: Path,
+    *,
+    max_bytes: int = MAX_BYTES,
+    current_checkpoint: Path | None = None,
+) -> int:
     if max_bytes <= 0:
         raise ValueError("Invalid restore limit")
     identity = identity.resolve(strict=True)
@@ -98,6 +132,7 @@ def restore(source: Path, destination: Path, identity: Path, *, max_bytes: int =
                     pass
             if process.wait():
                 raise ValueError("Backup decryption failed")
+        require_current_checkpoint(destination, current_checkpoint)
         return _verify(destination)
     except BaseException:
         shutil.rmtree(destination)
@@ -107,6 +142,7 @@ def restore(source: Path, destination: Path, identity: Path, *, max_bytes: int =
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--identity", type=Path, required=True, help="Path to the offline age identity")
+    parser.add_argument("--current-checkpoint", type=Path, help="Trusted latest.json kept separately from this backup")
     parser.add_argument("--max-bytes", type=int, default=MAX_BYTES)
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)

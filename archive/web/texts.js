@@ -1,6 +1,10 @@
 // User-facing Mini App copy and HTML templates.
 // {{0}}, {{1}}, ... are already escaped values supplied by the rendering code.
 const RU = {
+  "PRIVATE_ARCHIVE_LEGACY_ONLY":
+    "Это действие доступно только для старого архива. Записи не изменены.",
+  "PRIVATE_ARCHIVE_PENDING":
+    "Архив выключен. Для подключения откройте приложение.",
   "LOAD_FAILED_TITLE": "Не удалось загрузить",
   "LOAD_FAILED_HELP": "Проверьте подключение и попробуйте ещё раз.",
   "SAVE_FAILED_HELP":
@@ -204,6 +208,15 @@ const RU = {
   "ARCHIVE_DESCRIPTION": "Удалённые и изменённые сообщения",
   "PROTECTED_FILE": "Защищённое вложение",
   "DELETE_RECORD": "Удалить из архива",
+  "DELETE_MEDIA": "Удалить вложение",
+  "DELETE_MEDIA_LABEL": "Удалить вложение: {{0}}",
+  "DELETE_MEDIA_HINT":
+    "Вложение «{{0}}» исчезнет из архива. Если в событии больше ничего нет, оно тоже удалится. Переписка в Telegram не изменится.",
+  "MEDIA_DELETE_UNCONFIRMED":
+    "Не удалось подтвердить удаление. Обновите список перед повторной попыткой.",
+  "MEDIA_DELETED": "Вложение удалено из архива.",
+  "MEDIA_AND_EVENT_DELETED": "Вложение и пустое событие удалены из архива.",
+  "MEDIA_AND_EVENTS_DELETED": "Вложение и пустые события удалены из архива.",
   "TRIGGERS_HELP": "Как работает архив",
   "TRIGGERS_DESCRIPTION":
     "Бот сообщает о правках, удалениях и ключевых словах. Если в сообщении есть слово-исключение, уведомления о ключевом слове не будет. Чтобы бот не сохранял ваши сообщения, отправьте ему /optout.",
@@ -434,6 +447,9 @@ const RU = {
 };
 
 const EN = {
+  "PRIVATE_ARCHIVE_LEGACY_ONLY":
+    "Only the legacy archive supports this action. No entries were changed.",
+  "PRIVATE_ARCHIVE_PENDING": "Archiving is off. Open the app to enable it.",
   "LOAD_FAILED_TITLE": "Could not load",
   "LOAD_FAILED_HELP": "Check your connection and try again.",
   "SAVE_FAILED_HELP":
@@ -646,6 +662,17 @@ const EN = {
   "ARCHIVE_DESCRIPTION": "Deleted and edited messages",
   "PROTECTED_FILE": "Protected attachment",
   "DELETE_RECORD": "Delete from archive",
+  "DELETE_MEDIA": "Delete attachment",
+  "DELETE_MEDIA_LABEL": "Delete attachment: {{0}}",
+  "DELETE_MEDIA_HINT":
+    "The attachment “{{0}}” will be deleted from the archive. If the event has nothing else in it, it will also be deleted. Your Telegram chat will not change.",
+  "MEDIA_DELETE_UNCONFIRMED":
+    "Deletion could not be confirmed. Refresh the list before trying again.",
+  "MEDIA_DELETED": "Attachment deleted from the archive.",
+  "MEDIA_AND_EVENT_DELETED":
+    "Attachment and empty event deleted from the archive.",
+  "MEDIA_AND_EVENTS_DELETED":
+    "Attachment and empty events deleted from the archive.",
   "TRIGGERS_HELP": "How the archive works",
   "TRIGGERS_DESCRIPTION":
     "The bot sends notices for edits, deletions and keyword matches. Excluded words suppress keyword notices. Use /optout in the bot to prevent archiving your messages.",

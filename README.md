@@ -7,16 +7,7 @@
 
 [Команды и источники](docs/usage.md) · [Запуск в Docker](#запуск-в-docker) · [Разработка](CONTRIBUTING.md) · [Обновление на VPS](docs/deployment.md) · [Все документы](docs/README.md)
 
-[Архив Telegram Business](docs/archive.md) по умолчанию выключен. Если включить архив, в Mini App можно искать сохранённые события, смотреть правки и удаления. Старую переписку бот не загружает. PIN закрывает интерфейс, но не шифрует базу. [Что хранится и как удалить данные](docs/privacy.md).
-
-<details>
-<summary>Лента архива и история правок на тестовых данных</summary>
-
-<p>
-  <img src="docs/images/archive-feed.png" width="270" alt="Лента событий архива">
-  <img src="docs/images/archive-event.png" width="270" alt="История правок сообщения">
-</p>
-</details>
+[Private Vault](docs/vault-account.md) — единственный режим архива Telegram Business. Для начала отправь `/archive on`, выбери срок в Mini App и нажми «Включить архив». При входе с того же аккаунта ключи открываются автоматически через Telegram CloudStorage. Бот получает открытые сообщения и шифрует их перед записью. [Как обновиться и перенести историю](docs/vault-account.md#обновление-и-перенос).
 
 ## Запуск в Docker
 

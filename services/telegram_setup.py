@@ -27,6 +27,11 @@ async def localize_update(handler, event, data):
         return await handler(event, data)
 
 
+def verify_bot_username(expected: str, actual: str | None) -> None:
+    if expected and (actual or "").casefold() != expected.casefold():
+        raise RuntimeError("Bot token does not match the configured test username")
+
+
 async def configure_telegram(bot, archive_config):
     private = [
         ("start", "SERVICES_TELEGRAM_SETUP_COMMAND_START"),

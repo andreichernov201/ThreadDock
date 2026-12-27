@@ -10,6 +10,7 @@ from config import Settings
 from core import texts as T
 from core.errors import MediaError
 from core.models import CacheScope, Destination, Job
+from services.apify_requests import apify_allowed
 
 
 def remote_profile(epoch: str) -> str:
@@ -59,6 +60,8 @@ def job_permitted(settings: Settings, job: Job) -> bool:
 def media_permitted(settings: Settings, destination: Destination, media_key: str) -> bool:
     d = destination
     scope = CacheScope.route(d.chat_id, d.requester_id, d.business_id).for_job(media_key)
+    if scope.apify:
+        return apify_allowed(settings, destination)
     return not scope.cookie_profile or scope == private_scope(settings, destination)
 
 

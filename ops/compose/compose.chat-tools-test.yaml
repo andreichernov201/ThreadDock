@@ -1,0 +1,14 @@
+# Use only in a fresh checkout, after compose.yaml and compose.chat-tools.yaml.
+name: td-chat-tools-local
+services:
+  bot:
+    image: threaddock:chat-tools-test
+    restart: "no"
+    environment:
+      BOT_EXPECTED_USERNAME: "${THREADDOCK_TEST_BOT_USERNAME:?Set the separate test bot username in .env}"
+      BOT_API_BASE_URL: ""
+      ARCHIVE_PUBLIC_URL: ""
+      COOKIES_FILE: ""
+    ports: !override ["127.0.0.1:18080:8080"]
+  chat-tools-worker:
+    image: threaddock:chat-tools-test-worker

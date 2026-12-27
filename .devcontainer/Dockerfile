@@ -1,6 +1,6 @@
-FROM ghcr.io/astral-sh/uv:0.13.13 AS uv
-FROM denoland/deno:bin-2.9.8 AS deno
-FROM node:24-bookworm-slim AS node
+FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
+FROM denoland/deno:bin-2.9.9 AS deno
+FROM node:25-bookworm-slim AS node
 FROM python:3.15-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

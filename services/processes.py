@@ -187,7 +187,7 @@ async def _read_bounded(reader: asyncio.StreamReader, limit: int) -> bytes:
     return bytes(output)
 
 
-async def _reap(launch: asyncio.Task, tasks: list[asyncio.Task]) -> None:
+async def reap_process(launch: asyncio.Task, tasks: list[asyncio.Task]) -> None:
     async def finish():
         # A child may exist before create_subprocess_exec finishes preparing pipes.
         try:
@@ -275,7 +275,7 @@ async def _run_process(
             raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
         return ProcessResult(returncode, stdout, stderr)
     finally:
-        await _reap(launch, tasks)
+        await reap_process(launch, tasks)
 
 
 async def run_process(

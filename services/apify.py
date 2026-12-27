@@ -1,0 +1,283 @@
+"""Public, individually consented Instagram comparison using Apify metadata."""
+
+import asyncio
+import json
+import re
+from dataclasses import replace
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit
+
+import aiohttp
+
+from core import texts as T
+from core.errors import MediaError
+from core.instagram_apify import (
+    APIFY_ACTOR_SECONDS,
+    APIFY_BODY_LIMIT,
+    APIFY_REPLY,
+    APIFY_RESTRICTIONS,
+    APIFY_SOCKET,
+    APIFY_VISIBILITY,
+)
+from core.models import MediaBundle, RenderOptions
+from services.apify_requests import apify_link, post_code
+from services.gallery import GalleryAdapter
+from services.http import REDIRECT_STATUS, DownloadBudget, PublicHttp, check_https_url, response_error
+from services.instagram import embed_post
+from services.links import VideoLink
+from services.media import MediaTools
+from services.media_stages import media_stage
+
+PUBLIC_TIMEOUT = aiohttp.ClientTimeout(total=7, connect=3, sock_read=4)
+PUBLIC_METADATA_LIMIT = 4 * 1024**2
+
+
+def failure(code: str = "apify_unavailable") -> MediaError:
+    return MediaError(T.text("DOWNLOAD_UNAVAILABLE"), code=code)
+
+
+def restricted(item: dict) -> bool:
+    return any(item.get(flag) not in (None, False, "") for flag in APIFY_RESTRICTIONS) or any(
+        item.get(flag) is False for flag in APIFY_VISIBILITY
+    )
+
+
+def first_party_items(page: str, expected: str, maximum: int) -> tuple[tuple[str, str], ...]:
+    """Anonymous embed proves ordinary access even if a media URL is absent."""
+    try:
+        post = embed_post(page, expected)
+        owner = post.get("owner", {})
+        if restricted(post) or not isinstance(owner, dict) or restricted(owner):
+            raise ValueError
+        sidecar = post.get("edge_sidecar_to_children")
+        nodes = [edge["node"] for edge in sidecar["edges"]] if sidecar is not None else [post]
+        if sidecar is not None and "count" in sidecar and sidecar["count"] != len(nodes):
+            raise ValueError
+        if len(nodes) > maximum:
+            raise MediaError(T.text("SERVICES_TIKTOK_TOO_MANY_PHOTOS"), code="photo_count")
+        items = []
+        for node in nodes:
+            if restricted(node) or type(node.get("is_video")) is not bool:
+                raise ValueError
+            code = node.get("shortcode")
+            if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", code):
+                raise ValueError
+            items.append((code, "Video" if node["is_video"] else "Image"))
+        if not items or len({code for code, _ in items}) != len(items):
+            raise ValueError
+        return tuple(items)
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        raise failure("apify_public_unverified") from None
+
+
+def media_url(value: object) -> str:
+    if not isinstance(value, str) or not value.isascii() or not 1 <= len(value) <= 8192:
+        raise failure("apify_invalid_response")
+    try:
+        check_https_url(value)
+        url = urlsplit(value)
+        host = url.hostname or ""
+        if (
+            url.netloc != host
+            or url.fragment
+            or len(host) > 253
+            or not host.endswith((".cdninstagram.com", ".fbcdn.net"))
+            or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in host.split("."))
+        ):
+            raise ValueError
+    except (MediaError, ValueError):
+        raise failure("apify_invalid_response") from None
+    return value
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError
+    return fields
+
+
+def parse_entries(
+    payload: bytes, canonical: VideoLink, expected: tuple[tuple[str, str], ...]
+) -> list[tuple[str, dict]]:
+    """No profiles, ambiguous matches, partial albums, covers or standalone music."""
+    try:
+        records = json.loads(payload, object_pairs_hook=unique_fields)
+        if not isinstance(records, list) or len(records) != 1 or not isinstance(post := records[0], dict):
+            raise ValueError
+        identity = post_code(canonical.url)
+        permalink = apify_link(post["url"], shares=False)
+        if (
+            restricted(post)
+            or post.get("shortCode") != identity
+            or not permalink
+            or post_code(permalink.url) != identity
+        ):
+            raise ValueError
+        children = post.get("childPosts", [])
+        if not isinstance(children, list):
+            raise ValueError
+        if post.get("type") == "Sidecar":
+            nodes = children
+        elif not children:
+            nodes = [post]
+        else:
+            raise ValueError
+        if len(nodes) != len(expected):
+            raise ValueError
+        entries = []
+        for node, (code, kind) in zip(nodes, expected, strict=True):
+            if (
+                not isinstance(node, dict)
+                or restricted(node)
+                or (node.get("shortCode"), node.get("type")) != (code, kind)
+            ):
+                raise ValueError
+            video = kind == "Video"
+            url = media_url(node.get("videoUrl") if video else node.get("displayUrl"))
+            entries.append((url, {"type": "video" if video else "image", "extension": "mp4" if video else "jpg"}))
+        if not entries or len({url for url, _ in entries}) != len(entries):
+            raise ValueError
+        return entries
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise failure("apify_invalid_response") from None
+
+
+def reject_source_throttle(response) -> None:
+    if response.status in {429, 503}:
+        error = response_error(response.status, response.headers)
+        error.retryable = False
+        raise error
+
+
+def check_public_status(response) -> None:
+    reject_source_throttle(response)
+    if response.status in {401, 403}:
+        raise failure("apify_public_unverified")
+
+
+class Apify:
+    def __init__(self, http: PublicHttp, settings):
+        self.http, self.settings = http, settings
+
+    async def verify_public(self, link: VideoLink) -> tuple[VideoLink, tuple[tuple[str, str], ...]]:
+        candidate = apify_link(link.url)
+        if candidate is None or link.platform != "Instagram":
+            raise failure("apify_public_unverified")
+        options = {
+            "proxy": self.http.proxy.url,
+            "allow_redirects": False,
+            "auto_decompress": False,
+            "headers": {"Accept-Encoding": "identity"},
+            "timeout": PUBLIC_TIMEOUT,
+        }
+        try:
+            if candidate.is_short:
+                # The opaque token goes to Instagram only. No redirect is
+                # followed unless it names an ordinary Instagram post.
+                async with self.http.session.get(candidate.url, **options) as response:
+                    check_public_status(response)
+                    location = response.headers.get("Location", "")
+                    target = (
+                        apify_link(urljoin(candidate.url, location), shares=False)
+                        if response.status in REDIRECT_STATUS and location
+                        else None
+                    )
+                if target is None:
+                    raise failure("apify_public_unverified")
+                candidate = target
+            code = post_code(candidate.url)
+            if not code:
+                raise failure("apify_public_unverified")
+            url = f"https://www.instagram.com/p/{code}/embed/captioned/"
+            async with self.http.session.get(url, **options) as response:
+                check_public_status(response)
+                if (
+                    response.status != 200
+                    or response.content_type != "text/html"
+                    or response.headers.get("Content-Encoding", "identity").lower() != "identity"
+                    or (response.content_length is not None and response.content_length > PUBLIC_METADATA_LIMIT)
+                ):
+                    raise failure("apify_public_unverified")
+                result = await PublicHttp._read(response, "", PUBLIC_METADATA_LIMIT, None, None)
+            expected = first_party_items(result.body.decode("utf-8", errors="replace"), code, self.settings.max_photos)
+            if "/reel/" in candidate.url and expected != ((code, "Video"),):
+                raise failure("apify_public_unverified")
+            return candidate, expected
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            raise failure("apify_public_unverified") from None
+
+    async def entries(self, canonical: VideoLink, expected: tuple[tuple[str, str], ...]) -> list[tuple[str, dict]]:
+        if not post_code(canonical.url):
+            raise failure("apify_public_unverified")
+        writer = None
+        try:
+            async with asyncio.timeout(APIFY_ACTOR_SECONDS + 8):
+                reader, writer = await asyncio.open_unix_connection(str(APIFY_SOCKET))
+                writer.write(canonical.url.encode("ascii") + b"\n")
+                await writer.drain()
+                status, _, size = APIFY_REPLY.unpack(await reader.readexactly(APIFY_REPLY.size))
+                if status == 429:
+                    raise failure("apify_rate_limited")
+                if status == 402:
+                    raise failure("apify_budget")
+                if status != 200:
+                    raise failure()
+                if not 0 < size <= APIFY_BODY_LIMIT:
+                    raise failure("apify_invalid_response")
+                payload = await reader.readexactly(size)
+                if await reader.read(1):
+                    raise failure("apify_invalid_response")
+            return parse_entries(payload, canonical, expected)
+        except (OSError, TimeoutError, asyncio.IncompleteReadError):
+            raise failure() from None
+        finally:
+            if writer is not None:
+                writer.close()
+
+    async def download(self, url: str, limit: int, *, destination: Path, budget: DownloadBudget) -> None:
+        try:
+            async with self.http.session.get(
+                media_url(url),
+                proxy=self.http.proxy.url,
+                allow_redirects=False,
+                auto_decompress=False,
+                headers={"Accept-Encoding": "identity"},
+                timeout=self.http.file_timeout,
+            ) as response:
+                reject_source_throttle(response)
+                video = destination.suffix == ".mp4"
+                types = {"video/mp4", "application/mp4"} if video else {"image/jpeg", "image/png", "image/webp"}
+                if (
+                    response.status != 200
+                    or response.content_type not in types | {"application/octet-stream"}
+                    or response.headers.get("Content-Encoding", "identity").lower() != "identity"
+                ):
+                    raise failure("apify_invalid_response")
+                if response.content_length is not None and response.content_length > min(limit, budget.remaining):
+                    raise MediaError(T.text("SERVICES_HTTP_SOURCE_TOO_LARGE"), code="file_too_large")
+                await PublicHttp._read(response, "", limit, destination, budget)
+            with destination.open("rb") as stream:
+                header = stream.read(12)
+            if video:
+                valid = len(header) >= 12 and header[4:8] == b"ftyp"
+            else:
+                valid = header.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")) or (
+                    header.startswith(b"RIFF") and header[8:12] == b"WEBP"
+                )
+            if not valid:
+                raise failure("apify_invalid_response")
+        except (aiohttp.ClientError, TimeoutError):
+            raise failure() from None
+
+    async def prepare(self, link: VideoLink, directory: Path, render: RenderOptions) -> MediaBundle:
+        with media_stage("instagram_apify", "Instagram"):
+            with media_stage("instagram_apify_public_check", "Instagram"):
+                canonical, expected = await self.verify_public(link)
+            with media_stage("instagram_apify_actor", "Instagram"):
+                entries = await self.entries(canonical, expected)
+            settings = replace(
+                self.settings, slideshow_seconds=render.photo_seconds, live_photo_limit=render.live_limit
+            )
+            gallery = GalleryAdapter(settings, self.http, MediaTools(settings))
+            return await gallery.render_entries(link, directory, entries, fetch=self.download)

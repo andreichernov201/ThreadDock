@@ -10,9 +10,18 @@
 
 Проверенная среда — Linux x86-64, Python 3.13, FFmpeg с libx264 и libwebp.
 Зависимости sqlcipher3 и cryptography включаются отдельной группой uv.
-Обычный запуск tests не требует их установки.
+Обычный запуск tests не требует их установки. Для теста запуска Core нужен
+[проверенный архив age](private-vault-pilot.md) в переменной `VAULT_AGE_ARCHIVE`.
+Клиент собирается один раз, как в CI.
 
 ```sh
+lab=$(mktemp -d)
+export VAULT_CANDIDATE_DIR="$lab/client"
+VAULT_AGE=$(python3 -B -m tests.private_vault_pilot --extract-age "$VAULT_AGE_ARCHIVE" "$lab/age-bin")
+export VAULT_AGE
+npm --prefix prototypes/private_vault/client ci --ignore-scripts --include=dev --include=optional
+npm --prefix prototypes/private_vault/client run build:candidate -- "$VAULT_CANDIDATE_DIR"
+(cd "$VAULT_CANDIDATE_DIR" && sha256sum manifest.json | cut -d' ' -f1 > manifest.sha256)
 uv run --locked --python 3.13 --group crypto-lab python -m unittest -v prototypes.crypto_lab.test_crypto
 uv run --locked python -m unittest tests.test_blob_store
 ```

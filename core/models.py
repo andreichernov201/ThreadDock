@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
+from core.instagram_apify import APIFY_PREFIX
 from core.paths import local_path
 
 DeliveryMode = Literal["video", "album", "photos", "audio"]
+CHAT_TOOL_DOWNLOAD_PREFIX = "chat-tool:download:"
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,7 @@ class CacheScope:
     subject: int = 0
     business_id: str = ""
     cookie_profile: str = ""
+    apify: bool = False
 
     @classmethod
     def user(cls, user_id: int) -> CacheScope:
@@ -50,9 +53,13 @@ class CacheScope:
     def media_key(self, base: str) -> str:
         # Only explicitly authenticated jobs carry a profile. Existing jobs and
         # callbacks never gain privileges when an operator expands the allowlist.
+        if self.apify:
+            return f"{APIFY_PREFIX}{base}"
         return f"cookies-v1:{self.cookie_profile}:{base}" if self.cookie_profile else base
 
     def for_job(self, media_key: str) -> CacheScope:
+        if media_key.startswith(APIFY_PREFIX):
+            return replace(self, apify=True)
         if media_key.startswith("cookies-v1:"):
             return replace(self, cookie_profile=media_key.split(":", 2)[1])
         return self
@@ -80,13 +87,15 @@ class Destination:
 @dataclass(frozen=True)
 class Job:
     id: int
-    url: str
+    url: str = field(repr=False)
     media_key: str
     destination: Destination
     mode: DeliveryMode
     attempts: int
     progress: int = 0
     render: RenderOptions = RenderOptions()
+    from_chat_tool: bool = False
+    publication_digest: str = ""
 
     @property
     def cache_scope(self) -> CacheScope:
@@ -132,7 +141,8 @@ class Asset:
 @dataclass(frozen=True)
 class MediaBundle:
     directory: Path
-    source_url: str
+    # Ephemeral provenance, never needed to serve a cached generation.
+    source_url: str = field(repr=False, compare=False)
     platform: str
     title: str
     video: Asset | None
@@ -142,6 +152,15 @@ class MediaBundle:
     media: tuple[Asset, ...] = ()
     motion_pending: bool = False
     comment: str = ""
+    story: bool = False
+
+    def __post_init__(self):
+        # The slideshow fallback caption depends on the route even after a
+        # restart. Keep just this distinction when dropping the source URL.
+        if self.platform == "TikTok" and self.source_url:
+            parts = self.source_url.partition("?")[0].split("/")
+            if "story" in parts or "stories" in parts:
+                object.__setattr__(self, "story", True)
 
     @property
     def audio_source(self) -> Asset | None:
@@ -187,6 +206,7 @@ class MediaBundle:
         for asset in self.assets:
             asset.path(self.directory)
         data["directory"] = relative
+        data["source_url"] = ""
         return json.dumps(data, ensure_ascii=False)
 
     @staticmethod

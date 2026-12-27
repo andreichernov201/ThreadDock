@@ -5,6 +5,8 @@ import hashlib
 import io
 import json
 import os
+import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -171,6 +173,106 @@ class SealedWorkingCopy(unittest.TestCase):
         # The real, positive read-only mount check is run separately in check-backup-image.sh.
         with patch.object(backup.os, "statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
             return backup.seal(self.args)
+
+    def test_verify_raw_refresh_stream_against_independent_digest_and_generation(self):
+        snapshot = self.shared / "refresh.tar.age"
+        root = self.source.parent.parent / "scratch"
+        root.mkdir(mode=0o700)
+        raw = subprocess.check_output(
+            ["tar", "--one-file-system", "--numeric-owner", "-cpf", "-", "-C", self.source, "."]
+        )
+        snapshot.write_bytes(drill.age(["age", "-R", self.shared / "recipients"], raw))
+        snapshot.chmod(0o400)
+        args = SimpleNamespace(
+            source=snapshot,
+            identity=self.private / "identity",
+            recipients=self.shared / "recipients",
+            key_directory=self.keys,
+            scratch=root,
+            sha256=hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+            recipient_sha256=hashlib.sha256((self.shared / "recipients").read_bytes()).hexdigest(),
+            storage_generation=drill.STORAGE_GENERATION,
+            database_version=drill.VERSION,
+            attachment_version=drill.VERSION,
+        )
+        with (
+            patch.object(backup.shutil, "disk_usage", return_value=SimpleNamespace(free=0)),
+            patch.object(backup.tempfile, "TemporaryFile") as encrypted_temp,
+            self.assertRaises(ValueError),
+        ):
+            backup.verify_refresh(args)
+        encrypted_temp.assert_not_called()
+        self.assertFalse(list(root.iterdir()))
+        # Space can also disappear after extraction. The full copy is never
+        # attempted in that case, and the isolated work is removed.
+        with (
+            patch.object(
+                backup.shutil,
+                "disk_usage",
+                side_effect=[SimpleNamespace(free=2**40), SimpleNamespace(free=2**40), SimpleNamespace(free=0)],
+            ),
+            patch.object(backup, "_prepare_copy") as prepare,
+            self.assertRaises(ValueError),
+        ):
+            backup.verify_refresh(args)
+        prepare.assert_not_called()
+        self.assertFalse(list(root.iterdir()))
+        report = backup.verify_refresh(args)
+        self.assertEqual(report["snapshot_sha256"], args.sha256)
+        self.assertEqual(report["promoted"], 1)
+        self.assertFalse(list(root.iterdir()))
+        for field, value in (("sha256", "0" * 64), ("recipient_sha256", "0" * 64), ("storage_generation", 8)):
+            with (
+                self.subTest(field=field),
+                patch.object(args, field, value),
+                self.assertRaises((ValueError, RuntimeError)),
+            ):
+                backup.verify_refresh(args)
+            self.assertFalse(list(root.iterdir()))
+        corrupted = self.shared / "truncated.tar.age"
+        corrupted.write_bytes(snapshot.read_bytes()[:-1])
+        corrupted.chmod(0o400)
+        with (
+            patch.object(args, "source", corrupted),
+            patch.object(args, "sha256", hashlib.sha256(corrupted.read_bytes()).hexdigest()),
+        ):
+            with self.assertRaises((ValueError, RuntimeError, EOFError)):
+                backup.verify_refresh(args)
+        self.assertFalse(list(root.iterdir()))
+        self.assertEqual(hashlib.sha256(snapshot.read_bytes()).hexdigest(), args.sha256)
+
+    def test_refresh_tar_rejects_noncanonical_entries_and_never_extracts_diagnostics(self):
+        def stream(extra):
+            target = io.BytesIO()
+            with tarfile.open(fileobj=target, mode="w", format=tarfile.GNU_FORMAT) as frame:
+                for name, kind, value in (
+                    (".", tarfile.DIRTYPE, b""),
+                    ("./threaddock.sqlite3", tarfile.REGTYPE, b"ciphertext"),
+                    *extra,
+                ):
+                    entry = tarfile.TarInfo(name)
+                    entry.type = kind
+                    entry.size = len(value)
+                    frame.addfile(entry, io.BytesIO(value))
+            return io.BytesIO(target.getvalue())
+
+        for name, kind, value in (
+            ("./../bad", tarfile.REGTYPE, b"bad"),
+            ("./unexpected", tarfile.REGTYPE, b"bad"),
+            ("./threaddock.sqlite3-wal", tarfile.REGTYPE, b"bad"),
+            ("./threaddock.sqlite3", tarfile.REGTYPE, b"duplicate"),
+            ("./archive", tarfile.SYMTYPE, b""),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(dir=self.source.parent) as output:
+                with self.assertRaises((ValueError, tarfile.TarError)):
+                    backup.unpack_refresh(stream(((name, kind, value),)), Path(output))
+        with tempfile.TemporaryDirectory(dir=self.source.parent) as output:
+            root = Path(output)
+            result = backup.unpack_refresh(
+                stream((("./logs", tarfile.DIRTYPE, b""), ("./logs/app.log", tarfile.REGTYPE, b"not extracted"))), root
+            )
+            self.assertEqual(set(result), {"threaddock.sqlite3"})
+            self.assertFalse((root / "logs/app.log").exists())
 
     def test_require_stopped_readonly_unlocked_input_and_nonoverlapping_roles(self):
         drill.cli("seal", *drill.seal_arguments(self.offline, self.output), fail=True)

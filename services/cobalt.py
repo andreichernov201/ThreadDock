@@ -79,6 +79,8 @@ def error_response(code: str, headers) -> MediaError:
         return temporary()
     if code == "error.api.content.too_long":
         return MediaError(T.SERVICES_MEDIA_NO_VIDEO_OR_DURATION, code="duration_limit")
+    if code == "error.api.link.login_required":
+        return MediaError(T.DOWNLOAD_INSTAGRAM_DIRECT_LINK, code="instagram_share_login_required")
     if code == "error.api.content.post.private":
         return MediaError(T.DOWNLOAD_UNAVAILABLE, code="private")
     if code == "error.api.content.post.age":

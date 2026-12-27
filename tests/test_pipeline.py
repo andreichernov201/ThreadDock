@@ -17,13 +17,14 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         super().setUp()
         self.pipeline = MediaPipeline(self.settings, self.database, None)
-        self.pipeline.gallery.download = AsyncMock(side_effect=MediaError("Unavailable", code="unavailable"))
-        self.pipeline.video.download = AsyncMock(side_effect=self.download)
-        self.pipeline.tools.compatible_video = AsyncMock(side_effect=self.convert)
-        self.pipeline.tools.extract_audio = AsyncMock(return_value=None)
-        self.pipeline.instagram.entries = AsyncMock(side_effect=MediaError("missing", code="instagram_embed_missing"))
-        self.pipeline.comments.resolve = AsyncMock(side_effect=lambda link: link)
-        self.pipeline.photos.download = AsyncMock(return_value=None)
+        self.media = self.pipeline.local
+        self.media.gallery.download = AsyncMock(side_effect=MediaError("Unavailable", code="unavailable"))
+        self.media.video.download = AsyncMock(side_effect=self.download)
+        self.media.tools.compatible_video = AsyncMock(side_effect=self.convert)
+        self.media.tools.extract_audio = AsyncMock(return_value=None)
+        self.media.instagram.entries = AsyncMock(side_effect=MediaError("missing", code="instagram_embed_missing"))
+        self.media.comments.resolve = AsyncMock(side_effect=lambda link: link)
+        self.media.photos.download = AsyncMock(return_value=None)
 
     async def download(self, link, directory):
         path = directory / "source.mp4"
@@ -36,18 +37,18 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(MediaError) as caught:
                 await self.pipeline.fetch(url)
             self.assertEqual(caught.exception.code, "live_unsupported")
-        self.pipeline.video.download.assert_not_awaited()
-        self.pipeline.gallery.download.assert_not_awaited()
+        self.media.video.download.assert_not_awaited()
+        self.media.gallery.download.assert_not_awaited()
 
     async def test_metadata_live_rejection_does_not_try_gallery(self):
-        self.pipeline.video.download.side_effect = MediaError("Live", code="live_unsupported")
+        self.media.video.download.side_effect = MediaError("Live", code="live_unsupported")
         with self.assertRaises(MediaError):
             await self.pipeline.fetch("https://www.tiktok.com/@one/video/123")
-        self.pipeline.gallery.download.assert_not_awaited()
+        self.media.gallery.download.assert_not_awaited()
 
     async def test_comments_never_share_captions_with_other_requests(self):
         base = "https://www.tiktok.com/@one/video/123"
-        self.pipeline.comments.text = AsyncMock(side_effect=lambda link: "Comment " + link.comment_id)
+        self.media.comments.text = AsyncMock(side_effect=lambda link: "Comment " + link.comment_id)
         first = await self.pipeline.fetch(base + "?share_comment_id=12")
         second = await self.pipeline.fetch(base + "?share_comment_id=13")
         ordinary = await self.pipeline.fetch(base)
@@ -55,9 +56,9 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.comment, "Comment 13")
         self.assertEqual(ordinary.comment, "")
         self.assertNotEqual(first.directory, second.directory)
-        self.assertEqual(self.pipeline.video.download.await_count, 3)
+        self.assertEqual(self.media.video.download.await_count, 3)
         self.assertEqual((await self.pipeline.fetch(base + "?comment_id=12")).comment, "Comment 12")
-        self.assertEqual(self.pipeline.video.download.await_count, 3)
+        self.assertEqual(self.media.video.download.await_count, 3)
 
     async def test_comment_lookup_starts_during_video_preparation(self):
         started = asyncio.Event()
@@ -70,13 +71,13 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(started.wait(), 1)
             return await self.download(link, directory)
 
-        self.pipeline.comments.text = AsyncMock(side_effect=comment)
-        self.pipeline.video.download.side_effect = video
+        self.media.comments.text = AsyncMock(side_effect=comment)
+        self.media.video.download.side_effect = video
         bundle = await self.pipeline.fetch("https://www.tiktok.com/@one/video/123?comment_id=12")
         self.assertEqual(bundle.comment, "Selected")
 
     async def test_missing_comment_still_returns_the_video(self):
-        self.pipeline.comments.text = AsyncMock(return_value="")
+        self.media.comments.text = AsyncMock(return_value="")
         bundle = await self.pipeline.fetch("https://www.tiktok.com/@one/video/123?comment_id=12")
         self.assertIsNotNone(bundle.video)
         self.assertEqual(bundle.comment, "")
@@ -84,13 +85,13 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def test_short_comment_cache_keeps_the_active_job_key_after_redirect(self):
         short = "https://vt.tiktok.com/abc/"
         resolved = normalize_url("https://www.tiktok.com/@one/video/123?share_comment_id=12")
-        self.pipeline.comments.resolve.return_value = resolved
-        self.pipeline.comments.resolve.side_effect = None
-        self.pipeline.comments.text = AsyncMock(return_value="Selected")
+        self.media.comments.resolve.return_value = resolved
+        self.media.comments.resolve.side_effect = None
+        self.media.comments.text = AsyncMock(return_value="Selected")
         job = self.job(url=short)
         bundle = await self.pipeline.fetch(short, scope=job.cache_scope)
         self.assertEqual(self.database.get_cache(job.cache_key).comment, "Selected")
-        self.pipeline.photos.download.assert_awaited_once()
+        self.media.photos.download.assert_awaited_once()
         self.database.connection.execute("UPDATE cache SET expires_at=0")
         self.database.connection.commit()
         self.pipeline.maintain()
@@ -101,11 +102,11 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
 
         short = "https://vt.tiktok.com/abc/"
         canonical = "https://www.tiktok.com/@one/video/123"
-        self.pipeline.comments.resolve = AsyncMock(return_value=normalize_url(canonical))
+        self.media.comments.resolve = AsyncMock(return_value=normalize_url(canonical))
         first, second = await asyncio.gather(self.pipeline.fetch(short), self.pipeline.fetch(canonical))
         self.assertEqual(first, second)
-        self.pipeline.video.download.assert_awaited_once()
-        self.pipeline.comments.resolve.assert_awaited_once()
+        self.media.video.download.assert_awaited_once()
+        self.media.comments.resolve.assert_awaited_once()
 
         short_key = CacheScope("local").key(normalize_url(short).cache_key)
         canonical_key = CacheScope("local").key(normalize_url(canonical).cache_key)
@@ -124,7 +125,7 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def test_short_link_cache_and_retention_follow_the_requesting_user(self):
         short = "https://vt.tiktok.com/abc/"
         canonical = normalize_url("https://www.tiktok.com/@one/video/123")
-        self.pipeline.comments.resolve = AsyncMock(return_value=canonical)
+        self.media.comments.resolve = AsyncMock(return_value=canonical)
         job = self.job(url=short)
         other = CacheScope.user(42)
         first = await self.pipeline.fetch(short, scope=job.cache_scope)
@@ -134,8 +135,8 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.database.get_delivery_cache(8, other.key(canonical.cache_key), "video"))
         second = await self.pipeline.fetch(short, scope=other)
         self.assertNotEqual(first.directory, second.directory)
-        self.assertEqual(self.pipeline.comments.resolve.await_count, 2)
-        self.assertEqual(self.pipeline.video.download.await_count, 2)
+        self.assertEqual(self.media.comments.resolve.await_count, 2)
+        self.assertEqual(self.media.video.download.await_count, 2)
         self.assertIsNone(self.database.file_id(8, other.key(job.media_key), first.video.filename, "video"))
 
         with self.database.connection as db:
@@ -150,18 +151,18 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.database.get_delivery_cache(8, job.cache_key, "video"), first)
 
     async def test_a_source_cooldown_stops_fallback(self):
-        self.pipeline.instagram.entries.side_effect = MediaError(
+        self.media.instagram.entries.side_effect = MediaError(
             "Cooldown", code="source_http", retryable=True, retry_after=10
         )
         with self.assertRaises(MediaError) as caught:
             await self.pipeline.fetch("https://www.instagram.com/reel/example")
         self.assertEqual(caught.exception.retry_after, 10)
-        self.pipeline.video.download.assert_not_awaited()
-        self.pipeline.gallery.download.assert_not_awaited()
+        self.media.video.download.assert_not_awaited()
+        self.media.gallery.download.assert_not_awaited()
 
     async def test_instagram_short_429_delays_new_short_and_direct_requests_but_not_other_platforms(self):
         short = "https://www.instagram.com/share/First/"
-        self.pipeline.http = SimpleNamespace(
+        self.media.http = SimpleNamespace(
             resolve=AsyncMock(side_effect=MediaError("rate", code="source_rate_limited", retryable=True))
         )
         with self.assertRaises(MediaError) as original:
@@ -174,22 +175,22 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             self.assertGreater(declined.exception.retry_after, 59)
             key = CacheScope("local").key(normalize_url(url).cache_key)
             self.assertIsNone(self.database.get_cache_alias(key))
-        self.pipeline.http.resolve.assert_awaited_once()
-        self.pipeline.instagram.entries.assert_not_awaited()
+        self.media.http.resolve.assert_awaited_once()
+        self.media.instagram.entries.assert_not_awaited()
         self.assertIsNotNone((await self.pipeline.fetch("https://www.tiktok.com/@one/video/123")).video)
 
     async def test_instagram_direct_429_honors_source_delay_without_discarding_cached_results(self):
         cached_url = "https://www.instagram.com/reel/Cached/"
         cached = await self.pipeline.fetch(cached_url)
-        self.pipeline.instagram.entries.reset_mock()
-        self.pipeline.instagram.entries.side_effect = MediaError(
+        self.media.instagram.entries.reset_mock()
+        self.media.instagram.entries.side_effect = MediaError(
             "rate", code="source_rate_limited", retryable=True, retry_after=180
         )
         with self.assertRaises(MediaError) as original:
             await self.pipeline.fetch("https://www.instagram.com/reel/Throttled/")
         self.assertEqual(original.exception.retry_after, 180)
         self.assertEqual(await self.pipeline.fetch(cached_url), cached)
-        self.pipeline.instagram.entries.assert_awaited_once()
+        self.media.instagram.entries.assert_awaited_once()
 
     async def test_instagram_cooldown_allows_only_one_probe_before_new_source_requests(self):
         self.pipeline._instagram_retry_at = time.monotonic() - 0.1
@@ -201,20 +202,20 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             await release.wait()
             raise MediaError("rate", code="source_rate_limited", retryable=True, retry_after=90)
 
-        self.pipeline._resolve_short = AsyncMock(side_effect=lambda link: link)
-        self.pipeline._prepare_local = AsyncMock(side_effect=rate_limited)
+        self.media.resolve = AsyncMock(side_effect=lambda link: link)
+        self.media.prepare = AsyncMock(side_effect=rate_limited)
         first = asyncio.create_task(self.pipeline.fetch("https://www.instagram.com/share/First/"))
         await started.wait()
         second = asyncio.create_task(self.pipeline.fetch("https://www.instagram.com/share/Second/"))
         await asyncio.sleep(0)
-        self.pipeline._prepare_local.assert_awaited_once()
+        self.media.prepare.assert_awaited_once()
         release.set()
         for result in await asyncio.gather(first, second, return_exceptions=True):
             self.assertIsInstance(result, MediaError)
             self.assertEqual(result.code, "source_rate_limited")
             self.assertGreater(result.retry_after, 89)
-        self.pipeline._prepare_local.assert_awaited_once()
-        self.pipeline._resolve_short.assert_awaited_once()
+        self.media.prepare.assert_awaited_once()
+        self.media.resolve.assert_awaited_once()
 
     async def test_failed_video_cancels_optional_comment_work(self):
         ended = asyncio.Event()
@@ -229,8 +230,8 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             raise MediaError("Too large", code="file_too_large")
 
-        self.pipeline.comments.text = AsyncMock(side_effect=lookup)
-        self.pipeline.video.download.side_effect = failure
+        self.media.comments.text = AsyncMock(side_effect=lookup)
+        self.media.video.download.side_effect = failure
         with self.assertRaises(MediaError):
             await self.pipeline.fetch("https://www.tiktok.com/@one/video/123?comment_id=12")
         self.assertTrue(ended.is_set())
@@ -246,23 +247,23 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         return Asset("audio.m4a", "audio", 1)
 
     async def test_video_does_not_wait_for_audio(self):
-        self.pipeline.tools.extract_audio.side_effect = AssertionError("Audio must wait for a button click")
+        self.media.tools.extract_audio.side_effect = AssertionError("Audio must wait for a button click")
         bundle = await self.pipeline.fetch("https://youtu.be/abc")
         self.assertTrue(bundle.audio_source.path(bundle.directory).is_file())
         self.assertIsNone(bundle.audio)
-        self.pipeline.tools.extract_audio.assert_not_awaited()
+        self.media.tools.extract_audio.assert_not_awaited()
 
     async def test_audio_click_reuses_local_video_and_preserves_cache_expiry(self):
         url = "https://youtu.be/abc"
         first = await self.pipeline.fetch(url)
-        self.pipeline.tools.extract_audio.side_effect = self.extract
+        self.media.tools.extract_audio.side_effect = self.extract
         before = dict(self.database.connection.execute("SELECT saved_at,expires_at FROM cache").fetchone())
         audio = await self.pipeline.fetch(url, audio=True)
         self.assertEqual(audio.directory, first.directory)
         self.assertEqual(audio.audio.path(audio.directory).read_bytes(), b"track")
         self.assertEqual(audio.video, first.video)
-        self.pipeline.video.download.assert_awaited_once()
-        self.pipeline.tools.compatible_video.assert_awaited_once()
+        self.media.video.download.assert_awaited_once()
+        self.media.tools.compatible_video.assert_awaited_once()
         after = dict(self.database.connection.execute("SELECT saved_at,expires_at FROM cache").fetchone())
         self.assertEqual(before, after)
         self.assertEqual(self.database.get_cache(CacheScope("local").key(normalize_url(url).cache_key)), audio)
@@ -271,11 +272,11 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_audio_clicks_extract_once(self):
         url = "https://youtu.be/abc"
         await self.pipeline.fetch(url)
-        self.pipeline.tools.extract_audio.side_effect = self.extract
+        self.media.tools.extract_audio.side_effect = self.extract
         first, second = await asyncio.gather(self.pipeline.fetch(url, audio=True), self.pipeline.fetch(url, audio=True))
         self.assertEqual(first, second)
-        self.pipeline.tools.extract_audio.assert_awaited_once()
-        self.pipeline.video.download.assert_awaited_once()
+        self.media.tools.extract_audio.assert_awaited_once()
+        self.media.video.download.assert_awaited_once()
 
     async def test_audio_does_not_renew_cache_that_expires_during_extraction(self):
         url = "https://youtu.be/abc"
@@ -287,7 +288,7 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             self.database.connection.commit()
             return await self.extract(source, directory)
 
-        self.pipeline.tools.extract_audio.side_effect = extract
+        self.media.tools.extract_audio.side_effect = extract
         await self.pipeline.fetch(url, audio=True)
         row = self.database.connection.execute("SELECT saved_at,expires_at FROM cache").fetchone()
         self.assertEqual(row["saved_at"], before)
@@ -298,21 +299,21 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         url = "https://youtu.be/abc"
         first = await self.pipeline.fetch(url)
         first.video.path(first.directory).unlink()
-        self.pipeline.tools.extract_audio.side_effect = self.extract
+        self.media.tools.extract_audio.side_effect = self.extract
         audio = await self.pipeline.fetch(url, audio=True)
         self.assertEqual(audio.audio.path(audio.directory).read_bytes(), b"track")
-        self.assertEqual(self.pipeline.video.download.await_count, 2)
+        self.assertEqual(self.media.video.download.await_count, 2)
 
     async def test_silent_video_has_no_audio_and_does_not_refetch(self):
-        self.pipeline.tools.compatible_video.side_effect = None
-        self.pipeline.tools.compatible_video.return_value = (Asset("source.mp4", "video"), False)
+        self.media.tools.compatible_video.side_effect = None
+        self.media.tools.compatible_video.return_value = (Asset("source.mp4", "video"), False)
         bundle = await self.pipeline.fetch("https://youtu.be/abc")
         self.assertIsNone(bundle.audio_source)
         with self.assertRaises(MediaError) as caught:
             await self.pipeline.fetch("https://youtu.be/abc", audio=True)
         self.assertEqual(caught.exception.code, "no_audio")
-        self.pipeline.video.download.assert_awaited_once()
-        self.pipeline.tools.extract_audio.assert_not_awaited()
+        self.media.video.download.assert_awaited_once()
+        self.media.tools.extract_audio.assert_not_awaited()
 
     async def test_cancelled_audio_removes_partial_track_and_preserves_video(self):
         url = "https://youtu.be/abc"
@@ -324,7 +325,7 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             started.set()
             await asyncio.Future()
 
-        self.pipeline.tools.extract_audio.side_effect = extract
+        self.media.tools.extract_audio.side_effect = extract
         task = asyncio.create_task(self.pipeline.fetch(url, audio=True))
         await started.wait()
         task.cancel()
@@ -343,8 +344,8 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         async def download(url, limit, *, destination, budget):
             destination.write_bytes(b"source")
 
-        self.pipeline.tools.probe = AsyncMock(return_value=SimpleNamespace(duration=1, video_codec="h264"))
-        gallery = GalleryAdapter(self.settings, SimpleNamespace(get=download), self.pipeline.tools)
+        self.media.tools.probe = AsyncMock(return_value=SimpleNamespace(duration=1, video_codec="h264"))
+        gallery = GalleryAdapter(self.settings, SimpleNamespace(get=download), self.media.tools)
         bundle = await gallery.render_entries(
             normalize_url("https://www.instagram.com/reel/example/"),
             self.root,
@@ -352,7 +353,7 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(bundle.audio)
         self.assertEqual(bundle.audio_source.path(bundle.directory).read_bytes(), b"processed")
-        self.pipeline.tools.extract_audio.assert_not_awaited()
+        self.media.tools.extract_audio.assert_not_awaited()
 
     async def test_gallery_aborts_in_flight_downloads_after_a_required_asset_fails(self):
         from types import SimpleNamespace
@@ -374,7 +375,7 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             finally:
                 stopped.append(url)
 
-        gallery = GalleryAdapter(self.settings, SimpleNamespace(get=download), self.pipeline.tools)
+        gallery = GalleryAdapter(self.settings, SimpleNamespace(get=download), self.media.tools)
         link = normalize_url("https://www.reddit.com/comments/abc/")
         entries = [(f"https://cdn.example/{index}", {"extension": "jpg"}) for index in range(4)]
         with self.assertRaises(MediaError) as caught:
@@ -382,47 +383,47 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.code, "source_http")
         self.assertEqual(stopped, started[1:])
         self.assertEqual(len(started), 3)
-        self.pipeline.tools.compatible_video.assert_not_awaited()
+        self.media.tools.compatible_video.assert_not_awaited()
 
     async def test_tiktok_photo_route_never_falls_back_to_partial_video(self):
-        self.pipeline.photos.download.side_effect = MediaError("Unavailable", code="source_http")
+        self.media.photos.download.side_effect = MediaError("Unavailable", code="source_http")
         with self.assertRaises(MediaError):
             await self.pipeline.fetch("https://www.tiktok.com/@fixture/photo/123")
-        self.pipeline.gallery.download.assert_awaited_once()
-        self.pipeline.video.download.assert_not_awaited()
+        self.media.gallery.download.assert_awaited_once()
+        self.media.video.download.assert_not_awaited()
 
     async def test_confirmed_photo_error_never_reaches_video_extractor(self):
         from services.tiktok import PhotoModeError
 
-        self.pipeline.photos.download = AsyncMock(
+        self.media.photos.download = AsyncMock(
             side_effect=PhotoModeError("Photo metadata unavailable", code="photo_metadata_missing")
         )
         with self.assertRaises(PhotoModeError):
             await self.pipeline.fetch("https://www.tiktok.com/@someone/photo/123")
-        self.pipeline.video.download.assert_not_awaited()
+        self.media.video.download.assert_not_awaited()
 
     async def test_direct_size_failure_does_not_restart_other_extractors(self):
-        self.pipeline.photos.download = AsyncMock(side_effect=MediaError("Too large", code="file_too_large"))
+        self.media.photos.download = AsyncMock(side_effect=MediaError("Too large", code="file_too_large"))
         with self.assertRaises(MediaError):
             await self.pipeline.fetch("https://vt.tiktok.com/abc/")
-        self.pipeline.video.download.assert_not_awaited()
-        self.pipeline.gallery.download.assert_not_awaited()
+        self.media.video.download.assert_not_awaited()
+        self.media.gallery.download.assert_not_awaited()
 
     async def test_video_duration_failure_does_not_restart_photo_or_gallery_extractors(self):
-        self.pipeline.photos.download = AsyncMock()
-        self.pipeline.video.download.side_effect = MediaError("Too long", code="duration_limit")
+        self.media.photos.download = AsyncMock()
+        self.media.video.download.side_effect = MediaError("Too long", code="duration_limit")
         with self.assertRaises(MediaError):
             await self.pipeline.fetch("https://www.tiktok.com/@user/video/123")
-        self.pipeline.photos.download.assert_not_awaited()
-        self.pipeline.gallery.download.assert_not_awaited()
+        self.media.photos.download.assert_not_awaited()
+        self.media.gallery.download.assert_not_awaited()
 
     async def test_short_tiktok_link_preserves_photo_failure_on_video_fallback(self):
         from core.errors import MediaError
 
-        self.pipeline.photos.download = AsyncMock(
+        self.media.photos.download = AsyncMock(
             side_effect=MediaError("Source rejected photo", code="source_http", retryable=True)
         )
-        self.pipeline.video.download.side_effect = MediaError("Unsupported URL", code="extractor_failed")
+        self.media.video.download.side_effect = MediaError("Unsupported URL", code="extractor_failed")
         with self.assertRaises(MediaError) as captured:
             await self.pipeline.fetch("https://vm.tiktok.com/abc/")
         self.assertEqual(captured.exception.code, "source_http")
@@ -444,11 +445,11 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 (Asset("original.jpg", "document"),),
             )
 
-        self.pipeline.video.download.side_effect = MediaError("Unsupported URL", code="extractor_failed")
-        self.pipeline.photos.download = AsyncMock(side_effect=photo_download)
+        self.media.video.download.side_effect = MediaError("Unsupported URL", code="extractor_failed")
+        self.media.photos.download = AsyncMock(side_effect=photo_download)
         bundle = await self.pipeline.fetch("https://www.tiktok.com/@someone/video/123")
         self.assertEqual(len(bundle.originals), 1)
-        self.pipeline.photos.download.assert_awaited_once()
+        self.media.photos.download.assert_awaited_once()
 
     async def test_download_publishes_only_result_assets(self):
         bundle = await self.pipeline.fetch("https://youtu.be/abc")
@@ -457,8 +458,8 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_instagram_reel_uses_video_without_waiting_for_gallery(self):
         await self.pipeline.fetch("https://www.instagram.com/reel/example/")
-        self.pipeline.video.download.assert_awaited_once()
-        self.pipeline.gallery.download.assert_not_awaited()
+        self.media.video.download.assert_awaited_once()
+        self.media.gallery.download.assert_not_awaited()
 
     async def test_youtube_post_uses_its_photo_entries_and_no_video_extractor(self):
         from core.models import MediaBundle
@@ -467,22 +468,22 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             (directory / "photo.jpg").write_bytes(b"fixture")
             return MediaBundle(directory, link.url, link.platform, "Post", None, (Asset("photo.jpg", "photo"),))
 
-        self.pipeline.youtube_posts.entries = AsyncMock(
+        self.media.youtube_posts.entries = AsyncMock(
             return_value=[("https://yt3.ggpht.com/image=s0-d", {"type": "image", "extension": "jpg"})]
         )
-        self.pipeline.gallery.render_entries = AsyncMock(side_effect=render)
+        self.media.gallery.render_entries = AsyncMock(side_effect=render)
         bundle = await self.pipeline.fetch("https://youtube.com/post/UgkxFixture_12345?surface=shorts")
         self.assertEqual(len(bundle.originals), 1)
-        self.pipeline.video.download.assert_not_awaited()
-        self.pipeline.gallery.download.assert_not_awaited()
+        self.media.video.download.assert_not_awaited()
+        self.media.gallery.download.assert_not_awaited()
 
     async def test_unavailable_youtube_post_never_returns_a_related_video(self):
-        self.pipeline.youtube_posts.entries = AsyncMock(side_effect=MediaError("No photos", code="no_photos"))
+        self.media.youtube_posts.entries = AsyncMock(side_effect=MediaError("No photos", code="no_photos"))
         with self.assertRaises(MediaError) as caught:
             await self.pipeline.fetch("https://www.youtube.com/post/UgkxFixture_12345")
         self.assertEqual(caught.exception.code, "no_photos")
-        self.pipeline.video.download.assert_not_awaited()
-        self.pipeline.gallery.download.assert_not_awaited()
+        self.media.video.download.assert_not_awaited()
+        self.media.gallery.download.assert_not_awaited()
 
     async def test_instagram_embed_success_skips_both_cli_extractors(self):
         from core.models import MediaBundle
@@ -491,25 +492,23 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             (directory / "native.mp4").write_bytes(b"fixture")
             return MediaBundle(directory, link.url, link.platform, "Video", Asset("native.mp4", "video"))
 
-        self.pipeline.instagram.entries.side_effect = None
-        self.pipeline.instagram.entries.return_value = [("https://cdninstagram.com/video.mp4", {"type": "video"})]
-        self.pipeline.gallery.render_entries = AsyncMock(side_effect=render)
+        self.media.instagram.entries.side_effect = None
+        self.media.instagram.entries.return_value = [("https://cdninstagram.com/video.mp4", {"type": "video"})]
+        self.media.gallery.render_entries = AsyncMock(side_effect=render)
         await self.pipeline.fetch("https://www.instagram.com/reel/example/")
-        self.pipeline.video.download.assert_not_awaited()
-        self.pipeline.gallery.download.assert_not_awaited()
-        self.assertEqual(self.pipeline.gallery.render_entries.call_args.kwargs, {})
-        self.pipeline.tools.extract_audio.assert_not_awaited()
+        self.media.video.download.assert_not_awaited()
+        self.media.gallery.download.assert_not_awaited()
+        self.assertEqual(self.media.gallery.render_entries.call_args.kwargs, {})
+        self.media.tools.extract_audio.assert_not_awaited()
 
     async def test_known_instagram_carousel_cannot_fall_back_to_partial_video(self):
         from services.instagram import InstagramGalleryError
 
-        self.pipeline.instagram.entries.side_effect = InstagramGalleryError(
-            "incomplete", code="instagram_embed_missing"
-        )
+        self.media.instagram.entries.side_effect = InstagramGalleryError("incomplete", code="instagram_embed_missing")
         with self.assertRaises(MediaError):
             await self.pipeline.fetch("https://www.instagram.com/reel/example/")
-        self.pipeline.gallery.download.assert_awaited_once()
-        self.pipeline.video.download.assert_not_awaited()
+        self.media.gallery.download.assert_awaited_once()
+        self.media.video.download.assert_not_awaited()
 
     async def test_instagram_reel_can_fall_back_to_gallery(self):
         from core.models import MediaBundle
@@ -518,11 +517,11 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             (directory / "video.mp4").write_bytes(b"fixture")
             return MediaBundle(directory, link.url, link.platform, "Reel", Asset("video.mp4", "video"))
 
-        self.pipeline.video.download.side_effect = MediaError("not available", code="extractor_failed")
-        self.pipeline.gallery.download.side_effect = gallery
+        self.media.video.download.side_effect = MediaError("not available", code="extractor_failed")
+        self.media.gallery.download.side_effect = gallery
         bundle = await self.pipeline.fetch("https://www.instagram.com/reel/example/")
         self.assertEqual(bundle.video.filename, "video.mp4")
-        self.pipeline.gallery.download.assert_awaited_once()
+        self.media.gallery.download.assert_awaited_once()
 
     async def test_instagram_photo_posts_still_try_gallery_first(self):
         from core.models import MediaBundle
@@ -533,22 +532,22 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 directory, link.url, link.platform, "Photo", None, originals=(Asset("photo.jpg", "photo"),)
             )
 
-        self.pipeline.gallery.download.side_effect = gallery
+        self.media.gallery.download.side_effect = gallery
         bundle = await self.pipeline.fetch("https://www.instagram.com/p/example/")
         self.assertEqual(len(bundle.originals), 1)
-        self.pipeline.video.download.assert_not_awaited()
+        self.media.video.download.assert_not_awaited()
 
     async def test_repeated_link_reuses_cache(self):
         first = await self.pipeline.fetch("https://youtu.be/abc?si=one")
         second = await self.pipeline.fetch("https://youtu.be/abc?si=two")
         self.assertEqual(first, second)
-        self.pipeline.video.download.assert_awaited_once()
+        self.media.video.download.assert_awaited_once()
 
     async def test_custom_render_has_own_cache_and_does_not_change_shared_tools(self):
         url = "https://youtu.be/abc"
         base = normalize_url(url).cache_key
         render = RenderOptions(5, 10)
-        with patch("services.pipeline.MediaTools", return_value=self.pipeline.tools) as constructor:
+        with patch("services.local_media.MediaTools", return_value=self.media.tools) as constructor:
             custom = await self.pipeline.fetch(url, render=render)
         self.assertEqual(constructor.call_args.args[0].slideshow_seconds, 5)
         self.assertEqual(constructor.call_args.args[0].live_photo_limit, 10)
@@ -563,7 +562,7 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         key = CacheScope("local").key(normalize_url(first.source_url).cache_key)
         self.database.put_cache(key, replace(first, motion_pending=True), 60)
         second = await self.pipeline.fetch("https://youtu.be/abc")
-        self.assertEqual(self.pipeline.video.download.await_count, 2)
+        self.assertEqual(self.media.video.download.await_count, 2)
         self.assertNotEqual(first.directory, second.directory)
 
     async def test_concurrent_identical_links_download_once(self):
@@ -571,18 +570,18 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             self.pipeline.fetch("https://youtu.be/abc"), self.pipeline.fetch("https://youtu.be/abc")
         )
         self.assertEqual(first, second)
-        self.pipeline.video.download.assert_awaited_once()
+        self.media.video.download.assert_awaited_once()
         self.assertEqual(self.pipeline.locks._entries, {})
 
     async def test_failed_download_cleans_workspace(self):
-        self.pipeline.video.download.side_effect = OSError("private-url-must-not-be-shown")
+        self.media.video.download.side_effect = OSError("private-url-must-not-be-shown")
         with self.assertRaisesRegex(Exception, "сохранить") as captured:
             await self.pipeline.fetch("https://youtu.be/abc")
         self.assertNotIn("private-url", str(captured.exception))
         self.assertEqual(list(self.pipeline.work.iterdir()), [])
 
     async def test_download_disk_exhaustion_is_retryable_and_removes_work(self):
-        self.pipeline.video.download.side_effect = OSError(errno.ENOSPC, "disk exhausted")
+        self.media.video.download.side_effect = OSError(errno.ENOSPC, "disk exhausted")
         with self.assertRaises(MediaError) as captured:
             await self.pipeline.fetch("https://youtu.be/example")
         self.assertEqual(captured.exception.code, "disk_full")
@@ -623,13 +622,13 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         url = "https://youtu.be/abc"
         bundle = await self.pipeline.fetch(url)
         for code in ("file_too_large", "conversion_failed"):
-            self.pipeline.tools.extract_audio.side_effect = MediaError("Internal failure", code=code)
+            self.media.tools.extract_audio.side_effect = MediaError("Internal failure", code=code)
             with self.assertRaises(MediaError) as caught:
                 await self.pipeline.fetch(url, audio=True)
             self.assertEqual(caught.exception.code, code)
             self.assertEqual(await self.pipeline.fetch(url), bundle)
             self.assertEqual(list(self.pipeline.work.iterdir()), [])
-        self.pipeline.video.download.assert_awaited_once()
+        self.media.video.download.assert_awaited_once()
 
 
 class LockTests(unittest.IsolatedAsyncioTestCase):

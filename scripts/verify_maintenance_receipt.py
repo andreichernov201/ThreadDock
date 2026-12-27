@@ -42,35 +42,18 @@ def _unique(items: list) -> dict:
     return obj
 
 
-def verify_maintenance_receipt(
-    receipt: bytes,
-    signature: bytes,
-    public_key_der: bytes,
-    pins: ReceiptPins,
-    *,
-    now: int,
-    max_age_seconds: int = 3600,
-) -> str:
-    """Return receipt hash if independently signed and bound to this cutover.
-
-    Pins, current time, and policy must come from the trusted host, not the receipt.
-    The signing operator attests the restore checks; no archive is read here.
-    """
+def verify_operator_signature(
+    receipt: bytes, signature: bytes, public_key_der: bytes, operator_key_sha256: str
+) -> None:
     if (
         not 0 < len(receipt) <= 8192
         or len(signature) != 64
         or len(public_key_der) != 44
         or not public_key_der.startswith(KEY_PREFIX)
-        or not hmac.compare_digest(hashlib.sha256(public_key_der).hexdigest(), pins.operator_key_sha256)
-        or not re.fullmatch(r"[a-f0-9]{40}", pins.commit)
-        or not all(
-            HEX.fullmatch(v)
-            for v in (pins.manifest_sha256, pins.snapshot_sha256, pins.maintenance_nonce, pins.source_sha256)
-        )
-        or not 0 < max_age_seconds <= 86400
+        or not HEX.fullmatch(operator_key_sha256)
+        or not hmac.compare_digest(hashlib.sha256(public_key_der).hexdigest(), operator_key_sha256)
     ):
-        raise ValueError("Invalid maintenance receipt or trusted pins")
-
+        raise ValueError("Invalid signed operator receipt")
     try:
         with tempfile.TemporaryDirectory() as work:
             for name, value in (
@@ -104,6 +87,38 @@ def verify_maintenance_receipt(
     except (OSError, subprocess.SubprocessError) as exc:
         raise ValueError("Maintenance receipt signature rejected") from exc
 
+
+def verify_maintenance_receipt(
+    receipt: bytes,
+    signature: bytes,
+    public_key_der: bytes,
+    pins: ReceiptPins,
+    *,
+    now: int,
+    max_age_seconds: int = 3600,
+) -> str:
+    """Return receipt hash if independently signed and bound to this cutover.
+
+    Pins, current time, and policy must come from the trusted host, not the receipt.
+    The signing operator attests the restore checks; no archive is read here.
+    """
+    if (
+        not 0 < len(receipt) <= 8192
+        or len(signature) != 64
+        or len(public_key_der) != 44
+        or not public_key_der.startswith(KEY_PREFIX)
+        or not hmac.compare_digest(hashlib.sha256(public_key_der).hexdigest(), pins.operator_key_sha256)
+        or not re.fullmatch(r"[a-f0-9]{40}", pins.commit)
+        or not all(
+            HEX.fullmatch(v)
+            for v in (pins.manifest_sha256, pins.snapshot_sha256, pins.maintenance_nonce, pins.source_sha256)
+        )
+        or not 0 < max_age_seconds <= 86400
+    ):
+        raise ValueError("Invalid maintenance receipt or trusted pins")
+
+    verify_operator_signature(receipt, signature, public_key_der, pins.operator_key_sha256)
+
     record = json.loads(receipt, object_pairs_hook=_unique)
     expected = {
         "schema": SCHEMA,
@@ -125,4 +140,91 @@ def verify_maintenance_receipt(
         or now - record["snapshot_created_at"] > max_age_seconds
     ):
         raise ValueError("Receipt does not match the current backup or restore policy")
+    return hashlib.sha256(receipt).hexdigest()
+
+
+REFRESH_SCHEMA = "threaddock-protected-refresh-offsite-v1"
+REFRESH_REPORT = "threaddock-protected-refresh-verified-v1"
+
+
+@dataclass(frozen=True)
+class RefreshPins:
+    previous: str
+    candidate: str
+    manifest_sha256: str
+    nonce: str
+    snapshot_sha256: str
+    snapshot_created_at: int
+    storage_generation: int
+    database_version: int
+    attachment_version: int
+    operator_key_sha256: str
+
+    def __post_init__(self):
+        if (
+            not re.fullmatch(r"[0-9a-f]{40}", self.previous)
+            or not re.fullmatch(r"[0-9a-f]{40}", self.candidate)
+            or self.previous == self.candidate
+            or not all(
+                HEX.fullmatch(v)
+                for v in (self.manifest_sha256, self.nonce, self.snapshot_sha256, self.operator_key_sha256)
+            )
+            or any(
+                type(value) is not int or value <= 0
+                for value in (
+                    self.snapshot_created_at,
+                    self.storage_generation,
+                    self.database_version,
+                    self.attachment_version,
+                )
+            )
+        ):
+            raise ValueError("Invalid refresh receipt pins")
+
+
+def refresh_record(pins: RefreshPins, report: dict, verified_at: int) -> dict:
+    expected = {
+        "schema": REFRESH_REPORT,
+        "snapshot_sha256": pins.snapshot_sha256,
+        "storage_generation": pins.storage_generation,
+        "database_version": pins.database_version,
+        "attachment_version": pins.attachment_version,
+    }
+    if (
+        not isinstance(report, dict)
+        or set(report) != set(expected) | {"source_sha256", "promoted"}
+        or any(report[k] != v or type(report[k]) is not type(v) for k, v in expected.items())
+        or not isinstance(report["source_sha256"], str)
+        or not HEX.fullmatch(report["source_sha256"])
+        or type(report["promoted"]) is not int
+        or not 0 <= report["promoted"] <= 50000
+        or type(verified_at) is not int
+        or not pins.snapshot_created_at <= verified_at <= pins.snapshot_created_at + 3600
+    ):
+        raise ValueError("Protected refresh verification report does not match local pins")
+    return {
+        "schema": REFRESH_SCHEMA,
+        "previous": pins.previous,
+        "candidate": pins.candidate,
+        "manifest_sha256": pins.manifest_sha256,
+        "nonce": pins.nonce,
+        "snapshot_created_at": pins.snapshot_created_at,
+        "verified_at": verified_at,
+        "verification": report,
+    }
+
+
+def verify_refresh_receipt(
+    receipt: bytes, signature: bytes, public_key_der: bytes, pins: RefreshPins, *, now: int
+) -> str:
+    verify_operator_signature(receipt, signature, public_key_der, pins.operator_key_sha256)
+    record = json.loads(receipt, object_pairs_hook=_unique)
+    if (
+        not isinstance(record, dict)
+        or type(record.get("verified_at")) is not int
+        or not 0 <= now - record["verified_at"]
+        or not 0 <= now - pins.snapshot_created_at <= 3600
+        or record != refresh_record(pins, record.get("verification"), record["verified_at"])
+    ):
+        raise ValueError("Refresh receipt does not match the current backup or release")
     return hashlib.sha256(receipt).hexdigest()

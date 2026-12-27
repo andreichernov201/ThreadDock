@@ -4,9 +4,12 @@ import argparse
 import asyncio
 import os
 import re
+import sys
 from contextlib import AsyncExitStack, suppress
 from pathlib import Path
 
+from core.instagram_apify import APIFY_SOCKET
+from services.apify_gateway import ApifyGateway, read_token
 from services.cobalt_wire import (
     COBALT_EGRESS_SOCKET,
     COBALT_HOST,
@@ -236,6 +239,11 @@ async def main():
                 else Gateway(restricted=path == AUTH_SOCKET, cobalt=path == COBALT_EGRESS_SOCKET)
             )
             await serve_unix(stack, path, handler, 8192 if path == COBALT_SOCKET else 512)
+        if token_file := os.getenv("APIFY_API_TOKEN_FILE"):
+            try:
+                await serve_unix(stack, APIFY_SOCKET, ApifyGateway(read_token(token_file)), 512)
+            except (OSError, ValueError):
+                print("Apify relay unavailable; existing egress is unchanged.", file=sys.stderr)
         await asyncio.Future()
 
 

@@ -1,0 +1,67 @@
+# Opt-in rehearsal overlay; load only with a verified release-chat-tools pin.
+# Append to compose.isolated-candidate.yaml (and optional protected overlay).
+# The normal production staging and refresh paths do not accept this topology.
+services:
+  bot:
+    environment:
+      MEDIA_CHAT_TOOLS_SOCKET: /run/chat-tools/offline.sock
+    volumes:
+      - type: volume
+        source: chat-tools-ipc
+        target: /run/chat-tools
+        read_only: true
+        volume: {nocopy: true}
+    depends_on:
+      chat-tools-worker: {condition: service_healthy}
+  chat-tools-worker:
+    profiles: [isolated]
+    image: ghcr.io/andreichernov201/threaddock/chat-tools-worker@sha256:${CHAT_TOOLS_SHA256:?Set verified Chat Tools digest hex}
+    platform: linux/amd64
+    pull_policy: never
+    restart: "no"
+    command: ["--socket", "/run/chat-tools/offline.sock", "--offline", "--chat-tools"]
+    network_mode: none
+    user: "10002:10001"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpu_shares: 256
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 64
+    logging: {driver: none}
+    environment:
+      MEDIA_THREADS: "1"
+      MEDIA_SLOTS: "1"
+      MEDIA_COMPUTE_PROCESSES: "1"
+      MAX_DOWNLOAD_MB: "64"
+      MAX_UPLOAD_MB: "49"
+    volumes:
+      - type: volume
+        source: chat-tools-ipc
+        target: /run/chat-tools
+        volume: {nocopy: true}
+      - type: volume
+        source: chat-tools-scratch
+        target: /tmp
+        volume: {nocopy: true}
+    healthcheck:
+      test: ["CMD", "python", "-m", "worker", "--socket", "/run/chat-tools/offline.sock", "--offline", "--chat-tools", "--check"]
+      interval: 20s
+      timeout: 8s
+      retries: 3
+
+volumes:
+  chat-tools-ipc:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,nr_inodes=32,uid=10002,gid=10001,mode=0750,nosuid,nodev,noexec,noswap"
+  chat-tools-scratch:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=136m,uid=10002,gid=10001,mode=0700,nosuid,nodev,noexec,noswap"

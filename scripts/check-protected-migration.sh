@@ -185,7 +185,10 @@ with closing(Database(candidate / source.name, candidate, cipher=keys)) as db:
     assert repo.owner(10)["enabled"] and repo.owner(20)["enabled"]
     assert db.recover() == 0
     assert [row[0] for row in db.connection.execute("SELECT status FROM jobs")] == ["uncertain"]
-    assert [json.loads(row[0]) for row in db.connection.execute("SELECT message_ids FROM deliveries")] == [[99]]
+    # Retain delivery position and job linkage, never the recipient's Telegram message IDs.
+    assert [(row[0], row[1], json.loads(row[2])) for row in db.connection.execute(
+        "SELECT d.piece,j.progress,d.message_ids FROM deliveries d JOIN jobs j ON d.job_id=j.id"
+    )] == [(0, 1, [])]
     assert db.connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     for owner in (10, 20):
         for label in ("original", "edited", "hidden"):

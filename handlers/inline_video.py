@@ -61,6 +61,9 @@ async def handle_inline(query: InlineQuery, app: Application) -> None:
     if not app.accepting:
         await query.answer([], cache_time=0, is_personal=True)
         return
+    extras = getattr(getattr(app, "chat_tools", None), "extras", None)
+    if extras is not None and await extras.inline_sounds(query):
+        return
     link = inline_link(query.query)
     if link is None:
         await query.answer(

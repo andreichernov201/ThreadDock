@@ -1,0 +1,353 @@
+"""Selected owner erasure through the explicitly mounted signed Mini App routes."""
+
+import hashlib
+import secrets
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from importlib.util import find_spec
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+from aiohttp import ClientTimeout
+from aiohttp.test_utils import TestClient, TestServer
+
+from archive import telegram_identity as telegram
+from archive.private_vault import AGE_MAGIC
+from archive.private_vault_enrollment import VaultAccessDenied
+from archive.private_vault_http_access import PRIVATE_VAULT_HTTP_ACCESS
+from archive.private_vault_media import CiphertextFile
+from archive.private_vault_owner_erasure_http import ACTION as CLEAR_ACTION
+from archive.private_vault_owner_erasure_http import PREFIX as CLEAR_PREFIX
+from archive.private_vault_owner_erasure_http import PROTOCOL as CLEAR_PROTOCOL
+from archive.private_vault_owner_erasure_http import private_vault_clear_routes
+from archive.private_vault_record_erasure_http import (
+    ACTION,
+    MAX_SELECTED_RECORDS,
+    PREFIX,
+    PROTOCOL,
+    private_vault_record_erasure_routes,
+)
+from prototypes.private_vault.attachment_store import CiphertextFiles, StagedAttachment, StoredAttachment
+from prototypes.private_vault.backup import DATABASE, VaultBackupError, backup_stopped, restore_paused
+from prototypes.private_vault.erasure_authority import ErasureAuthorityError, ErasureIntent, SQLiteErasureWitness
+from prototypes.private_vault.owner_erasure_requests import StoppedOwnerErasureRequests
+from prototypes.private_vault.timeline_read_adapter import SQLiteManagedCiphertextHistory
+from tests.private_vault_read_fixture import CiphertextReadFixture, record_id
+from tests.test_private_vault_read_http import FIRST, SECOND, public_recipient
+
+
+class SelectedVaultErasureTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        if find_spec("cryptography") is None:
+            self.skipTest("cryptography is not installed")
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        source, witness = self.root / "archive", self.root / "witness"
+        for directory in (source, witness):
+            directory.mkdir(mode=0o700)
+        self.fx = CiphertextReadFixture(source)
+        self.addCleanup(self.fx.close)
+        self.enterContext(patch.dict(telegram._PUBLIC_KEYS, self.fx.pin, clear=True))
+        self.db = self.fx.vault_db
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.key, self.lineage = secrets.token_bytes(32), uuid4().hex
+        self.witness = SQLiteErasureWitness(witness, source, lineage=self.lineage, authority_key=self.key)
+        self.objects = CiphertextFiles(source / "objects")
+        self.witness.bootstrap_stopped(self.db, author_key=self.fx.author_key)
+        with self.witness.fence() as genesis:
+            self.expected = genesis.checkpoint
+        self.sessions = {}
+        for context, key_char in ((FIRST, "q"), (SECOND, "p")):
+            uid = context["owner_id"]
+            self.fx.seed(context, public_recipient(), "age1pq1" + key_char * 1952)
+            self.sessions[uid] = self.fx.session(uid)
+        self.route = uuid4().hex
+        self.hidden = self.add_version(1, "Earlier private version", hidden=True)
+        self.visible = self.add_version(2, "Edited private version")
+        self.keep = self.fx.add(1, record_id(9), "Unrelated private message")
+        self.other = self.fx.add(2, self.visible.ref.record_id, "Same record identity in another vault")
+        self.redact_file = self.add_attachment(1, self.visible.ref)
+        self.keep_file = self.add_attachment(1, self.keep.ref)
+        self.other_file = self.add_attachment(2, self.other.ref)
+        self.requests = StoppedOwnerErasureRequests(
+            self.db, self.objects, self.witness, author_key=self.fx.author_key, expected_erasure=lambda: self.expected
+        )
+        self.managed = SQLiteManagedCiphertextHistory(
+            self.fx.history, witness=self.witness, expected_erasure=lambda: self.expected
+        )
+        app = self.fx.app(history=self.managed)
+        access = app[PRIVATE_VAULT_HTTP_ACCESS]
+        app.add_routes(private_vault_record_erasure_routes(access, self.requests))
+        app.add_routes(private_vault_clear_routes(access, self.requests))
+        client = TestClient(TestServer(app), timeout=ClientTimeout(total=10))
+        self.addAsyncCleanup(client.close)
+        await client.start_server()
+        self.client = client
+
+    def add_version(self, identity, message, *, hidden=False):
+        sealed = self.fx.add(1, record_id(identity), message, update_id=identity, edited=not hidden)
+        with self.db:
+            self.db.execute(
+                """INSERT INTO private_vault_live_history VALUES (?,?,?,?,?,?,?,?,?,1,?)""",
+                (
+                    sealed.ref.vault_id,
+                    sealed.ref.record_id,
+                    self.route,
+                    self.fx.now - 100,
+                    self.fx.now - 80,
+                    self.fx.now + 600,
+                    "initial" if hidden else "edit",
+                    identity,
+                    not hidden,
+                    len(sealed.ciphertext),
+                ),
+            )
+        return sealed
+
+    def add_attachment(self, owner, parent):
+        pair = self.fx.vault.paired_recipients_for_capture(owner)
+        child = pair.attachment.record_ref(uuid4().hex, parent.expires_at)
+        # Native age interoperability tests cover sealing; this file is opaque fixture ciphertext.
+        payload = AGE_MAGIC + secrets.token_bytes(32)
+        attachment = StoredAttachment(
+            child, parent.record_id, CiphertextFile(len(payload), hashlib.sha256(payload).hexdigest())
+        )
+        stage = self.objects.root / f"stage-{uuid4().hex}.part"
+        stage.touch(mode=0o600)
+        stage.write_bytes(payload)
+        self.fx.vault.paired_writes().append_attachment(
+            StagedAttachment(attachment, stage), self.objects, now=self.fx.now
+        )
+        stage.unlink()
+        with self.db:
+            self.db.execute(
+                "INSERT INTO private_vault_ordinary_captures VALUES (?,?)", (child.vault_id, child.record_id)
+            )
+        return self.objects.path(attachment)
+
+    @staticmethod
+    def context(scope=FIRST):
+        return {"vault_id": scope["vault_id"], "key_epoch": scope["key_epoch"], "consent_epoch": 1}
+
+    async def post(self, endpoint, *, status=200, owner=1, session=None, clear=False, **body):
+        session = session or self.sessions[owner]
+        prefix, protocol = (CLEAR_PREFIX, CLEAR_PROTOCOL) if clear else (PREFIX, PROTOCOL)
+        body = {"protocol": protocol, "init_data": session["init_data"]} | body
+        headers = {"Authorization": f"Bearer {session['token']}", "X-CSRF-Token": session["csrf"]}
+        async with self.client.post(f"{prefix}/{endpoint}", headers=headers, json=body) as response:
+            result = await response.json()
+            self.assertEqual(response.status, status)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            if status >= 400:
+                self.assertNotIn("confirmation", result)
+                self.assertNotIn("operation_id", result)
+            return result
+
+    async def prepare(self, records=None, **options):
+        return await self.post(
+            "prepare",
+            records=[self.visible.ref.record_id] if records is None else records,
+            **self.context(),
+            **options,
+        )
+
+    async def stage(self):
+        plan = await self.prepare()
+        self.assertEqual((plan["action"], plan["records"], plan["attachments"]), (ACTION, 2, 1))
+        accepted = await self.post("confirm", action=ACTION, confirmation=plan["confirmation"], status=202)
+        self.assertEqual(accepted["state"], "requested")
+        return accepted["operation_id"]
+
+    def snapshot(self, name):
+        bundle = self.root / name
+        digest = backup_stopped(
+            self.db,
+            self.objects,
+            bundle,
+            applied_erasure=self.expected,
+            erasure_fence=self.witness.fence,
+            author_key=self.fx.author_key,
+        )
+        return bundle, digest
+
+    def restore(self, snapshot, name):
+        target = self.root / name
+        restore_paused(
+            snapshot[0],
+            target,
+            trusted_digest=snapshot[1],
+            erasure_fence=lambda: self.witness.fence(expected=self.expected),
+            author_key=self.fx.author_key,
+        )
+        return target
+
+    def apply(self, *, witness=None):
+        receipt = (witness or self.witness).replay_stopped(
+            self.db, self.objects, author_key=self.fx.author_key, now=self.fx.now + 20
+        )
+        self.expected = receipt.checkpoint
+        return receipt
+
+    def current_ids(self, owner=1):
+        vault_id = self.fx.vault.paired_status(owner).vault_id
+        return {
+            row[0]
+            for row in self.db.execute("SELECT record_id FROM private_vault_records_v2 WHERE vault_id=?", (vault_id,))
+        }
+
+    async def test_standard_app_does_not_mount_selected_erasure(self):
+        app = self.fx.app(mounted=False)
+        endpoint = f"{PREFIX}/prepare"
+        self.assertNotIn(endpoint, {resource.canonical for resource in app.router.resources()})
+        client = TestClient(TestServer(app), timeout=ClientTimeout(total=10))
+        self.addAsyncCleanup(client.close)
+        await client.start_server()
+        session = self.sessions[1]
+        headers = {"Authorization": f"Bearer {session['token']}", "X-CSRF-Token": session["csrf"]}
+        async with client.post(endpoint, headers=headers, json={}) as response:
+            self.assertEqual(response.status, 404)
+
+    async def test_confirmation_expands_linked_history_removes_only_selected_files_and_rejects_old_backup(self):
+        old = self.snapshot("before")
+        # A regular unrelated orphan is out of this request's exact object set.
+        orphan = self.objects.root / f"{FIRST['vault_id']}-{uuid4().hex}.age"
+        orphan.write_bytes(b"Unrelated synthetic object")
+        request = await self.stage()
+        self.assertTrue(self.redact_file.exists())
+        with self.assertRaises(VaultBackupError):
+            self.restore(old, "pending")
+        with self.assertRaises(VaultAccessDenied), self.managed.view(1):
+            self.fail("A pending erasure must stop reads")
+        previous = self.fx.vault.paired_status(1)
+        self.assertEqual(self.apply().request_id, request)
+        self.assertEqual(self.fx.vault.paired_status(1), previous)
+        self.assertEqual(self.current_ids(), {self.keep.ref.record_id})
+        self.assertEqual(self.current_ids(2), {self.other.ref.record_id})
+        self.assertFalse(self.redact_file.exists())
+        self.assertTrue(self.keep_file.exists() and self.other_file.exists() and orphan.exists())
+        orphan.unlink()
+        with self.assertRaises(VaultBackupError):
+            self.restore(old, "stale")
+        fresh = self.restore(self.snapshot("after"), "restored")
+        with closing(sqlite3.connect(fresh / DATABASE)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM private_vault_record_exclusions").fetchone()[0], 4)
+            self.assertEqual(db.execute("SELECT sum(capture_enabled) FROM private_vaults").fetchone()[0], 0)
+        self.assertEqual(
+            {path.name for path in (fresh / "objects").iterdir()}, {self.keep_file.name, self.other_file.name}
+        )
+
+    async def test_no_cross_owner_or_hidden_selection_and_no_repurposing_the_confirmation(self):
+        foreign = self.fx.add(2, record_id(11), "Different vault")
+        await self.prepare([foreign.ref.record_id], status=403)
+        await self.prepare([self.hidden.ref.record_id], status=403)
+        await self.prepare([self.visible.ref.record_id] * 2, status=400)
+        await self.prepare([uuid4().hex for _ in range(MAX_SELECTED_RECORDS + 1)], status=400)
+        plan = await self.prepare()
+        token = plan["confirmation"]
+        await self.post("confirm", owner=2, action=ACTION, confirmation=token, status=403)
+        await self.post("confirm", session=self.fx.session(1), action=ACTION, confirmation=token, status=403)
+        await self.post("confirm", clear=True, action=CLEAR_ACTION, confirmation=token, status=403)
+        await self.post("confirm", action=CLEAR_ACTION, confirmation=token, status=400)
+        with self.witness.fence() as head:
+            self.assertEqual(head.checkpoint, self.expected)
+        self.assertTrue(self.redact_file.exists())
+
+    async def test_selection_growing_before_confirmation_is_not_silently_deleted(self):
+        plan = await self.prepare()
+        extra = self.add_version(3, "Newer private version")
+        await self.post("confirm", action=ACTION, confirmation=plan["confirmation"], status=403)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM private_vault_clear_pending").fetchone())
+        self.assertIn(extra.ref.record_id, self.current_ids())
+        self.assertTrue(self.redact_file.exists())
+
+    async def test_process_exit_after_unlink_resumes_same_intent_and_refuses_a_stale_witness(self):
+        old = self.snapshot("before_crash")
+        operation = await self.stage()
+        code = """
+import os, sqlite3, sys
+from pathlib import Path
+from prototypes.private_vault.attachment_store import CiphertextFiles
+from prototypes.private_vault.erasure_authority import SQLiteErasureWitness
+class ExitAfterUnlink(CiphertextFiles):
+    def selected_stopped(self, vault_id, receipts, *, unlink):
+        super().selected_stopped(vault_id, receipts, unlink=unlink)
+        if unlink:
+            os._exit(73)
+root = Path(sys.argv[1])
+archive = root / 'archive'
+with sqlite3.connect(archive / 'synthetic-vault.sqlite3') as db:
+    db.execute('PRAGMA foreign_keys=ON')
+    SQLiteErasureWitness(root / 'witness', archive, lineage=sys.argv[2], authority_key=bytes.fromhex(sys.argv[3])) \
+        .replay_stopped(db, ExitAfterUnlink(archive / 'objects'),
+                        author_key=bytes.fromhex(sys.argv[4]), now=int(sys.argv[5]))
+"""
+        ran = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                code,
+                str(self.root),
+                self.lineage,
+                self.key.hex(),
+                self.fx.author_key.hex(),
+                str(self.fx.now + 20),
+            ],
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        self.assertEqual(ran.returncode, 73, ran.stderr.decode())
+        self.assertFalse(self.redact_file.exists())
+        self.assertEqual(self.current_ids(), {self.keep.ref.record_id})
+        restarted = SQLiteErasureWitness(
+            self.root / "witness", self.root / "archive", lineage=self.lineage, authority_key=self.key
+        )
+        with self.assertRaises(ErasureAuthorityError), restarted.fence():
+            self.fail("Erasure acknowledgment may not appear before file cleanup and commit")
+        with self.assertRaises(VaultBackupError):
+            self.restore(old, "old_during_replay")
+        self.assertEqual(self.apply(witness=restarted).request_id, operation)
+        self.assertIsNone(
+            restarted.replay_stopped(self.db, self.objects, author_key=self.fx.author_key, now=self.fx.now + 21)
+        )
+        self.assertTrue(self.keep_file.exists() and self.other_file.exists())
+
+    async def test_tampered_row_with_current_marker_fails_managed_read_and_backup(self):
+        original = tuple(
+            self.db.execute(
+                "SELECT * FROM private_vault_records_v2 WHERE vault_id=? AND record_id=?",
+                (FIRST["vault_id"], self.visible.ref.record_id),
+            ).fetchone()
+        )
+        await self.stage()
+        self.apply()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "was erased"), self.db:
+            self.db.execute("INSERT INTO private_vault_records_v2 VALUES (?,?,?,?,?,?,?,?)", original)
+        # Model a corrupt imported index with its ordinary marker unchanged.
+        with self.db:
+            self.db.execute(
+                "DELETE FROM private_vault_record_exclusions WHERE (vault_id,kind,identity)=(?,'record',?)",
+                (FIRST["vault_id"], self.visible.ref.record_id),
+            )
+            self.db.execute("INSERT INTO private_vault_records_v2 VALUES (?,?,?,?,?,?,?,?)", original)
+        with self.assertRaisesRegex(VaultAccessDenied, "erasure"):
+            with self.managed.view(1) as view:
+                await view.read(view.scope(1), after="", limit=10, now=self.fx.now + 21)
+        with self.assertRaisesRegex(VaultBackupError, "record erasure"):
+            self.snapshot("corrupt")
+
+    async def test_expiry_runs_separately_and_only_removes_due_records(self):
+        # The effective time is based on the immutable sealed receipt, not a settings edit.
+        expired = self.visible.ref.expires_at
+        self.assertIsNotNone(expired)
+        later = self.fx.add(1, record_id(15), "Later retained message", born=self.fx.now + 62, live=True)
+        signed = self.witness.sign(ErasureIntent(uuid4().hex, self.expected.sequence, "expiry-through", expired))
+        self.witness.apply_stopped(signed, self.db, self.objects, author_key=self.fx.author_key, now=expired)
+        self.assertEqual(self.current_ids(), {later.ref.record_id})
+        self.assertFalse(self.redact_file.exists())
+        self.assertEqual(self.fx.vault.paired_status(1).retention_seconds, 600)

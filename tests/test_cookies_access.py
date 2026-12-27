@@ -92,7 +92,7 @@ class CookieAccessTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         async def convert(source, directory):
             return Asset(source.name, "video"), True
 
-        self.app.pipeline.tools.compatible_video = AsyncMock(side_effect=convert)
+        self.app.pipeline.local.tools.compatible_video = AsyncMock(side_effect=convert)
         with patch("services.ytdlp.SafeProxy") as proxy, patch("services.ytdlp.run_process", side_effect=run):
             proxy.return_value.__aenter__.return_value = SimpleNamespace(url="http://guard")
             first, second = await asyncio.gather(
@@ -157,7 +157,7 @@ class CookieAccessTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             proxy.return_value.__aenter__.return_value = SimpleNamespace(url="http://guard")
             run.return_value = ProcessResult(1, b"", b"401")
             for scope in (None, local):
-                gallery = GalleryAdapter(self.settings, None, self.app.pipeline.tools, scope=scope)
+                gallery = GalleryAdapter(self.settings, None, self.app.pipeline.local.tools, scope=scope)
                 with self.assertRaises(MediaError):
                     await gallery.download(normalize_url("https://www.instagram.com/p/example/"), self.root)
                 self.assertEqual("--cookies" in run.await_args.args[0], scope is not None)

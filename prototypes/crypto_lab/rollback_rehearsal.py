@@ -1,5 +1,6 @@
 """GitHub-hosted CI fixture only. Evaluate an offline selection, never mount, restore or route a service."""
 
+import hashlib
 import json
 import os
 import re
@@ -103,14 +104,15 @@ def observe(root: Path, generation: int, *, expect_delta: bool) -> str:
         require(size == len(expected) and files[name][0] == store.stored_size(size))
         require(store.verify_existing(db) == 1 and b"".join(store.read_range(ref)) == expected)
         require(not db.execute("SELECT 1 FROM archive_media_cache").fetchone())
-        jobs = [("job", "uncertain")]
+        original = "sha256:" + hashlib.sha256(b"job").hexdigest()
+        jobs = [(original, "uncertain")]
         if expect_delta:
-            jobs.append(("synthetic-after-cutover", "queued"))
+            jobs.append(("sha256:" + hashlib.sha256(b"synthetic-after-cutover").hexdigest(), "queued"))
         require(db.execute("SELECT request_key,status FROM jobs ORDER BY id").fetchall() == jobs)
         receipts = db.execute(
-            "SELECT j.request_key,d.piece,d.message_ids FROM deliveries d JOIN jobs j ON j.id=d.job_id"
+            "SELECT j.request_key,d.piece,j.progress,d.message_ids FROM deliveries d JOIN jobs j ON j.id=d.job_id"
         ).fetchall()
-        require(len(receipts) == 1 and receipts[0][:2] == ("job", 0) and json.loads(receipts[0][2]) == [99])
+        require(len(receipts) == 1 and receipts[0][:3] == (original, 0, 1) and json.loads(receipts[0][3]) == [])
     require(files == vault._inventory(tree, working_metadata=after) and before == after)
     return vault.fingerprint(files)
 

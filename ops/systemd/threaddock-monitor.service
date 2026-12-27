@@ -1,0 +1,21 @@
+[Unit]
+Description=Collect private ThreadDock health metrics
+After=docker.service
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/threaddock-collect-metrics.py --output /var/lib/threaddock-monitor/threaddock.prom
+StateDirectory=threaddock-monitor
+StateDirectoryMode=0750
+UMask=0027
+TimeoutStartSec=30s
+MemoryMax=64M
+TasksMax=32
+Nice=10
+PrivateTmp=true
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true

@@ -9,6 +9,7 @@ FEED_CATEGORIES = {
     "profile": ("profile",),
 }
 CATEGORY_BY_KIND = {kind: category for category, kinds in FEED_CATEGORIES.items() for kind in kinds if kind != category}
+FEED_KINDS = repr(tuple(kind for kinds in FEED_CATEGORIES.values() for kind in kinds))
 
 # Shared by Core and offline preparation. The SQL predicate expects archive_messages AS m.
 RECORD_KINDS = repr(
