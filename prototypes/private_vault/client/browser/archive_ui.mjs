@@ -50,7 +50,7 @@ function profile(value) {
 
 // Uses the old archive's tab/carousel/card classes. All displayed data comes
 // from the owner-bound, in-memory Vault timeline. No legacy transport is used.
-export function accountArchive(root, el, accessLost, { media, exclude, locale, lock }) {
+export function accountArchive(root, el, accessLost, { media, exclude, locale, lock, hasPin }) {
   const frame = element("div", "shell vault-archive-shell");
   const main = element("main", "main");
   const top = element("header", "topbar");
@@ -76,6 +76,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   const chats = element("select");
   chats.id = "archive-chat";
   searchForm.append(searchWrap, chats);
+  const feedActions = element("div", "top-actions");
   const dateForm = element("div", "feed-period");
   const hint = element("p", "muted vault-archive-scope");
   const searchAll = button("", "button subtle");
@@ -97,7 +98,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   const details = element("div");
   details.id = "archive-vault-details";
   dialog.append(details);
-  pages.feed.append(controls, searchForm, dateForm, hint, searchAll, feed);
+  pages.feed.append(controls, searchForm, dateForm, feedActions, hint, searchAll, feed);
   pages.gallery.append(gallery);
   pages.stats.append(scanStats, stats);
   pagination.append(pageStatus, next);
@@ -145,6 +146,8 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     controls.setAttribute("aria-label", c.FILTERS);
     controls.replaceChildren(...["all", ...archiveCategories, "favorites"].map((key) => {
       const control = button(key === "all" ? c.ALL_EVENTS : key === "favorites" ? c.FAVORITES : c.EVENT_NAMES[key], "filter");
+      // The old filter bar styles only the count as a muted span.
+      control.replaceChildren(control.textContent);
       control.dataset.mode = key;
       control.append(element("span", "filter-count"));
       control.onclick = () => { mode = key; changedSearch(); };
@@ -213,7 +216,9 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   }
 
   function eventCard(event) {
-    const c = copy(), name = event.title || c.CONVERSATION;
+    const c = copy(), title = event.title || c.CONVERSATION;
+    const name = event.version?.username ? title + " · @" + event.version.username : title;
+    const searching = Boolean(search.value.trim());
     const card = element("div", "event-entry");
     const control = button("", "event-row");
     control.replaceChildren();
@@ -221,10 +226,10 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     const avatar = element("span", "event-avatar avatar c" + Math.abs((event.chat ?? 0) % 5));
     const letters = element("span", "", initials(name));
     letters.setAttribute("aria-hidden", "true");
-    const label = messageLabel(event);
-    const glyph = element("span", "event-mark " + event.category);
+    const label = searching ? c.SEARCH_RESULTS : messageLabel(event);
+    const glyph = element("span", "event-mark " + (searching ? "search" : event.kind));
     glyph.title = label;
-    glyph.append(element("span", "sr-only", label), archiveIcon(eventIcons[event.category]));
+    glyph.append(element("span", "sr-only", label), archiveIcon(searching ? "chats" : event.kind === "reply_media" ? "file" : eventIcons[event.category]));
     avatar.append(letters, glyph);
     const body = element("span", "event-main");
     const heading = element("span", "event-line");
@@ -439,18 +444,23 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     const c = copy(), data = archiveData(model);
     title.textContent = c[tabs[active]];
     actions.replaceChildren();
-    const addAction = (label, icon, handle, expanded) => {
+    feedActions.replaceChildren();
+    const addAction = (label, icon, handle, expanded, target = actions) => {
       const action = button(label, "icon-button round" + (expanded ? " on" : ""), icon);
       if (expanded !== undefined) action.setAttribute("aria-expanded", String(expanded));
       action.onclick = handle;
-      actions.append(action);
+      target.append(action);
     };
     if (active === "feed") {
       addAction(c.FILTERS, "filter", () => { filtersOpen = !filtersOpen; render(); }, filtersOpen);
       addAction(c.SEARCH, "search", () => { searchOpen = !searchOpen; render(); if (searchOpen) search.focus(); }, searchOpen);
     }
-    addAction(c.REFRESH, "feed", refresh);
-    addAction(c.LOCK_APP, "lock", lock);
+    // Keep the original two feed controls. Extra actions remain available
+    // in the expanded toolbar, with one-tap lock whenever a PIN is set.
+    const extra = active === "feed" ? feedActions : actions;
+    addAction(c.REFRESH, "feed", refresh, undefined, extra);
+    addAction(c.LOCK_APP, "lock", lock, undefined, hasPin() ? actions : extra);
+    feedActions.hidden = !filtersOpen;
     for (const control of nav.children) {
       const chosen = control.dataset.view === active;
       control.classList.toggle("active", chosen);
@@ -702,6 +712,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     hide,
     refresh,
     updateState(state) { captureState = state; renderState(state); },
+    updateLock: render,
     openSettings: () => navigate("settings"),
   };
 }

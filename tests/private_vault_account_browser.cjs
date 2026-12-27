@@ -73,6 +73,8 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     await screenshot(other, "desktop");
     await other.setViewportSize({width: 375, height: 812});
     await screenshot(other, "mobile");
+    assert.equal(await other.locator(".vault-archive-shell .topbar button:visible").count(), 2);
+    assert.equal(await other.locator('[data-mode="all"]').evaluate((el) => el.firstChild.nodeType), 3);
     assert.ok(await other.locator("#vault-restore").isHidden());
     assert.ok(await other.locator("#vault-create").isHidden());
     assert.ok(!sent.join("").includes([...storage.values()][0]));
@@ -327,6 +329,7 @@ test("the old feed projects real encrypted legacy events, order, chat filters an
     assert.equal(await rows.count(), 2);
     await rows.first().getByText("Бот не получил содержимое сообщения.", { exact: true }).waitFor();
     assert.ok((await rows.first().innerText()).includes("Бот не получил содержимое сообщения."));
+    assert.ok((await rows.first().innerText()).includes("After · @after"));
     await screenshot(page, "history-events");
     await page.setViewportSize({ width: 1080, height: 812 });
     await screenshot(page, "history-events-desktop");

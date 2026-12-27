@@ -44,7 +44,7 @@ function mountCandidate(root) {
       });
     },
   }) : null;
-  const timelineOptions = { exclude: privacy?.exclude, media, locale: () => locale, lock: lockArchive };
+  const timelineOptions = { hasPin: () => login?.hasPin, exclude: privacy?.exclude, media, locale: () => locale, lock: lockArchive };
   const timeline = account
     ? accountArchive(root, el, accessLost, timelineOptions)
     : timelinePanel(el("timeline"), accessLost, timelineOptions);
@@ -62,6 +62,7 @@ function mountCandidate(root) {
     run, login: () => login,
     changed(hasPin) {
       login.hasPin = hasPin;
+      timeline.updateLock();
       vault.invalidateProof();
       scheduleLock();
       report("ready", "READY");

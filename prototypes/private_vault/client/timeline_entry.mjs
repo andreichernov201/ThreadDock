@@ -210,6 +210,7 @@ export function timelineVersion(ref, capture) {
     sent_at,
     changed_at,
     title,
+    ...(boundedText(capture.username, 500) && capture.username && { username: capture.username }),
     outgoing,
     body: payload.body,
     protected: payload.protected,

@@ -3054,9 +3054,6 @@ dialog[open] {
 [data-account] .vault-security + h2 svg {
   color: var(--red);
 }
-.vault-archive-shell .event-row {
-  line-height: 1.45;
-}
 @media (prefers-reduced-motion: no-preference) {
   .vault-archive-shell :is(.button, .bottom-nav button, .filter, .event-row) {
     transition: background-color 160ms ease, color 160ms ease, transform 120ms
