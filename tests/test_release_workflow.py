@@ -292,7 +292,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_macos_diagnostics_keep_discovery_and_the_job_cap(self):
         compatibility = WORKFLOW.read_text(encoding="utf-8").split("\n  compatibility:\n", 1)[1]
         compatibility = compatibility.split("\n  test:\n", 1)[0]
-        self.assertIn("timeout-minutes: 15", compatibility)
+        self.assertIn("timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 30 || 15 }}", compatibility)
         self.assertIn(
             "if: runner.os == 'macOS'\n        run: uv run --locked python scripts/check.py --diagnose-hangs",
             compatibility,

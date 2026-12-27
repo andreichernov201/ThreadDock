@@ -83,6 +83,21 @@ def _file_stamp(info: os.stat_result) -> tuple:
     return info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _path_stamp(path: Path) -> tuple:
+    info = path.lstat()
+    if os.name != "nt":
+        return _file_stamp(info)
+    # Windows path and handle metadata can differ. Compare both handles
+    # using fstat, and independently reject redirects or path changes.
+    if not stat.S_ISREG(info.st_mode) or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError("Invalid private attachment path")
+    with path.open("rb") as current:
+        stamp = _file_stamp(os.fstat(current.fileno()))
+        if _file_stamp(path.lstat()) != _file_stamp(info):
+            raise ValueError("Private attachment changed while open")
+        return stamp
+
+
 class PinnedCiphertextFile:
     def __init__(self, path: Path, stream: BinaryIO, size: int):
         self._path, self._stream = path, stream
@@ -93,10 +108,7 @@ class PinnedCiphertextFile:
         self._check()
 
     def _check(self) -> None:
-        if (
-            _file_stamp(os.fstat(self._stream.fileno())) != self._stamp
-            or _file_stamp(self._path.lstat()) != self._stamp
-        ):
+        if _file_stamp(os.fstat(self._stream.fileno())) != self._stamp or _path_stamp(self._path) != self._stamp:
             raise ValueError("Private attachment changed while open")
 
     def read(self, size: int) -> bytes:
@@ -228,7 +240,9 @@ class CiphertextFiles:
         selected = []
         for record_id, receipt in receipts:
             path = local_path(self.root, _object_name(vault_id, record_id))
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            flags = (
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+            )
             try:
                 fd = os.open(path, flags)
             except FileNotFoundError:
@@ -245,7 +259,7 @@ class CiphertextFiles:
                 selected.append((path, _file_stamp(os.fstat(stream.fileno()))))
         if unlink:
             for path, stamp in selected:
-                if _file_stamp(path.lstat()) != stamp:
+                if _path_stamp(path) != stamp:
                     raise ValueError("Selected private attachment changed before erasure")
                 path.unlink()
             sync_directory(self.root)

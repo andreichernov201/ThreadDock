@@ -1018,10 +1018,12 @@ class EncryptedCoreTests(ArchiveFixture, unittest.TestCase):
         import asyncio
         import os
         from contextlib import closing
+        from functools import partial
         from unittest.mock import AsyncMock, patch
 
         import main
         from archive.encrypted_blobs import EncryptedBlobs
+        from archive.vault_runtime import VaultRuntime
         from core.models import Asset, MediaBundle
         from services.runtime import check_configuration
 
@@ -1031,6 +1033,8 @@ class EncryptedCoreTests(ArchiveFixture, unittest.TestCase):
             get_webhook_info=AsyncMock(return_value=SimpleNamespace(url="")),
             session=SimpleNamespace(close=AsyncMock()),
         )
+        age = Path(os.environ["VAULT_AGE"]).resolve()
+        assets = Path(os.environ["VAULT_CANDIDATE_DIR"]).resolve()
         handlers = []
 
         async def stop_after_composition(*args):
@@ -1040,7 +1044,13 @@ class EncryptedCoreTests(ArchiveFixture, unittest.TestCase):
             self.assertEqual(app.pipeline.work.parent, self.scratch)
             self.assertEqual(app.database.data_root, self.scratch)
             self.assertEqual(app.archive.blob_store.scratch, self.scratch)
-            self.assertEqual(len(app.archive.repository.search(10, "encryptedstartup")["items"]), 1)
+            self.assertIsInstance(app.archive.vault_runtime, VaultRuntime)
+            db = app.database.connection
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM archive_search").fetchone()[0], 0)
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM archive_versions WHERE body=?", ("encryptedstartup",)).fetchone()[0],
+                1,
+            )
             directory = self.scratch / "cache" / "fixture"
             directory.mkdir()
             (directory / "video.mp4").write_bytes(b"fixture")
@@ -1059,10 +1069,11 @@ class EncryptedCoreTests(ArchiveFixture, unittest.TestCase):
                 await asyncio.gather(task, return_exceptions=True)
             raise RuntimeError("end synthetic startup")
 
-        # Keep actual tmpfs and SQLCipher; only the dedicated-mount gate is simulated.
+        # Exercise real SQLCipher and Vault startup with the CI artifacts outside the image.
         with (
             patch.dict(os.environ, self.env | {"BOT_TOKEN": self.settings.token}, clear=True),
             patch("services.secure_storage.require_media_scratch", return_value=self.scratch),
+            patch("archive.vault_runtime.VaultRuntime", partial(VaultRuntime, age=age, assets=assets)),
             patch("main.Bot", return_value=bot),
             patch("main.AiohttpSession"),
             patch("main.configure_logging"),

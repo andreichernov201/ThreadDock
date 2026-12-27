@@ -95,7 +95,8 @@ jobs:
       group: compatibility-${{ matrix.os }}-${{ matrix.python }}-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # Intel macOS compiles cryptography from source on a cold uv cache.
+    timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 30 || 15 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -206,6 +207,15 @@ jobs:
           export VAULT_AGE
           test "$("$VAULT_AGE" --version)" = v1.4.0
           test -x "${VAULT_AGE%/*}/age-keygen"
+          client=prototypes/private_vault/client
+          npm --prefix "$client" ci --ignore-scripts --include=dev --include=optional --no-audit --no-fund
+          npm --prefix "$client" audit --audit-level=high
+          export VAULT_CANDIDATE_DIR="$RUNNER_TEMP/private-vault-candidate"
+          npm --prefix "$client" run build:candidate -- "$VAULT_CANDIDATE_DIR"
+          VAULT_CANDIDATE_SHA256="$(sha256sum -- "$VAULT_CANDIDATE_DIR/manifest.json" | cut -d' ' -f1)"
+          printf '%s\n' "$VAULT_CANDIDATE_SHA256" > "$VAULT_CANDIDATE_DIR/manifest.sha256"
+          printf 'VAULT_CANDIDATE_DIR=%s\nVAULT_CANDIDATE_SHA256=%s\n' \
+            "$VAULT_CANDIDATE_DIR" "$VAULT_CANDIDATE_SHA256" >> "$GITHUB_ENV"
           suites=(prototypes.crypto_lab.test_crypto prototypes.crypto_lab.test_protected_backup
                   prototypes.crypto_lab.test_protected_migrate tests.test_storage_keys
                   tests.test_telegram_identity tests.test_private_vault_http.SignedPrivateVaultTests
@@ -226,12 +236,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          client=prototypes/private_vault/client
-          npm --prefix "$client" ci --ignore-scripts --include=dev --include=optional --no-audit --no-fund
-          npm --prefix "$client" audit --audit-level=high
-          export VAULT_CANDIDATE_DIR="$RUNNER_TEMP/private-vault-candidate"
-          npm --prefix "$client" run build:candidate -- "$VAULT_CANDIDATE_DIR"
-          VAULT_CANDIDATE_SHA256="$(sha256sum -- "$VAULT_CANDIDATE_DIR/manifest.json" | cut -d' ' -f1)"
           VAULT_CHROMIUM="$(node -p 'require("playwright").chromium.executablePath()')"
           export VAULT_CANDIDATE_SHA256 VAULT_CHROMIUM PLAYWRIGHT_CHROMIUM_EXECUTABLE="$VAULT_CHROMIUM"
           test -x "$VAULT_CHROMIUM"

@@ -108,7 +108,7 @@ wrong keys and plaintext input in SQLCipher mode all fail closed (exit 1;
 `--metrics` prints only `threaddock_ready 0` for these failures). A version
 selects a trusted file; this does not authenticate the generation of a volume.
 
-Run against synthetic data, with FFmpeg and its WebP encoder available:
+Prepare [the Vault client and age](crypto-lab.md#как-воспроизвести) first. Run the synthetic tests with FFmpeg and its WebP encoder available.
 
     uv run --locked --python 3.13 --group crypto-lab python -m unittest -v prototypes.crypto_lab.test_crypto tests.test_storage_keys tests.test_health_metrics tests.test_architecture tests.test_database tests.test_blob_store
 

@@ -205,7 +205,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends age \
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv PATH="/opt/venv/bin:$PATH"
 COPY pyproject.toml uv.lock ./
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
-    uv sync --locked --only-group crypto-lab --no-install-project --no-build --no-python-downloads
+    uv lock --check --offline --no-python-downloads \
+    && uv sync --frozen --only-group crypto-lab --no-install-project --no-build --no-python-downloads
 COPY scripts/backup.py scripts/restore.py scripts/protected_backup.py scripts/protected_migrate.py scripts/
 COPY core/paths.py core/
 COPY archive/blobs.py archive/categories.py archive/encrypted_blobs.py archive/
