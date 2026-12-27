@@ -579,7 +579,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     const running = start("feed");
     try {
       const result = await scanArchive(running.view, {
-        pace, signal: running.controller.signal, mode: "feed", budget: 12,
+        pace, signal: running.controller.signal, mode: "feed", budget: active === "feed" ? 32 : 1,
         step(page, index) {
           updatePage(page);
           if (!index || !page.more || index % 4 === 3) render();

@@ -93,9 +93,12 @@ async def operation(fixture: AttachmentReadFixture, body: dict) -> dict:
         while now <= fixture.vault.paired_status(owner).capture_after:
             await asyncio.sleep(0.1)
             now = int(time.time())
-        for index in range(275):
+        count = body.get("records", 275)
+        if count not in {275, 788}:
+            raise ValueError("Invalid fixture history count")
+        for index in range(count):
             # An opaque record cursor does not encode the event's chronology.
-            rank = (index * 73) % 275
+            rank = (index * 73) % count
             fixture.add(owner, record_id(1000 + index), f"Scoped history {rank:03}", born=now + rank, live=True)
     elif action == "erase-author":
         fixture.erase_author(ERASED_AUTHOR)

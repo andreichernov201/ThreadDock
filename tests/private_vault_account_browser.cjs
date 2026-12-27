@@ -350,14 +350,15 @@ test("the old feed projects real encrypted legacy events, order, chat filters an
   }
 });
 
-test("the complete signed feed sorts 275 retained rows by event time, not encrypted cursor order", async () => {
+test("the complete signed feed sorts retained rows by event time, not encrypted cursor order", async () => {
+  const count = process.env.VAULT_ACCEPTANCE_HISTORY_ROWS === "788" ? 788 : 275;
   const { server, browser, open, screenshot } = await accountFixture();
   try {
     const first = await open(375);
     await first.locator("#vault-create").click();
     await tab(first, "feed").waitFor();
     await first.close();
-    await server.send({ op: "multi-page-history", owner: 41 });
+    await server.send({ op: "multi-page-history", owner: 41, records: count });
     const dataRequests = [];
     const page = await open(375, async (page) => page.on("request", (request) => {
       if (new URL(request.url()).pathname === "/api/private-vault/v2/timeline/page") {
@@ -368,17 +369,17 @@ test("the complete signed feed sorts 275 retained rows by event time, not encryp
       }
     }));
     const rows = page.locator("#archive-vault-feed .event-text");
-    await rows.nth(274).waitFor({ timeout: 30000 });
-    assert.equal(await rows.count(), 275);
-    const expected = Array.from({ length: 275 }, (_, index) => "Scoped history " + String(274 - index).padStart(3, "0"));
+    await rows.nth(count - 1).waitFor({ timeout: count === 788 ? 90000 : 30000 });
+    assert.equal(await rows.count(), count);
+    const expected = Array.from({ length: count }, (_, index) => "Scoped history " + String(count - 1 - index).padStart(3, "0"));
     assert.deepEqual(await rows.allTextContents(), expected);
-    assert.ok(dataRequests.length >= 9);
-    await screenshot(page, "history-complete-275");
+    assert.ok(dataRequests.length >= Math.ceil(count / 32));
+    await screenshot(page, "history-complete-" + count);
     await page.getByRole("button", { name: "Поиск", exact: true }).click();
     await page.locator("#global-search").fill("Scoped history 000");
     assert.deepEqual(await rows.allTextContents(), ["Scoped history 000"]);
     await tab(page, "stats").click();
-    assert.equal(await page.locator(".vault-stats .insight-metric strong").first().innerText(), "275");
+    assert.equal(await page.locator(".vault-stats .insight-metric strong").first().innerText(), String(count));
     assert.ok(await page.locator(".vault-stats .insight-note").innerText().then((text) => text.includes("по всем доступным")));
   } finally {
     await browser.close();
