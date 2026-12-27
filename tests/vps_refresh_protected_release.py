@@ -62,6 +62,32 @@ class ProtectedRefreshTests(unittest.TestCase):
                 self.assertEqual(payload["services"][service]["labels"][COMMIT_LABEL], "pinned")
                 self.assertEqual(payload["services"][service]["restart"], "no")
 
+    def test_account_module_must_match_verified_container_before_publication(self):
+        with tempfile.TemporaryDirectory() as folder:
+            release = Path(folder)
+            (release / "archive/web").mkdir(parents=True)
+            (release / "archive/vault_runtime.py").touch()
+            (release / "archive/web/style.css").write_bytes(b"body{}")
+            digest = "d" * 64
+            url = "https://archive.example.org/assets/style.css"
+            style = io.BytesIO(b"body{}")
+            style.url = url
+            with (
+                patch.object(refresh, "check_public_app", return_value=digest),
+                patch.object(
+                    refresh, "inspect", return_value=("core", "", "", {}, "", {COMMIT_LABEL: release.name}, [])
+                ),
+                patch.object(
+                    refresh, "docker", return_value=f"{digest}  /opt/vault/client/vault-client.mjs\n".encode()
+                ) as docker,
+                patch.object(refresh, "urlopen", return_value=style) as read,
+            ):
+                refresh.public_check("https://archive.example.org", release)
+                read.assert_called_once_with(url, timeout=15)
+                docker.return_value = b"unexpected"
+                with self.assertRaises(ValueError):
+                    refresh.public_check("https://archive.example.org", release)
+
     def test_https_is_retried_after_core_replacement(self):
         release = Path("/releases/pinned")
         with (

@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 JAVASCRIPT_TYPES = {"text/javascript", "application/javascript"}
 
 
-def check_public_app(origin: str) -> None:
+def check_public_app(origin: str) -> str | None:
     parsed = urlsplit(origin)
     if parsed.scheme != "https" or not parsed.hostname or parsed.path not in {"", "/"}:
         raise ValueError("Set ARCHIVE_DOMAIN or an HTTPS ARCHIVE_PUBLIC_URL")
@@ -45,7 +45,7 @@ def check_public_app(origin: str) -> None:
             with error:
                 if error.code != 401 or error.url != url:
                     raise ValueError("Vault authentication check failed") from error
-        return
+        return hashlib.sha256(entry).hexdigest()
     if b"/assets/app.js" not in page:
         raise ValueError("Mini App HTML is unavailable")
     entry = read("/assets/app.js", JAVASCRIPT_TYPES)

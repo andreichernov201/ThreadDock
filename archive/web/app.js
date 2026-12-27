@@ -363,7 +363,9 @@ async function bootstrap(meta) {
   }
   if (S.owner.private_archive_pending) {
     tg?.BackButton?.hide();
-    root.innerHTML = `<div class="boot"><section class="activation"><h1>Private Vault</h1><p>${e(COPY.PRIVATE_ARCHIVE_PENDING)}</p></section></div>`;
+    root.innerHTML = `<div class="boot"><section class="activation"><h1>${
+      e(COPY.ARCHIVE)
+    }</h1><p>${e(COPY.PRIVATE_ARCHIVE_PENDING)}</p></section></div>`;
     return;
   }
   if (!S.owner.enabled) {

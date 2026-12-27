@@ -158,8 +158,20 @@ def start(release, model, restart_policy):
 
 
 def public_check(origin, release):
-    check_public_app(origin)
-    for name in ("app.js", "playback.js"):
+    digest = check_public_app(origin)
+    account = (release / "archive/vault_runtime.py").is_file()
+    if account:
+        container, _, _, _, _, labels, _ = inspect("bot")
+        require(labels.get(COMMIT_LABEL) == release.name, "Unexpected Core release")
+        # Bind the public response to the exact module inside the already verified image.
+        local = docker("exec", container, "sha256sum", "/opt/vault/client/vault-client.mjs")
+        require(
+            digest is not None and local == f"{digest}  /opt/vault/client/vault-client.mjs\n".encode(),
+            "Public account module differs from the verified release",
+        )
+    else:
+        require(digest is None, "Unexpected account module on predecessor")
+    for name in ("style.css",) if account else ("app.js", "playback.js"):
         url = f"{origin}/assets/{name}"
         expected = (release / "archive/web" / name).read_bytes()
         with urlopen(url, timeout=15) as response:
