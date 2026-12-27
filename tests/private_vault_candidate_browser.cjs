@@ -143,8 +143,13 @@ test("actual optional Vault page uses the pinned bundle, signed accounts and loc
       const sri = (await receipt.json()).files["vault-client.mjs"].integrity;
       assert.ok((await pageResponse.text()).includes('integrity="' + sri + '"'));
       const csp = pageResponse.headers.get("content-security-policy");
-      assert.ok(csp.includes("script-src '" + sri + "';"));
-      assert.ok(!csp.includes("https://telegram.org"));
+      assert.equal(
+        csp,
+        `default-src 'none'; script-src '${sri}'; ` +
+          "style-src 'self'; font-src 'self'; img-src 'self' blob:; media-src blob:; " +
+          "connect-src 'self'; worker-src 'none'; object-src 'none'; base-uri 'none'; " +
+          "form-action 'none'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org",
+      );
       assert.equal(pageResponse.headers.get("cache-control"), "no-store");
       assert.equal(bundle.headers.get("content-type"), "text/javascript");
       await page.goto(url(server));
