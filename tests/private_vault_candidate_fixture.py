@@ -89,6 +89,9 @@ async def operation(fixture: AttachmentReadFixture, body: dict) -> dict:
             permit = fixture.vault.prepare_author(ref, event.policy_subject, now)
             writer.publish(writer.prepare(recipient, ref, event.capture, now=now), now=now, author=permit)
     elif action == "multi-page-history":
+        from archive.private_vault import PrivateVaultWriter
+        from prototypes.private_vault.timeline_rehearsal import capture
+
         now = int(time.time())
         while now <= fixture.vault.paired_status(owner).capture_after:
             await asyncio.sleep(0.1)
@@ -96,10 +99,26 @@ async def operation(fixture: AttachmentReadFixture, body: dict) -> dict:
         count = body.get("records", 275)
         if count not in {275, 788}:
             raise ValueError("Invalid fixture history count")
-        for index in range(count):
-            # An opaque record cursor does not encode the event's chronology.
-            rank = (index * 73) % count
-            fixture.add(owner, record_id(1000 + index), f"Scoped history {rank:03}", born=now + rank, live=True)
+        # Opaque cursor keys are independent of event chronology; in this one
+        # real message group the original is on page one and its edit is last.
+        ranks = [(index * 73) % count for index in range(count)]
+        last = ranks.index(count - 1)
+        ranks[-1], ranks[last] = ranks[last], ranks[-1]
+        recipient = fixture.vault.paired_recipients_for_capture(owner).record
+        retention = fixture.vault.paired_status(owner).retention_seconds
+        writer = PrivateVaultWriter(fixture.sealer, fixture.vault.paired_writes())
+        for index, rank in enumerate(ranks):
+            marker = f"Scoped history {rank:03}"
+            identifier = record_id(1000 + index)
+            if rank not in {0, count - 1}:
+                fixture.add(owner, identifier, marker, born=now + rank, live=True)
+                continue
+            edited = rank == count - 1
+            value = capture(owner, marker, index + 1, edited=edited, fixture_time=now + 90)
+            value["changed_at"] = now + rank
+            ref = recipient.record_ref(identifier, now + retention)
+            permit = fixture.vault.prepare_author(ref, owner, now)
+            writer.publish(writer.prepare(recipient, ref, value, now=now), now=now, author=permit)
     elif action == "erase-author":
         fixture.erase_author(ERASED_AUTHOR)
     elif action == "revoke":

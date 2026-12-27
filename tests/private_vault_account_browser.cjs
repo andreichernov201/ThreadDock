@@ -360,27 +360,43 @@ test("the complete signed feed sorts retained rows by event time, not encrypted 
     await first.close();
     await server.send({ op: "multi-page-history", owner: 41, records: count });
     const dataRequests = [];
-    const page = await open(375, async (page) => page.on("request", (request) => {
-      if (new URL(request.url()).pathname === "/api/private-vault/v2/timeline/page") {
-        const { protocol, vault_id, key_epoch, cursor, limit, ...rest } = request.postDataJSON();
-        assert.equal(typeof rest.init_data, "string");
-        assert.deepEqual(Object.keys(rest), ["init_data"]);
-        dataRequests.push({ protocol, vault_id, key_epoch, cursor, limit });
-      }
-    }));
+    const page = await open(375, async (page) => {
+      await page.clock.install();
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname === "/api/private-vault/v2/timeline/page") {
+          const { protocol, vault_id, key_epoch, cursor, limit, ...rest } = request.postDataJSON();
+          assert.equal(typeof rest.init_data, "string");
+          assert.deepEqual(Object.keys(rest), ["init_data"]);
+          dataRequests.push({ protocol, vault_id, key_epoch, cursor, limit, at: Date.now() });
+        }
+      });
+    });
     const rows = page.locator("#archive-vault-feed .event-text");
     await rows.nth(count - 1).waitFor({ timeout: count === 788 ? 90000 : 30000 });
     assert.equal(await rows.count(), count);
     const expected = Array.from({ length: count }, (_, index) => "Scoped history " + String(count - 1 - index).padStart(3, "0"));
     assert.deepEqual(await rows.allTextContents(), expected);
-    assert.ok(dataRequests.length >= Math.ceil(count / 32));
+    assert.equal(dataRequests.length, Math.ceil(count / 32));
+    if (count === 788) {
+      const elapsed = dataRequests.at(-1).at - dataRequests[0].at;
+      assert.ok(elapsed >= (dataRequests.length - 11) * 2600 - 750, "respects the owner read pacing budget");
+    }
     await screenshot(page, "history-complete-" + count);
+    await page.locator("#archive-vault-feed .event-row").first().click();
+    const details = page.locator("#archive-vault-details");
+    await details.locator(".version").getByText("Scoped history 000").waitFor();
+    assert.equal(await details.locator(".version").count(), 2);
+    await details.locator(".record-toolbar button").click();
     await page.getByRole("button", { name: "Поиск", exact: true }).click();
     await page.locator("#global-search").fill("Scoped history 000");
     assert.deepEqual(await rows.allTextContents(), ["Scoped history 000"]);
     await tab(page, "stats").click();
     assert.equal(await page.locator(".vault-stats .insight-metric strong").first().innerText(), String(count));
     assert.ok(await page.locator(".vault-stats .insight-note").innerText().then((text) => text.includes("по всем доступным")));
+    await page.clock.fastForward(301000);
+    assert.ok(await page.locator(".vault-archive-shell").isHidden());
+    assert.equal(await rows.count(), 0);
+    assert.equal(await page.locator(".vault-stats .insight-metric").count(), 0);
   } finally {
     await browser.close();
     await server.close();
