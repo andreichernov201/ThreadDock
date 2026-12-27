@@ -8,9 +8,11 @@ async function accountFixture() {
     compiled: process.env.VAULT_CANDIDATE_DIR, manifest: process.env.VAULT_CANDIDATE_SHA256,
     age: process.env.VAULT_AGE, account: true,
   }, { module: "tests.private_vault_candidate_fixture" });
-  const browser = await chromium.launch({ channel: "chromium" });
+  const browser = await chromium.launch(process.env.VAULT_CHROMIUM
+    ? { executablePath: process.env.VAULT_CHROMIUM }
+    : { channel: "chromium" });
   const storage = new Map(), sent = [];
-  async function open(width) {
+  async function open(width, beforeLaunch) {
     const page = await browser.newPage({ viewport: { width, height: 812 }, locale: "ru" });
     page.setDefaultTimeout(7500);
     page.on("request", (req) => sent.push(req.postData() || ""));
@@ -37,6 +39,7 @@ async function accountFixture() {
         },
       };
     });
+    await beforeLaunch?.(page);
     const { assertion } = await server.send({ op: "launch", owner: 41 });
     await page.goto(server.origin + "/#" + new URLSearchParams({ tgWebAppData: assertion }));
     return page;
@@ -46,6 +49,10 @@ async function accountFixture() {
     if (process.env.VAULT_SCREEN) await page.screenshot({path: process.env.VAULT_SCREEN + name + ".png"});
   }
   return { server, browser, storage, sent, open, screenshot };
+}
+
+function tab(page, key) {
+  return page.locator('.vault-archive-shell .bottom-nav [data-view="' + key + '"]');
 }
 
 test("Telegram account restores on a clean WebView with no file, prompt or shared browser storage", async () => {
@@ -62,7 +69,7 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     await first.close();
     await server.send({ op: "capture", owner: 41 });
     const other = await open(1080);
-    await other.getByRole("button", { name: "Synthetic candidate visible history" }).waitFor();
+    await other.getByRole("button", { name: /Synthetic candidate visible history/ }).waitFor();
     await screenshot(other, "desktop");
     await other.setViewportSize({width: 375, height: 812});
     await screenshot(other, "mobile");
@@ -70,17 +77,37 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     assert.ok(await other.locator("#vault-create").isHidden());
     assert.ok(!sent.join("").includes([...storage.values()][0]));
     assert.ok(!sent.join("").includes("AGE-SECRET"));
-    await other.getByRole("button", { name: "Synthetic private attachment" }).click();
-    await other.locator("#timeline-details button").first().click();
+    assert.deepEqual(await other.locator(".vault-archive-shell .bottom-nav button").allTextContents(),
+      ["Лента", "Медиа", "Статистика", "Настройки"]);
+    await other.getByRole("button", { name: "Поиск", exact: true }).click();
+    await other.locator("#global-search").fill("Synthetic private attachment");
+    assert.equal(await other.locator("#archive-vault-feed .event-row").count(), 1);
+    await other.locator("#global-search").fill("missing-fixture");
+    assert.equal(await other.locator("#archive-vault-feed .event-row").count(), 0);
+    await other.locator("#global-search").fill("");
+    await tab(other, "stats").click();
+    await other.locator(".vault-stats .insight-metrics").waitFor();
+    await screenshot(other, "statistics");
+    await tab(other, "gallery").click();
+    assert.equal(await other.locator(".vault-gallery .media-preview:not([disabled])").count(), 1);
+    await screenshot(other, "gallery");
+    await other.locator(".vault-gallery .media-preview:not([disabled])").click();
     await other.waitForFunction(() => document.querySelector("#vault-media-body audio")?.readyState >= 1);
     await other.locator("#vault-media button").click();
+    await other.locator("#vault-media-body audio").waitFor({ state: "detached" });
+    await tab(other, "feed").click();
+    await other.getByRole("button", { name: /Synthetic private attachment/ }).click();
+    await other.locator("#archive-vault-details").getByRole("button", { name: /synthetic-private-placeholder\.wav/ }).waitFor();
+    await other.locator("#archive-vault-details .record-toolbar button").click();
+    await tab(other, "settings").click();
+    await screenshot(other, "settings");
     await other.locator("#vault-erase").click();
     await other.locator("#vault-cancel").click();
-    await other.getByRole("button", { name: "Synthetic candidate visible history" }).waitFor();
+    assert.equal(await other.locator("#vault-confirm").isVisible(), false);
     await other.locator("#vault-erase").click();
     await other.locator("#vault-approve").click();
     await other.locator("#vault-status[data-result=erased]").waitFor();
-    assert.equal(await other.locator("#timeline-list button").count(), 0);
+    assert.equal(await other.locator("#archive-vault-feed .event-row").count(), 0);
     assert.equal(await other.locator("#vault-settings").getAttribute("data-active"), "no");
     await other.close();
     storage.clear();
@@ -98,6 +125,7 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
 test("optional PIN can be set, changed and removed without replacing Telegram keys", async () => {
   const { server, browser, storage, open, screenshot } = await accountFixture();
   async function save(page, next, current) {
+    await tab(page, "settings").click();
     await page.locator(next ? "#archive-pin-edit" : "#archive-pin-remove").click();
     if (!current) await screenshot(page, "pin");
     if (current) await page.locator("#archive-pin-current").fill(current);
@@ -115,29 +143,33 @@ test("optional PIN can be set, changed and removed without replacing Telegram ke
   try {
     const first = await open(320);
     await first.locator("#vault-create").click();
-    await first.locator("#archive-pin-edit").waitFor();
+    await tab(first, "settings").waitFor();
     const before = [...storage];
+    assert.equal(before.length, 1);
     await save(first, "246810");
     await save(first, "135791", "246810");
     await first.close();
     const second = await open(1080);
     await second.locator("#vault-pin").fill("135791");
     await second.locator("#vault-unlock button").click();
+    await tab(second, "settings").click();
     await second.locator("#archive-pin-edit").click();
     await screenshot(second, "pin-desktop");
     await second.locator("#archive-pin-current").fill("135791");
     await second.evaluate(() => window.dispatchEvent(new Event("pagehide")));
     await second.locator("#vault-pin").waitFor();
     assert.equal(await second.locator("#archive-pin-current").inputValue(), "");
-    assert.ok(await second.locator("#timeline").isHidden());
+    assert.ok(await second.locator(".vault-archive-shell").isHidden());
+    assert.equal(await second.locator("#archive-vault-feed .event-row").count(), 0);
     await second.locator("#vault-pin").fill("135791");
     await second.locator("#vault-unlock button").click();
     await save(second, "", "135791");
     await second.close();
     const third = await open(375);
+    await tab(third, "settings").click();
     await third.locator("#archive-pin-edit").waitFor();
     assert.ok(await third.locator("#vault-pin").isHidden());
-    assert.deepEqual([...storage], before);
+    assert.ok(JSON.stringify([...storage]) === JSON.stringify(before), "PIN changes do not replace the synthetic account key");
   } finally {
     await browser.close();
     await server.close();
@@ -192,7 +224,7 @@ test("exclude, include and remove only the authenticated account", async () => {
     await page.close();
     await server.send({ op: "capture", owner: 41 });
     const other = await open(375);
-    await other.getByRole("button", { name: "Synthetic candidate visible history" }).click();
+    await other.getByRole("button", { name: /Synthetic candidate visible history/ }).click();
     await other.locator("#privacy-exclude").click();
     await other.locator("[id^=privacy-allow-]").click();
     await other.locator("[id^=privacy-allow-]").waitFor({state:"detached"});
@@ -204,7 +236,7 @@ test("exclude, include and remove only the authenticated account", async () => {
     await other.locator("#vault-status[data-result=deleted]").waitFor();
     await other.waitForTimeout(100);
     assert.equal(storage.size, 0);
-    assert.equal(await other.locator("#timeline-list button").count(), 0);
+    assert.equal(await other.locator("#archive-vault-feed .event-row").count(), 0);
     const fresh = await open(375);
     await fresh.locator("#vault-create").waitFor();
     assert.equal(storage.size, 0);
@@ -221,12 +253,97 @@ test("retention changes immediately without pausing or confirming", async () => 
     const page = await open(375);
     await page.locator("#vault-create").click();
     await page.locator("#vault-status[data-result=ready]").waitFor({state:"attached"});
+    await tab(page, "settings").click();
     await page.locator("#vault-retention").selectOption("604800");
     await page.locator("#vault-status[data-result=capture-on]").waitFor({state:"attached"});
     const clean = await open(375);
     await clean.locator("#vault-status[data-result=ready]").waitFor({state:"attached"});
     assert.equal(await clean.locator("#vault-retention").inputValue(), "604800");
     assert.equal(await clean.locator("#vault-settings").getAttribute("data-active"), "yes");
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
+
+test("history transfer uses the signed account session and leaves new entries visible", async () => {
+  const { server, browser, open } = await accountFixture();
+  try {
+    const first = await open(375);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    await server.send({ op: "capture", owner: 41 });
+    const page = await open(375, async (page) => {
+      let started = false, checks = 0;
+      await page.route("**/api/private-vault/v2/history-transfer/*", async (route) => {
+        const request = route.request();
+        const body = request.postDataJSON();
+        assert.equal(body.protocol, "threaddock.private-vault.history-transfer.v1");
+        assert.ok(body.init_data && request.headers().authorization && request.headers()["x-csrf-token"]);
+        if (new URL(request.url()).pathname.endsWith("/start")) {
+          assert.equal(body.action, "copy-history-with-previous-retention");
+          assert.equal(started, false);
+          started = true;
+          return route.fulfill({ status: 202, json: { status: "queued" } });
+        }
+        if (!started) return route.fulfill({ json: { status: "pending", can_start: true } });
+        return route.fulfill({ json: { status: ++checks === 1 ? "working" : "transferred", can_start: false } });
+      });
+    });
+    const banner = page.locator("#vault-history-transfer");
+    const start = banner.getByRole("button", { name: "Перенести старую историю" });
+    await start.waitFor();
+    await page.getByRole("button", { name: /Synthetic candidate visible history/ }).waitFor();
+    await start.click();
+    await page.locator('#vault-history-transfer[data-state="queued"]').waitFor();
+    await page.locator('#vault-history-transfer[data-state="working"]').waitFor();
+    await page.getByRole("button", { name: /Synthetic candidate visible history/ }).waitFor();
+    await page.locator('#vault-history-transfer[data-state="transferred"]').waitFor({ timeout: 10000 });
+    await page.getByRole("button", { name: /Synthetic candidate visible history/ }).waitFor();
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
+
+test("the old feed projects real encrypted legacy events, order, chat filters and favorites", async () => {
+  const { server, browser, open, screenshot } = await accountFixture();
+  try {
+    const first = await open(375);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    await server.send({ op: "historical", owner: 41 });
+    const page = await open(375);
+    const rows = page.locator("#archive-vault-feed .event-row");
+    await rows.nth(1).waitFor();
+    assert.equal(await rows.count(), 2);
+    assert.ok((await rows.first().innerText()).includes("Бот не получил содержимое сообщения."));
+    await screenshot(page, "history-events");
+    await page.setViewportSize({ width: 1080, height: 812 });
+    await screenshot(page, "history-events-desktop");
+    await rows.first().click();
+    assert.equal(await page.locator("#archive-vault-details .record-content").innerText(), "Бот не получил содержимое сообщения.");
+    assert.equal(await page.locator("#archive-vault-details .media-attachment").count(), 0);
+    await page.locator("#archive-vault-details .record-toolbar button").click();
+    await rows.nth(1).click();
+    const details = page.locator("#archive-vault-details");
+    await details.getByText("Before · @before").waitFor();
+    await details.getByText("After · @after").waitFor();
+    await details.locator(".record-toolbar button").click();
+    await page.locator('.vault-archive-shell [data-mode="favorites"]').click();
+    assert.equal(await rows.count(), 1);
+    assert.equal(await rows.first().locator(".event-star").count(), 1);
+    await page.locator('.vault-archive-shell [data-mode="profile"]').click();
+    assert.equal(await rows.count(), 1);
+    await page.getByRole("button", { name: "Фильтры", exact: true }).click();
+    await page.locator("#archive-chat").selectOption("9123");
+    await page.getByRole("button", { name: "Поиск", exact: true }).click();
+    await page.locator("#global-search").fill("before");
+    assert.equal(await rows.count(), 1);
+    await page.locator("#global-search").fill("not-present");
+    assert.equal(await rows.count(), 0);
   } finally {
     await browser.close();
     await server.close();

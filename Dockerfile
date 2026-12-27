@@ -118,6 +118,7 @@ RUN --network=none PYTHONPATH=/app python -B /usr/share/threaddock-tesseract/che
 FROM node:24-bookworm-slim AS account-client
 WORKDIR /src
 COPY LICENSE ./
+COPY archive/web/texts.js archive/web/texts.js
 COPY prototypes/private_vault/client/ prototypes/private_vault/client/
 WORKDIR /src/prototypes/private_vault/client
 RUN mkdir /vault && npm ci --ignore-scripts --include=dev --include=optional --no-audit --no-fund

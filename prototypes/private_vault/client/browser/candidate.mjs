@@ -1,3 +1,5 @@
+import { mountHistoryTransfer } from "./archive_transfer.mjs";
+import { accountArchive } from "./archive_ui.mjs";
 import { mountPrivacy } from "./privacy.mjs";
 import { mountPin } from "./account_pin.mjs";
 import { startTelegram, telegramAccount } from "../account_keys.mjs";
@@ -18,14 +20,21 @@ function mountCandidate(root) {
   const account = root.hasAttribute("data-account");
   let locale = (globalThis.navigator.language || "").startsWith("ru") ? "ru" : "en";
   let login, vault, operation, recoveryURL, expiry;
-  let confirmation, renderedScope, historyTransfer;
+  let confirmation, renderedScope;
   let pin = false, ended = false;
   const text = (key) => candidateText(locale, key);
   const media = candidateMedia(el("vault-media"), text, accessLost);
   const privacy = account ? mountPrivacy(el, {
     run, login: () => login, state: () => vault.status(), locale: () => locale, end: accessLost, report,
+    openSettings: () => timeline.openSettings?.(),
   }) : null;
-  const timeline = timelinePanel(el("timeline"), accessLost, { exclude: privacy?.exclude, media, locale: () => locale, lock: lockArchive });
+  const timelineOptions = { exclude: privacy?.exclude, media, locale: () => locale, lock: lockArchive };
+  const timeline = account
+    ? accountArchive(root, el, accessLost, timelineOptions)
+    : timelinePanel(el("timeline"), accessLost, timelineOptions);
+  const historyTransfer = account ? mountHistoryTransfer(el("vault-history-transfer"), {
+    locale: () => locale, accessLost, changed: () => timeline.refresh(),
+  }) : null;
 
   let pinTimer;
   function scheduleLock() {
@@ -57,10 +66,10 @@ function mountCandidate(root) {
 
   function render() {
     const state = vault?.status();
+    timeline.updateState?.(state);
     const phase = state?.phase;
     const available = Boolean(vault && !ended);
     const busy = Boolean(operation);
-    el("vault-history-transfer").hidden = !account || !available || pin || historyTransfer !== "pending";
     const review = Boolean(state?.reviewRequired && available && !pin && ["empty", "ready"].includes(phase) && !state?.capture);
     const identity = review ? `${phase}:${state.scope?.scope_digest || ""}` : undefined;
     if (identity !== renderedScope) {
@@ -137,13 +146,14 @@ function mountCandidate(root) {
   }
 
   function clearView() {
+    historyTransfer?.cancel();
     privacy?.clear();
     pinPanel?.clear();
     clearTimeout(pinTimer);
     const pending = operation;
     operation = undefined;
     pending?.abort();
-    confirmation = historyTransfer = undefined;
+    confirmation = undefined;
     el("vault-confirm").close();
     vault?.closeView();
     timeline.hide();
@@ -200,31 +210,12 @@ function mountCandidate(root) {
     }
     if (!view) throw new Error();
     timeline.show(view);
-    if (account) el("timeline-next").click();
-  }
-
-  async function refreshHistoryStatus(signal) {
-    if (!account) return;
-    try {
-      const session = login.session;
-      const result = await postVaultJSON("/api/private-vault/v2/history-transfer/status", {
-        session,
-        signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]),
-        data: { protocol: "threaddock.private-vault.history-transfer.v1", init_data: session.init_data },
-      });
-      signal.throwIfAborted();
-      historyTransfer = result.status;
-    } catch (error) {
-      signal.throwIfAborted();
-      if (error instanceof VaultHTTPError && [401, 423].includes(error.status)) throw error;
-      // An unavailable status must not stop opening the new archive.
-      historyTransfer = undefined;
-    }
+    historyTransfer?.open(login.session);
   }
 
   async function openDevice(signal, interactive = false) {
     clearCopy();
-    const [state] = await Promise.all([vault.open({ interactive }), refreshHistoryStatus(signal)]);
+    const state = await vault.open({ interactive });
     signal.throwIfAborted();
     if (state.phase === "ready") {
       await showTimeline(signal);
@@ -378,6 +369,7 @@ function mountCandidate(root) {
     el("vault-confirm").close();
     if (!plan) throw new Error();
     timeline.hide();
+    historyTransfer?.cancel();
     media.close();
     await eraseRequest("confirm", plan, signal);
     signal.throwIfAborted();

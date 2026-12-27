@@ -20,7 +20,7 @@ const words = {
   },
 };
 
-export function mountPrivacy(el, { run, login, state, locale, end, report }) {
+export function mountPrivacy(el, { run, login, state, locale, end, report, openSettings }) {
   const button = (id) => {
     const node = document.createElement("button");
     node.id = "privacy-" + id;
@@ -92,7 +92,10 @@ export function mountPrivacy(el, { run, login, state, locale, end, report }) {
       if (!(chat > 0)) return;
       const action = button("exclude");
       action.textContent = t().exclude;
-      action.onclick = () => update(chat, true);
+      action.onclick = () => {
+        openSettings?.();
+        update(chat, true);
+      };
       row.append(action);
     },
     clear() {

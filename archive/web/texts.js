@@ -1,6 +1,33 @@
 // User-facing Mini App copy and HTML templates.
 // {{0}}, {{1}}, ... are already escaped values supplied by the rendering code.
 const RU = {
+  "VAULT_TRANSFER_TITLE": "История предыдущей версии",
+  "VAULT_TRANSFER_PENDING":
+    "Старая история ещё не перенесена. При переносе сохраняются прежние сроки хранения, медиа и избранное.",
+  "VAULT_TRANSFER_QUEUED":
+    "Перенос в очереди. Новые записи продолжают сохраняться.",
+  "VAULT_TRANSFER_WORKING":
+    "Переносим старую историю. Новые записи продолжают сохраняться.",
+  "VAULT_TRANSFER_BLOCKED":
+    "Перенос не завершён. Исходная история осталась на месте.",
+  "VAULT_TRANSFER_TRANSFERRED": "Старая история перенесена.",
+  "VAULT_TRANSFER_UNAVAILABLE": "Не удалось проверить перенос старой истории.",
+  "VAULT_TRANSFER_START": "Перенести старую историю",
+  "VAULT_TRANSFER_CHECK": "Проверить статус",
+  "VAULT_ARCHIVE_SCOPE": "Поиск и статистика по загруженной части архива",
+  "VAULT_ARCHIVE_MORE": "Загрузить ещё",
+  "VAULT_ARCHIVE_OLDER": "Открыть более раннюю часть",
+  "VAULT_ARCHIVE_OMITTED": "Некоторые записи не открылись.",
+  "VAULT_ARCHIVE_WINDOW": "Показана более ранняя часть архива.",
+  "VAULT_ARCHIVE_FIRST": "К последним событиям",
+  "VAULT_ARCHIVE_RESET": "Список изменился. Загрузите его снова.",
+  "VAULT_ARCHIVE_LOADING": "Загружаю записи…",
+  "VAULT_ARCHIVE_FAILED": "Не удалось загрузить записи.",
+  "VAULT_ARCHIVE_DATES": "Выберите даты по порядку.",
+  "VAULT_ARCHIVE_SAVED_ONLY":
+    "Учитываются только сохранённые события и вложения, а не все сообщения Telegram.",
+  "VAULT_ARCHIVE_FAVORITE": "Отмечено в избранном",
+  "VAULT_ARCHIVE_UNAVAILABLE": "Сохранённая копия недоступна.",
   "PRIVATE_ARCHIVE_LEGACY_ONLY":
     "Это действие доступно только для старого архива. Записи не изменены.",
   "PRIVATE_ARCHIVE_PENDING":
@@ -447,6 +474,35 @@ const RU = {
 };
 
 const EN = {
+  "VAULT_TRANSFER_TITLE": "History from the previous version",
+  "VAULT_TRANSFER_PENDING":
+    "Earlier history has not been transferred. Its retention, media and favorites carry over.",
+  "VAULT_TRANSFER_QUEUED":
+    "The transfer is queued. New entries continue to be saved.",
+  "VAULT_TRANSFER_WORKING":
+    "Transferring earlier history. New entries continue to be saved.",
+  "VAULT_TRANSFER_BLOCKED":
+    "The transfer did not finish. The original history is still in place.",
+  "VAULT_TRANSFER_TRANSFERRED": "Earlier history has been transferred.",
+  "VAULT_TRANSFER_UNAVAILABLE":
+    "Could not check the transfer of earlier history.",
+  "VAULT_TRANSFER_START": "Transfer earlier history",
+  "VAULT_TRANSFER_CHECK": "Check status",
+  "VAULT_ARCHIVE_SCOPE":
+    "Search and statistics cover the loaded part of the archive",
+  "VAULT_ARCHIVE_MORE": "Load more",
+  "VAULT_ARCHIVE_OLDER": "Open the older part",
+  "VAULT_ARCHIVE_OMITTED": "Some entries could not be opened.",
+  "VAULT_ARCHIVE_WINDOW": "Showing an older part of the archive.",
+  "VAULT_ARCHIVE_FIRST": "Back to latest events",
+  "VAULT_ARCHIVE_RESET": "The list changed. Reload the entries.",
+  "VAULT_ARCHIVE_LOADING": "Loading entries…",
+  "VAULT_ARCHIVE_FAILED": "Could not load the entries.",
+  "VAULT_ARCHIVE_DATES": "Enter the dates in order.",
+  "VAULT_ARCHIVE_SAVED_ONLY":
+    "Only retained events and attachments are counted, not all Telegram messages.",
+  "VAULT_ARCHIVE_FAVORITE": "Saved as a favorite",
+  "VAULT_ARCHIVE_UNAVAILABLE": "The saved copy is unavailable.",
   "PRIVATE_ARCHIVE_LEGACY_ONLY":
     "Only the legacy archive supports this action. No entries were changed.",
   "PRIVATE_ARCHIVE_PENDING": "Archiving is off. Open the app to enable it.",
