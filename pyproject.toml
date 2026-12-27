@@ -1,6 +1,6 @@
 [project]
 name = "threaddock"
-version = "0.4.5"
+version = "0.5.0"
 description = "Telegram media downloader and isolated Business message archive"
 readme = "README.md"
 license = "MIT"
@@ -14,8 +14,8 @@ dependencies = [
 
 [project.optional-dependencies]
 media = [
-    "gallery-dl==1.32.21",
-    "yt-dlp[default,curl-cffi]==2026.11.23",
+    "gallery-dl==1.32.22",
+    "yt-dlp[default,curl-cffi]==2026.12.12",
 ]
 
 chat-tools = ["Pillow==13.0.0"]
@@ -26,7 +26,7 @@ Issues = "https://github.com/andreichernov201/ThreadDock/issues"
 
 [dependency-groups]
 vault-crypto = ["cryptography==51.0.1"]
-dev = ["ruff==0.17.6", { include-group = "vault-crypto" }]
+dev = ["ruff==0.17.8", { include-group = "vault-crypto" }]
 crypto-lab = [
     { include-group = "vault-crypto" },
     "sqlcipher3==0.6.5; (python_version == '3.13' or python_version == '3.15') and sys_platform == 'linux'",
