@@ -108,9 +108,9 @@ def observe(root: Path, generation: int, *, expect_delta: bool) -> str:
             jobs.append(("synthetic-after-cutover", "queued"))
         require(db.execute("SELECT request_key,status FROM jobs ORDER BY id").fetchall() == jobs)
         receipts = db.execute(
-            "SELECT j.request_key,d.piece,d.message_ids FROM deliveries d JOIN jobs j ON j.id=d.job_id"
+            "SELECT j.request_key,d.piece,j.progress,d.message_ids FROM deliveries d JOIN jobs j ON j.id=d.job_id"
         ).fetchall()
-        require(len(receipts) == 1 and receipts[0][:2] == ("job", 0) and json.loads(receipts[0][2]) == [99])
+        require(len(receipts) == 1 and receipts[0][:3] == ("job", 0, 1) and json.loads(receipts[0][3]) == [])
     require(files == vault._inventory(tree, working_metadata=after) and before == after)
     return vault.fingerprint(files)
 

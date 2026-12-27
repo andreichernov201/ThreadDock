@@ -92,6 +92,13 @@ RUN apt-get update \
 RUN --network=none dpkg-source -x tesseract_5.5.4-1.dsc source \
     && cd source && sh /recipe/build.sh
 
+# Build the hash-pinned upstream Pillow fix outside the runtime image.
+FROM media-base AS chat-tools-dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential libjpeg-dev zlib1g-dev libfreetype-dev libwebp-dev
+RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
+    MAX_CONCURRENCY=2 uv sync --locked --no-dev --extra media --extra chat-tools
+
 # Opt-in offline transformations. Keep OCR, fonts and speech off the regular
 # bot, public extractor and archive preview images.
 FROM media-worker AS chat-tools-worker
@@ -100,8 +107,9 @@ RUN install -d -o 10002 -g 10001 -m 0750 /run/chat-tools
 RUN --mount=from=tesseract-builder,source=/build/threaddock-tesseract.deb,target=/tmp/threaddock-tesseract.deb \
     apt-get update \
     && apt-get install -y --no-install-recommends /tmp/threaddock-tesseract.deb fonts-dejavu-core espeak-ng \
+        libjpeg62-turbo libfreetype6 libwebp7 libwebpmux3 libwebpdemux2 \
     && rm -rf /var/lib/apt/lists/*
-RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv uv sync --locked --no-dev --extra media --extra chat-tools
+COPY --from=chat-tools-dependencies /opt/venv/ /opt/venv/
 USER 10002:10001
 RUN --network=none PYTHONPATH=/app python -B /usr/share/threaddock-tesseract/check.py
 
@@ -117,8 +125,14 @@ RUN --network=none npm run build:candidate -- /vault/client \
     && cd /vault/client && sha256sum manifest.json | cut -d' ' -f1 > manifest.sha256 \
     && chmod 755 /vault/client && chmod 444 /vault/client/*
 
-# Keep the named rehearsal contexts vault-client and vault-age separate from the
-# account image. Only the pinned executable, license and runtime modules ship.
+# The upstream age 1.4 binary embeds Go 1.27.0. Rebuild once with the
+# patched toolchain and verify the resulting binary in both runtime roles.
+FROM runtime AS age-builder
+ADD --checksum=sha256:174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 https://dl.google.com/go/go1.27.5.linux-amd64.tar.gz /tmp/go.tar.gz
+RUN tar -C /usr/local -xzf /tmp/go.tar.gz \
+    && CGO_ENABLED=0 GOTOOLCHAIN=local GOBIN=/out /usr/local/go/bin/go install \
+        -trimpath -ldflags="-s -w" filippo.io/age/cmd/age@v1.4.0
+
 FROM runtime AS account-inputs
 WORKDIR /app
 COPY scripts/vault_candidate_inputs.py scripts/
@@ -127,6 +141,8 @@ RUN --network=none --mount=type=bind,source=prototypes/private_vault,target=/tmp
     python -B -m scripts.vault_candidate_inputs prepare-age /tmp/age.tar.gz /vault \
     && chmod 755 /vault \
     && python -B -m scripts.vault_candidate_inputs install-runtime --account /tmp/vault-prototypes /runtime
+
+COPY --from=age-builder --chmod=0555 /out/age /vault/age
 
 FROM runtime AS core-isolated
 WORKDIR /app
@@ -162,7 +178,7 @@ CMD ["python", "main.py"]
 FROM core-isolated AS core-vault-candidate
 USER root
 ARG VAULT_CLIENT_MANIFEST_SHA256
-COPY --from=vault-age /age /opt/threaddock-vault/bin/age
+COPY --from=account-inputs /vault/age /opt/threaddock-vault/bin/age
 COPY --from=vault-age /LICENSE.age /opt/threaddock-vault/LICENSE.age
 # Build inputs are produced under umask 077; the public bundle must be readable by the runtime user.
 COPY --from=vault-client --chmod=0444 /manifest.json /vault-client.mjs /licenses.txt /opt/threaddock-vault/client/
@@ -171,6 +187,7 @@ RUN --network=none --mount=type=bind,source=prototypes/private_vault,target=/tmp
     rm -r /app/prototypes/private_vault \
     && python -B -m scripts.vault_candidate_inputs install-runtime /tmp/vault-prototypes /app/prototypes/private_vault \
     && python -B -m scripts.vault_candidate_inputs check-client /opt/threaddock-vault/client "$VAULT_CLIENT_MANIFEST_SHA256" /tmp/vault-prototypes/client \
+    && chmod 0555 /opt/threaddock-vault/client \
     && chmod -R go-w /opt/threaddock-vault \
     && install -d -o 10001 -g 10001 -m 0700 /run/threaddock-vault /run/threaddock-vault/keys \
     && touch /app/.private-vault-candidate

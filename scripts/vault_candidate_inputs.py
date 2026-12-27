@@ -13,7 +13,8 @@ import tarfile
 from pathlib import Path
 
 AGE_ARCHIVE_SHA256 = "63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd"
-AGE_SHA256 = "6626cb0c408c915ed7a0142e07a372407b7026acc851ae9850bdfed17f5707af"
+AGE_SHA256 = "65a454c0b16fe181637ac89b7040f0292620b87ee7cb808a81224ba703263193"
+UPSTREAM_AGE_SHA256 = "6626cb0c408c915ed7a0142e07a372407b7026acc851ae9850bdfed17f5707af"
 AGE_LICENSE_SHA256 = "afbdb4e07a359499db587ae632815809b1fc1670a92d5449af112ce9a67833a2"
 ROOT = Path("/opt/threaddock-vault")
 PROTOTYPES = Path("/app/prototypes/private_vault")
@@ -52,7 +53,7 @@ def prepare_age(archive, target):
     require(digest(raw) == AGE_ARCHIVE_SHA256, "Unexpected age release archive")
     proved = {}
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as release:
-        for name, pin, mode in (("age", AGE_SHA256, 0o555), ("LICENSE", AGE_LICENSE_SHA256, 0o444)):
+        for name, pin, mode in (("age", UPSTREAM_AGE_SHA256, 0o555), ("LICENSE", AGE_LICENSE_SHA256, 0o444)):
             member = release.getmember(f"age/{name}")
             require(member.isfile() and 0 < member.size <= 16 * 1024**2, "Unexpected age artifact")
             with release.extractfile(member) as source:

@@ -54,7 +54,9 @@ ARCHIVE_CONFIG_INVALID_CONFIG = "Недопустимые настройки п�
 ARCHIVE_EXPORTS_UNKNOWN_FORMAT = "Неизвестный формат экспорта."
 ARCHIVE_REPOSITORY_PRIVATE_PENDING = "Архив выключен. Для подключения откройте приложение."
 ARCHIVE_REPOSITORY_PRIVATE_LEGACY_ONLY = "Это действие доступно только для старого архива. Записи не изменены."
-ARCHIVE_REPOSITORY_PRIVATE_ERASURE_PENDING = "Сохранение в архив остановлено. Запрет записи сохранён, но удаление ранее зашифрованных записей ещё проверяется."
+ARCHIVE_REPOSITORY_PRIVATE_ERASURE_PENDING = (
+    "Сохранение в архив остановлено. Запрет записи сохранён, но удаление ранее зашифрованных записей ещё проверяется."
+)
 ARCHIVE_REPOSITORY_UNKNOWN_SETTING = "Неизвестная настройка."
 ARCHIVE_REPOSITORY_BOOLEAN_SETTING_REQUIRED = "Настройка должна быть переключателем."
 ARCHIVE_REPOSITORY_INVALID_LIST = "Список должен содержать до 50 непустых значений длиной до 80 символов."

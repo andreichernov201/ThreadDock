@@ -48,7 +48,7 @@ jobs:
       - name: Audit pinned Python dependencies including media and Chat Tools
         run: |
           uv export --locked --no-dev --extra media --extra chat-tools --no-emit-project --no-hashes -o "$RUNNER_TEMP/runtime.txt" >/dev/null
-          uvx --from pip-audit==2.10.1 pip-audit --disable-pip --no-deps -r "$RUNNER_TEMP/runtime.txt"
+          uv run --no-project --python 3.13 python scripts/audit_runtime.py "$RUNNER_TEMP/runtime.txt"
       - name: Audit pinned SQLCipher runtime dependencies
         run: |
           uv export --locked --no-dev --group crypto-lab --no-emit-project --no-hashes -o "$RUNNER_TEMP/core-crypto.txt" >/dev/null
@@ -146,7 +146,6 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             prototypes/private_vault/client/package-lock.json
-      - run: uv sync --locked --extra media --extra chat-tools
       - name: Install FFmpeg, age and the offline Chat Tools engines
         shell: bash
         run: |
@@ -162,6 +161,7 @@ jobs:
             -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15
           )
           packages=(--no-install-recommends -y ffmpeg age espeak-ng fonts-dejavu-core
+                    build-essential libjpeg-dev zlib1g-dev libfreetype-dev libwebp-dev
                     tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus)
           fetch_packages() {
             # Bound elapsed network time even when a mirror sends a few bytes at a time.
@@ -185,6 +185,7 @@ jobs:
           ffmpeg -version | sed -n '1p'
           ffprobe -version | sed -n '1p'
           age --version
+      - run: uv sync --locked --extra media --extra chat-tools
       - run: npm ci --ignore-scripts
       - run: npm audit --audit-level=high
       - run: npx playwright install --with-deps chromium
