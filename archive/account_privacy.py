@@ -47,6 +47,11 @@ def exclusions(service, owner, chat=None, exclude=None):
 
 
 def require_idle(runtime, owner):
+    try:
+        if guard := getattr(runtime, "assert_no_history_stages", None):
+            guard()
+    except VaultAccessDenied:
+        raise web.HTTPConflict() from None
     db = runtime.service.repository.db
     params = {"id": owner}
     if (
@@ -61,6 +66,8 @@ def require_idle(runtime, owner):
 
 def finish_erasure(runtime, owner):
     """Repeatable after a crash. Never recreate the user or drop an existing opt-out."""
+    if guard := getattr(runtime, "assert_no_history_stages", None):
+        guard()
     service = runtime.service
     db = service.repository.db
     sealed = runtime.db

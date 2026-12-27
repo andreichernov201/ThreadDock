@@ -116,6 +116,10 @@ def age_environment() -> dict[str, str]:
 
 
 def _persistent_files(source: Path, database_only: bool):
+    # A backup must not silently omit an interrupted history transfer.
+    # Recovery under Core's stopped instance lock removes authenticated stages.
+    if any(path.name.startswith(".td-vault-import-") for path in source.iterdir()):
+        raise ValueError("Reconcile pending history transfer before backup")
     # Explicitly exclude credentials, diagnostics, temporary uploads and caches.
     if database_only and not any(source.iterdir()):
         return  # Initial deployment on a newly created empty volume.

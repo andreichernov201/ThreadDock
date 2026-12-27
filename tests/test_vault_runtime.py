@@ -284,6 +284,22 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.migration.source_fingerprint(self.source), snapshot)
 
+    async def test_startup_reconciles_killed_transfer_before_backup(self):
+        from scripts.backup import vault_files
+        from tests.test_import_staging import crash_stage
+
+        runtime = self.runtime()
+        stage = crash_stage(self.root, runtime.author_key, runtime.witness.lineage, "b" * 32, "publish")
+        self.assertTrue(stage.exists())
+        with self.assertRaises(ValueError):
+            runtime.assert_no_history_stages()
+        runtime.db.close()
+        reopened = self.runtime()
+        reopened.assert_no_history_stages()
+        self.assertFalse(stage.exists())
+        self.assertFalse(list(reopened.files.root.glob("*.age")))
+        self.assertTrue(list(vault_files(self.root)))
+
     async def test_policy_reopens_and_lost_control_fails_closed(self):
         runtime = self.runtime()
         runtime.author_policy(21, True)

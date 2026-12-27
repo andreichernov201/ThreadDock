@@ -201,6 +201,94 @@ class LiveTransferTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         self.assertIsNone(self.runtime.db.execute("SELECT 1 FROM private_vault_records_v2").fetchone())
         self.assertFalse(list(self.runtime.files.root.glob("*.age")))
 
+    async def test_in_place_source_mutations_block_even_unchanged_counts_and_ids(self):
+        service = self.connected_vault()
+        queue = self.queue()
+        self.addAsyncCleanup(queue.close)
+        db = service.repository.db
+        seal = AgeSealer.seal_stream
+        with db:
+            db.execute("UPDATE archive_owners SET retention_days=30 WHERE owner_id=1")
+            db.execute("UPDATE archive_messages SET favorite=1 WHERE owner_id=1")
+        sender = db.execute("SELECT sender_id FROM archive_messages WHERE owner_id=1").fetchone()[0]
+        for sql in (
+            "UPDATE archive_messages SET favorite=0 WHERE owner_id=1",
+            "UPDATE archive_chats SET muted=1 WHERE owner_id=1",
+            "INSERT INTO archive_message_aliases SELECT 99999,owner_id,id FROM archive_messages WHERE owner_id=1 LIMIT 1",
+            f"INSERT INTO archive_author_optouts VALUES ({sender},1760000000)",
+        ):
+
+            async def mutate(sealer, *args, **kwargs):
+                with db:
+                    db.execute(sql)
+                return await seal(sealer, *args, **kwargs)
+
+            with self.subTest(operation=sql.split()[1]), patch.object(AgeSealer, "seal_stream", mutate):
+                self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "queued")
+                await queue._task
+                self.assertEqual(queue.status(1), "blocked")
+                self.assertIsNone(self.runtime.db.execute("SELECT 1 FROM private_vault_imports").fetchone())
+                self.assertFalse(list(self.runtime.files.root.glob("*.age")))
+        with db:
+            db.execute("DELETE FROM archive_author_optouts WHERE sender_id=?", (sender,))
+        self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "queued")
+        await queue._task
+        self.assertEqual(queue.status(1), "transferred")
+        expiries = self.runtime.db.execute("SELECT expires_at FROM private_vault_records_v2").fetchall()
+        self.assertTrue(expiries and all(row[0] is not None for row in expiries))
+
+    async def test_resumed_approval_does_not_replace_original_source_commitment(self):
+        service = self.connected_vault()
+        queue = self.queue()
+        entered = asyncio.Event()
+
+        async def hold(*_args, **_kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        with patch.object(AgeSealer, "seal_stream", hold):
+            self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "queued")
+            async with asyncio.timeout(5):
+                await entered.wait()
+            await queue.close()
+        with service.repository.db:
+            service.repository.db.execute("UPDATE archive_messages SET favorite=1 WHERE owner_id=1")
+        resumed = self.queue()
+        self.addAsyncCleanup(resumed.close)
+        resumed.kick()
+        await resumed._task
+        self.assertEqual(resumed.status(1), "blocked")
+        self.assertIsNone(self.runtime.db.execute("SELECT 1 FROM private_vault_imports").fetchone())
+
+    async def test_wal_pressure_cancels_even_without_next_attachment_block(self):
+        from archive.import_source_snapshot import TransferBudget
+        from archive.private_vault_enrollment import VaultAccessDenied
+
+        service = self.connected_vault()
+        queue = self.queue()
+        self.addAsyncCleanup(queue.close)
+        entered = asyncio.Event()
+        original = TransferBudget.check
+
+        async def hold(*_args, **_kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        def pressure(budget):
+            if entered.is_set():
+                budget.pressure = True
+                raise VaultAccessDenied("Synthetic WAL pressure")
+            return original(budget)
+
+        with patch.object(AgeSealer, "seal_stream", hold), patch.object(TransferBudget, "check", pressure):
+            self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "queued")
+            async with asyncio.timeout(5):
+                await queue._task
+        self.assertEqual(queue.status(1), "blocked")
+        self.assertIsNone(self.runtime.db.execute("SELECT 1 FROM private_vault_imports").fetchone())
+        self.assertFalse(list(self.root.glob(".td-vault-import-*")))
+        self.assertFalse(service.repository.db.in_transaction)
+
     async def test_changed_erasure_head_blocks_staging_and_optout_cannot_reimport(self):
         service = self.connected_vault()
         queue = self.queue()
@@ -208,7 +296,27 @@ class LiveTransferTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         seal = AgeSealer.seal_stream
 
         async def change_head(sealer, *args, **kwargs):
-            self.runtime.author_policy(987654321, True)
+            # Simulate an independently advanced witness; ordinary author
+            # commands are now fenced while a stage is on disk.
+            from uuid import uuid4
+
+            from prototypes.private_vault.author_policy import AuthorLedger
+            from prototypes.private_vault.erasure_authority import ErasureIntent
+
+            runtime = self.runtime
+            sender = 987654321
+            intent = ErasureIntent(
+                uuid4().hex,
+                runtime.head().sequence,
+                "author-optout",
+                NOW,
+                AuthorLedger(runtime.db, runtime.author_key).exclusion(sender),
+                runtime.store.author_status(sender).revision,
+            )
+            receipt = runtime.witness.apply_stopped(
+                runtime.witness.sign(intent), runtime.db, runtime.files, author_key=runtime.author_key, now=NOW
+            )
+            runtime.pin(receipt.checkpoint)
             return await seal(sealer, *args, **kwargs)
 
         with patch.object(AgeSealer, "seal_stream", change_head):
@@ -226,3 +334,58 @@ class LiveTransferTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         self.assertFalse(list(self.runtime.files.root.glob("*.age")))
         self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "transferred")
         self.assertIsNone(self.runtime.db.execute("SELECT 1 FROM private_vault_records_v2").fetchone())
+
+    async def test_author_fence_cancels_staging_and_keeps_scope_until_cleanup(self):
+        from archive.import_staging import AUTHOR_ERASURE, author_erasure_pending
+        from archive.private_vault_enrollment import VaultAccessDenied
+
+        service = self.connected_vault()
+        queue = self.queue()
+        self.addAsyncCleanup(queue.close)
+        sender = service.repository.db.execute("SELECT sender_id FROM archive_messages WHERE owner_id=1").fetchone()[0]
+        entered = asyncio.Event()
+
+        async def hold(*_args, **_kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        with patch.object(AgeSealer, "seal_stream", hold):
+            self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "queued")
+            async with asyncio.timeout(5):
+                await entered.wait()
+            async with queue.erasure_guard(sender, True) as owners:
+                self.assertIn(1, owners)
+                self.assertTrue(author_erasure_pending(service.repository.db))
+                self.assertIsNone(self.runtime.stack.ingress.mode_for(1))
+                self.assertFalse(list(self.root.glob(".td-vault-import-*")))
+                self.assertTrue(queue._task.done())
+                with self.assertRaises(VaultAccessDenied):
+                    queue.approve(actor(1, "transfer"), NOW)
+                self.runtime.author_policy(sender, True)
+                service.repository.set_author_optout(sender, True)
+                service.blobs = self.blobs.root / "blobs"
+                service.prefetch_cache = self.blobs.root / "cache"
+                self.blobs.encrypted_path(self.ref).unlink()
+        self.assertFalse(author_erasure_pending(service.repository.db))
+        self.assertIsNone(
+            service.repository.db.execute("SELECT 1 FROM state WHERE key=?", (AUTHOR_ERASURE + str(sender),)).fetchone()
+        )
+        self.assertEqual(queue.status(1), "none")
+
+    async def test_interrupted_author_witness_requires_manual_reconciliation(self):
+        from archive.import_staging import author_erasure_pending
+
+        service = self.connected_vault()
+        queue = self.queue()
+        self.addAsyncCleanup(queue.close)
+        sender = service.repository.db.execute("SELECT sender_id FROM archive_messages WHERE owner_id=1").fetchone()[0]
+        with self.assertRaises(OSError):
+            async with queue.erasure_guard(sender, True):
+                with patch.object(self.runtime, "pin", side_effect=OSError("synthetic interrupted checkpoint")):
+                    self.runtime.author_policy(sender, True)
+        self.assertTrue(author_erasure_pending(service.repository.db))
+        self.assertIsNone(self.runtime.stack.ingress.mode_for(1))
+        self.runtime.db.close()
+        with patch("archive.vault_runtime.CandidateAssets.load", return_value=None), self.assertRaises(ValueError):
+            VaultRuntime(service, age=self.age.executable, assets=self.root / "assets")
+        self.assertTrue(author_erasure_pending(service.repository.db))

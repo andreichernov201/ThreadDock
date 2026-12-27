@@ -95,3 +95,16 @@ class TransferStatusTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
             self.vault.execute("INSERT INTO private_vault_imports VALUES(?,zeroblob(32),zeroblob(32))", (vault_id,))
         self.assertEqual(await self.request(), {"status": "transferred"})
         self.assertEqual(await self.request(20), {"status": "none"})
+
+    async def test_status_uses_separate_read_only_budget(self):
+        from archive.private_vault_paired_http import PROTOCOL as PAIRED_PROTOCOL
+
+        for _ in range(4):
+            await self.request()
+        await self.request(expected=429)
+        async with self.client.post(
+            "/api/private-vault/v2/status",
+            json={"protocol": PAIRED_PROTOCOL, "init_data": self.init_data[10]},
+            headers=self.headers[10],
+        ) as response:
+            self.assertEqual(response.status, 200)

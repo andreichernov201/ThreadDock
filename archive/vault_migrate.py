@@ -8,10 +8,9 @@ import json
 import os
 import shutil
 import sqlite3
-import tempfile
 import time
 from collections.abc import Callable
-from contextlib import aclosing, closing
+from contextlib import AbstractContextManager, aclosing, closing
 from dataclasses import asdict, astuple, dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +18,7 @@ from uuid import UUID
 
 from archive.blobs import LocalBlobStore, sync_directory
 from archive.config import ArchiveSettings
+from archive.import_staging import MAX_OBJECTS, import_stage
 from archive.private_vault import AGE_MAGIC, PrivateVaultWriter, RecordRef, VaultRecipient, key_fingerprint
 from archive.private_vault_default import author_erasure_pending
 from archive.private_vault_enrollment import VaultState
@@ -46,7 +46,7 @@ class LiveImport:
     head: ErasureCheckpoint
     require_current: Callable[[], None]
     require_source: Callable[[object], None]
-    require_commit: Callable[[], None]
+    commit_guard: Callable[[], AbstractContextManager[None]]
 
 
 def source_connection(settings, storage):
@@ -162,6 +162,7 @@ def _publish(runtime, state, pending, staged_files, receipt, clock, expected_hea
                 installed.append((vault, record, destination))
                 source.unlink()
             if installed:
+                sync_directory(staged_files.root)
                 sync_directory(runtime.files.root)
             db.executemany(
                 "INSERT INTO private_vault_attachments VALUES(?,?,?,?,?,?,?,?,?)",
@@ -261,7 +262,7 @@ async def migrate(
     historical = legacy.historical_inventory(owner)
     if not (counts.retained.versions or historical.events):
         raise MigrationRefused("No retained versions or historical events")
-    if live and counts.retained.versions + historical.events > 20_000:
+    if live and counts.retained.versions + historical.events > 5000:
         raise MigrationRefused("Live import exceeds the bounded record count")
     pair = state.key_pair
     fingerprint = key_fingerprint(pair.record_key + "/" + pair.attachment_key)
@@ -286,14 +287,16 @@ async def migrate(
     # Import staging is separate from the live object directory and stays
     # on the same filesystem for atomic, no-overwrite publication.
     with (
-        tempfile.TemporaryDirectory(prefix=".td-vault-import-", dir=runtime.files.root.parents[2]) as staging,
-        closing(sqlite3.connect(Path(staging) / "pending.sqlite3", isolation_level=None)) as pending,
+        import_stage(
+            runtime.files.root.parents[2], runtime.author_key, expected_head.lineage, state.vault_id
+        ) as staging,
+        closing(sqlite3.connect(staging / "pending.sqlite3", isolation_level=None)) as pending,
     ):
         staged_files = CiphertextFiles(Path(staging) / "objects") if publish else None
         pending.executescript("""CREATE TABLE records(v,r,k,c,f,e,b,a);
                            CREATE TABLE objects(v,r,p,k,c,f,e,s,h);""")
 
-        sealed_bytes = 0
+        sealed_bytes = object_count = 0
 
         def prepare_record(ref, capture, tag):
             nonlocal sealed_bytes
@@ -308,7 +311,7 @@ async def migrate(
             else:
                 sealed = writer.prepare(record, ref, capture, now=now)
                 sealed_bytes += len(sealed.ciphertext)
-                if live and sealed_bytes > 256 * 1024**2:
+                if live and sealed_bytes > 32 * 1024**2:
                     raise MigrationRefused("Live import exceeds the bounded metadata budget")
                 if publish:
                     row = (*astuple(ref), sealed.ciphertext, tag)
@@ -341,6 +344,9 @@ async def migrate(
                     raise MigrationRefused("Insufficient disk reserve for live import")
                 stream = receipt.stream(blobs, old.source, live)
                 if publish:
+                    object_count += 1
+                    if object_count > MAX_OBJECTS or (live and object_count > 2000):
+                        raise MigrationRefused("Attachment staging exceeds its recovery budget")
                     async with staged_files.stage(
                         media,
                         child,
@@ -403,10 +409,12 @@ async def migrate(
                 raise MigrationRefused("Import verification failed")
         if publish:
             if live:
-                live.require_commit()
-            elif not hmac.compare_digest(receipt.source.hexdigest(), approve_source):
-                raise MigrationRefused("Source changed")
-            _publish(runtime, state, pending, staged_files, receipt, clock, expected_head)
+                with live.commit_guard():
+                    _publish(runtime, state, pending, staged_files, receipt, clock, expected_head)
+            else:
+                if not hmac.compare_digest(receipt.source.hexdigest(), approve_source):
+                    raise MigrationRefused("Source changed")
+                _publish(runtime, state, pending, staged_files, receipt, clock, expected_head)
     result = {
         "inventory": asdict(counts),
         "statistics_left_in_core": {
