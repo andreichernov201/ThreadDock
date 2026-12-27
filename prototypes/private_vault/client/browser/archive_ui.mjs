@@ -1,4 +1,5 @@
 import { catalogs } from "../archive_texts.js";
+import { ACCOUNT_TIMELINE_WINDOW_PAGES } from "../timeline_page.mjs";
 import { archiveCategories, archiveData, calendarKey, matchingEvents } from "./archive_data.mjs";
 import { archiveIcon } from "./archive_icons.mjs";
 import { archivePage, archivePacer, archiveTotals, scanArchive } from "./archive_scan.mjs";
@@ -579,7 +580,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     const running = start("feed");
     try {
       const result = await scanArchive(running.view, {
-        pace, signal: running.controller.signal, mode: "feed", budget: active === "feed" ? 32 : 1,
+        pace, signal: running.controller.signal, mode: "feed", budget: active === "feed" ? ACCOUNT_TIMELINE_WINDOW_PAGES : 1,
         step(page, index) {
           updatePage(page);
           if (!index || !page.more || index % 4 === 3) render();

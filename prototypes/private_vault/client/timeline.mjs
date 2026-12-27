@@ -3,20 +3,15 @@ import { searchTimeline, timelineEvents, timelineGroups, timelineVersion, viewWi
 import {
   readTimelinePage,
   TIMELINE_PAGE_SIZE,
-  TIMELINE_CIPHERTEXT_BYTES,
   TimelineAccessLost,
   TimelineRateLimited,
   timelineScope,
+  timelineWindowFull,
   TimelineWindowExpired,
 } from "./timeline_page.mjs";
 import { isOpaqueId } from "./vault_format.mjs";
 import { ciphertextBytes, publicKeyFingerprint } from "./vault_wire.mjs";
 
-const pairedPages = 8;
-const accountPages = 32;
-// Even if every page is full, the owner view never keeps more than this
-// encoded-size equivalent of decrypted entries plus bounded object overhead.
-const accountWindowBytes = 6 * 1024 * 1024;
 const unixSeconds = () => Math.floor(Date.now() / 1000);
 
 // Only freshly sealed ordinary capture links have the exact same expiry and epochs as their parent.
@@ -73,8 +68,7 @@ export async function openPrivateTimeline(
   }
 
   function windowFull() {
-    return pages >= (accountWindow ? accountPages : pairedPages) ||
-      (accountWindow && bytes > accountWindowBytes - TIMELINE_CIPHERTEXT_BYTES);
+    return timelineWindowFull(pages, bytes, accountWindow);
   }
 
   function lock() {
@@ -166,7 +160,7 @@ export async function openPrivateTimeline(
         lock();
         return { status: "locked" };
       }
-      if (error instanceof TimelineRateLimited) return { status: "rate_limited" };
+      if (accountWindow && error instanceof TimelineRateLimited) return { status: "rate_limited" };
       if (error instanceof TimelineWindowExpired) {
         clearWindow();
         return { status: "reset" };

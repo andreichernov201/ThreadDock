@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { archiveTotals, scanArchive } from "./browser/archive_scan.mjs";
+import { ACCOUNT_TIMELINE_WINDOW_PAGES, TIMELINE_CIPHERTEXT_BYTES, timelineWindowFull } from "./timeline_page.mjs";
 
 const pace = async () => {};
 
@@ -48,4 +49,12 @@ test("canonical source IDs deduplicate statistics across windows and preserve fi
   assert.equal(report.media, 1);
   assert.equal(report.categories.get("edited"), 1);
   assert.equal(report.categories.get("deleted"), 1);
+});
+
+test("owner scan reserves a full page within its 6 MiB bound and paired view remains at 8 pages", () => {
+  const capacity = 6 * 1024 * 1024;
+  assert.equal(timelineWindowFull(9, capacity - TIMELINE_CIPHERTEXT_BYTES, true), false);
+  assert.equal(timelineWindowFull(9, capacity - TIMELINE_CIPHERTEXT_BYTES + 1, true), true);
+  assert.equal(timelineWindowFull(ACCOUNT_TIMELINE_WINDOW_PAGES, 0, true), true);
+  assert.equal(timelineWindowFull(8, 0, false), true);
 });
