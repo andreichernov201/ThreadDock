@@ -380,4 +380,5 @@ class TikTokPhotos:
             audio_asset,
             has_audio,
             motion_pending=post.motion_pending or incomplete,
+            story=post.story,
         )

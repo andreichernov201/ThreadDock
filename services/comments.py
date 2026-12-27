@@ -56,7 +56,7 @@ def media_caption(bundle: MediaBundle, mode: DeliveryMode) -> str:
         and bundle.originals
         and bundle.audio
         and bundle.video is None
-        and not re.search(r"/stor(?:y|ies)(?:/|$)", urlsplit(bundle.source_url).path)
+        and not bundle.story
     ):
         # The source offered a soundtrack but there is no verified slideshow.
         # Report the fallback without assuming which frames were Live Photos.

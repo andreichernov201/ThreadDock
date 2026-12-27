@@ -1,4 +1,4 @@
-"""Check immutable synthetic Vault image inputs; never activate an archive."""
+"""Verify immutable account and rehearsal image inputs without opening an archive."""
 
 import argparse
 import ast
@@ -23,6 +23,8 @@ RUNTIME = frozenset(
     "owner_erasure owner_erasure_requests pilot_composition record_erasure sqlite_store "
     "timeline_read_adapter timeline_store".split()
 )
+MIGRATION = frozenset({"migration_import", "migration_rehearsal", "migration_saved_bytes", "migration_source"})
+ACCOUNT_RUNTIME = RUNTIME | MIGRATION
 CLIENT_FILES = {"vault-client.mjs", "licenses.txt", "manifest.json"}
 FORBIDDEN = ("age", "age-keygen", "ffmpeg", "ffprobe", "yt-dlp", "gallery-dl", "deno", "uv")
 
@@ -86,27 +88,60 @@ def verify_client(path, pin, sources=None):
     return assets
 
 
-def runtime_inputs(source):
-    files = {name: file_bytes(source / f"{name}.py", 1024**2) for name in RUNTIME}
+def runtime_inputs(source, modules=RUNTIME):
+    files = {name: file_bytes(source / f"{name}.py", 1024**2) for name in modules}
     for raw in files.values():
         for node in ast.walk(ast.parse(raw)):
             if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("prototypes.private_vault."):
-                require(node.module.rsplit(".", 1)[1] in RUNTIME, "Vault runtime imports excluded prototype")
+                require(node.module.rsplit(".", 1)[1] in modules, "Vault runtime imports excluded prototype")
             if isinstance(node, ast.Import):
                 for name in node.names:
                     if name.name.startswith("prototypes.private_vault."):
-                        require(name.name.rsplit(".", 1)[1] in RUNTIME, "Vault runtime imports excluded prototype")
+                        require(name.name.rsplit(".", 1)[1] in modules, "Vault runtime imports excluded prototype")
     return files
 
 
-def install_runtime(source, target):
-    inputs = runtime_inputs(source)
+def install_runtime(source, target, modules=RUNTIME):
+    inputs = runtime_inputs(source, modules)
     target.mkdir(mode=0o755, parents=True)
     for name, raw in sorted(inputs.items()):
         path = target / f"{name}.py"
         with path.open("xb") as file:
             file.write(raw)
         path.chmod(0o444)
+
+
+def verify_account():
+    """Run as the runtime UID in both production images without Bot API credentials."""
+    from archive.private_vault_candidate import CandidateAssets
+    from archive.vault_migrate import migrate
+    from archive.vault_runtime import VaultRuntime
+
+    require(callable(VaultRuntime) and callable(migrate), "Missing archive entry point")
+    root = Path("/opt/vault")
+    require(
+        set(p.name for p in PROTOTYPES.iterdir()) == {f"{name}.py" for name in ACCOUNT_RUNTIME},
+        "Unexpected account runtime inputs",
+    )
+    require(digest(file_bytes(root / "age", 16 * 1024**2)) == AGE_SHA256, "Account age pin mismatch")
+    require(digest(file_bytes(root / "LICENSE.age", 256 * 1024)) == AGE_LICENSE_SHA256, "Account license mismatch")
+    client = root / "client"
+    require(set(p.name for p in client.iterdir()) == CLIENT_FILES | {"manifest.sha256"}, "Unexpected client files")
+    pin = file_bytes(client / "manifest.sha256", 65).decode("ascii").strip()
+    CandidateAssets.load(client, manifest_sha256=pin)
+    for path in (
+        root,
+        client,
+        *client.iterdir(),
+        root / "age",
+        root / "LICENSE.age",
+        PROTOTYPES,
+        *PROTOTYPES.iterdir(),
+    ):
+        info = path.lstat()
+        require(info.st_uid == 0 and not info.st_mode & 0o022, "Writable account artifact")
+    version = subprocess.run([str(root / "age"), "--version"], check=True, capture_output=True, timeout=5)
+    require(version.stdout.strip() == b"v1.4.0", "Unexpected account age version")
 
 
 def verify_image(pin):
@@ -148,6 +183,8 @@ def main():
     runtime = sub.add_parser("install-runtime")
     runtime.add_argument("source", type=Path)
     runtime.add_argument("target", type=Path)
+    runtime.add_argument("--account", action="store_true")
+    sub.add_parser("verify-account")
     image = sub.add_parser("verify-image")
     image.add_argument("pin")
     args = parser.parse_args()
@@ -156,7 +193,9 @@ def main():
     elif args.command == "check-client":
         verify_client(args.path, args.pin, args.sources)
     elif args.command == "install-runtime":
-        install_runtime(args.source, args.target)
+        install_runtime(args.source, args.target, ACCOUNT_RUNTIME if args.account else RUNTIME)
+    elif args.command == "verify-account":
+        verify_account()
     else:
         verify_image(args.pin)
 

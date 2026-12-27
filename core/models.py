@@ -152,6 +152,15 @@ class MediaBundle:
     media: tuple[Asset, ...] = ()
     motion_pending: bool = False
     comment: str = ""
+    story: bool = False
+
+    def __post_init__(self):
+        # The slideshow fallback caption depends on the route even after a
+        # restart. Keep just this distinction when dropping the source URL.
+        if self.platform == "TikTok" and self.source_url:
+            parts = self.source_url.partition("?")[0].split("/")
+            if "story" in parts or "stories" in parts:
+                object.__setattr__(self, "story", True)
 
     @property
     def audio_source(self) -> Asset | None:

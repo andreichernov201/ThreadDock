@@ -67,7 +67,10 @@ class LoaderPrivacyTests(DatabaseFixture, unittest.TestCase):
         with db:
             db.execute("ALTER TABLE jobs DROP COLUMN publication_digest")
             db.execute("UPDATE deliveries SET message_ids='[12345]'")
-            db.execute("UPDATE cache SET bundle=json_set(bundle,'$.source_url','marker')")
+            db.execute(
+                """UPDATE cache SET bundle=json_set(json_remove(bundle,'$.story'),
+                    '$.source_url','https://www.tiktok.com/@marker/story/123','$.platform','TikTok')"""
+            )
             db.executemany(
                 "INSERT INTO telegram_cache SELECT ?,bundle,accessed_at FROM cache", [(str(i),) for i in range(520)]
             )
@@ -80,7 +83,9 @@ class LoaderPrivacyTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(
             db.execute("SELECT COUNT(*) FROM telegram_cache WHERE bundle LIKE '%marker%'").fetchone()[0], 0
         )
-        self.assertEqual(self.database.get_cache(job.cache_key).source_url, "")
+        restored = self.database.get_cache(job.cache_key)
+        self.assertEqual(restored.source_url, "")
+        self.assertIs(restored.story, True)
 
 
 class LoaderBoundaryTests(unittest.TestCase):

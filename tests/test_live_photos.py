@@ -8,6 +8,7 @@ from aiogram.types import FSInputFile, InputMediaPhoto, InputMediaVideo
 
 from core.errors import MediaError
 from core.models import Asset, MediaBundle
+from services.comments import media_caption
 from services.delivery import TelegramDelivery
 from services.gallery import GalleryAdapter
 from services.processes import ProcessResult
@@ -433,6 +434,22 @@ class MotionDeliveryTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         job = self.job(mode="photos")
         await self.delivery.deliver(job, replace(self.bundle_value, motion_pending=True))
         self.assertIsNone(self.delivery.cached(job))
+
+    def test_story_caption_survives_cache_redaction_without_the_source_link(self):
+        for route in ("photo", "story", "stories"):
+            with self.subTest(route=route):
+                bundle = replace(
+                    self.bundle_value,
+                    source_url=f"https://www.tiktok.com/@fixture/{route}/123",
+                    platform="TikTok",
+                    motion_pending=True,
+                    audio=Asset("audio.m4a", "audio"),
+                )
+                payload = bundle.serialize(self.root)
+                self.assertNotIn("@fixture", payload)
+                restored = MediaBundle.deserialize(payload, self.root)
+                self.assertEqual(media_caption(bundle, "video"), media_caption(restored, "video"))
+                self.assertEqual(bool(media_caption(restored, "video")), route == "photo")
 
     async def test_pending_slideshow_sends_originals_with_plain_honest_caption(self):
         job = self.job(mode="video")

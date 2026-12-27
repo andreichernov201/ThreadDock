@@ -107,16 +107,26 @@ RUN --network=none PYTHONPATH=/app python -B /usr/share/threaddock-tesseract/che
 
 # Candidate only: the existing bot target remains the default for local mode.
 # Never deploy this target with the single-container backup/deploy scripts.
-FROM node:24-bookworm-slim AS vault-client
+FROM node:24-bookworm-slim AS account-client
 WORKDIR /src
 COPY LICENSE ./
 COPY prototypes/private_vault/client/ prototypes/private_vault/client/
 WORKDIR /src/prototypes/private_vault/client
-RUN mkdir /vault && npm ci --ignore-scripts --no-audit --no-fund && npm run build:candidate -- /vault/client \
+RUN mkdir /vault && npm ci --ignore-scripts --include=dev --include=optional --no-audit --no-fund
+RUN --network=none npm run build:candidate -- /vault/client \
     && cd /vault/client && sha256sum manifest.json | cut -d' ' -f1 > manifest.sha256 \
-    && chmod 755 /vault/client
+    && chmod 755 /vault/client && chmod 444 /vault/client/*
+
+# Keep the named rehearsal contexts vault-client and vault-age separate from the
+# account image. Only the pinned executable, license and runtime modules ship.
+FROM runtime AS account-inputs
+WORKDIR /app
+COPY scripts/vault_candidate_inputs.py scripts/
 ADD --checksum=sha256:63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz /tmp/age.tar.gz
-RUN tar -C /vault --strip-components=1 -xzf /tmp/age.tar.gz age/age && chmod 755 /vault/age && /vault/age --version
+RUN --network=none --mount=type=bind,source=prototypes/private_vault,target=/tmp/vault-prototypes,readonly \
+    python -B -m scripts.vault_candidate_inputs prepare-age /tmp/age.tar.gz /vault \
+    && chmod 755 /vault \
+    && python -B -m scripts.vault_candidate_inputs install-runtime --account /tmp/vault-prototypes /runtime
 
 FROM runtime AS core-isolated
 WORKDIR /app
@@ -127,8 +137,10 @@ COPY pyproject.toml uv.lock ./
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
     uv sync --locked --no-dev --no-install-project --group crypto-lab
 RUN --network=none python -c "import sqlcipher3; from cryptography.hazmat.primitives.ciphers.aead import AESGCM; db=sqlcipher3.connect(':memory:'); assert db.execute('PRAGMA cipher_version').fetchone()[0]; db.execute('CREATE VIRTUAL TABLE probe USING fts5(body)'); db.close()"
-COPY --from=vault-client /vault/ /opt/vault/
-COPY prototypes/private_vault/*.py prototypes/private_vault/
+COPY --from=account-inputs /vault/ /opt/vault/
+COPY --from=account-client /vault/client/ /opt/vault/client/
+COPY --from=account-inputs /runtime/ prototypes/private_vault/
+COPY scripts/vault_candidate_inputs.py scripts/
 COPY main.py config.py health.py ./
 COPY archive/ archive/
 COPY core/ core/
@@ -139,13 +151,14 @@ RUN touch /app/.isolated-core \
     && groupadd -g 10001 bot && useradd --uid 10001 -g bot --create-home bot \
     && install -d -o 10001 -g 10001 -m 0700 /app/data
 USER 10001:10001
+RUN --network=none python -B -m scripts.vault_candidate_inputs verify-account
 RUN python -c "import shutil; from importlib.util import find_spec; from core import image_policy; assert image_policy.ISOLATED_CORE; assert not any(map(shutil.which, ('ffmpeg', 'ffprobe', 'yt-dlp', 'gallery-dl', 'deno', 'age', 'uv'))); assert not any(map(find_spec, ('yt_dlp', 'gallery_dl', 'curl_cffi')))" \
     && python main.py --check --no-token
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD ["python", "health.py"]
 CMD ["python", "main.py"]
 
-# Separate rehearsal-only role. The ordinary Core remains unchanged and
-# must continue rejecting age and every local media tool.
+# Separate rehearsal-only role. Reinstall the smaller checked closure here.
+# Both roles continue to reject age and local media tools on PATH.
 FROM core-isolated AS core-vault-candidate
 USER root
 ARG VAULT_CLIENT_MANIFEST_SHA256
@@ -155,7 +168,8 @@ COPY --from=vault-age /LICENSE.age /opt/threaddock-vault/LICENSE.age
 COPY --from=vault-client --chmod=0444 /manifest.json /vault-client.mjs /licenses.txt /opt/threaddock-vault/client/
 COPY scripts/vault_candidate_inputs.py scripts/
 RUN --network=none --mount=type=bind,source=prototypes/private_vault,target=/tmp/vault-prototypes,readonly \
-    python -B -m scripts.vault_candidate_inputs install-runtime /tmp/vault-prototypes /app/prototypes/private_vault \
+    rm -r /app/prototypes/private_vault \
+    && python -B -m scripts.vault_candidate_inputs install-runtime /tmp/vault-prototypes /app/prototypes/private_vault \
     && python -B -m scripts.vault_candidate_inputs check-client /opt/threaddock-vault/client "$VAULT_CLIENT_MANIFEST_SHA256" /tmp/vault-prototypes/client \
     && chmod -R go-w /opt/threaddock-vault \
     && install -d -o 10001 -g 10001 -m 0700 /run/threaddock-vault /run/threaddock-vault/keys \
@@ -193,8 +207,9 @@ CMD ["python", "-B", "-m", "scripts.backup", "--help"]
 
 FROM media-base AS bot
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv uv sync --locked --no-dev --extra media --group crypto-lab
-COPY --from=vault-client /vault/ /opt/vault/
-COPY prototypes/private_vault/*.py prototypes/private_vault/
+COPY --from=account-inputs /vault/ /opt/vault/
+COPY --from=account-client /vault/client/ /opt/vault/client/
+COPY --from=account-inputs /runtime/ prototypes/private_vault/
 ENV DATA_DIR=/app/data
 COPY *.py ./
 COPY archive/ archive/
@@ -207,5 +222,6 @@ RUN groupadd -g 10001 bot && useradd --uid 10001 -g bot --create-home bot \
     && mkdir -p /app/data && chown bot:bot /app/data \
     && python main.py --check --no-token
 USER bot
+RUN --network=none python -B -m scripts.vault_candidate_inputs verify-account
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD ["python", "health.py"]
 CMD ["python", "main.py"]

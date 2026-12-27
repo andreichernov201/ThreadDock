@@ -184,7 +184,11 @@ class Database(BusinessDedup, ReplyStore):
             *(
                 (
                     name,
-                    "bundle=json_set(bundle,'$.source_url','')",
+                    """bundle=CASE WHEN json_extract(bundle,'$.platform')='TikTok' AND
+                         (json_extract(bundle,'$.source_url') LIKE '%/story/%'
+                          OR json_extract(bundle,'$.source_url') LIKE '%/stories/%')
+                         THEN json_set(bundle,'$.source_url','','$.story',json('true'))
+                         ELSE json_set(bundle,'$.source_url','') END""",
                     "CASE WHEN json_valid(bundle) THEN json_extract(bundle,'$.source_url')!='' END",
                 )
                 for name in ("cache", "telegram_cache")
