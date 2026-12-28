@@ -222,8 +222,10 @@ export function timelineVersion(ref, capture) {
     ...(original_missing ? { original_missing: true } : {}),
   });
   sourceChats.set(view, source_chat_id);
+  const message = JSON.stringify([ref.vault_id, connection_id, source_chat_id, telegram_id, sent_at]);
+  reporting.set(view, { message, reply: positive(payload.reply_to), order: update_id ?? 0 });
   return {
-    message: JSON.stringify([ref.vault_id, connection_id, source_chat_id, telegram_id, sent_at]),
+    message,
     expires: ref.expires_at,
     order: update_id ?? 0,
     importedPosition: history?.position ?? null,
@@ -233,10 +235,13 @@ export function timelineVersion(ref, capture) {
 }
 
 const sourceChats = new WeakMap();
+const reporting = new WeakMap();
+export function reportingKey(version) { return reporting.get(version); }
 export function sourceChat(version) { return sourceChats.get(version); }
 export function viewWithMedia(view, media) {
   const result = Object.freeze({ ...view, media });
   sourceChats.set(result, sourceChat(view));
+  reporting.set(result, reporting.get(view));
   return result;
 }
 

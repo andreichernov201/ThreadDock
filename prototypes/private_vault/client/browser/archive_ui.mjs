@@ -3,7 +3,9 @@ import { catalogs } from "../archive_texts.js";
 import { ACCOUNT_TIMELINE_WINDOW_PAGES } from "../timeline_page.mjs";
 import { archiveCategories, archiveData, calendarKey, matchingEvents } from "./archive_data.mjs";
 import { archiveIcon } from "./archive_icons.mjs";
-import { archivePage, archivePacer, archiveTotals, scanArchive } from "./archive_scan.mjs";
+import { dashboard, defaultFilters } from "./archive_dashboard.mjs";
+import { metricIndex } from "./archive_metrics.mjs";
+import { archivePage, archivePacer, scanArchive } from "./archive_scan.mjs";
 
 const tabs = Object.freeze({ feed: "ACTIVITY", gallery: "MEDIA", stats: "STATISTICS", settings: "SETTINGS" });
 const eventIcons = Object.freeze({
@@ -111,6 +113,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   let model, request, expiry, from, to;
   let active = "feed", mode = "all", searchOpen = false, filtersOpen = false;
   let more = true, full = false, later = false, selected, status = "", captureState;
+  let statsFilter = defaultFilters();
   let summary, activeSearch = "", archiveComplete = false, omitted = false, searchDone = false;
   let chat = "";
   const pace = archivePacer();
@@ -338,37 +341,20 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   }
 
   function showStats(data) {
+    if (summary?.expires <= Date.now() / 1000) summary = undefined;
     const c = copy();
-    const totals = archiveTotals();
-    totals.collect(data, model.expiresSoonest());
-    const report = summary ?? totals.result(archiveComplete);
-    const grid = element("div", "insight-metrics");
-    const rows = [
-      [c.STATS_ARCHIVE_TOTAL, report.events],
-      [c.EVENT_NAMES.edited, report.categories.get("edited") ?? 0],
-      [c.EVENT_NAMES.deleted, report.categories.get("deleted") ?? 0],
-      [c.MEDIA, report.media],
-    ];
-    for (const [label, count] of rows) {
-      const item = element("div", "panel insight-metric");
-      item.append(element("span", "", label), element("strong", "", formatNumber(count)));
-      grid.append(item);
-    }
-    const activity = element("section", "panel dashboard-panel");
-    activity.append(element("h3", "", c.STATS_ARCHIVE_TREND));
-    if (!report.days.size) activity.append(empty(c.EMPTY_STATS_TITLE));
-    for (const [day, count] of [...report.days].sort(([first], [second]) => second.localeCompare(first)).slice(0, 60)) {
-      const row = element("div", "status-line");
-      row.append(element("span", "", format({ dateStyle: "medium" }).format(new Date(day + "T12:00:00"))),
-        element("strong", "", formatNumber(count)));
-      activity.append(row);
-    }
+    const totals = metricIndex();
+    const complete = !summary && totals.collect(data, model.expiresSoonest()) && archiveComplete;
+    const index = summary ?? totals.result(complete);
     scanStats.textContent = c.VAULT_ARCHIVE_STATS_ALL;
-    scanStats.hidden = report.complete;
+    scanStats.hidden = index.complete;
     scanStats.disabled = Boolean(request);
     const scope = request?.kind === "stats" ? c.VAULT_ARCHIVE_SCANNING :
-      report.complete ? c.VAULT_ARCHIVE_STATS_COMPLETE : c.VAULT_ARCHIVE_STATS_PART;
-    stats.replaceChildren(element("p", "insight-note", scope + " " + c.VAULT_ARCHIVE_SAVED_ONLY), grid, activity);
+      index.complete ? c.VAULT_ARCHIVE_STATS_COMPLETE : c.VAULT_ARCHIVE_STATS_PART;
+    dashboard(stats, index, data, statsFilter, next => {
+      statsFilter = next;
+      render();
+    }, c, locale(), scope + " " + c.VAULT_ARCHIVE_SAVED_ONLY);
   }
 
   function showDetails(id) {
@@ -681,7 +667,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       if (!advance()) return;
     } else reset();
     const running = start(kind);
-    const totals = kind === "stats" ? archiveTotals() : null;
+    const totals = kind === "stats" ? metricIndex() : null;
     let bound = false;
     if (kind === "search") activeSearch = query;
     try {
@@ -730,6 +716,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     stopScan();
     model?.lock();
     model = summary = undefined;
+    statsFilter = defaultFilters();
     clearTimeout(expiry);
     closeDetails();
     media.close();

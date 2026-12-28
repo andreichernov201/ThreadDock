@@ -57,6 +57,7 @@ export function archiveData(model) {
       }
     }
   }
+  const keywords = [];
   const events = (model?.events?.() ?? liveEvents(
     Array.from(groups, ([id, group]) => ({ id, versions: group.versions })),
   )).flatMap((event) => {
@@ -66,7 +67,10 @@ export function archiveData(model) {
     if (chat) chats.set(chat, event.title);
     const category = Object.hasOwn(categories, event.kind) ? categories[event.kind] : "new";
     // Keep originals searchable, including those from an imported archive.
-    if (event.kind === "keyword") return [];
+    if (event.kind === "keyword") {
+      keywords.push({ id: event.id, occurred_at: event.occurred_at, category: "keyword", chat });
+      return [];
+    }
     // A live deletion is a marker, not a blank revision. Only show its
     // preceding still-authorized version from this same message.
     if (event.kind === "deleted" && event.version?.kind === "deleted") {
@@ -78,7 +82,7 @@ export function archiveData(model) {
   }).sort((a, b) => b.occurred_at - a.occurred_at ||
     (b.source_event_id ?? 0) - (a.source_event_id ?? 0));
   gallery.sort((a, b) => b.version.changed_at - a.version.changed_at);
-  return { groups, events, chats, gallery };
+  return { groups, events, chats, gallery, keywords };
 }
 
 export function calendarKey(timestamp) {

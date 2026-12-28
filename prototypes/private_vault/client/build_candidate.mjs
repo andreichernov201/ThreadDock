@@ -42,6 +42,8 @@ const MODULES = [
     "browser/archive_diff.mjs",
     "browser/archive_icons.mjs",
     "browser/archive_scan.mjs",
+    "browser/archive_metrics.mjs",
+    "browser/archive_dashboard.mjs",
     "browser/archive_transfer.mjs",
     "browser/archive_ui.mjs",
     "browser/candidate.mjs",

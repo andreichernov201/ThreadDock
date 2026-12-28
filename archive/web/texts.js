@@ -1,6 +1,7 @@
 // User-facing Mini App copy and HTML templates.
 // {{0}}, {{1}}, ... are already escaped values supplied by the rendering code.
 const RU = {
+  "VAULT_DATES": "Свои даты",
   "VAULT_ACTIONS": {
     "read":
       "Бот отметит новые входящие сообщения как прочитанные, если у него есть право на чтение в Telegram Business.",
@@ -22,6 +23,10 @@ const RU = {
     "selected": "Выберите чаты из загруженной истории.",
     "empty": "Нет доступных чатов.",
   },
+  "VAULT_WORD_SAMPLE":
+    "Слова подсчитаны по доступной части удалённых сообщений.",
+  "VAULT_METRICS_METHOD":
+    "Сообщение учитывается один раз по дате отправки. Правки и удаления считаются отдельно по дате события. Длина текста и ссылки определяются по последней доступной версии. В статистику медиа входят только сохранённые файлы. Сравнение идёт с предыдущим периодом той же длины. Даты указаны по местному времени.",
   "VAULT_ARCHIVE_STATS_PART": "Статистика пока охватывает часть архива.",
   "VAULT_ARCHIVE_STATS_COMPLETE": "Посчитано по всем доступным событиям.",
   "VAULT_ARCHIVE_STATS_ALL": "Посчитать по всему архиву",
@@ -55,8 +60,7 @@ const RU = {
   "VAULT_ARCHIVE_LOADING": "Загрузка записей…",
   "VAULT_ARCHIVE_FAILED": "Не удалось загрузить записи.",
   "VAULT_ARCHIVE_DATES": "Выберите даты по порядку.",
-  "VAULT_ARCHIVE_SAVED_ONLY":
-    "Учитываются только сохранённые события и вложения, а не все сообщения Telegram.",
+  "VAULT_ARCHIVE_SAVED_ONLY": "В отчёт входят только данные из Vault.",
   "VAULT_ARCHIVE_FAVORITE": "Отмечено в избранном",
   "VAULT_ARCHIVE_UNAVAILABLE": "Сохранённая копия недоступна.",
   "PRIVATE_ARCHIVE_LEGACY_ONLY":
@@ -505,6 +509,7 @@ const RU = {
 };
 
 const EN = {
+  "VAULT_DATES": "Custom dates",
   "VAULT_ACTIONS": {
     "read":
       "Requires permission to read messages in Telegram Business. Applies only to new incoming messages.",
@@ -525,6 +530,10 @@ const EN = {
     "selected": "Select chats from loaded history.",
     "empty": "No available chats.",
   },
+  "VAULT_WORD_SAMPLE":
+    "Words are counted from the available subset of deleted messages.",
+  "VAULT_METRICS_METHOD":
+    "Each message counts once on the date sent. Edits and deletions count separately on the event date. Text length and links use the latest available version. Only saved files count as media. Comparisons use the preceding period of equal length. Dates use local time.",
   "VAULT_ARCHIVE_STATS_PART": "Counted only part of the archive so far.",
   "VAULT_ARCHIVE_STATS_COMPLETE": "Counted all available events.",
   "VAULT_ARCHIVE_STATS_ALL": "Count the whole archive",

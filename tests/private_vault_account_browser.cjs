@@ -88,7 +88,7 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     assert.equal(await other.locator("#archive-vault-feed .event-row").count(), 0);
     await other.locator("#global-search").fill("");
     await tab(other, "stats").click();
-    await other.locator(".vault-stats .insight-metrics").waitFor();
+    await other.locator(".vault-stats .dashboard-overview").first().waitFor();
     await screenshot(other, "statistics");
     await tab(other, "gallery").click();
     assert.equal(await other.locator(".vault-gallery .media-preview:not([disabled])").count(), 1);
@@ -498,12 +498,14 @@ test("the complete signed feed sorts retained rows by event time, not encrypted 
     await page.locator("#global-search").fill("Scoped history 000");
     assert.deepEqual(await rows.allTextContents(), ["Scoped history 000"]);
     await tab(page, "stats").click();
-    assert.equal(await page.locator(".vault-stats .insight-metric strong").first().innerText(), String(count));
-    assert.ok(await page.locator(".vault-stats .insight-note").innerText().then((text) => text.includes("по всем доступным")));
+    // The first and last records are two versions of one message.
+    assert.equal(await page.locator('[data-statistics="messages"] .dashboard-metric strong').first().innerText(), String(count - 1));
+    assert.equal(await page.locator('[data-statistics="archive"] .dashboard-metric strong').first().innerText(), "1");
+    assert.ok(await page.locator(".vault-stats .insight-note").first().innerText().then((text) => text.includes("по всем доступным")));
     await page.clock.fastForward(301000);
     assert.ok(await page.locator(".vault-archive-shell").isHidden());
     assert.equal(await rows.count(), 0);
-    assert.equal(await page.locator(".vault-stats .insight-metric").count(), 0);
+    assert.equal(await page.locator(".vault-stats .dashboard-metric").count(), 0);
   } finally {
     await browser.close();
     await server.close();
@@ -532,6 +534,20 @@ test("mixed feed uses yellow edit marks and saves Telegram notification preferen
     assert.equal(await page.locator(".version ins").last().innerText(), "субботу");
     await screenshot(page, "edited");
     await page.locator("#archive-vault-details .record-toolbar button").click();
+    await tab(page, "stats").click();
+    assert.equal(await page.locator('[data-statistics="messages"] .dashboard-metric strong').first().innerText(), "5");
+    assert.equal(await page.locator('[data-statistics="archive"] .dashboard-metric strong').innerText(), "5");
+    assert.equal(await page.locator(".vault-stats input[type=range]").count(), 0);
+    await page.locator("#stats-days").selectOption("7");
+    assert.equal(await page.locator(".calendar-cell").count(), 7);
+    await page.locator(".vault-columns").first().press("Home");
+    assert.equal(await page.locator(".vault-plot-value strong").first().innerText(), "0");
+    await page.locator(".vault-columns").first().press("End");
+    assert.equal(await page.locator(".vault-plot-value strong").first().innerText(), "5");
+    await page.locator(".dashboard-chats button").first().click();
+    assert.equal(await page.locator('[data-statistics="messages"] .dashboard-metric strong').first().innerText(), "1");
+    await page.locator(".stats-details summary").first().click();
+    await page.locator(".insight-metric").first().waitFor();
     await tab(page, "settings").click();
     const card = page.locator("#vault-notices");
     const enabled = card.locator("input").first();
