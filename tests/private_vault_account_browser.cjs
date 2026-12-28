@@ -136,6 +136,38 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
   }
 });
 
+test("returning to Telegram reopens an unlocked archive within the original signed session only", async () => {
+  const { server, browser, open } = await accountFixture();
+  try {
+    const first = await open(375);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    await server.send({op: "capture", owner: 41});
+    let logins = 0;
+    const page = await open(375, async page => {
+      await page.clock.install();
+      page.on("request", r => { if (new URL(r.url()).pathname === "/api/auth") logins++; });
+    });
+    const row = page.getByRole("button", {name: /Synthetic candidate visible history/});
+    await row.waitFor();
+    const transition = type => page.evaluate(type => window.dispatchEvent(new Event(type)), type);
+    await transition("pagehide");
+    await row.waitFor({state: "detached"});
+    await transition("pageshow");
+    await row.waitFor();
+    await transition("pagehide");
+    await page.clock.fastForward(301000);
+    await transition("pageshow");
+    await page.locator('#vault-status[data-result="entry"]').waitFor({state: "attached"});
+    assert.equal(await row.count(), 0);
+    assert.equal(logins, 1);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
+
 test("optional PIN can be set, changed and removed without replacing Telegram keys", async () => {
   const { server, browser, storage, open, screenshot } = await accountFixture();
   async function save(page, next, current) {

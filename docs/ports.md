@@ -31,7 +31,7 @@
 
 ## Исполнение медиа
 
-Для подмены передай `Application(settings, database, bot, http, executor=adapter)`.
+Для подмены передайте `Application(settings, database, bot, http, executor=adapter)`.
 Очередь, inline и гостевой ответ получают один экземпляр `MediaPipeline`.
 Вызовы `fetch` сохраняют прежний контракт. Приложение отвечает за проверку
 ссылки, раскрытие коротких адресов, комментарии, блокировки, таймаут, выбор
@@ -64,5 +64,5 @@
 `uv run --locked python -m unittest tests.test_ports` проверяет замену исполнителя,
 разделение владельцев, получение аудио, работу очереди через ограниченные
 интерфейсы и очистку после ошибки. Для полной проверки локальных адаптеров
-выполни `uv run --locked --extra media python scripts/check.py --full` в среде
+выполните `uv run --locked --extra media python scripts/check.py --full` в среде
 из [CONTRIBUTING](../CONTRIBUTING.md).

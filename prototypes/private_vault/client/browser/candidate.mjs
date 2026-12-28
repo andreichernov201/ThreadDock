@@ -411,6 +411,18 @@ function mountCandidate(root) {
     });
   });
 
+  // Only resume a previously visible account. Never replay a consent,
+  // PIN, enrollment, transfer or explicit lock when a WebView returns.
+  let resume = false;
+  function foregrounded() {
+    if (!resume || document.hidden || ended) return;
+    resume = false;
+    if (Date.now() >= launch.expires) return accessLost();
+    if (login && !login.hasPin && !pin && vault?.status().phase === "closed") {
+      run(signal => openDevice(signal), "ACCOUNT_FAILED");
+    }
+  }
+
   function backgrounded() {
     if (ended) return;
     if (!vault) {
@@ -420,14 +432,17 @@ function mountCandidate(root) {
     const binding = ["locking", "signing_out"].includes(vault.status().phase);
     if (binding) return; // Local views were cleared before the transition.
     if (account && login.hasPin && !pin) return lockArchive();
+    if (account && !login.hasPin && !pin && !operation && vault.status().phase === "ready") resume = true;
     clearView();
     report("closed", "OPEN_DEVICE");
     render();
   }
 
   globalThis.addEventListener("pagehide", backgrounded);
+  globalThis.addEventListener("pageshow", foregrounded);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) backgrounded();
+    else foregrounded();
   });
 
   translate();

@@ -1,7 +1,7 @@
 # Отзывчивость защищённого Core при нагрузке на отдельный медиаворкер
 
 `python3 -B -m scripts.split_pressure --profile small` и затем `--profile medium`
-предназначены только для одноразового Linux runner GitHub Actions. Не запускай
+предназначены только для одноразового Linux runner GitHub Actions. Не запускайте
 на рабочей машине или production. Используются уже собранные в том же задании
 локальные ID `core-isolated` и `media-worker-minimal`; они, фактический SHA
 checkout (для PR это тестовое слияние), номер запуска и попытки входят в JSON.
