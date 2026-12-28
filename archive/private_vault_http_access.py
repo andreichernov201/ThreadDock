@@ -124,6 +124,7 @@ class PrivateVaultHTTPAccess:
         self._owner_requests = RequestLimits(capacity=OWNER_BURST, per_minute=12)
         self._view_requests = RequestLimits(capacity=16, per_minute=30) if account_mode else None
         self._account_requests = RequestLimits(capacity=6, per_minute=12)
+        self._settings_requests = RequestLimits(capacity=8, per_minute=12) if account_mode else None
         self._history_status_requests = RequestLimits(capacity=4, per_minute=12) if account_mode else None
         self._scopes = _SessionScopes()
 
@@ -141,6 +142,12 @@ class PrivateVaultHTTPAccess:
         initial = current_owner(request, self._repository)
         owner_id = initial["owner_id"]
         limits = self._account_requests if protocol == "threaddock.account.v1" else self._owner_requests
+        if (
+            self._settings_requests
+            and protocol == "threaddock.account.actions.v1"
+            and request.path == "/api/private-vault/v2/actions"
+        ):
+            limits = self._settings_requests
         if self._view_requests and protocol in {
             "threaddock.private-vault.timeline-page.v1",
             "threaddock.private-vault.attachment-stream.v1",

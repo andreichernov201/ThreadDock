@@ -33,7 +33,11 @@ class ProtectedRefreshTests(unittest.TestCase):
     def test_account_vault_requires_independent_pin_from_exact_reviewed_predecessor(self):
         current = "28ad580a4e5b5a9cd4ffbccd1990adeb1cffc56a"
         previous = "2f99f4fa79a8b1c7b449608da7549879d8faf217"
-        self.assertEqual(refresh.REVIEWED_PREDECESSORS, {previous, current})
+        hotfix_base = "b0ded5d6012761bea3c4f7115356ad0361d2db2b"
+        self.assertEqual(refresh.REVIEWED_PREDECESSORS, {previous, current, hotfix_base})
+        refresh.require_vault_checkpoint_pin(hotfix_base, "a" * 64)
+        with self.assertRaises(ValueError):
+            refresh.require_vault_checkpoint_pin(hotfix_base, None)
         refresh.require_vault_checkpoint_pin(current, "a" * 64)
         refresh.require_vault_checkpoint_pin(previous, None)
         for release, rejected in ((current, None), (current, "a" * 63), (previous, "a" * 64)):

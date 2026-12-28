@@ -25,10 +25,26 @@ function mountCandidate(root) {
   const text = (key) => candidateText(locale, key);
   const media = candidateMedia(el("vault-media"), text, accessLost);
   const privacy = account ? mountPrivacy(el, {
-    run, login: () => login, state: () => vault.status(), locale: () => locale, end: accessLost, report,
+    run, accessLost, login: () => login, state: () => vault.status(), locale: () => locale, end: accessLost, report,
     openSettings: () => timeline.openSettings?.(),
+    preference(value) {
+      run(async (signal) => {
+        const session = login.session;
+        const result = await postVaultJSON("/api/private-vault/v2/preferences", {
+          session, signal, data: { protocol: "threaddock.account.preferences.v1", init_data: session.init_data, auto_lock: value },
+        });
+        signal.throwIfAborted();
+        if (result?.ok !== true) throw new Error();
+        if (login.hasPin && value < login.autoLock) {
+          clearTimeout(pinTimer);
+          pinTimer = setTimeout(lockArchive, Math.max(0, lockStarted + value * 1000 - performance.now()));
+        }
+        login.autoLock = value;
+        report("ready", "READY");
+      });
+    },
   }) : null;
-  const timelineOptions = { exclude: privacy?.exclude, media, locale: () => locale, lock: lockArchive };
+  const timelineOptions = { settings: privacy?.open, hasPin: () => login?.hasPin, exclude: privacy?.exclude, media, locale: () => locale, lock: lockArchive };
   const timeline = account
     ? accountArchive(root, el, accessLost, timelineOptions)
     : timelinePanel(el("timeline"), accessLost, timelineOptions);
@@ -36,15 +52,17 @@ function mountCandidate(root) {
     locale: () => locale, accessLost, changed: () => timeline.refresh(),
   }) : null;
 
-  let pinTimer;
+  let pinTimer, lockStarted;
   function scheduleLock() {
+    lockStarted = performance.now();
     clearTimeout(pinTimer);
     if (account && login.hasPin) pinTimer = setTimeout(lockArchive, login.autoLock * 1000);
   }
-  const pinPanel = account ? mountPin(el("vault-erase"), {
+  const pinPanel = account ? mountPin(privacy.pin, {
     run, login: () => login,
     changed(hasPin) {
       login.hasPin = hasPin;
+      timeline.updateLock();
       vault.invalidateProof();
       scheduleLock();
       report("ready", "READY");
@@ -100,10 +118,10 @@ function mountCandidate(root) {
       if (setup && !options.children.length) {
         options.append(el("vault-retention-label"), el("vault-retention"));
       } else if (!setup && options.children.length) {
-        el("vault-capture").before(el("vault-retention-label"), el("vault-retention"));
+        privacy.retention.append(el("vault-retention-label"), el("vault-retention"));
       }
       el("vault-retention").disabled = busy;
-      el("vault-capture").classList.toggle("primary", !state?.capture);
+      el("vault-capture").setAttribute("aria-checked", String(Boolean(state?.capture)));
       el("vault-settings").dataset.active = state?.capture ? "yes" : "no";
       el("vault-access").querySelector("h2").hidden = setup;
       if (state?.capture) el("vault-retention").value = String(state.retention);
@@ -393,6 +411,18 @@ function mountCandidate(root) {
     });
   });
 
+  // Only resume a previously visible account. Never replay a consent,
+  // PIN, enrollment, transfer or explicit lock when a WebView returns.
+  let resume = false;
+  function foregrounded() {
+    if (!resume || document.hidden || ended) return;
+    resume = false;
+    if (Date.now() >= launch.expires) return accessLost();
+    if (login && !login.hasPin && !pin && vault?.status().phase === "closed") {
+      run(signal => openDevice(signal), "ACCOUNT_FAILED");
+    }
+  }
+
   function backgrounded() {
     if (ended) return;
     if (!vault) {
@@ -402,14 +432,17 @@ function mountCandidate(root) {
     const binding = ["locking", "signing_out"].includes(vault.status().phase);
     if (binding) return; // Local views were cleared before the transition.
     if (account && login.hasPin && !pin) return lockArchive();
+    if (account && !login.hasPin && !pin && !operation && vault.status().phase === "ready") resume = true;
     clearView();
     report("closed", "OPEN_DEVICE");
     render();
   }
 
   globalThis.addEventListener("pagehide", backgrounded);
+  globalThis.addEventListener("pageshow", foregrounded);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) backgrounded();
+    else foregrounded();
   });
 
   translate();

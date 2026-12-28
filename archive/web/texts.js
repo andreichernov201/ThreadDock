@@ -1,13 +1,39 @@
 // User-facing Mini App copy and HTML templates.
 // {{0}}, {{1}}, ... are already escaped values supplied by the rendering code.
 const RU = {
-  "VAULT_ARCHIVE_STATS_PART": "Пока посчитана только часть архива.",
+  "VAULT_DATES": "Свои даты",
+  "VAULT_ACTIONS": {
+    "read":
+      "Бот отметит новые входящие сообщения как прочитанные, если у него есть право на чтение в Telegram Business.",
+    "notices":
+      "Уведомления приходят в личный чат с ботом. В тихие часы бот их не отправляет.",
+    "start": "Без уведомлений с",
+    "end": "До",
+    "exclude": "Слова-исключения",
+    "words":
+      "Слова указываются через запятую. Если в сообщении есть слово из списка исключений, бот пропустит совпадение.",
+    "group":
+      "Для каждой переписки бот создаст тему и отправит туда новые вложения, кроме временных и защищённых. Шифрование Vault на копии в Telegram не распространяется.",
+    "picker": "Перейдите в чат с ботом и выберите группу в течение пяти минут.",
+    "disconnect": "Отключить",
+    "connect": "Подключить",
+    "groupId": "ID закрытой группы",
+    "error":
+      "Не удалось подтвердить группу. Проверьте ID, участников и права бота.",
+    "selected": "Выберите чаты из загруженной истории.",
+    "empty": "Нет доступных чатов.",
+  },
+  "VAULT_WORD_SAMPLE":
+    "Слова подсчитаны по доступной части удалённых сообщений.",
+  "VAULT_METRICS_METHOD":
+    "Сообщение учитывается один раз по дате отправки. Правки и удаления считаются отдельно по дате события. Длина текста и ссылки определяются по последней доступной версии. В статистику медиа входят только сохранённые файлы. Сравнение идёт с предыдущим периодом той же длины. Даты указаны по местному времени.",
+  "VAULT_ARCHIVE_STATS_PART": "Статистика пока охватывает часть архива.",
   "VAULT_ARCHIVE_STATS_COMPLETE": "Посчитано по всем доступным событиям.",
   "VAULT_ARCHIVE_STATS_ALL": "Посчитать по всему архиву",
   "VAULT_ARCHIVE_SELECTED_CHAT": "Выбранный чат",
   "VAULT_ARCHIVE_SEARCH_CONTINUE": "Продолжить поиск",
   "VAULT_ARCHIVE_SEARCH_ALL": "Искать по всему архиву",
-  "VAULT_ARCHIVE_SCANNING": "Загружаю и сверяю записи…",
+  "VAULT_ARCHIVE_SCANNING": "Проверка записей…",
   "VAULT_ARCHIVE_NO_MATCHES_PART": "В этой части совпадений нет.",
   "VAULT_ARCHIVE_FEED_PART":
     "Загружена часть архива. События в ней отсортированы по времени.",
@@ -17,11 +43,11 @@ const RU = {
   "VAULT_ARCHIVE_WINDOW": "Показана другая часть архива.",
   "VAULT_TRANSFER_TITLE": "История предыдущей версии",
   "VAULT_TRANSFER_PENDING":
-    "Старая история ещё не перенесена. При переносе сохраняются прежние сроки хранения, медиа и избранное.",
+    "В Vault можно добавить старые сообщения с вложениями и избранным. Исходный архив и сроки хранения останутся без изменений.",
   "VAULT_TRANSFER_QUEUED":
-    "Перенос в очереди. Новые записи продолжают сохраняться.",
+    "Перенос в очереди. Бот продолжает сохранять новые сообщения.",
   "VAULT_TRANSFER_WORKING":
-    "Переносим старую историю. Новые записи продолжают сохраняться.",
+    "Идёт перенос истории. Бот продолжает сохранять новые сообщения.",
   "VAULT_TRANSFER_BLOCKED":
     "Перенос не завершён. Исходная история осталась на месте.",
   "VAULT_TRANSFER_TRANSFERRED": "Старая история перенесена.",
@@ -31,11 +57,10 @@ const RU = {
   "VAULT_ARCHIVE_MORE": "Загрузить ещё",
   "VAULT_ARCHIVE_OMITTED": "Некоторые записи не открылись.",
   "VAULT_ARCHIVE_RESET": "Список изменился. Загрузите его снова.",
-  "VAULT_ARCHIVE_LOADING": "Загружаю записи…",
+  "VAULT_ARCHIVE_LOADING": "Загрузка записей…",
   "VAULT_ARCHIVE_FAILED": "Не удалось загрузить записи.",
   "VAULT_ARCHIVE_DATES": "Выберите даты по порядку.",
-  "VAULT_ARCHIVE_SAVED_ONLY":
-    "Учитываются только сохранённые события и вложения, а не все сообщения Telegram.",
+  "VAULT_ARCHIVE_SAVED_ONLY": "В отчёт входят только данные из Vault.",
   "VAULT_ARCHIVE_FAVORITE": "Отмечено в избранном",
   "VAULT_ARCHIVE_UNAVAILABLE": "Сохранённая копия недоступна.",
   "PRIVATE_ARCHIVE_LEGACY_ONLY":
@@ -484,6 +509,31 @@ const RU = {
 };
 
 const EN = {
+  "VAULT_DATES": "Custom dates",
+  "VAULT_ACTIONS": {
+    "read":
+      "Requires permission to read messages in Telegram Business. Applies only to new incoming messages.",
+    "notices": "The bot sends private notifications outside quiet hours.",
+    "start": "Quiet from",
+    "end": "Until",
+    "exclude": "Excluded words",
+    "words":
+      "Separate words with commas. Messages containing excluded words are skipped.",
+    "group":
+      "The bot creates a topic for each chat and copies new attachments there, except temporary and protected media. Vault encryption does not cover Telegram copies.",
+    "picker": "Choose a group in the bot chat within five minutes.",
+    "disconnect": "Disconnect",
+    "connect": "Connect",
+    "groupId": "Private group ID",
+    "error":
+      "Could not verify the group. Check its ID, membership and bot permissions.",
+    "selected": "Select chats from loaded history.",
+    "empty": "No available chats.",
+  },
+  "VAULT_WORD_SAMPLE":
+    "Words are counted from the available subset of deleted messages.",
+  "VAULT_METRICS_METHOD":
+    "Each message counts once on the date sent. Edits and deletions count separately on the event date. Text length and links use the latest available version. Only saved files count as media. Comparisons use the preceding period of equal length. Dates use local time.",
   "VAULT_ARCHIVE_STATS_PART": "Counted only part of the archive so far.",
   "VAULT_ARCHIVE_STATS_COMPLETE": "Counted all available events.",
   "VAULT_ARCHIVE_STATS_ALL": "Count the whole archive",
@@ -500,7 +550,7 @@ const EN = {
   "VAULT_ARCHIVE_WINDOW": "Showing another part of the archive.",
   "VAULT_TRANSFER_TITLE": "History from the previous version",
   "VAULT_TRANSFER_PENDING":
-    "Earlier history has not been transferred. Its retention, media and favorites carry over.",
+    "Add earlier messages, attachments and favorites to Vault. The original archive and retention periods stay unchanged.",
   "VAULT_TRANSFER_QUEUED":
     "The transfer is queued. New entries continue to be saved.",
   "VAULT_TRANSFER_WORKING":

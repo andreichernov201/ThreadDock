@@ -148,10 +148,11 @@ REFRESH_REPORT = "threaddock-protected-refresh-verified-v1"
 VAULT_REFRESH_SCHEMA = "threaddock-protected-vault-refresh-offsite-v2"
 VAULT_REFRESH_REPORT = "threaddock-protected-vault-refresh-verified-v2"
 ACCOUNT_VAULT_PREDECESSOR = "28ad580a4e5b5a9cd4ffbccd1990adeb1cffc56a"
+ACCOUNT_VAULT_PREDECESSORS = frozenset({ACCOUNT_VAULT_PREDECESSOR, "b0ded5d6012761bea3c4f7115356ad0361d2db2b"})
 
 
 def valid_refresh_checkpoint_pin(previous: str, checkpoint_sha256: str | None) -> bool:
-    if previous != ACCOUNT_VAULT_PREDECESSOR:
+    if previous not in ACCOUNT_VAULT_PREDECESSORS:
         return checkpoint_sha256 is None
     return isinstance(checkpoint_sha256, str) and HEX.fullmatch(checkpoint_sha256) is not None
 

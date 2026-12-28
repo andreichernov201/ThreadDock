@@ -1,8 +1,11 @@
+import { catalogs } from "../archive_texts.js";
+import { accountSettings } from "./account_settings.mjs";
 import { removeAccountKeys } from "../account_keys.mjs";
 import { postVaultJSON } from "../vault_http.mjs";
 
 const words = {
   ru: {
+    storage: "Срок хранения применяется к новым сообщениям и вложениям.", security: "PIN потребуется при открытии архива на всех устройствах.", seconds: " с",
     chats: "Исключённые чаты", allow: "Вернуть", exclude: "Не сохранять этот чат",
     hint: "Чтобы исключить чат, откройте его сообщение в ленте. Ранее сохранённые записи останутся до истечения срока.",
     remove: "Удалить мои данные", cancel: "Отмена",
@@ -11,6 +14,7 @@ const words = {
     partial: "Данные бота удалены. Telegram не подтвердил очистку своей копии ключей.",
   },
   en: {
+    storage: "Retention applies to new messages and attachments.", security: "Opening the archive will require a PIN on every device.", seconds: " s",
     chats: "Excluded chats", allow: "Include", exclude: "Exclude this chat",
     hint: "Open a message in your timeline to exclude its chat. Saved entries will stay until they expire.",
     remove: "Delete my data", cancel: "Cancel",
@@ -20,7 +24,7 @@ const words = {
   },
 };
 
-export function mountPrivacy(el, { run, login, state, locale, end, report, openSettings }) {
+export function mountPrivacy(el, { run, accessLost, login, state, locale, end, report, openSettings, preference }) {
   const button = (id) => {
     const node = document.createElement("button");
     node.id = "privacy-" + id;
@@ -33,8 +37,42 @@ export function mountPrivacy(el, { run, login, state, locale, end, report, openS
   const warning = document.createElement("p");
   dialog.id = "privacy-dialog";
   dialog.append(warning, cancel, approve);
-  el("vault-erase").before(chats, list);
-  el("vault-erase").after(remove, dialog);
+  const preferences = document.createElement("section");
+  preferences.className = "panel setting-card";
+  const actions = accountSettings({ login, locale, accessLost });
+  const panel = el("vault-settings"), toggle = el("vault-capture");
+  panel.classList.add("setting-card");
+  const help = document.createElement("p"), protection = document.createElement("p");
+  help.className = protection.className = "description";
+  const capture = document.createElement("div"), caption = document.createElement("span");
+  capture.className = "setting-row";
+  toggle.className = "capture-toggle";
+  toggle.setAttribute("role", "switch");
+  capture.append(caption, toggle);
+  const retention = document.createElement("div");
+  retention.className = "setting-row";
+  retention.append(el("vault-retention-label"), el("vault-retention"));
+  panel.querySelector("h2").after(help);
+  panel.append(capture, retention);
+  const management = document.createElement("section"), footer = document.createElement("div");
+  management.className = "panel setting-card danger-card";
+  footer.className = "setting-footer";
+  const heading = document.createElement("h2"), deletion = document.createElement("h2");
+  const row = document.createElement("label"), label = document.createElement("span");
+  const timer = document.createElement("select");
+  timer.id = "vault-auto_lock";
+  timer.onchange = () => preference(Number(timer.value));
+  row.append(label, timer);
+  row.className = "setting-row";
+  preferences.append(heading, protection, row);
+  const pin = document.createElement("section");
+  pin.className = "setting-footer vault-security";
+  preferences.append(pin);
+  management.append(deletion, footer);
+  footer.append(el("vault-erase"), remove);
+  panel.append(chats, list);
+  el("account-controls").className = "vault-options-grid";
+  el("account-controls").append(actions.fields, actions.group, preferences, management, dialog);
   let token;
   const t = () => words[locale()];
   function request(action, fields, signal) {
@@ -88,9 +126,11 @@ export function mountPrivacy(el, { run, login, state, locale, end, report, openS
     }
   }, "ERASE_FAILED");
   return {
+    pin, retention, open: actions.open,
     exclude(row, chat) {
       if (!(chat > 0)) return;
       const action = button("exclude");
+      action.className = "danger";
       action.textContent = t().exclude;
       action.onclick = () => {
         openSettings?.();
@@ -99,11 +139,30 @@ export function mountPrivacy(el, { run, login, state, locale, end, report, openS
       row.append(action);
     },
     clear() {
+      actions.clear();
       list.replaceChildren();
       token = undefined;
       dialog.close();
     },
     render(phase, busy) {
+      preferences.hidden = pin.hidden = phase !== "ready";
+      deletion.hidden = phase !== "ready";
+      if (phase === "ready") {
+        const c = catalogs[locale()], duration = login().autoLock;
+        heading.textContent = c.PRIVACY_AND_SECURITY;
+        panel.querySelector("h2").textContent = c.ARCHIVING;
+        help.textContent = t().storage;
+        protection.hidden = row.hidden = !login().hasPin;
+        protection.textContent = t().security;
+        caption.textContent = c.ARCHIVING_SETTING;
+        deletion.textContent = c.YOUR_DATA;
+        label.textContent = c.AUTO_LOCK_TITLE;
+        const values = [...new Set([60, 300, 900, 1800, duration])].sort((a, b) => a - b);
+        timer.replaceChildren(...values.map((n) =>
+          new Option(n % 60 ? n + t().seconds : n / 60 + c.MINUTE_UNIT, String(n))));
+        timer.value = String(duration);
+        timer.disabled = busy;
+      }
       chats.hidden = list.hidden = phase !== "ready";
       remove.hidden = !["ready", "empty", "unavailable"].includes(phase);
       el("account-controls").hidden = remove.hidden;

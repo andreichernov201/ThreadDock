@@ -57,6 +57,7 @@ export function archiveData(model) {
       }
     }
   }
+  const keywords = [];
   const events = (model?.events?.() ?? liveEvents(
     Array.from(groups, ([id, group]) => ({ id, versions: group.versions })),
   )).flatMap((event) => {
@@ -65,13 +66,23 @@ export function archiveData(model) {
     const chat = event.chat_id ?? sourceChat(event.version) ?? sourceChat(group.versions[0]);
     if (chat) chats.set(chat, event.title);
     const category = Object.hasOwn(categories, event.kind) ? categories[event.kind] : "new";
-    // Imported "new"/"keyword" are support context, never ordinary feed events.
-    if (event.source_event_id != null && category === "new" && !event.favorite) return [];
+    // Keep originals searchable, including those from an imported archive.
+    if (event.kind === "keyword") {
+      keywords.push({ id: event.id, occurred_at: event.occurred_at, category: "keyword", chat });
+      return [];
+    }
+    // A live deletion is a marker, not a blank revision. Only show its
+    // preceding still-authorized version from this same message.
+    if (event.kind === "deleted" && event.version?.kind === "deleted") {
+      const index = group.versions.findIndex(v => v.id === event.version.id);
+      const prior = index >= 0 && group.versions[index + 1];
+      if (prior && prior.kind !== "deleted") return [{ ...event, version: prior, chat, category }];
+    }
     return [{ ...event, chat, category }];
   }).sort((a, b) => b.occurred_at - a.occurred_at ||
     (b.source_event_id ?? 0) - (a.source_event_id ?? 0));
   gallery.sort((a, b) => b.version.changed_at - a.version.changed_at);
-  return { groups, events, chats, gallery };
+  return { groups, events, chats, gallery, keywords };
 }
 
 export function calendarKey(timestamp) {
@@ -89,6 +100,9 @@ const contains = (parts, query) => parts.some((value) =>
 export function matchingEvents(events, { mode = "all", chat = "", query = "", from = "", to = "" } = {}) {
   const term = query.trim().slice(0, 200).normalize("NFC").toLowerCase();
   return events.filter((event) => {
+    // Same event set as 0.4.5 FEED_CATEGORIES. A regular message is
+    // context for edits and deletions, not another activity notification.
+    if (event.category === "new" && !term && mode !== "favorites") return false;
     if (chat && String(event.chat) !== chat) return false;
     if (mode === "favorites" ? !event.favorite : mode !== "all" && event.category !== mode) return false;
     if (from || to) {

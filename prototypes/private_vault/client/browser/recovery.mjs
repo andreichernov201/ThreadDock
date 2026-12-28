@@ -128,20 +128,20 @@ async function openPaired(interactive) {
     } else if (state.phase === "empty") {
       report(
         "enrollment-ready",
-        "Создай ключи и сохрани зашифрованную копию.",
+        "Создайте ключи и сохраните зашифрованную копию.",
       );
     } else if (state.phase === "device_locked") {
       report(
         "device-locked",
-        "Нажми «Открыть архив на этом устройстве».",
+        "Нажмите «Открыть архив на этом устройстве».",
       );
     } else {
       report(
         "recovery-needed",
-        "Выбери зашифрованную копию и введи код.",
+        "Выберите зашифрованную копию и введите код.",
       );
     }
-  }, "Не удалось открыть архив. Проверь вход в Telegram.");
+  }, "Не удалось открыть архив. Проверьте вход в Telegram.");
 }
 
 async function run(action, failure) {
@@ -175,18 +175,18 @@ create.addEventListener("click", () =>
       if (result.phase === "backup_required") {
         report(
           "backup-required",
-          "Устройство не сохраняет ключи. Сохрани файл и код, затем подтверди копию.",
+          "Устройство не сохраняет ключи. Сохраните файл и код, затем подтвердите копию.",
         );
       } else if (result.phase === "pending") {
         report(
           "enrollment-pending",
-          "Проверь вход. Не потеряй копию и код.",
+          "Проверьте вход. Не потеряйте копию и код.",
         );
       } else {
         report(
           "created",
           result.remembered
-            ? "Сохрани код и скачай зашифрованную копию."
+            ? "Сохраните код и скачайте зашифрованную копию."
             : "Ключи не сохранились на устройстве. После закрытия понадобятся копия и код.",
         );
       }
@@ -205,7 +205,7 @@ create.addEventListener("click", () =>
     keys = candidate;
     account = { context, recipients: recovery.recipients };
     showRecoveryFile(recovery);
-    report("created", "Сохрани код и скачай зашифрованную копию.");
+    report("created", "Сохраните код и скачайте зашифрованную копию.");
   }, "Не удалось создать ключи."));
 
 hideCode.addEventListener("click", hideRecoveryCode);
@@ -244,7 +244,7 @@ document.querySelector("#restore").addEventListener("submit", (event) => {
     if (!current()) return;
     keys = candidate;
     report("restored", "Ключи восстановлены на этом устройстве.");
-  }, "Копия или код не подошли. Проверь файл и код.");
+  }, "Копия или код не подошли. Проверьте файл и код.");
 });
 
 pairedCopySaved.addEventListener(
@@ -262,7 +262,7 @@ pairedCopySaved.addEventListener(
         download = undefined;
         report(
           "enrollment-ready",
-          "Время подтверждения вышло. Создай ключи заново и сохрани новую копию.",
+          "Время подтверждения вышло. Создайте ключи заново и сохраните новую копию.",
         );
       } else if (result.phase === "ready") {
         await pairedTimeline(session, current);
@@ -275,7 +275,7 @@ pairedCopySaved.addEventListener(
       } else {
         report(
           "enrollment-pending",
-          "Проверь вход. Не потеряй копию и код.",
+          "Проверьте вход. Не потеряйте копию и код.",
         );
       }
     }, "Не удалось подтвердить ключи."),
@@ -314,7 +314,7 @@ pairedLogout.addEventListener("click", async () => {
       "logout-local",
       "Ключи удалены здесь. Сервер не подтвердил выход.",
     );
-  } else report("signed-out", "Ты вышел. Ключи удалены с этого устройства.");
+  } else report("signed-out", "Сеанс завершён. Ключи удалены с этого устройства.");
 });
 
 globalThis.addEventListener("pagehide", () => {

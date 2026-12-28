@@ -21,6 +21,7 @@ export function candidateMedia(root, text, accessLost) {
     player = undefined;
     body.className = "archive-media-stage";
     body.replaceChildren();
+    if (body.parentNode !== root) root.append(status, body);
     status.textContent = "";
     if (url) URL.revokeObjectURL(url);
     if (poster) URL.revokeObjectURL(poster);
@@ -33,13 +34,14 @@ export function candidateMedia(root, text, accessLost) {
   }
 
   root.addEventListener("close", () => {
-    if (!root.open) reset();
+    if (!root.open && body.parentNode === root) reset();
   });
   root.addEventListener("cancel", close);
 
-  async function open(load, filename) {
+  async function open(load, filename, inline) {
     reset();
-    if (!root.open) root.showModal();
+    if (inline) inline.append(status, body);
+    else if (!root.open) root.showModal();
     const pending = new AbortController();
     operation = pending;
     status.textContent = text("MEDIA_OPENING");

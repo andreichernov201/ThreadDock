@@ -235,7 +235,17 @@ async def archive_consent(query: CallbackQuery, app: Application):
 @router.message(F.chat.type == "private", F.chat_shared)
 async def vault_selected(message: Message, app: Application):
     if getattr(app.archive, "vault_runtime", None):
-        await message.answer(T.text("ARCHIVE_VAULT_SETUP"), reply_markup=ReplyKeyboardRemove())
+        from archive.account_actions import select_group
+
+        if not message.from_user or message.chat.id != message.from_user.id:
+            return UNHANDLED
+        shared = message.chat_shared
+        try:
+            bound = await select_group(app.archive, message.from_user.id, shared.request_id, shared.chat_id)
+        except Exception:
+            bound = False
+        key = "ARCHIVE_GROUP_LINKED" if bound else "ARCHIVE_GROUP_RETRY"
+        await message.answer(T.text(key), reply_markup=ReplyKeyboardRemove())
         return
     if not message.from_user or message.chat_shared.request_id != 8142:
         return UNHANDLED

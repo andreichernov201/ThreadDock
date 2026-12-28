@@ -1,0 +1,120 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { metricIndex, metrics, period } from "./browser/archive_metrics.mjs";
+import { timelineVersion } from "./timeline_entry.mjs";
+
+const now = new Date(2026, 1, 7, 13);
+const t = +now / 1000;
+const filter = { days: 7, group: "day", chat: 0 };
+function version(id, time, outgoing, body, update = 1, chat = 17) {
+    return timelineVersion(
+        {
+            vault_id: "8f21c6ff32e447099cd605813a6852aa",
+            record_id: id + "-" + update,
+            expires_at: t + 300,
+        },
+        {
+            connection_id: "example",
+            source_chat_id: chat,
+            title: "Synthetic chat",
+            telegram_id: id,
+            sent_at: time,
+            changed_at: time + update,
+            outgoing,
+            edited_update: update > 1,
+            captured_from_reply: false,
+            update_id: update,
+            payload: {
+                body,
+                media: [],
+                protected: false,
+                ephemeral: false,
+                temporary_kind: null,
+            },
+        },
+    ).view;
+}
+
+test("edits, repeated pages and deletions preserve one observation per message", () => {
+    const index = metricIndex();
+    const groups = new Map([
+        ["a", { versions: [version(1, t, false, "example example", 2)] }],
+        ["b", { versions: [version(2, t + 20, true, "😀")] }],
+        ["c", { versions: [version(3, t + 80, false, "https://example.org")] }],
+        ["d", { versions: [version(4, t - 7 * 86400, false, "prior")] }],
+        ["e", { versions: [version(5, t, true, "elsewhere", 1, 20)] }],
+    ]);
+    const events = ["new", "edited", "deleted"].map((kind) => ({
+        id: kind,
+        group_id: "a",
+        kind,
+        category: kind,
+        chat: 17,
+        occurred_at: t + 60,
+    }));
+    const gallery = [{
+        version: groups.get("a").versions[0],
+        attachment: { attachment_id: "file", kind: "photo" },
+        available: true,
+    }];
+    for (const deadline of [t + 20, t + 60]) {
+        assert.ok(index.collect({ groups, events, gallery }, deadline));
+    }
+    index.collect({
+        groups: new Map([["other", {
+            versions: [version(1, t, false, "old")],
+        }]]),
+        events: [],
+        gallery: [],
+    }, t + 30);
+    const data = index.result(true);
+    assert.equal(data.expires, t + 20);
+    assert.equal(data.messages.size, 5);
+    assert.ok(!JSON.stringify([...data.messages]).includes("example example"));
+    const result = metrics(data, { ...filter, chat: 17 }, groups, now);
+    assert.equal(result.prior.total, 1);
+    assert.equal(result.current.total, 3);
+    assert.equal(result.current.events, 2);
+    assert.deepEqual(result.series.map((s) => s.incoming + s.outgoing), [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        3,
+    ]);
+    assert.equal(result.series.at(-1).outgoing, 1);
+    assert.equal(result.content.characters, 35);
+    assert.equal(result.content.links, 1);
+    assert.equal(result.content.media.get("photo"), 1);
+    assert.equal(result.content.words.get("example"), 2);
+    assert.equal(result.content.delays[1], 1);
+    assert.deepEqual(result.replies.all, { count: 2, median: 40, p90: 60 });
+    assert.equal(metrics(data, filter, new Map(), now).content.partial, true);
+});
+
+test("calendar ranges include the final day and preserve local boundaries across a clock change", () => {
+    const previous = process.env.TZ;
+    try {
+        process.env.TZ = "America/New_York";
+        const dates = { from: "2026-03-07", to: "2026-03-09" };
+        const { start, end, previous: prior } = period(dates);
+        assert.equal(end - start, 71 * 3600);
+        assert.equal(start - prior, 72 * 3600);
+        assert.equal(
+            metrics(
+                metricIndex().result(true),
+                { ...dates, group: "day" },
+                new Map(),
+            ).series.length,
+            3,
+        );
+        for (const to of ["", "2026-03-06", "2026-02-31", "2027-03-08"]) {
+            assert.equal(period({ ...dates, to }), null);
+        }
+    } finally {
+        if (previous === undefined) delete process.env.TZ;
+        else process.env.TZ = previous;
+    }
+});

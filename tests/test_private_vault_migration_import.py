@@ -151,9 +151,8 @@ class PausedMigrationImportTests(SavedMigrationFixture, IsolatedAsyncioTestCase)
             db.execute("UPDATE archive_versions SET payload=? WHERE id=?", (json.dumps(payload), row["id"]))
         self.snapshot = self.migration.source_fingerprint(self.source)
         self.grants = tuple(replace(grant, source_sha256=self.snapshot) for grant in self.grants)
-        approval = await self.approval()
-        with self.assertRaisesRegex(self.migration.MigrationRefused, "private timeline contract"):
-            self.import_candidate(approval)
+        with self.assertRaisesRegex(self.migration.MigrationRefused, "Invalid legacy temporary kind"):
+            await self.approval()
         self.assert_no_paused()
 
     async def test_malformed_earlier_media_or_sequence_blocks_whole_import(self):
@@ -182,6 +181,12 @@ class PausedMigrationImportTests(SavedMigrationFixture, IsolatedAsyncioTestCase)
                 self.snapshot = self.migration.source_fingerprint(self.source)
                 self.grants = tuple(replace(grant, source_sha256=self.snapshot) for grant in self.grants)
                 self.target = self.root / f"candidate-{field}"
+                if field == "sequence":
+                    with self.assertRaisesRegex(self.migration.MigrationRefused, "Invalid legacy version order"):
+                        await self.approval()
+                    self.assert_no_paused()
+                    self.assertEqual(self.migration.source_fingerprint(self.source), self.snapshot)
+                    continue
                 approval = await self.approval()
                 with self.assertRaisesRegex(self.migration.MigrationRefused, "private timeline contract"):
                     self.import_candidate(approval)

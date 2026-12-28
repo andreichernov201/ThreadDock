@@ -1,6 +1,3 @@
-import { calendarKey } from "./archive_data.mjs";
-
-const eventLimit = 32_768;
 const scanPageLimit = 768;
 
 function delay(milliseconds, signal) {
@@ -46,38 +43,6 @@ export async function archivePage(model, pace, signal) {
     if (attempt < 3) await delay(3500, signal);
   }
   return { status: "rate_limited" };
-}
-
-// Accumulate only identifiers, categorical counts and day buckets. The
-// underlying bounded views discard plaintext when the scan advances.
-export function archiveTotals() {
-  const events = new Set(), media = new Set(), days = new Map(), categories = new Map();
-  let expires = Infinity;
-  function collect(data, deadline) {
-    expires = Math.min(expires, deadline);
-    for (const event of data.events) {
-      if (events.has(event.id)) continue;
-      if (events.size >= eventLimit) return false;
-      events.add(event.id);
-      const day = calendarKey(event.occurred_at);
-      days.set(day, (days.get(day) ?? 0) + 1);
-      categories.set(event.category, (categories.get(event.category) ?? 0) + 1);
-    }
-    for (const row of data.gallery) {
-      if (!row.available) continue;
-      const id = row.attachment.attachment_id ?? row.attachment.id ?? row.version.id + ":" + row.index;
-      if (media.has(id)) continue;
-      if (media.size >= eventLimit) return false;
-      media.add(id);
-    }
-    return true;
-  }
-  return {
-    collect,
-    result(complete) {
-      return { complete, expires, days: new Map(days), categories: new Map(categories), events: events.size, media: media.size };
-    },
-  };
 }
 
 export async function scanArchive(model, {

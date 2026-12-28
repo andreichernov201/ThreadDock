@@ -63,7 +63,7 @@ export function mountPin(anchor, { run, login, changed }) {
   message.setAttribute("role", "status");
   const current = field(form, "current"), next = field(form, "new"), repeat = field(form, "repeat");
   form.append(hint, save, cancel);
-  anchor.before(edit, remove, form, message);
+  anchor.append(edit, remove, form, message);
 
   let disabling = false;
   function clear() {

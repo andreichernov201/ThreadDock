@@ -3,6 +3,7 @@
 import hashlib
 import json
 from dataclasses import dataclass
+from enum import StrEnum
 from math import floor, isfinite
 
 from archive.blobs import BlobRef
@@ -18,8 +19,37 @@ _DAY = 86400
 _MAX_RELATED = 128
 
 
+class RefusalCode(StrEnum):
+    SOURCE = "legacy_source"
+    FLAGS = "legacy_flags"
+    TEMPORARY = "legacy_temporary_kind"
+    SEQUENCE = "legacy_sequence"
+    VIEW = "legacy_timeline"
+
+
 class MigrationRefused(ValueError):
     """The selected copy cannot be represented without losing or reviving data."""
+
+    def __init__(self, message: str, *, code: RefusalCode = RefusalCode.SOURCE):
+        super().__init__(message)
+        self.code = code
+
+
+def _legacy_payload(payload: dict, sequence: int | None) -> None:
+    # merge_versions assigns -N..-1 before later inserts (NULL falls back to id).
+    # Preserve this signed key verbatim. SQL version_order defines the client rank.
+    if sequence is not None and (type(sequence) is not int or not -(2**53) < sequence < 2**53):
+        raise MigrationRefused("Invalid legacy version order", code=RefusalCode.SEQUENCE)
+    if any(type(payload.get(key)) is not bool for key in ("protected", "ephemeral")):
+        raise MigrationRefused("Invalid legacy disposition", code=RefusalCode.FLAGS)
+    if not payload["ephemeral"]:
+        payload.setdefault("temporary_kind", None)
+    if (
+        "temporary_kind" not in payload
+        or payload["temporary_kind"] not in (None, "view_once", "disappearing")
+        or payload["ephemeral"] != (payload["temporary_kind"] is not None)
+    ):
+        raise MigrationRefused("Invalid legacy temporary kind", code=RefusalCode.TEMPORARY)
 
 
 @dataclass(frozen=True, slots=True)
@@ -503,7 +533,8 @@ class LegacyArchive:
                     or not message["sent_at"] <= version["changed_at"] <= now
                 ):
                     raise MigrationRefused("An archived version or attachment relationship is inconsistent")
-                protected, ephemeral = _flag(payload["protected"]), _flag(payload["ephemeral"])
+                _legacy_payload(payload, version["sequence"])
+                protected, ephemeral = payload["protected"], payload["ephemeral"]
                 for item in payload["media"]:
                     stored = by_media[item["unique_id"], item["kind"]]
                     if (protected and not stored["protected"]) or (ephemeral and not stored["ephemeral"]):

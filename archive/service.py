@@ -24,6 +24,7 @@ from aiogram.exceptions import (
 )
 from aiogram.types import FSInputFile, InlineKeyboardMarkup, Message
 
+from archive import account_actions
 from archive.blobs import (
     ArchiveBlobStore,
     BlobRef,
@@ -141,6 +142,7 @@ class ArchiveService:
         self._reserved_bytes = 0
         self._media_in_flight: set[str] = set()
         self._consent_prompts: dict[int, tuple[str, float, float]] = {}
+        self.group_prompts: dict[int, tuple[int, float, str]] = {}
         self._active_exports: dict[int, Event] = {}
 
     def create_consent_prompt(self, owner: dict) -> str:
@@ -340,8 +342,11 @@ class ArchiveService:
                     check(sender_id)
 
                 authorize()
-                async with asyncio.timeout(timeout):
-                    result = await writer(item, authorize)
+                with account_actions.observe_commit() as receipts:
+                    async with asyncio.timeout(timeout):
+                        result = await writer(item, authorize)
+                if result is VaultCaptureResult.STORED:
+                    await account_actions.deliver(self, receipts, item, check)
             return result if isinstance(result, VaultCaptureResult) else VaultCaptureResult.FAILED
         except VaultCaptureDenied:
             return VaultCaptureResult.DENIED
@@ -442,6 +447,7 @@ class ArchiveService:
         try:
             with self._vault_authorization(owner_id, event.business_connection_id) as authorize:
                 authorize(None)
+                accepted = []
                 async with asyncio.timeout(routing.text_timeout_seconds):
                     for telegram_id in dict.fromkeys(event.message_ids):
                         item = CapturedDeletion(
@@ -453,7 +459,14 @@ class ArchiveService:
                             event.chat.username or "",
                             update_id,
                         )
-                        outcomes.add(await routing.delete_vault(item, authorize))
+                        with account_actions.observe_commit() as receipts:
+                            result = await routing.delete_vault(item, authorize)
+                        outcomes.add(result)
+                        if result is VaultCaptureResult.STORED and receipts:
+                            accepted.append((item, receipts))
+                if accepted:
+                    item, receipts = accepted[0]
+                    await account_actions.deliver(self, receipts, item, authorize)
         except VaultCaptureDenied:
             return VaultCaptureResult.DENIED
         except TimeoutError:
@@ -478,7 +491,7 @@ class ArchiveService:
 
     def start(self) -> None:
         if self.vault_runtime is not None:
-            self.task = asyncio.create_task(self.vault_runtime.maintain(), name="vault-maintenance")
+            self.task = asyncio.create_task(self._maintain_account(), name="vault-maintenance")
             return
         removed = self.repository.stage_untriggered_media()
         for relative_path in removed:
@@ -490,6 +503,11 @@ class ArchiveService:
         logger.info("archive_policy retired_blobs=%s cancelled_caption_jobs=%s", len(removed), cancelled)
         self.repository.recover()
         self.task = asyncio.create_task(self._run_workers(), name="archive-outbox")
+
+    async def _maintain_account(self):
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self.vault_runtime.maintain())
+            group.create_task(account_actions.cleanup_copies(self))
 
     async def close(self) -> None:
         self.stopping.set()
@@ -1353,7 +1371,7 @@ class ArchiveService:
             ).fetchall():
                 self.repository._enqueue(owner_id, "media", {"media_id": media[0]}, f"vault:{chat_id}:{media[0]}")
 
-    async def _vault_prompt(self, task: dict, owner: dict):
+    async def _vault_prompt(self, task: dict | None, owner: dict, *, request_id: int = 8142):
         from aiogram.types import (
             ChatAdministratorRights,
             KeyboardButton,
@@ -1381,7 +1399,7 @@ class ArchiveService:
                     KeyboardButton(
                         text=T.text("ARCHIVE_SERVICE_SELECT_VAULT"),
                         request_chat=KeyboardButtonRequestChat(
-                            request_id=8142,
+                            request_id=request_id,
                             chat_is_channel=False,
                             chat_is_forum=True,
                             bot_is_member=True,
@@ -1395,11 +1413,12 @@ class ArchiveService:
             resize_keyboard=True,
             one_time_keyboard=True,
         )
-        with self.repository.db:
-            self.repository.db.execute(
-                "INSERT OR REPLACE INTO archive_vault_requests VALUES (?,?)", (owner["owner_id"], time.time() + 300)
-            )
-        self.repository.task_status(task["id"], "sending")
+        if task is not None:
+            with self.repository.db:
+                self.repository.db.execute(
+                    "INSERT OR REPLACE INTO archive_vault_requests VALUES (?,?)", (owner["owner_id"], time.time() + 300)
+                )
+            self.repository.task_status(task["id"], "sending")
         await self.bot.send_message(
             owner["owner_id"], T.text("ARCHIVE_SERVICE_VAULT_INSTRUCTIONS"), reply_markup=keyboard
         )

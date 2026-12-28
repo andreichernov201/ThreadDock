@@ -312,6 +312,103 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             self.runtime()
 
+    async def test_vault_telegram_actions_after_commit_only(self):
+        import time
+        from unittest.mock import AsyncMock
+
+        from archive import account_actions as actions
+        from archive.intake import VaultCaptureResult
+        from archive.service import ArchiveService
+        from config import Settings
+        from prototypes.private_vault.rehearsal import fixture
+        from storage.database import Database
+
+        db = Database(self.root / "notices.sqlite3", self.root)
+        self.addCleanup(db.close)
+        connection = "fixture-routing-1"
+        db.save_connection(connection, 1, True, True)
+        result = SimpleNamespace(message_id=35)
+        bot = SimpleNamespace(
+            id=11,
+            send_message=AsyncMock(return_value=result),
+            get_business_connection=AsyncMock(
+                return_value=SimpleNamespace(
+                    id=connection,
+                    user=SimpleNamespace(id=1),
+                    is_enabled=True,
+                    rights=SimpleNamespace(can_read_messages=True),
+                )
+            ),
+            read_business_message=AsyncMock(),
+            send_document=AsyncMock(return_value=result),
+            get_chat=AsyncMock(return_value=SimpleNamespace(id=-100, type="supergroup", is_forum=True, username=None)),
+            get_chat_member=AsyncMock(return_value=SimpleNamespace(status="administrator", can_manage_topics=True)),
+            get_chat_member_count=AsyncMock(return_value=2),
+            create_forum_topic=AsyncMock(return_value=SimpleNamespace(message_thread_id=12)),
+        )
+        service = ArchiveService(Settings(token="test", data_dir=self.root, business_enabled=True), db, bot)
+        repo = service.repository
+        repo.ensure_owner(1)
+        runtime = self.runtime(service)
+        service.use_vault(runtime)
+        self.store = runtime.store
+        self.enrollment = runtime.stack.pairing.enrollment
+        self.identities[1] = self.root / "another.age-key"
+        self.enroll(1)
+        now = int(time.time())
+        base = fixture(1, sent_at=now - 2)
+        original = base.model_copy(
+            update={
+                "from_user": base.from_user.model_copy(update={"id": 101}),
+                "document": None,
+                "caption": None,
+                "text": "original",
+            }
+        )
+        edited = original.model_copy(update={"edit_date": base.date.replace(microsecond=1), "text": "private change"})
+        self.assertTrue(actions.settings(service, 1)["notify_enabled"])
+        self.assertEqual(await service.capture(original, update_id=10), VaultCaptureResult.STORED)
+        bot.send_message.assert_not_awaited()
+        self.assertEqual(await service.capture(edited, edited=True, update_id=11), VaultCaptureResult.STORED)
+        bot.send_message.assert_awaited_once()
+        self.assertNotIn("private change", str(bot.send_message.await_args))
+        self.assertEqual(await service.capture(edited, edited=True, update_id=11), VaultCaptureResult.REPEATED)
+        bot.send_message.assert_awaited_once()
+        deletion = SimpleNamespace(chat=base.chat, business_connection_id=connection, message_ids=[5])
+        self.assertEqual(await service.deleted(deletion, update_id=12), VaultCaptureResult.STORED)
+        self.assertEqual(bot.send_message.await_count, 2)
+        bot.read_business_message.assert_not_awaited()
+        repo.update_owner(1, {"keywords": ["fixture"], "read_mode": "selected"})
+        actions._put(repo.db, actions.SETTINGS + "1", dict(read=True, selected=[101]))
+        token, _ = repo.create_session(1, 120)
+        service.group_prompts[1] = (123, now + 60, repo.session(token)["token_hash"])
+        self.assertFalse(await actions.select_group(service, 2, 123, -100))
+        self.assertFalse(await actions.select_group(service, 1, 999, -100))
+        self.assertTrue(await actions.select_group(service, 1, 123, -100))
+        self.assertFalse(await actions.select_group(service, 1, 123, -100))
+
+        async def stream(source, file_id, *, size):
+            yield b"synthetic document"
+
+        with patch("archive.vault_runtime.TelegramFiles.stream", stream):
+            media = base.model_copy(update={"message_id": 6, "from_user": original.from_user})
+            self.assertEqual(await service.capture(media, update_id=13), VaultCaptureResult.STORED)
+            self.assertEqual(bot.send_message.await_count, 3)
+            bot.read_business_message.assert_awaited_once()
+            bot.send_document.assert_awaited_once_with(
+                chat_id=-100, message_thread_id=12, caption="", document=base.document.file_id
+            )
+            bot.get_chat_member_count.return_value = 3
+            repo.update_owner(1, {"notify_enabled": False})
+            self.assertEqual(
+                await service.capture(media.model_copy(update={"message_id": 7}), update_id=14),
+                VaultCaptureResult.STORED,
+            )
+            bot.send_document.assert_awaited_once()
+            self.assertEqual(bot.send_message.await_count, 3)
+        self.assertFalse(repo.db.execute("SELECT 1 FROM archive_messages").fetchone())
+        self.assertFalse(repo.db.execute("SELECT 1 FROM state WHERE value LIKE '%private change%'").fetchone())
+
     async def test_real_service_vault_only_and_restart(self):
         import time
 

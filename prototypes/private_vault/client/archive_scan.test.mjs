@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { archiveTotals, scanArchive } from "./browser/archive_scan.mjs";
+import { metricIndex } from "./browser/archive_metrics.mjs";
+import { scanArchive } from "./browser/archive_scan.mjs";
 import { ACCOUNT_TIMELINE_WINDOW_PAGES, TIMELINE_CIPHERTEXT_BYTES, timelineWindowFull } from "./timeline_page.mjs";
 
 const pace = async () => {};
@@ -37,7 +38,7 @@ test("cancelled scans do not publish their last response", async () => {
 });
 
 test("canonical source IDs deduplicate statistics across windows and preserve first expiry", () => {
-  const stats = archiveTotals();
+  const stats = metricIndex();
   const event = { id: "legacy:17", occurred_at: 1700000000, category: "edited" };
   const media = { available: true, attachment: { id: "saved-1" }, version: { id: "version-1" }, index: 0 };
   assert.equal(stats.collect({ events: [event], gallery: [media] }, 1700000100), true);
@@ -45,10 +46,10 @@ test("canonical source IDs deduplicate statistics across windows and preserve fi
   const report = stats.result(false);
   assert.equal(report.complete, false);
   assert.equal(report.expires, 1700000100);
-  assert.equal(report.events, 2);
-  assert.equal(report.media, 1);
-  assert.equal(report.categories.get("edited"), 1);
-  assert.equal(report.categories.get("deleted"), 1);
+  assert.equal(report.activity.size, 2);
+  assert.equal(report.files.size, 1);
+  assert.equal(report.activity.get("legacy:17").kind, "edited");
+  assert.equal(report.activity.get("record:18").kind, "deleted");
 });
 
 test("owner scan reserves a full page within its 6 MiB bound and paired view remains at 8 pages", () => {

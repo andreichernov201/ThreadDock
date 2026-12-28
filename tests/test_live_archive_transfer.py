@@ -69,12 +69,94 @@ class LiveTransferTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
             for name in ("messages", "versions", "events", "media")
         )
 
+    async def test_signed_ranks_merge_with_existing_record_and_retry(self):
+        from archive.private_vault import PrivateVaultWriter, RecordRef
+        from prototypes.private_vault.hpke_sealer import HpkeSealer
+        from prototypes.private_vault.timeline_rehearsal import capture
+
+        source = self.connected_vault().repository.db
+        recipient = self.store.paired_recipients_for_capture(1).record
+        ref = recipient.record_ref("aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa", NOW + 61)
+        writer = PrivateVaultWriter(HpkeSealer(), self.store.paired_writes())
+        live = capture(1, "new", 1, fixture_time=NOW + 91)
+        permit = self.store.prepare_author(ref, 1, NOW + 1)
+        writer.publish(writer.prepare(recipient, ref, live, now=NOW + 1), now=NOW + 1, author=permit)
+        db = self.runtime.db
+
+        def rows():
+            return {row[1]: tuple(row) for row in db.execute("SELECT * FROM private_vault_records_v2")}
+
+        before = rows()
+        self.assertEqual(len(before), 1)
+        with source:
+            source.execute(
+                """UPDATE archive_versions SET sequence=CASE WHEN id=(SELECT min(id) FROM archive_versions WHERE owner_id=1) THEN -1 ELSE -2 END,
+                changed_at=?, payload=json_remove(json_set(payload,'$.ephemeral',json('false'),'$.archive_edit',json('true')), '$.temporary_kind')
+                WHERE owner_id=1""",
+                (NOW - 28,),
+            )
+            source.execute("""UPDATE archive_versions SET payload=json_set(payload,'$.protected',json('false'))
+                              WHERE owner_id=1 AND sequence=-2""")
+        original = self.protected_source_rows()
+        queue = self.queue()
+        self.addAsyncCleanup(queue.close)
+        self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "queued")
+        await queue._task
+        self.assertEqual(queue.status(1), "transferred")
+        after = rows()
+        self.assertEqual(len(after), 3)
+        self.assertTrue(before.items() <= after.items())
+        order = {}
+        for key in after.keys() - before.keys():
+            row = after[key]
+            record = RecordRef(*row[:6])
+            payload = self.decrypt(1, row[6], record.seal_info(1))["capture"]["payload"]
+            self.assertIsNone(payload["temporary_kind"])
+            self.assertIs(payload["protected"], payload["legacy_import"]["sequence"] == -1)
+            meta = payload["legacy_import"]
+            order[meta["position_from_latest"]] = meta["sequence"]
+        self.assertEqual(order, {0: -1, 1: -2})
+        self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "transferred")
+        self.assertEqual(rows(), after)
+        self.assertEqual(db.execute("SELECT count(*) FROM private_vault_attachments").fetchone()[0], 1)
+        self.assertEqual(self.protected_source_rows(), original)
+        self.assertEqual(self.blob_sha(), self.expected_blob_sha)
+
+    async def test_bad_older_version_refuses_staged_media_without_disclosure(self):
+        source = self.connected_vault().repository.db
+        queue = self.queue()
+        self.addAsyncCleanup(queue.close)
+        for expression, code in (
+            ("sequence=-9007199254740992", "sequence"),
+            ("sequence=1.5", "sequence"),
+            ("sequence='secret-marker'", "sequence"),
+            ("sequence=NULL,payload=json_remove(payload,'$.temporary_kind')", "temporary_kind"),
+            ("payload=json_remove(payload,'$.protected')", "flags"),
+            ("payload=json_set(payload,'$.protected',json('true'),'$.ephemeral',0)", "flags"),
+        ):
+            with self.subTest(expression=expression), source:
+                source.execute(
+                    f"UPDATE archive_versions SET {expression} WHERE id=(SELECT min(id) FROM archive_versions WHERE owner_id=1)"
+                )
+            with self.assertLogs("archive.private_vault_transfer", level="WARNING") as logs:
+                self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "queued")
+                await queue._task
+            self.assertRegex(
+                logs.records[-1].getMessage(), rf"^archive_transfer blocked code=legacy_{code} count=[1-9][0-9]*$"
+            )
+            self.assertEqual(queue.status(1), "blocked")
+            for table in ("private_vault_records_v2", "private_vault_imports", "private_vault_attachments"):
+                self.assertIsNone(self.runtime.db.execute(f"SELECT 1 FROM {table}").fetchone())
+            self.assertFalse(list(self.runtime.files.root.iterdir()))
+
     async def test_signed_request_queue_is_idempotent_and_does_not_pause_capture(self):
         service = self.connected_vault()
         queue = self.runtime.history_transfer = self.queue()
         self.addAsyncCleanup(queue.close)
         before, enrollment = self.protected_source_rows(), self.store.paired_status(1)
         claims = {owner: signed_data(service.settings.token, user_id=owner) for owner in (1, 2)}
+
+        claims[1] = signed_data(service.settings.token, user='{"id":1,"language_code":"en-US"}')
 
         def synthetic(raw, *, bot_id, environment=TelegramEnvironment.PRODUCTION):
             for owner, assertion in claims.items():
@@ -94,10 +176,25 @@ class LiveTransferTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
                 async with client.post("/api/auth", json={"init_data": init_data}) as response:
                     self.assertEqual(response.status, 200)
                     login = await response.json()
+                    if owner == 1:
+                        self.assertEqual(login["language"], "en")
                     credentials[owner] = {
                         "Authorization": "Bearer " + login["token"],
                         "X-CSRF-Token": login["csrf"],
                     }
+
+            url = "/api/private-vault/v2/preferences"
+            prefs = {"protocol": "threaddock.account.preferences.v1", "init_data": claims[1], "auto_lock": 900}
+            for data, user, expected in (
+                (prefs, 2, 401),
+                (prefs | {"auto_lock": True}, 1, 400),
+                (prefs | {"owner_id": 2}, 1, 400),
+                (prefs, 1, 200),
+            ):
+                async with client.post(url, json=data, headers=credentials[user]) as response:
+                    self.assertEqual(response.status, expected)
+            self.assertEqual(service.repository.owner(1)["auto_lock"], 900)
+            self.assertNotEqual(service.repository.owner(2)["auto_lock"], 900)
 
             async def submit(path, owner=1, *, identity=None, expected=200, **fields):
                 body = {"protocol": PROTOCOL, "init_data": claims[identity or owner]} | fields

@@ -1886,7 +1886,7 @@ dialog[data-view=record] {
   border: 0;
   width: min(600px,calc(100% - 32px));
 }
-dialog[data-view=record] #modal-content {
+dialog[data-view=record] :is(#modal-content, #archive-vault-details) {
   padding: 18px 20px 28px;
 }
 .record-toolbar {
@@ -2815,20 +2815,10 @@ dialog[open] {
 [data-account] .panel .primary {
   width: 100%;
 }
-[data-account] #vault-settings[data-active=yes] {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-[data-account] #vault-settings[data-active=yes] h2 {
-  display: none;
-}
-[data-account] #vault-settings[data-active=yes] p {
+[data-account] #vault-settings[data-active=yes] #vault-capture-status {
   color: var(--green);
 }
-[data-account] #vault-settings[data-active=yes] p::before {
+[data-account] #vault-settings[data-active=yes] #vault-capture-status::before {
   content: "";
   display: inline-block;
   background: currentColor;
@@ -2837,10 +2827,10 @@ dialog[open] {
   height: 8px;
   border-radius: 50%;
 }
-[data-account] #vault-settings p {
+[data-account] #vault-settings #vault-capture-status {
   margin: 0;
 }
-[data-account] #vault-settings[data-active=no] p {
+[data-account] #vault-settings[data-active=no] #vault-capture-status {
   margin-bottom: 16px;
 }
 [data-account] #timeline > p {
@@ -2927,37 +2917,6 @@ dialog[open] {
   width: 100%;
   margin-block: 4px;
 }
-[data-account] #account-controls {
-  display: grid;
-  gap: 8px;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
-}
-[data-account] #account-controls :is(section,form,div) {
-  grid-column: 1 / -1;
-}
-[data-account] #account-controls > :is(section,div):empty {
-  display: none;
-}
-[data-account] #vault-settings[data-active=yes] {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 12px;
-}
-[data-account] #vault-settings[data-active=yes] label {
-  margin: 0;
-  align-self: center;
-}
-[data-account] #vault-settings[data-active=yes] select {
-  width: auto;
-  min-width: 0;
-}
-[data-account] #vault-settings[data-active=yes] p {
-  grid-column: 1 / -1;
-}
-[data-account] #vault-settings[data-active=yes] button {
-  grid-column: 1 / -1;
-}
-
 /* Account Vault reuses the pre-0.5 archive shell and its responsive tab bar.
    Before authorization this root keeps the dedicated PIN/enrollment view. */
 .main[data-account].vault-layout-open {
@@ -2997,4 +2956,284 @@ dialog[open] {
 }
 .vault-archive-shell:has(#vault-history-transfer:not([hidden]):not([data-state="transferred"])) [data-empty-feed] {
   display: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .vault-archive-shell :is(.button, .bottom-nav button, .filter, .event-row) {
+    transition: background-color 160ms ease, color 160ms ease, transform 120ms
+      ease;
+  }
+  .vault-archive-shell :is(.button, .filter, .event-row):active {
+    transform: scale(0.985);
+  }
+}
+.vault-archive-shell .event-row .event-attachment-type {
+  color: var(--accent);
+  font-size: 14px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.vault-archive-shell .event-attachment-type .icon {
+  width: 19px;
+  height: 19px;
+  flex: none;
+}
+.vault-archive-shell .event-attachment-type span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.record-preview:not(:empty) {
+  margin-block: 14px;
+  min-width: 0;
+}
+.record-preview :is(.archive-media-status, .archive-media-stage):empty {
+  display: none;
+}
+.record-preview .archive-media-stage {
+  grid-template-columns: minmax(0, 1fr);
+  overflow: hidden;
+}
+.record-preview :is(audio, video, img) {
+  min-width: 0;
+  width: 100%;
+}
+.vault-options-grid:not([hidden]) {
+  display: contents;
+}
+[data-account] .vault-settings .setting-card {
+  margin: 0;
+  min-width: 0;
+}
+[data-account] .vault-settings .setting-card h2 {
+  font-size: 15px;
+  margin-bottom: 6px;
+}
+[data-account] .vault-settings .setting-card .description {
+  margin-bottom: 14px;
+}
+[data-account] .vault-settings .setting-row,
+[data-account] .vault-settings .setting-row label {
+  color: var(--ink);
+  font-size: 14px;
+  margin: 0;
+}
+[data-account] .vault-settings .setting-row select {
+  max-width: 60%;
+  width: auto;
+  font-size: 14px;
+  min-height: 38px;
+  margin: 0;
+}
+[data-account] .vault-settings .setting-row input[type=checkbox] {
+  margin: 0;
+  min-height: 20px;
+  padding: 0;
+  border: none;
+}
+[data-account] .vault-settings .field input {
+  margin: 0;
+}
+.vault-settings .field,
+.vault-settings .two-fields {
+  min-width: 0;
+}
+.vault-settings .two-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.vault-settings .two-fields .field {
+  margin-bottom: 0;
+}
+.vault-settings .setting-result:empty,
+.vault-settings .setting-row:has(#vault-retention[hidden]),
+.vault-settings .setting-row:empty,
+.vault-security > div:empty {
+  display: none;
+}
+.vault-settings .setting-result {
+  margin: 12px 0 0;
+  color: var(--muted);
+}
+.vault-selected {
+  max-height: 240px;
+  overflow: auto;
+}
+.capture-toggle {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  font-size: 0;
+  flex: none;
+}
+.capture-toggle::before {
+  content: "";
+  width: 34px;
+  height: 20px;
+  border-radius: 20px;
+  background: radial-gradient(circle at 10px 10px, white 7px, transparent
+    7.5px), var(--line);
+}
+.capture-toggle[aria-checked=true]::before {
+  background: radial-gradient(circle at 24px 10px, white 7px, transparent
+    7.5px), var(--accent);
+}
+.vault-settings #privacy-chats {
+  margin-top: 16px;
+  width: 100%;
+}
+.vault-settings .vault-security form {
+  flex-basis: 100%;
+}
+.vault-stats .stats-controls :is(input, select) {
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+}
+.vault-stats .stats-controls {
+  margin-bottom: 12px;
+}
+.vault-stats :is(.dashboard-section,.dashboard-panel,.dashboard-overview,.dashboard-metric,.stats-details) {
+  min-width: 0;
+}
+.vault-stats .dashboard-metric {
+  padding: 14px;
+}
+.vault-stats .dashboard-metric small {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.vault-stats .stats-details {
+  margin-top: 16px;
+}
+.vault-stats .stats-details > :not(summary) {
+  margin-top: 12px;
+}
+.vault-stats .stats-details .dashboard-panel {
+  padding: 12px 0;
+  border: none;
+}
+.vault-stats .stats-details dd {
+  white-space: pre-line;
+}
+.vault-columns {
+  display: flex;
+  align-items: stretch;
+  height: 148px;
+  background: repeating-linear-gradient(to top, var(--line) 0 1px, transparent
+    1px 25%);
+  cursor: crosshair;
+  touch-action: pan-y;
+  margin: 12px 0 6px;
+}
+[data-account] .vault-stats .panel {
+  margin: 0;
+  padding: 16px;
+  content-visibility: visible;
+}
+[data-account] .vault-stats .stats-controls {
+  grid-template-columns: repeat(3,minmax(0,1fr));
+  gap: 10px;
+  padding: 12px;
+}
+[data-account] .vault-stats .stats-controls .field {
+  gap: 6px;
+  grid-column: auto;
+}
+[data-account] .vault-stats .stats-controls :is(input,select) {
+  margin: 0;
+  padding: 7px;
+  min-height: 38px;
+  font-size: 14px;
+}
+[data-account] .vault-stats .stats-controls .field[hidden] {
+  display: none;
+}
+[data-account] .vault-stats .stats-controls .button {
+  grid-column: auto;
+  min-width: 0;
+  padding: 6px;
+  font-size: 13px;
+}
+[data-account] .vault-stats .dashboard-overview {
+  padding: 0;
+  overflow: hidden;
+}
+[data-account] .vault-stats .stats-details {
+  margin-top: 14px;
+}
+.vault-stats .statistics-section {
+  margin-top: 18px;
+}
+.vault-stats .insight-note {
+  font-size: 12px;
+  margin: 10px 0;
+}
+.vault-stats .stats-controls .stats-date-field {
+  display: block;
+}
+.vault-columns {
+  position: relative;
+}
+.vault-columns svg {
+  width: 100%;
+  height: 100%;
+  fill: var(--accent);
+}
+.vault-columns .outgoing {
+  fill: #6ed5b4;
+}
+.vault-columns .events {
+  fill: #e5a839;
+}
+.vault-selected-bar {
+  position: absolute;
+  inset-block: 0;
+  transform: translateX(-50%);
+  min-width: 2px;
+  background: color-mix(in srgb,var(--ink) 12%,transparent);
+  box-shadow: inset 0 -2px var(--ink);
+  pointer-events: none;
+}
+@media (max-width:370px) {
+  [data-account] .vault-stats .stats-controls {
+    grid-template-columns: repeat(2,minmax(0,1fr));
+  }
+  [data-account] .vault-stats .stats-group-field,
+  [data-account] .vault-stats .stats-controls .button {
+    grid-column: 1/-1;
+  }
+}
+.vault-plot-value,
+.vault-legend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.vault-plot-value {
+  justify-content: space-between;
+  font-size: 14px;
+}
+.vault-plot-value strong {
+  font-size: 20px;
+}
+.vault-legend {
+  margin-top: 14px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.vault-legend span:before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  background: var(--accent);
+  border-radius: 50%;
+  margin-right: 5px;
+}
+.vault-legend span + span:before {
+  background: #6ed5b4;
+}
+.vault-stats .calendar-months span {
+  white-space: nowrap;
 }
