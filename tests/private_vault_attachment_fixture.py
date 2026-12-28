@@ -114,14 +114,19 @@ class AttachmentReadFixture(CiphertextReadFixture):
         self.erasure_checkpoint = receipt.checkpoint
         self.authority = self.vault.author_checkpoint()
 
-    async def add_attachment(self, owner_id, number=1, *, ordinary=True, born=None, sample=None):
+    async def add_attachment(self, owner_id, number=1, *, ordinary=True, born=None, sample=None, edited=False):
         from prototypes.private_vault.timeline_rehearsal import capture
 
         now = self.now if born is None else born
         kind, filename, mime, data = sample or ("audio", MEDIA_FILENAME, MEDIA_TYPE, fixture_audio())
         writer_port = self.vault.paired_writes()
         peers = self.vault.paired_recipients_for_capture(owner_id)
-        item = capture(owner_id, "Synthetic private attachment", number, edited=False, fixture_time=now)
+        item = capture(owner_id, "Synthetic private attachment", number, edited=edited, fixture_time=now)
+        if edited:
+            item["original_missing"] = True
+        if sample:
+            item.update(title="Саша Волков", username="s_volkov", telegram_id=number)
+            item["payload"]["body"] = "" if kind == "voice" else "Вид с набережной"
         retention = self.vault.paired_status(owner_id).retention_seconds
         parent = peers.record.record_ref(record_id(number), int(item["sent_at"]) + retention)
         child = peers.attachment.record_ref(record_id(number + 100), parent.expires_at)

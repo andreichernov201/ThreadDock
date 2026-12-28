@@ -53,11 +53,14 @@ async def operation(fixture: AttachmentReadFixture, body: dict) -> dict:
         while now <= state.capture_after:
             await asyncio.sleep(0.1)
             now = int(time.time())
-        fixture.add(owner, record_id(1), TEXT_MARKER, born=now, live=True)
+        fixture.add(owner, record_id(1), TEXT_MARKER, born=now, live=True, edited=True)
         fixture.add(owner, record_id(2), ERASE_MARKER, born=now + 1, live=True, author=ERASED_AUTHOR)
-        await fixture.add_attachment(owner, AUDIO_RECORD, born=now + 92)
+        await fixture.add_attachment(owner, AUDIO_RECORD, born=now + 92, edited=True)
     elif action == "inline-media":
         import subprocess
+
+        from archive.private_vault import PrivateVaultWriter
+        from prototypes.private_vault.timeline_rehearsal import capture
 
         now = int(time.time())
         while now <= fixture.vault.paired_status(owner).capture_after:
@@ -76,8 +79,24 @@ async def operation(fixture: AttachmentReadFixture, body: dict) -> dict:
                 timeout=10,
             )
             await fixture.add_attachment(
-                owner, 20 + index, born=now + 91 + index, sample=(kind, "sample." + mime.split("/")[1], mime, data)
+                owner,
+                20 + index,
+                born=now + 91 + index,
+                edited=False,
+                sample=(kind, "sample." + mime.split("/")[1], mime, data),
             )
+            # A deletion marker carries no bytes. The browser may show only
+            # the preceding version of that message, while it remains available.
+            recipient = fixture.vault.paired_recipients_for_capture(owner).record
+            writer = PrivateVaultWriter(fixture.sealer, fixture.vault.paired_writes())
+            value = capture(owner, "", 30 + index, message_id=20 + index, fixture_time=now + 91 + index)
+            value.update(title="Саша Волков", username="s_volkov", deleted_update=True, changed_at=now + 5 + index * 60)
+            value["payload"]["media"] = []
+            ref = recipient.record_ref(
+                record_id(30 + index), now + fixture.vault.paired_status(owner).retention_seconds
+            )
+            permit = fixture.vault.prepare_author(ref, owner, now)
+            writer.publish(writer.prepare(recipient, ref, value, now=now), now=now, author=permit)
     elif action == "historical":
         from archive.private_vault import PrivateVaultWriter
         from prototypes.private_vault.migration_source import LegacyArchive
@@ -110,6 +129,47 @@ async def operation(fixture: AttachmentReadFixture, body: dict) -> dict:
             ref = recipient.record_ref(record_id(event.source_id + 100), event.expires_at)
             permit = fixture.vault.prepare_author(ref, event.policy_subject, now)
             writer.publish(writer.prepare(recipient, ref, event.capture, now=now), now=now, author=permit)
+    elif action == "feed-style":
+        from archive.private_vault import PrivateVaultWriter
+        from prototypes.private_vault.timeline_rehearsal import capture
+
+        now = int(time.time())
+        while now <= fixture.vault.paired_status(owner).capture_after:
+            await asyncio.sleep(0.1)
+            now = int(time.time())
+        recipient = fixture.vault.paired_recipients_for_capture(owner).record
+        retention = fixture.vault.paired_status(owner).retention_seconds
+        writer = PrivateVaultWriter(fixture.sealer, fixture.vault.paired_writes())
+        for index, (title, username, before, after) in enumerate(
+            (
+                ("Анна Смирнова", "anna_sm", "Я у входа", "Я у главного входа"),
+                ("Олег Миронов", "oleg_m", "Скину адрес чуть позже", None),
+                ("Даша Лебедева", "dasha_l", "Встречаемся в шесть?", "Встречаемся в половине седьмого?"),
+                ("Илья Соколов", "ilya_s", "Уже выехал", None),
+                ("Мария Орлова", "m_orlova", "Забронировала на пятницу", "Забронировала столик на субботу"),
+            )
+        ):
+            for step in (0, 1):
+                update = 2 * index + step + 1
+                value = capture(
+                    owner,
+                    (after if step else before) or "",
+                    update,
+                    edited=bool(step and after),
+                    chat_id=200 + index,
+                    message_id=100 + index,
+                    fixture_time=now + 90 + index * 120,
+                )
+                value.update(
+                    title=title,
+                    username=username,
+                    changed_at=now + index * 120 + step * 60,
+                    deleted_update=bool(step and not after),
+                )
+                value["payload"]["media"] = []
+                ref = recipient.record_ref(record_id(update), now + retention)
+                permit = fixture.vault.prepare_author(ref, owner, now)
+                writer.publish(writer.prepare(recipient, ref, value, now=now), now=now, author=permit)
     elif action == "multi-page-history":
         from archive.private_vault import PrivateVaultWriter
         from prototypes.private_vault.timeline_rehearsal import capture

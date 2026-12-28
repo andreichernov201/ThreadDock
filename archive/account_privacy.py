@@ -4,6 +4,7 @@ import secrets
 
 from aiohttp import web
 
+from archive.account_actions import forget_settings
 from archive.private_vault_enrollment import VaultAccessDenied
 from archive.private_vault_http_access import vault_operation
 from archive.private_vault_owner_erasure_http import ClearVaultContext
@@ -94,6 +95,7 @@ def finish_erasure(runtime, owner):
             sealed.execute("DELETE FROM private_vaults WHERE owner_id=?", (owner,))
 
     with db:
+        forget_settings(db, owner)
         erase_downloads(db, owner, service.database.data_root)
         db.execute("DELETE FROM archive_search WHERE owner_id=?", (owner,))
         db.execute("DELETE FROM archive_owners WHERE owner_id=?", (owner,))

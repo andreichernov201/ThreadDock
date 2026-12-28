@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID, uuid4
 
+from archive.account_actions import committed
 from archive.intake import VAULT_MEDIA_TYPES, CapturedDeletion, CapturedMessage, VaultCaptureDenied, VaultCaptureResult
 from archive.private_vault import (
     AuthorWritePermit,
@@ -264,6 +265,7 @@ class PairedVaultIntake(VaultTextIntake):
             self._history.require_current(observed, now=now)
             if self._paired.append_history(sealed, observed.change, now=now, author=plan.author):
                 self._history.remember(observed, plan.ref, item["owner_id"])
+                committed(plan.ref, item["sender_id"])
                 return VaultCaptureResult.STORED
         except (HiddenContextFull, OSError, sqlite3.Error) as error:
             if _at_capacity(error):
@@ -318,6 +320,7 @@ class PairedVaultIntake(VaultTextIntake):
             self._history.require_current(observed, now=now)
             if self._paired.append_history(sealed, change, now=now, author=author):
                 self._history.remember(observed, ref, item.owner_id)
+                committed(ref, sender_id)
                 return VaultCaptureResult.STORED
             return VaultCaptureResult.REPEATED
         except (MissingVaultRecipient, VaultAccessDenied):
@@ -442,6 +445,7 @@ class PairedVaultIntake(VaultTextIntake):
                             return VaultCaptureResult.REPEATED
                         raise
                     self._history.remember(observed, plan.ref, item["owner_id"])
+                    committed(plan.ref, item["sender_id"])
         except (HiddenContextFull, OSError, sqlite3.Error) as error:
             if _at_capacity(error):
                 return VaultCaptureResult.QUOTA

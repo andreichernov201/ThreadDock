@@ -949,9 +949,11 @@ def create_web_app(
         from archive.private_vault_owner_erasure_http import private_vault_clear_routes
 
         app.add_routes(private_vault_clear_routes(vault_access, runtime.clear))
+        from archive.account_actions import routes as action_routes
         from archive.account_privacy import privacy_routes
 
         app.add_routes(privacy_routes(vault_access, runtime))
+        app.add_routes(action_routes(vault_access, service))
         from archive.private_vault_transfer import transfer_status_routes
 
         app.add_routes(transfer_status_routes(vault_access, runtime))

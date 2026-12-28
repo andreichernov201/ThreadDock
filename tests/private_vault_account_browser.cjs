@@ -110,10 +110,9 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     await other.locator("#archive-vault-details .record-toolbar button").click();
     assert.ok(await audio.evaluate((node) => node.paused && !node.hasAttribute("src")));
     await tab(other, "settings").click();
+    await other.locator("#vault-notices").waitFor();
     await screenshot(other, "settings");
-    await other.locator("#vault-auto_lock").selectOption("900");
-    await other.locator("#vault-auto_lock:enabled").waitFor();
-    assert.equal(await other.locator("#vault-auto_lock").inputValue(), "900");
+    assert.ok(await other.locator("#vault-auto_lock").isHidden());
     await other.setViewportSize({width: 1080, height: 812});
     await screenshot(other, "settings-desktop");
     await other.locator("#vault-erase").click();
@@ -162,6 +161,10 @@ test("optional PIN can be set, changed and removed without replacing Telegram ke
     const before = [...storage];
     assert.equal(before.length, 1);
     await save(first, "246810");
+    await first.locator("#vault-auto_lock").selectOption("900");
+    await first.locator("#vault-auto_lock:enabled").waitFor();
+    assert.equal(await first.locator("#vault-auto_lock").inputValue(), "900");
+
     await save(first, "135791", "246810");
     await first.close();
     const second = await open(1080);
@@ -212,6 +215,12 @@ test("Vault authorization binds Telegram, CSRF, revocation and concurrent PIN at
       assert.equal((await post("auth", { init_data: await assertion(41, opt) })).status(), 401);
     }
     const owner = await session(a), stale = await session(a), other = await session(b);
+    const actions = "private-vault/v2/actions";
+    const load = {protocol: "threaddock.account.actions.v1", init_data: a, section: "load", values: {}};
+    assert.equal((await post(actions, load, {...owner, "X-CSRF-Token": ""})).status(), 403);
+    assert.equal((await post(actions, {...load, init_data: b}, owner)).status(), 401);
+    assert.equal((await post(actions, {...load, values: {owner_id: 42}}, owner)).status(), 400);
+    assert.equal((await post(actions, load, other)).status(), 423);
     const pin = "private-vault/v2/pin";
     const body = { protocol: "threaddock.account.pin.v1", init_data: a, current_pin: "", new_pin: "156924" };
     assert.equal((await post(pin, body, { ...owner, "X-CSRF-Token": stale["X-CSRF-Token"] })).status(), 403);
@@ -334,6 +343,14 @@ test("encrypted photos, videos and voice notes open in the feed detail and relea
     const page = await open(320);
     const rows = page.locator("#archive-vault-feed .event-row");
     await rows.nth(2).waitFor();
+    assert.equal(await rows.count(), 3);
+    assert.deepEqual(await rows.locator(".event-attachment-type").allTextContents(),
+      ["sample.webm", "sample.png", "sample.ogg"]);
+    assert.equal(await rows.locator(".event-attachment-type svg").count(), 3);
+    assert.equal(await rows.locator("video, audio, img").count(), 0);
+    await page.setViewportSize({width: 390, height: 812});
+    await screenshot(page, "attachments");
+    await page.setViewportSize({width: 320, height: 812});
     await page.evaluate(() => {
       const revoke = URL.revokeObjectURL.bind(URL);
       window.revoked = new Set();
@@ -387,7 +404,7 @@ test("the old feed projects real encrypted legacy events, order, chat filters an
     await rows.nth(1).click();
     const details = page.locator("#archive-vault-details");
     await details.getByText("Before · @before").waitFor();
-    await details.getByText("After · @after").waitFor();
+    await details.getByRole("heading", {name: "After · @after"}).waitFor();
     await details.locator(".record-toolbar button").click();
     await page.locator('.vault-archive-shell [data-mode="favorites"]').click();
     assert.equal(await rows.count(), 1);
@@ -428,6 +445,8 @@ test("the complete signed feed sorts retained rows by event time, not encrypted 
         }
       });
     });
+    await page.getByRole("button", { name: "Поиск", exact: true }).click();
+    await page.locator("#global-search").fill("Scoped history");
     const rows = page.locator("#archive-vault-feed .event-text");
     await rows.nth(count - 1).waitFor({ timeout: count === 788 ? 90000 : 30000 });
     assert.equal(await rows.count(), count);
@@ -441,10 +460,9 @@ test("the complete signed feed sorts retained rows by event time, not encrypted 
     await screenshot(page, "history-complete-" + count);
     await page.locator("#archive-vault-feed .event-row").first().click();
     const details = page.locator("#archive-vault-details");
-    await details.locator(".version").getByText("Scoped history 000").waitFor();
-    assert.equal(await details.locator(".version").count(), 2);
+    assert.equal(await details.locator(".version .removed code").innerText(), "Scoped history 000");
+    assert.equal(await details.locator(".version").count(), 1);
     await details.locator(".record-toolbar button").click();
-    await page.getByRole("button", { name: "Поиск", exact: true }).click();
     await page.locator("#global-search").fill("Scoped history 000");
     assert.deepEqual(await rows.allTextContents(), ["Scoped history 000"]);
     await tab(page, "stats").click();
@@ -454,6 +472,50 @@ test("the complete signed feed sorts retained rows by event time, not encrypted 
     assert.ok(await page.locator(".vault-archive-shell").isHidden());
     assert.equal(await rows.count(), 0);
     assert.equal(await page.locator(".vault-stats .insight-metric").count(), 0);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
+
+test("mixed feed uses yellow edit marks and saves Telegram notification preferences", async () => {
+  const { server, browser, open, screenshot } = await accountFixture();
+  try {
+    const first = await open(390);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    await server.send({ op: "feed-style", owner: 41 });
+    const page = await open(390);
+    const feed = page.locator("#archive-vault-feed");
+    await feed.locator(".event-mark.edited").first().waitFor({ timeout: 5000 });
+    assert.equal(await feed.locator(".event-row").count(), 5);
+    assert.equal(await feed.locator(".event-mark.new").count(), 0);
+    await screenshot(page, "mixed");
+    assert.equal(await feed.locator(".event-mark.edited").first().evaluate(n => getComputedStyle(n).backgroundColor), "rgb(217, 154, 21)");
+    assert.equal(await feed.locator(".event-mark.deleted").count(), 2);
+    await feed.locator(".event-mark.edited").first().click();
+    await page.locator("#archive-vault-details .version").first().waitFor();
+    assert.equal(await page.locator(".version del").innerText(), "пятницу");
+    assert.equal(await page.locator(".version ins").last().innerText(), "субботу");
+    await screenshot(page, "edited");
+    await page.locator("#archive-vault-details .record-toolbar button").click();
+    await tab(page, "settings").click();
+    const card = page.locator("#vault-notices");
+    const enabled = card.locator("input").first();
+    assert.ok(await enabled.isChecked());
+    await card.evaluate(n => n.scrollIntoView({block: "center"}));
+    await screenshot(page, "notices");
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await screenshot(page, "security");
+    assert.ok(await page.locator("#vault-auto_lock").isHidden());
+    await enabled.uncheck();
+    await card.locator("button").click();
+    await card.locator(".setting-result:not(:empty)").waitFor();
+    await page.close();
+    const next = await open(390);
+    await tab(next, "settings").click();
+    assert.equal(await next.locator("#vault-notices input").first().isChecked(), false);
   } finally {
     await browser.close();
     await server.close();

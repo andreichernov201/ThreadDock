@@ -25,7 +25,7 @@ function mountCandidate(root) {
   const text = (key) => candidateText(locale, key);
   const media = candidateMedia(el("vault-media"), text, accessLost);
   const privacy = account ? mountPrivacy(el, {
-    run, login: () => login, state: () => vault.status(), locale: () => locale, end: accessLost, report,
+    run, accessLost, login: () => login, state: () => vault.status(), locale: () => locale, end: accessLost, report,
     openSettings: () => timeline.openSettings?.(),
     preference(value) {
       run(async (signal) => {
@@ -44,7 +44,7 @@ function mountCandidate(root) {
       });
     },
   }) : null;
-  const timelineOptions = { hasPin: () => login?.hasPin, exclude: privacy?.exclude, media, locale: () => locale, lock: lockArchive };
+  const timelineOptions = { settings: privacy?.open, hasPin: () => login?.hasPin, exclude: privacy?.exclude, media, locale: () => locale, lock: lockArchive };
   const timeline = account
     ? accountArchive(root, el, accessLost, timelineOptions)
     : timelinePanel(el("timeline"), accessLost, timelineOptions);
@@ -118,10 +118,10 @@ function mountCandidate(root) {
       if (setup && !options.children.length) {
         options.append(el("vault-retention-label"), el("vault-retention"));
       } else if (!setup && options.children.length) {
-        el("vault-capture").before(el("vault-retention-label"), el("vault-retention"));
+        privacy.retention.append(el("vault-retention-label"), el("vault-retention"));
       }
       el("vault-retention").disabled = busy;
-      el("vault-capture").classList.toggle("primary", !state?.capture);
+      el("vault-capture").setAttribute("aria-checked", String(Boolean(state?.capture)));
       el("vault-settings").dataset.active = state?.capture ? "yes" : "no";
       el("vault-access").querySelector("h2").hidden = setup;
       if (state?.capture) el("vault-retention").value = String(state.retention);

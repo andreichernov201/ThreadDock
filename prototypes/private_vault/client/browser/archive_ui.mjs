@@ -1,3 +1,4 @@
+import { versionText } from "./archive_diff.mjs";
 import { catalogs } from "../archive_texts.js";
 import { ACCOUNT_TIMELINE_WINDOW_PAGES } from "../timeline_page.mjs";
 import { archiveCategories, archiveData, calendarKey, matchingEvents } from "./archive_data.mjs";
@@ -50,7 +51,7 @@ function profile(value) {
 
 // Uses the old archive's tab/carousel/card classes. All displayed data comes
 // from the owner-bound, in-memory Vault timeline. No legacy transport is used.
-export function accountArchive(root, el, accessLost, { media, exclude, locale, lock, hasPin }) {
+export function accountArchive(root, el, accessLost, { media, exclude, locale, lock, hasPin, settings }) {
   const frame = element("div", "shell vault-archive-shell");
   const main = element("main", "main");
   const top = element("header", "topbar");
@@ -209,6 +210,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     media.close();
     const leaveStats = active === "stats" && tab !== "stats";
     active = tab;
+    if (active === "settings") settings(archiveData(model).chats);
     if (leaveStats) {
       summary = undefined;
       if (later) return refresh();
@@ -228,23 +230,25 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     const letters = element("span", "", initials(name));
     letters.setAttribute("aria-hidden", "true");
     const label = searching ? c.SEARCH_RESULTS : messageLabel(event);
-    const glyph = element("span", "event-mark " + (searching ? "search" : event.kind));
+    const glyph = element("span", "event-mark " + event.kind);
     glyph.title = label;
-    glyph.append(element("span", "sr-only", label), archiveIcon(searching ? "chats" : event.kind === "reply_media" ? "file" : eventIcons[event.category]));
-    avatar.append(letters, glyph);
+    glyph.append(element("span", "sr-only", label), archiveIcon(event.kind === "reply_media" ? "file" : eventIcons[event.category]));
+    avatar.append(letters);
+    if (event.category !== "new") avatar.append(glyph);
     const body = element("span", "event-main");
     const heading = element("span", "event-line");
     heading.append(element("strong", "", name), clock("", event.occurred_at, format({ timeStyle: "short" })));
     body.append(heading);
-    const mediaNames = (event.version?.media ?? []).map(({ kind }) => c.ATTACHMENT_TYPES[kind] ?? c.ATTACHMENT);
+    const files = event.version?.media ?? [];
     const excerpt = event.version?.body || (event.kind === "profile" ? c.PROFILE_UPDATE :
-      event.kind === "unknown_deleted" ? c.UNKNOWN_MESSAGE : mediaNames.length ? "" : c.SERVICE_MESSAGE);
+      event.kind === "unknown_deleted" ? c.UNKNOWN_MESSAGE : files.length ? "" : c.SERVICE_MESSAGE);
     if (excerpt) body.append(element("span", "event-text", excerpt));
-    if (mediaNames.length) {
-      const type = element("span", "event-attachment-type");
-      const kind = event.version.media[0].kind;
-      type.append(archiveIcon(mediaIcons[kind] ?? kind), element("span", "", mediaNames.join(" · ")));
-      body.append(type);
+    for (const {kind, filename} of files) {
+      const file = element("span", "event-attachment-type");
+      const label = c.ATTACHMENT_TYPES[kind] ?? c.ATTACHMENT;
+      file.title = label;
+      file.append(archiveIcon(mediaIcons[kind] ?? kind), element("span", "", filename || label));
+      body.append(file);
     }
     control.append(avatar, body);
     if (event.favorite) {
@@ -386,8 +390,13 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     }
     const heading = element("div", "record-header");
     const meta = element("div");
-    meta.append(element("h2", "", event.title), clock("", event.occurred_at, format({ dateStyle: "medium", timeStyle: "short" })));
-    heading.append(element("div", "avatar c0", initials(event.title)), meta);
+    const current = event.version;
+    const name = current?.username ? event.title + " · @" + current.username : event.title;
+    const stamp = format({ day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+    const date = element("p");
+    date.append(clock("", event.occurred_at, stamp));
+    meta.append(element("h2", "", name), date);
+    heading.append(element("div", "avatar c" + Math.abs((event.chat ?? 0) % 5), initials(event.title)), meta);
     const badge = element("span", "record-state " + event.category);
     badge.append(archiveIcon(eventIcons[event.category]), messageLabel(event));
     details.replaceChildren(intro, heading, badge);
@@ -402,41 +411,68 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       content.append(comparison);
     } else if (event.version?.body) content.append(element("pre", "", event.version.body));
     else if (!event.version?.media?.length) content.append(element("p", "muted", c.UNKNOWN_MESSAGE));
+    details.append(content);
     const preview = element("div", "record-preview");
-    details.append(preview, content);
-    // Only the clicked version may open automatically. Never borrow a
-    // different revision's attachment when this one has no verified link.
-    const current = event.version;
-    const first = current?.media.findIndex((_, index) => model.canPlay(current.id, index)) ?? -1;
-    if (first >= 0) play(current, first, current.media[first].filename, preview);
-    const group = data.groups.get(event.group_id);
-    const versions = group?.versions ?? [];
-    if (versions.length > 1 || versions.some((version) => version.media.length)) {
-      details.append(element("h3", "section-label", c.EDIT_HISTORY));
-      for (const [position, version] of versions.entries()) {
+    function attachments(parent, version) {
+      version.media.forEach(({ filename, kind }, index) => {
+        const label = c.ATTACHMENT_TYPES[kind] ?? c.ATTACHMENT;
+        const item = button(filename || label, "media-attachment", mediaIcons[kind] ?? kind);
+        item.disabled = !model.canPlay(version.id, index);
+        item.lastChild.append(element("small", "", label + " · " + (item.disabled ? c.MEDIA_UNAVAILABLE : c.SAVED)));
+        if (!item.disabled) item.append(archiveIcon("arrow"));
+        item.onclick = () => {
+          item.after(preview);
+          play(version, index, filename, preview);
+          preview.scrollIntoView({ block: "nearest" });
+        };
+        parent.append(item);
+      });
+    }
+    if (current) {
+      attachments(content, current);
+      // Never substitute a different revision for an unavailable attachment.
+      const first = current.media.findIndex((_, i) => model.canPlay(current.id, i));
+      if (first >= 0) {
+        content.append(preview);
+        play(current, first, current.media[first].filename, preview);
+      }
+    }
+    const versions = data.groups.get(event.group_id)?.versions ?? [];
+    const edits = versions.filter(version => version.kind === "edit");
+    if (edits.length) {
+      details.append(element("h3", "section-label", c.EDIT_HISTORY + " · " + edits.length));
+      for (const [position, version] of edits.entries()) {
+        const prior = versions[versions.indexOf(version) + 1];
+        const previous = version.original_missing || (version.legacy_source &&
+          prior?.legacy_source?.position !== version.legacy_source.position + 1) ? null : prior;
         const card = element("section", "version");
-        card.append(element("small", "", c.VERSION_PREFIX + (versions.length - position) + " · "),
-          clock("", version.changed_at, format({ dateStyle: "medium", timeStyle: "short" })));
-        if (version.original_missing) card.append(element("p", "muted", c.PREVIOUS_UNAVAILABLE));
-        if (version.body && version !== event.version) card.append(element("pre", "", version.body));
-        version.media.forEach(({ filename, kind }, index) => {
-          const item = button(filename, "media-attachment", mediaIcons[kind] ?? kind);
-          item.disabled = !model.canPlay(version.id, index);
-          if (item.disabled) item.title = c.VAULT_ARCHIVE_UNAVAILABLE;
-          item.onclick = () => {
-            if (version.id === current?.id) details.insertBefore(preview, content);
-            else item.after(preview);
-            play(version, index, filename, preview);
-            preview.scrollIntoView({ block: "nearest" });
-          };
-          card.append(item);
-        });
+        const label = element("small", "", c.VERSION_PREFIX + (position + 1) + " · ");
+        label.append(clock("", version.changed_at, stamp));
+        card.append(label);
+        if (!previous) card.append(element("p", "muted", c.PREVIOUS_UNAVAILABLE));
+        card.append(versionText(previous?.body, version.body, c, element));
+        if (version.id !== current?.id) attachments(card, version);
+        if (previous?.kind === "new" && previous.id !== current?.id) attachments(card, previous);
         details.append(card);
       }
     }
+    if (current?.sent_at) {
+      const info = element("dl", "record-details");
+      const deleted = versions.find(version => version.kind === "deleted");
+      for (const [label, value] of [[c.RECEIVED, current.sent_at], [c.LAST_EDIT, edits[0]?.changed_at],
+        [c.DELETED_AT, event.kind === "deleted" ? event.occurred_at : deleted?.changed_at]]) {
+        if (!value) continue;
+        const row = element("div"), entry = element("dd");
+        entry.append(clock("", value, stamp));
+        row.append(element("dt", "", label), entry);
+        info.append(row);
+      }
+      details.append(element("h3", "section-label", c.DETAILS), info);
+    }
     if (event.chat && data.chats.has(event.chat)) {
       const links = element("div", "record-actions");
-      const openChat = button(c.OPEN_CHAT, "button", "chats");
+      const openChat = button(c.OPEN_CHAT, "", "chats");
+      openChat.append(archiveIcon("arrow"));
       openChat.onclick = () => {
         chat = String(event.chat);
         mode = "all";
@@ -476,7 +512,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     // in the expanded toolbar, with one-tap lock whenever a PIN is set.
     const extra = active === "feed" ? feedActions : actions;
     addAction(c.REFRESH, "feed", refresh, undefined, extra);
-    addAction(c.LOCK_APP, "lock", lock, undefined, hasPin() ? actions : extra);
+    if (hasPin()) addAction(c.LOCK_APP, "lock", lock);
     feedActions.hidden = !filtersOpen;
     for (const control of nav.children) {
       const chosen = control.dataset.view === active;

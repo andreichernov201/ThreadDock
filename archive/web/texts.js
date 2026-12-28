@@ -1,6 +1,27 @@
 // User-facing Mini App copy and HTML templates.
 // {{0}}, {{1}}, ... are already escaped values supplied by the rendering code.
 const RU = {
+  "VAULT_ACTIONS": {
+    "read":
+      "Нужны права на прочтение в Telegram Business. Только для новых входящих сообщений.",
+    "notices":
+      "Бот присылает уведомления в личный чат. В тихие часы уведомлений нет.",
+    "start": "Без уведомлений с",
+    "end": "До",
+    "exclude": "Слова-исключения",
+    "words":
+      "Разделяйте слова запятыми. Сообщения со словами-исключениями пропускаются.",
+    "group":
+      "Новые обычные вложения будут отправляться в отдельную тему для каждого чата. Копии видны в Telegram вне шифрования Vault.",
+    "picker": "Перейдите в чат с ботом и выберите группу в течение пяти минут.",
+    "disconnect": "Отключить",
+    "connect": "Подключить",
+    "groupId": "ID закрытой группы",
+    "error":
+      "Не удалось подтвердить группу. Проверьте ID, участников и права бота.",
+    "selected": "Выберите чаты из загруженной истории.",
+    "empty": "Нет доступных чатов.",
+  },
   "VAULT_ARCHIVE_STATS_PART": "Пока посчитана только часть архива.",
   "VAULT_ARCHIVE_STATS_COMPLETE": "Посчитано по всем доступным событиям.",
   "VAULT_ARCHIVE_STATS_ALL": "Посчитать по всему архиву",
@@ -484,6 +505,26 @@ const RU = {
 };
 
 const EN = {
+  "VAULT_ACTIONS": {
+    "read":
+      "Requires permission to read messages in Telegram Business. Applies only to new incoming messages.",
+    "notices": "The bot sends private notifications outside quiet hours.",
+    "start": "Quiet from",
+    "end": "Until",
+    "exclude": "Excluded words",
+    "words":
+      "Separate words with commas. Messages containing excluded words are skipped.",
+    "group":
+      "New ordinary attachments will be sent to a separate topic for each chat. Telegram copies are outside Vault encryption.",
+    "picker": "Choose a group in the bot chat within five minutes.",
+    "disconnect": "Disconnect",
+    "connect": "Connect",
+    "groupId": "Private group ID",
+    "error":
+      "Could not verify the group. Check its ID, membership and bot permissions.",
+    "selected": "Select chats from loaded history.",
+    "empty": "No available chats.",
+  },
   "VAULT_ARCHIVE_STATS_PART": "Counted only part of the archive so far.",
   "VAULT_ARCHIVE_STATS_COMPLETE": "Counted all available events.",
   "VAULT_ARCHIVE_STATS_ALL": "Count the whole archive",

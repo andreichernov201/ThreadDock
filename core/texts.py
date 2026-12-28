@@ -144,6 +144,8 @@ HANDLERS_ARCHIVE_CONSENT_CANCEL = "Отмена"
 HANDLERS_ARCHIVE_CONSENT_CANCELLED = "Подтверждение отменено."
 HANDLERS_ARCHIVE_CONSENT_EXPIRED = "Срок подтверждения истёк. Отправь /archive_on ещё раз."
 
+ARCHIVE_GROUP_LINKED = "Группа подключена. Новые вложения будут появляться в темах."
+ARCHIVE_GROUP_RETRY = "Проверьте права бота и состав закрытой группы, затем повторите выбор в настройках архива."
 HANDLERS_ARCHIVE_VAULT_REQUEST_REQUIRED = "Выбор группы доступен в настройках архива."
 HANDLERS_ARCHIVE_VAULT_BOUND = (
     "Группа-хранилище подключена. У каждой переписки своя тема. Бот перенесёт доступные вложения."
@@ -599,6 +601,8 @@ TELEGRAM_EN = {
     "HANDLERS_ARCHIVE_STATS_BUTTON": "Statistics",
     "HANDLERS_ARCHIVE_STATS_SUMMARY": "Archive · 30 days\n\nConversations: {chats}\nMessages: {messages}\nDeleted: {deleted}\nEdited: {edited}\nFavorites: {favorites}",
     "HANDLERS_ARCHIVE_UNLOCK_REQUIRED": "The archive is locked. Unlock it in the app.",
+    "ARCHIVE_GROUP_LINKED": "Storage group connected. New attachments will appear in topics.",
+    "ARCHIVE_GROUP_RETRY": "Check the bot permissions and private group membership, then try again in archive settings.",
     "HANDLERS_ARCHIVE_VAULT_BOUND": "Storage group connected. Each conversation has its own topic. The bot will copy existing attachments as they are available.",
     "HANDLERS_ARCHIVE_VAULT_REQUEST_REQUIRED": "Request a group picker in the archive settings first.",
     "HANDLERS_CALLBACKS_ALREADY_DONE": "This file was already sent to the conversation.",

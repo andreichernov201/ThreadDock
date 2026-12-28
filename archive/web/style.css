@@ -2815,17 +2815,10 @@ dialog[open] {
 [data-account] .panel .primary {
   width: 100%;
 }
-[data-account] #vault-settings[data-active=yes] {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-[data-account] #vault-settings[data-active=yes] p {
+[data-account] #vault-settings[data-active=yes] #vault-capture-status {
   color: var(--green);
 }
-[data-account] #vault-settings[data-active=yes] p::before {
+[data-account] #vault-settings[data-active=yes] #vault-capture-status::before {
   content: "";
   display: inline-block;
   background: currentColor;
@@ -2834,10 +2827,10 @@ dialog[open] {
   height: 8px;
   border-radius: 50%;
 }
-[data-account] #vault-settings p {
+[data-account] #vault-settings #vault-capture-status {
   margin: 0;
 }
-[data-account] #vault-settings[data-active=no] p {
+[data-account] #vault-settings[data-active=no] #vault-capture-status {
   margin-bottom: 16px;
 }
 [data-account] #timeline > p {
@@ -2924,37 +2917,6 @@ dialog[open] {
   width: 100%;
   margin-block: 4px;
 }
-[data-account] #account-controls {
-  display: grid;
-  gap: 8px;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
-}
-[data-account] #account-controls :is(section,form,div) {
-  grid-column: 1 / -1;
-}
-[data-account] #account-controls > :is(section,div):empty {
-  display: none;
-}
-[data-account] #vault-settings[data-active=yes] {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 12px;
-}
-[data-account] #vault-settings[data-active=yes] label {
-  margin: 0;
-  align-self: center;
-}
-[data-account] #vault-settings[data-active=yes] select {
-  width: auto;
-  min-width: 0;
-}
-[data-account] #vault-settings[data-active=yes] p {
-  grid-column: 1 / -1;
-}
-[data-account] #vault-settings[data-active=yes] button {
-  grid-column: 1 / -1;
-}
-
 /* Account Vault reuses the pre-0.5 archive shell and its responsive tab bar.
    Before authorization this root keeps the dedicated PIN/enrollment view. */
 .main[data-account].vault-layout-open {
@@ -2995,65 +2957,6 @@ dialog[open] {
 .vault-archive-shell:has(#vault-history-transfer:not([hidden]):not([data-state="transferred"])) [data-empty-feed] {
   display: none;
 }
-.vault-archive-shell .vault-settings {
-  gap: 16px;
-  padding-bottom: 20px;
-}
-[data-account] .vault-settings .panel {
-  margin: 0;
-  padding: clamp(16px, 4vw, 24px);
-  min-width: 0;
-}
-[data-account] .vault-settings h2 {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  grid-column: 1 / -1;
-  font-size: 17px;
-  letter-spacing: -0.02em;
-  margin: 0;
-}
-.vault-settings h2 svg {
-  color: var(--accent);
-  width: 20px;
-  height: 20px;
-}
-[data-account] .vault-settings :is(#privacy-chats, #privacy-chats + section) {
-  grid-column: 1 / -1;
-  width: 100%;
-}
-#privacy-chats + section:empty {
-  display: none;
-}
-[data-account] .vault-preferences label {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  color: var(--ink);
-  font-size: 14px;
-  margin-top: 12px;
-}
-[data-account] .vault-preferences select {
-  margin: 0;
-  width: auto;
-}
-[data-account] .vault-security {
-  display: grid;
-  gap: 8px;
-  margin-block: 4px 12px;
-}
-.vault-security > div:empty {
-  display: none;
-}
-[data-account] .vault-security + h2 {
-  padding-top: 18px;
-  border-top: 1px solid var(--line);
-  margin-bottom: 4px;
-}
-[data-account] .vault-security + h2 svg {
-  color: var(--red);
-}
 @media (prefers-reduced-motion: no-preference) {
   .vault-archive-shell :is(.button, .bottom-nav button, .filter, .event-row) {
     transition: background-color 160ms ease, color 160ms ease, transform 120ms
@@ -3064,13 +2967,15 @@ dialog[open] {
   }
 }
 .vault-archive-shell .event-row .event-attachment-type {
+  color: var(--accent);
+  font-size: 14px;
   display: flex;
   align-items: center;
   gap: 5px;
 }
 .vault-archive-shell .event-attachment-type .icon {
-  width: 15px;
-  height: 15px;
+  width: 19px;
+  height: 19px;
   flex: none;
 }
 .vault-archive-shell .event-attachment-type span {
@@ -3091,4 +2996,91 @@ dialog[open] {
 .record-preview :is(audio, video, img) {
   min-width: 0;
   width: 100%;
+}
+.vault-options-grid:not([hidden]) {
+  display: contents;
+}
+[data-account] .vault-settings .setting-card {
+  margin: 0;
+  min-width: 0;
+}
+[data-account] .vault-settings .setting-card h2 {
+  font-size: 15px;
+  margin-bottom: 6px;
+}
+[data-account] .vault-settings .setting-card .description {
+  margin-bottom: 14px;
+}
+[data-account] .vault-settings .setting-row,
+[data-account] .vault-settings .setting-row label {
+  color: var(--ink);
+  font-size: 14px;
+  margin: 0;
+}
+[data-account] .vault-settings .setting-row select {
+  max-width: 60%;
+  width: auto;
+  font-size: 14px;
+  min-height: 38px;
+  margin: 0;
+}
+[data-account] .vault-settings .setting-row input[type=checkbox] {
+  margin: 0;
+  min-height: 20px;
+  padding: 0;
+  border: none;
+}
+[data-account] .vault-settings .field input {
+  margin: 0;
+}
+.vault-settings .field,
+.vault-settings .two-fields {
+  min-width: 0;
+}
+.vault-settings .two-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.vault-settings .two-fields .field {
+  margin-bottom: 0;
+}
+.vault-settings .setting-result:empty,
+.vault-settings .setting-row:has(#vault-retention[hidden]),
+.vault-settings .setting-row:empty,
+.vault-security > div:empty {
+  display: none;
+}
+.vault-settings .setting-result {
+  margin: 12px 0 0;
+  color: var(--muted);
+}
+.vault-selected {
+  max-height: 240px;
+  overflow: auto;
+}
+.capture-toggle {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  font-size: 0;
+  flex: none;
+}
+.capture-toggle::before {
+  content: "";
+  width: 34px;
+  height: 20px;
+  border-radius: 20px;
+  background: radial-gradient(circle at 10px 10px, white 7px, transparent
+    7.5px), var(--line);
+}
+.capture-toggle[aria-checked=true]::before {
+  background: radial-gradient(circle at 24px 10px, white 7px, transparent
+    7.5px), var(--accent);
+}
+.vault-settings #privacy-chats {
+  margin-top: 16px;
+  width: 100%;
+}
+.vault-settings .vault-security form {
+  flex-basis: 100%;
 }
