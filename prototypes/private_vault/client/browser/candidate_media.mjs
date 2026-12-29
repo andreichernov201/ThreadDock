@@ -135,10 +135,33 @@ async function thumbnail(file, signal) {
   }
 }
 
-export function galleryPreviews(pace, accessLost) {
+export function galleryPreviews(pace, accessLost, ordinary = false) {
+  // Retain only scaled frames from the current gallery. Never cache source files.
+  const recent = new Map();
+  const maxBytes = (ordinary ? 20 : 10) * 1024 * 1024;
+  let bytes = 0, closed = false;
+  function take(node) {
+    const canvas = recent.get(node);
+    if (canvas) {
+      bytes -= canvas.width * canvas.height * 4;
+      recent.delete(node);
+    }
+    return canvas;
+  }
+  function retain(node) {
+    const canvas = node.querySelector("canvas");
+    if (!canvas || recent.has(node)) return;
+    recent.set(node, canvas);
+    bytes += canvas.width * canvas.height * 4;
+    while (bytes > maxBytes || recent.size > (ordinary ? 48 : 24)) {
+      const oldest = take(recent.keys().next().value);
+      oldest.remove();
+      oldest.width = 0;
+    }
+  }
   const waiting = new Map(), active = new Map(), loaders = new WeakMap();
   function pump() {
-    while (active.size < 1 && waiting.size) {
+    while (!closed && active.size < 1 && waiting.size) {
       const [node, load] = waiting.entries().next().value;
       waiting.delete(node);
       const controller = new AbortController();
@@ -162,18 +185,20 @@ export function galleryPreviews(pace, accessLost) {
     }
   }
   const observer = new IntersectionObserver(entries => {
+    if (closed) return;
     for (const { target, isIntersecting } of entries) {
       if (target.isConnected && isIntersecting && !active.has(target)) {
-        waiting.set(target, loaders.get(target));
+        take(target);
+        if (!target.querySelector("canvas")) waiting.set(target, loaders.get(target));
       } else if (!isIntersecting) {
         waiting.delete(target);
         active.get(target)?.abort();
         active.delete(target);
-        target.querySelector("canvas")?.remove();
+        retain(target);
       }
     }
     pump();
-  });
+  }, { rootMargin: ordinary ? "240px 0px" : "0px" });
   return {
     add(node, item, load) {
       if (!["image", "video"].includes(playableAttachmentKind(item.mime_type))) return;
@@ -181,7 +206,11 @@ export function galleryPreviews(pace, accessLost) {
       observer.observe(node);
     },
     clear() {
+      closed = true;
       observer.disconnect();
+      for (const canvas of recent.values()) canvas.width = 0;
+      recent.clear();
+      bytes = 0;
       waiting.clear();
       for (const controller of active.values()) controller.abort();
       active.clear();

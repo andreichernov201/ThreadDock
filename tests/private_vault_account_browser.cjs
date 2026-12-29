@@ -370,6 +370,17 @@ test("history transfer uses the signed account session and leaves new entries vi
   }
 });
 
+async function checkReturningPreview(page) {
+  const still = page.locator('.media-preview[aria-label="sample.png"] canvas');
+  await page.locator('.media-preview[aria-label="sample.png"]').scrollIntoViewIfNeeded();
+  await still.waitFor();
+  await still.evaluate(canvas => { window.originalStill = canvas; canvas.parentElement.style.transform = "translateY(2000px)"; });
+  await page.waitForFunction(() => window.originalStill.getBoundingClientRect().top > innerHeight);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.evaluate(() => { window.originalStill.parentElement.style.transform = ""; });
+  assert.ok(await still.evaluate(canvas => canvas === window.originalStill && canvas.width > 0));
+}
+
 test("encrypted photos, videos and voice notes open in the feed detail and release their URLs on close", async () => {
   const { server, browser, open, screenshot } = await accountFixture();
   try {
@@ -414,6 +425,7 @@ test("encrypted photos, videos and voice notes open in the feed detail and relea
     await tab(page, "gallery").click();
     await page.locator(".media-preview canvas").nth(1).waitFor({timeout:10000});
     await screenshot(page, "previews");
+    await checkReturningPreview(page);
     for (const [width, height] of [[390,812], [812,390], [1080,812], [320,812]]) {
       await page.setViewportSize({width,height});
       const tile = page.locator('.media-preview[aria-label="sample.png"]');
@@ -633,8 +645,10 @@ test("standard mode requires confirmation, warms only ordinary rows and clears o
     await page.getByText("Вернуться в Vault", {exact:true}).waitFor();
     const responses = [];
     async function reopen() {
-      const view = await open(390, async p => p.on("response", r => {
-        if (r.url().endsWith("/timeline/page")) responses.push(r.json());
+      const view = await open(390, async p => p.route("**/timeline/page", async route => {
+        const response = await route.fetch();
+        responses.push(await response.json());
+        await route.fulfill({response});
       }));
       await view.getByRole("button", {name:/Synthetic candidate visible history/}).waitFor();
       return view;
@@ -657,6 +671,30 @@ test("standard mode requires confirmation, warms only ordinary rows and clears o
     await warm.getByText("Перейти в обычный режим", {exact:true}).waitFor();
     await reopen();
     assert.equal((await responses.at(-1)).ordinary, undefined);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
+
+test("ordinary mode keeps a thumbnail when scrolling back", async () => {
+  const { server, browser, open } = await accountFixture();
+  try {
+    const first = await open(375);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    await server.send({ op: "inline-media", owner: 41 });
+    const page = await open(390);
+    await page.locator("#archive-vault-feed .event-row").nth(2).waitFor();
+    await tab(page, "settings").click();
+    await page.locator("#history-mode .setting-footer button").click();
+    await page.locator(".history-confirm .primary").click();
+    await page.getByText("Вернуться в Vault", {exact:true}).waitFor();
+    const warm = await open(390);
+    await warm.locator("#archive-vault-feed .event-row").nth(2).waitFor();
+    await tab(warm, "gallery").click();
+    await checkReturningPreview(warm);
   } finally {
     await browser.close();
     await server.close();

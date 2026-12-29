@@ -45,11 +45,13 @@ export async function openPrivateTimeline(
   let adapter = readPage, mediaAdapter = readMedia;
   let operation, cursor = null, complete = false, pages = 0, bytes = 0;
   let seen = new Set([null]);
+  let ordinaryMode = false;
   const versions = new Map();
   const aliases = new Map();
   const seenRecords = new Set();
 
   function clearWindow(start = null) {
+    ordinaryMode = false;
     versions.clear();
     aliases.clear();
     seenRecords.clear();
@@ -187,6 +189,7 @@ export async function openPrivateTimeline(
         if (!current()) return { status: "cancelled" };
         staged.push(...batch.filter(Boolean));
       }
+      ordinaryMode = Boolean(cache);
       cache?.send();
       const time = now();
       let opened = 0;
@@ -237,6 +240,7 @@ export async function openPrivateTimeline(
     interrupt,
     lock,
     media,
+    get ordinaryMode() { return ordinaryMode; },
     canPlay: (id, index) => Boolean(playable(id, index)),
     expiresSoonest() {
       let earliest = Infinity;

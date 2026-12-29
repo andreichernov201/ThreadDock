@@ -37,10 +37,16 @@ class ProtectedRefreshTests(unittest.TestCase):
         active = "21a72983c15d83f6a551d708db47a2982583a0ba"
         deployed = "0acb8002f09a3a9a3e18e36f497100b2064112b4"
         instagram = "5c9746d09d7b12172954a076ce988f6dca3e4b6e"
+        account_limits = "eb273bd37eb1e7a023e6ba6a4d9f710bea28b304"
+        refresh.require_vault_checkpoint_pin(account_limits, "b" * 64)
+        with self.assertRaises(ValueError):
+            refresh.require_vault_checkpoint_pin(account_limits, None)
         refresh.require_vault_checkpoint_pin(instagram, "b" * 64)
         with self.assertRaises(ValueError):
             refresh.require_vault_checkpoint_pin(instagram, None)
-        self.assertEqual(refresh.REVIEWED_PREDECESSORS, {previous, current, hotfix_base, active, deployed, instagram})
+        self.assertEqual(
+            refresh.REVIEWED_PREDECESSORS, {previous, current, hotfix_base, active, deployed, instagram, account_limits}
+        )
         refresh.require_vault_checkpoint_pin(deployed, "b" * 64)
         with self.assertRaises(ValueError):
             refresh.require_vault_checkpoint_pin(deployed, None)
