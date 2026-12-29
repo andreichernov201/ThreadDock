@@ -194,6 +194,8 @@ class ApifyPolicyTests(DatabaseFixture, unittest.TestCase):
         self.addCleanup(other.close)
         self.assertFalse(other.reserve_apify_run(billing=cycle, code="54"))
         self.assertTrue(other.reserve_apify_run(billing=cycle, code="55"))
+        saved = other.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()
+        self.assertEqual(json.loads(saved[0])["remaining_cents"], 1)
         from core.instagram_apify import LIMITS
 
         self.assertEqual(LIMITS.unpack(billing(limits(0, 60)))[2], 6000)

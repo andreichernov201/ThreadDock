@@ -245,10 +245,10 @@ class Database(BusinessDedup, ReplyStore):
             if ledger["end"] != end or post in ledger["posts"]:
                 return False
             ledger["posts"][post] = 1
+            ledger["remaining_cents"] = remaining
             db.execute(
                 "INSERT OR REPLACE INTO state VALUES ('apify-cycle-v2',?)", (json.dumps(ledger, separators=(",", ":")),)
             )
-        logging.getLogger(__name__).info("apify_budget remaining_cents=%d", remaining)
         return True
 
     def recover(self) -> int:
