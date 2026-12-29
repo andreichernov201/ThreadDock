@@ -1,8 +1,8 @@
-# Opt-in public Instagram comparison. Apply only to an isolated stack.
+# Public Instagram downloads. Apply only to an isolated stack.
 services:
   bot:
     environment:
-      APIFY_ALLOWED_USER_IDS: ${APIFY_ALLOWED_USER_IDS:?Set the pilot Telegram user IDs}
+      APIFY_ENABLED: ${APIFY_ENABLED:-true}
       APIFY_DAILY_RUNS: ${APIFY_DAILY_RUNS:-10}
   media:
     environment:

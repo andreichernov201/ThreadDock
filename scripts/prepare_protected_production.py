@@ -71,7 +71,10 @@ def public_source_budget(model: dict) -> dict:
         require(env["MAX_DOWNLOAD_MB"] == "64" and "MEDIA_PUBLIC_PREPARE_SOURCE_MB" not in env)
         env["MEDIA_PUBLIC_PREPARE_SOURCE_MB"] = "256"
     public = services["media"]
-    require(public["environment"]["MEDIA_SLOTS"] == "1")
+    # The predecessor has one slot. New workers serialize large sources
+    # and reserve the second slot for overlapping bounded work.
+    require(public["environment"]["MEDIA_SLOTS"] in {"1", "2"})
+    require(public["environment"]["MEDIA_COMPUTE_PROCESSES"] == "1")
     require(str(public["mem_limit"]) == str(public["memswap_limit"]) == str(832 * 1024**2))
     require(public["tmpfs"] == ["/tmp:size=320m,mode=1777,nosuid,nodev,noexec"])
     public["tmpfs"] = ["/tmp:size=384m,mode=1777,nosuid,nodev,noexec"]

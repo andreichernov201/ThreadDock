@@ -1,8 +1,11 @@
+import { historyPage } from "./ordinary_history.mjs";
 import { publicRecordKey, readHpkeMessage } from "./hpke_vault.mjs";
 import { searchTimeline, timelineEvents, timelineGroups, timelineVersion, viewWithMedia } from "./timeline_entry.mjs";
 import {
+  ACCOUNT_PAGE_SIZE,
   readTimelinePage,
   TIMELINE_PAGE_SIZE,
+  TIMELINE_CIPHERTEXT_BYTES,
   TimelineAccessLost,
   TimelineRateLimited,
   timelineScope,
@@ -29,7 +32,7 @@ function ordinaryLinks(ref, payload, accepts) {
 // The adapter is already bound to the verified account. It receives only the
 // page cursor and limit. Search and message details do not call the adapter.
 export async function openPrivateTimeline(
-  { context, recordRecipient, keyPair, readPage, readMedia, accountWindow = false, now = unixSeconds },
+  { context, recordRecipient, keyPair, readPage, readMedia, accountWindow = false, history, now = unixSeconds },
 ) {
   const scope = timelineScope(context);
   const initialKeys = { publicKey: keyPair.publicKey, privateKey: keyPair.privateKey };
@@ -56,7 +59,10 @@ export async function openPrivateTimeline(
     seen = new Set([start]);
   }
 
+  let cacheRequests = new AbortController();
   function interrupt() {
+    cacheRequests.abort();
+    cacheRequests = new AbortController();
     const pending = operation;
     operation = undefined;
     pending?.abort();
@@ -72,7 +78,7 @@ export async function openPrivateTimeline(
   }
 
   function lock() {
-    keys = adapter = mediaAdapter = undefined;
+    keys = adapter = mediaAdapter = history = undefined;
     cancel();
   }
 
@@ -104,25 +110,59 @@ export async function openPrivateTimeline(
     const activeCursor = cursor;
     const current = () => operation === pending && !pending.signal.aborted;
     try {
-      const page = await adapter({ cursor: activeCursor, limit: TIMELINE_PAGE_SIZE }, pending.signal);
+      const limit = accountWindow ? ACCOUNT_PAGE_SIZE : TIMELINE_PAGE_SIZE;
+      const options = { cursor: activeCursor, limit };
+      const page = await adapter(history ? { ...options, historyCache: true } : options, pending.signal);
       if (!current()) return { status: "cancelled" };
-      const incoming = readTimelinePage(page, scope, fingerprint, activeCursor, seen, now());
+      const option = page.ordinary;
+      if (history) delete page.ordinary;
+      let incoming = readTimelinePage(page, scope, fingerprint, activeCursor, seen, now(), limit);
+      let cache = history && option
+        ? await historyPage(option, history.sign, history.session, cacheRequests.signal).catch(() => undefined)
+        : undefined;
+      const restored = new Map();
+      const charge = row => row.ciphertext.startsWith("cached:") ? Number(row.ciphertext.split(":")[1]) : row.ciphertext.length;
+      const chargePage = () => incoming.records.reduce((sum, row) => sum + charge(row), 0);
+      if (history && incoming.records.some(row => row.ciphertext.startsWith("cached:"))) {
+        try {
+          if (!cache || !(chargePage() <= TIMELINE_CIPHERTEXT_BYTES)) throw new Error();
+          const hits = incoming.records.filter(row => row.ciphertext.startsWith("cached:"));
+          for (let i = 0; i < hits.length; i += 6) {
+            await Promise.all(hits.slice(i, i + 6).map(async row => {
+              if (!/^cached:[1-9][0-9]{0,5}:[a-f0-9]{64}$/.test(row.ciphertext)) throw new Error();
+              const capture = await cache.read(row);
+              if (!capture) throw new Error();
+              restored.set(row, capture);
+            }));
+            if (!current()) return { status: "cancelled" };
+          }
+        } catch {
+          // Retry this cursor exactly once under the original Vault contract.
+          if (!current()) return { status: "cancelled" };
+          cache = undefined;
+          const original = await adapter(options, pending.signal);
+          if (!current()) return { status: "cancelled" };
+          incoming = readTimelinePage(original, scope, fingerprint, activeCursor, seen, now(), limit);
+          if (incoming.records.some(row => row.ciphertext.startsWith("cached:"))) throw new Error();
+        }
+      }
       const staged = [];
       let omitted = incoming.omitted;
-      for (const row of incoming.records) {
+      async function openRow(row) {
         try {
-          const capture = await readHpkeMessage({
+          const cached = restored.get(row);
+          const capture = cached ?? await readHpkeMessage({
             keyPair: activeKeys,
             ciphertext: ciphertextBytes(row),
             expected: row.ref,
             ownerId: scope.owner_id,
           });
-          if (!current()) return { status: "cancelled" };
+          if (!current()) return;
           const version = timelineVersion(row.ref, capture);
+          if (!cached && cache) await cache.add(row, capture).catch(() => {});
           if (version.view.historical_event) {
             version.mediaLinks = [];
-            staged.push(version);
-            continue;
+            return version;
           }
           version.mediaLinks = mediaAdapter ? ordinaryLinks(row.ref, capture.payload, mediaAdapter.accepts) : [];
           if (mediaAdapter?.account) {
@@ -136,12 +176,18 @@ export async function openPrivateTimeline(
               return { parentRef: row.ref, attachmentId, disposition: { protected: protectedMedia, ephemeral } };
             });
           }
-          staged.push(version);
+          return version;
         } catch {
           omitted++;
         }
-        if (!current()) return { status: "cancelled" };
       }
+      // Keep input order and make cancellation effective between small batches.
+      for (let i = 0; i < incoming.records.length; i += 6) {
+        const batch = await Promise.all(incoming.records.slice(i, i + 6).map(openRow));
+        if (!current()) return { status: "cancelled" };
+        staged.push(...batch.filter(Boolean));
+      }
+      cache?.send();
       const time = now();
       let opened = 0;
       for (const version of staged) {
@@ -152,7 +198,7 @@ export async function openPrivateTimeline(
       complete = cursor === null;
       if (!complete) seen.add(cursor);
       pages++;
-      bytes += incoming.records.reduce((sum, row) => sum + row.ciphertext.length, 0);
+      bytes += chargePage();
       return { status: "loaded", opened, omitted, more: !complete, windowFull: windowFull() && !complete };
     } catch (error) {
       if (!current()) return { status: "cancelled" };

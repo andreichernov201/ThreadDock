@@ -12,6 +12,7 @@ from archive.private_vault_enrollment import VaultAccessDenied, VerifiedVaultSes
 
 TIMELINE_FORMAT = "threaddock.private-vault.timeline-page.v1"
 PAGE_RECORDS = 32
+ACCOUNT_PAGE_RECORDS = 192
 PAGE_BASE64_BYTES = 512 * 1024
 CURSOR_TTL = 120
 _CURSOR = re.compile(r"[A-Za-z0-9_-]{32}")

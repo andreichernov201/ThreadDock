@@ -17,7 +17,7 @@ def apify_allowed(settings: Settings, destination: Destination) -> bool:
         settings.media_mode == "isolated"
         and destination.chat_id == destination.requester_id > 0
         and not destination.business_id
-        and destination.requester_id in settings.apify_allowed_user_ids
+        and (settings.apify_enabled or destination.requester_id in settings.apify_allowed_user_ids)
     )
 
 

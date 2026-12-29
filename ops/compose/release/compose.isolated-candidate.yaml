@@ -76,13 +76,13 @@ services:
 
   media:
     <<: *worker
-    command: ["--socket", "/run/media/public.sock"]
+    command: ["--socket", "/run/media/public.sock", "--diagnostics"]
     environment:
       MEDIA_EGRESS_SOCKET: /run/egress/connect.sock
       MAX_DOWNLOAD_MB: "64"
       MAX_UPLOAD_MB: "49"
       MEDIA_THREADS: "1"
-      MEDIA_SLOTS: "1"
+      MEDIA_SLOTS: "2"
       MEDIA_COMPUTE_PROCESSES: "1"
     cpu_shares: 512
     mem_limit: 832m

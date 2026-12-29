@@ -3,6 +3,7 @@ import { createDeviceKeyStore } from "./device_keys.mjs";
 import { generateRecordKey } from "./hpke_vault.mjs";
 import { pairedHttp } from "./paired_http.mjs";
 import { openPairedChallenge } from "./paired_proof.mjs";
+import { historySigner } from "./ordinary_history.mjs";
 import { accountRecipients, recoveryRecipients } from "./private_keyset.mjs";
 import { exportRecoveryBundle, importRecoveryBundle } from "./recovery_bundle.mjs";
 import { openPrivateTimeline } from "./timeline.mjs";
@@ -419,6 +420,12 @@ export function createPairedVaultSession(
       });
     },
 
+    async confirmOrdinary() {
+      if (!account || !keys || phase !== "ready") throw new Error();
+      const sign = await historySigner(keys.attachmentIdentity, state.context);
+      return sign("allow-server-to-read-ordinary-history");
+    },
+
     async timeline() {
       if (!keys || !state?.recipients || !credentials) return null;
       const activeKeys = keys;
@@ -430,6 +437,7 @@ export function createPairedVaultSession(
         keyPair: activeKeys.recordKeyPair,
         recordRecipient: current.recipients.record,
         accountWindow: account,
+        history: account && { sign: await historySigner(activeKeys.attachmentIdentity, current.context), session: activeSession },
         readPage: timelineHttp({
           context: current.context,
           session: activeSession,

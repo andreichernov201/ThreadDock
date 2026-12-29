@@ -34,7 +34,11 @@ export function mountHistoryTransfer(root, { locale, accessLost, changed }) {
   function render() {
     const copy = catalogs[locale()];
     root.dataset.state = state;
-    root.hidden = !live || state === "none" && !failed;
+    root.hidden = !live || (state === "none" || state === "transferred") && !failed;
+    if (root.hidden) {
+      title.textContent = description.textContent = "";
+      return;
+    }
     title.textContent = copy.VAULT_TRANSFER_TITLE;
     description.textContent = failed
       ? copy.VAULT_TRANSFER_UNAVAILABLE

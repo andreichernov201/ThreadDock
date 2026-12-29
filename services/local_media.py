@@ -149,7 +149,11 @@ class LocalMedia:
                 preserve_limits(error)
                 instagram_gallery = instagram_gallery or isinstance(error, InstagramGalleryError)
                 logger.info("instagram_embed_failed code=%s", error.code)
-        if link.platform == "TikTok" and (prefer_tiktok_page or "/video/" not in link.url):
+        if link.platform == "TikTok" and (
+            prefer_tiktok_page
+            or "/video/" not in link.url
+            or (not scope.cookie_profile and self.http is not None and len(link.publication_id) >= 10)
+        ):
             photo_attempted = True
             try:
                 with media_stage("tiktok_direct", link.platform):

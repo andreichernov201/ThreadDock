@@ -17,7 +17,13 @@ from archive.private_vault import (
 )
 from archive.private_vault_attachment_read import AttachmentReadPermit, AttachmentSelection
 from archive.private_vault_enrollment import VaultAccessDenied
-from archive.private_vault_read import PAGE_RECORDS, PairedHpkeReadScope, ReadErasurePosition
+from archive.private_vault_read import (
+    ACCOUNT_PAGE_RECORDS,
+    PAGE_BASE64_BYTES,
+    PAGE_RECORDS,
+    PairedHpkeReadScope,
+    ReadErasurePosition,
+)
 from prototypes.private_vault.author_policy import AuthorCheckpoint
 from prototypes.private_vault.backup import AuthoritativeErasureHead, ErasureCheckpoint
 from prototypes.private_vault.owner_erasure import has_owner_reset_reservation, require_vault_floor
@@ -247,7 +253,8 @@ class SQLiteCiphertextHistory:
         now: int,
         erasure_scope: ReadErasureScope | None = None,
     ) -> tuple[SealedRecord, ...]:
-        if (after and not OPAQUE_ID.fullmatch(after)) or not 1 <= limit <= PAGE_RECORDS:
+        maximum = ACCOUNT_PAGE_RECORDS if erasure_scope is not None else PAGE_RECORDS
+        if (after and not OPAQUE_ID.fullmatch(after)) or not 1 <= limit <= maximum:
             raise VaultAccessDenied("Invalid private timeline selection")
         rows = self._db.execute(
             """SELECT r.record_id,r.consent_epoch,r.expires_at,r.author_tag,h.route_id,
@@ -269,8 +276,9 @@ class SQLiteCiphertextHistory:
                 now,
                 limit + 1,
             ),
-        ).fetchall()
+        )
         records = []
+        encoded_size = 0
         for row in rows:
             if erasure_scope is not None:
                 erasure_scope.require_row(
@@ -292,6 +300,10 @@ class SQLiteCiphertextHistory:
                     ciphertext,
                 )
             )
+            # One lookahead row is sufficient to issue a continuation.
+            encoded_size += 4 * ((len(ciphertext) + 2) // 3)
+            if encoded_size > PAGE_BASE64_BYTES:
+                break
         return tuple(records)
 
 

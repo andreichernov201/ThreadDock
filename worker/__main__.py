@@ -92,7 +92,14 @@ async def main(args, *, diagnostics=False):
     worker = Server(settings)
     os.umask(0o077)
     with (
-        process_limits(network=settings.network_processes, compute=settings.compute_processes),
+        process_limits(
+            network=settings.network_processes,
+            compute=settings.compute_processes,
+            overlap=settings.slots == 2
+            and settings.compute_processes == 1
+            and settings.public_prepare_source_bytes > settings.max_download_bytes
+            and not settings.profile,
+        ),
         bind(args.socket) as sock,
     ):
         server = await asyncio.start_unix_server(worker.handle, sock=sock)

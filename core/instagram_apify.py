@@ -1,4 +1,4 @@
-"""Small shared contract for the optional, explicit Apify comparison route."""
+"""Small shared contract for the public Instagram route."""
 
 import re
 import struct
@@ -31,3 +31,17 @@ APIFY_RESTRICTIONS = (
     "errorDescription",
 )
 APIFY_VISIBILITY = ("isEmbeddable", "is_embeddable", "isPublic", "is_public")
+
+# Whole cents. Never exceed the verified monthly account cap.
+LOCAL_CENTS = 500
+LIMITS = struct.Struct("!QQH")
+
+
+def validate_cycle(start: int, end: int, used: int, now: float) -> None:
+    if not (
+        all(type(n) is int for n in (start, end, used))
+        and 0 < start <= now < end - APIFY_ACTOR_SECONDS - 10
+        and end - start <= 32 * 86400
+        and 0 <= used <= 500
+    ):
+        raise ValueError("Invalid billing observation")

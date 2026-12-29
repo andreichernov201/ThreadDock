@@ -12,7 +12,7 @@ const timeValue = (minutes) => minutes < 0 ? "" : [Math.floor(minutes / 60), min
 const minutes = (input) => input.value ? input.valueAsNumber / 60000 : -1;
 const split = (field) => field.value.split(",").map(word => word.trim()).filter(Boolean);
 
-export function accountSettings({ login, locale, accessLost }) {
+export function accountSettings({ login, locale, accessLost, confirmOrdinary, modeChanged }) {
   const fields = node("div", "vault-options-grid"), group = node("div", "vault-options-grid");
   let controller;
 
@@ -68,6 +68,57 @@ export function accountSettings({ login, locale, accessLost }) {
       else parent.append(row);
       return input;
     }
+
+    const ru = locale() === "ru";
+    const history = node("section", "panel setting-card");
+    history.id = "history-mode";
+    const title = node("h2"), note = node("p", "description");
+    const controls = node("div", "setting-footer"), change = node("button", "button subtle");
+    const prompt = node("dialog", "history-confirm");
+    const allow = node("button", "button primary", ru ? "Включить обычный режим" : "Enable standard mode");
+    const cancel = node("button", "button subtle", c.CANCEL);
+    const warning = ru
+      ? "Сервер сможет читать текст и сведения об обычных сообщениях на всех устройствах аккаунта. Копии хранятся в оперативной памяти до 15 минут. Вложения и ключи остаются в Vault."
+      : "The server can read ordinary message text and metadata across this account. Copies stay in memory for up to 15 minutes. Attachments and keys stay in Vault.";
+    prompt.append(node("h2", "", ru ? "Разрешить доступ к истории?" : "Allow history access?"),
+      node("p", "description", warning), cancel, allow);
+    const result = node("p", "setting-result");
+    result.setAttribute("role", "status");
+    function describe(enabled) {
+      title.textContent = enabled ? (ru ? "Обычный режим" : "Standard mode") : "Private Vault";
+      note.textContent = enabled ? warning : ru
+        ? "История расшифровывается на устройстве. В обычном режиме повторное открытие может быть быстрее."
+        : "History is decrypted on this device. Standard mode can speed up repeat visits.";
+      change.textContent = enabled ? (ru ? "Вернуться в Vault" : "Return to Vault")
+        : (ru ? "Перейти в обычный режим" : "Switch to standard mode");
+      change.onclick = () => enabled ? switchMode(false) : prompt.showModal();
+    }
+    async function switchMode(enable) {
+      if (change.disabled) return;
+      prompt.close();
+      change.disabled = true;
+      result.textContent = "";
+      try {
+        const saved = await send("history-mode", {
+          mode: enable ? "ordinary" : "vault",
+          confirmation: enable ? await confirmOrdinary() : null,
+        }, signal);
+        if (signal.aborted) return;
+        if (saved.ordinary !== enable) throw new Error();
+        describe(enable);
+        modeChanged();
+      } catch (error) {
+        if (signal.aborted) return;
+        if (error instanceof VaultHTTPError && [401, 403, 423].includes(error.status)) return accessLost();
+        result.textContent = c.SAVE_FAILED_HELP;
+      } finally { change.disabled = false; }
+    }
+    allow.onclick = () => switchMode(true);
+    cancel.onclick = () => prompt.close();
+    describe(state.ordinary === true);
+    controls.append(change);
+    history.append(title, note, controls, result, prompt);
+    fields.append(history);
 
     const read = form("read", c.MARK_MESSAGES_READ, t.read, () => ({
       read_mode: mode.value, selected: choices.filter(([, input]) => input.checked).map(([id]) => id),

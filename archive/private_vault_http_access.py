@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from aiohttp import web
 
+from archive import ordinary_history
 from archive.private_vault_enrollment import VaultAccessDenied, VerifiedVaultSession
 from archive.request_limits import RequestLimits
 from archive.sessions import current_owner
@@ -72,17 +73,18 @@ def _not_an_integer(_: str) -> None:
 
 
 async def _read_body(request: web.Request, *, protocol: str, fields: set[str]) -> dict:
+    limit = ordinary_history.MAX_BYTES if protocol == ordinary_history.PROTOCOL else MAX_BODY
     if request.content_type != "application/json" or request.query_string:
         raise web.HTTPBadRequest()
-    if request.content_length is not None and request.content_length > MAX_BODY:
-        raise web.HTTPRequestEntityTooLarge(max_size=MAX_BODY, actual_size=request.content_length)
+    if request.content_length is not None and request.content_length > limit:
+        raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=request.content_length)
     try:
         async with asyncio.timeout(BODY_TIMEOUT):
             data = bytearray()
             async for chunk in request.content.iter_chunked(4096):
                 size = len(data) + len(chunk)
-                if size > MAX_BODY:
-                    raise web.HTTPRequestEntityTooLarge(max_size=MAX_BODY, actual_size=size)
+                if size > limit:
+                    raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=size)
                 data.extend(chunk)
             body = json.loads(
                 data.decode("utf-8"),
@@ -116,6 +118,9 @@ class PrivateVaultHTTPAccess:
     ):
         if type(bot_id) is not int or not 0 < bot_id < 2**52:
             raise ValueError("A trusted Telegram bot ID is required")
+        self.account_mode = account_mode
+        self.ordinary = ordinary_history.OrdinaryHistory(repository) if account_mode else None
+        self._cache_requests = RequestLimits(capacity=12, per_minute=24)
         self._repository = repository
         self._bot_id = bot_id
         self._admit = admit
@@ -153,6 +158,8 @@ class PrivateVaultHTTPAccess:
             "threaddock.private-vault.attachment-stream.v1",
         }:
             limits = self._view_requests
+        if self.ordinary and protocol == ordinary_history.PROTOCOL:
+            limits = self._cache_requests
         if (
             self._history_status_requests
             and request.path == "/api/private-vault/v2/history-transfer/status"

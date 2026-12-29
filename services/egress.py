@@ -241,7 +241,7 @@ async def main():
             await serve_unix(stack, path, handler, 8192 if path == COBALT_SOCKET else 512)
         if token_file := os.getenv("APIFY_API_TOKEN_FILE"):
             try:
-                await serve_unix(stack, APIFY_SOCKET, ApifyGateway(read_token(token_file)), 512)
+                await serve_unix(stack, APIFY_SOCKET, ApifyGateway(read_token(token_file), token_file=token_file), 512)
             except (OSError, ValueError):
                 print("Apify relay unavailable; existing egress is unchanged.", file=sys.stderr)
         await asyncio.Future()

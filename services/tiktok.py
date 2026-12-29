@@ -16,7 +16,9 @@ from core.models import Asset, MediaBundle
 from services.http import DeclaredSizeExceeded, PublicHttp
 from services.links import VideoLink
 from services.media import MediaTools
+from services.media_stages import media_stage
 from services.processes import directory_size
+from services.resources import source_complete
 from services.tiktok_live import (
     NONPUBLIC_FIELDS,
     SlideMotion,
@@ -86,7 +88,19 @@ def _urls(value) -> tuple[str, ...]:
     return ()
 
 
-def parse_photo_page(html: str, expected_id: str | None = None) -> PhotoPost | None:
+def _rendition_rank(variant):
+    address = variant.get("PlayAddr")
+
+    def positive(value):
+        return value if type(value) is int and value > 0 else 0
+
+    pixels = positive(address.get("Width")) * positive(address.get("Height")) if isinstance(address, dict) else 0
+    fps = positive(variant.get("FPS"))
+    return (pixels, fps, bool(pixels and fps and variant.get("CodecType") == "h264"), positive(variant.get("Bitrate")))
+
+
+def _publication(html, expected_id):
+    clip = None
     parser = _PageState()
     parser.feed(html)
     for document in parser.documents:
@@ -120,39 +134,20 @@ def parse_photo_page(html: str, expected_id: str | None = None) -> PhotoPost | N
                         identifier,
                         not any(node.get(key) for key in NONPUBLIC_FIELDS),
                     )
-                stack.extend(reversed(list(node.values())))
-            elif isinstance(node, list):
-                stack.extend(reversed(node))
-    return None
-
-
-def parse_video_page(html: str, expected_id: str | None = None) -> tuple[str, tuple[str, ...]] | None:
-    parser = _PageState()
-    parser.feed(html)
-    for document in parser.documents:
-        try:
-            stack = [json.loads(document)]
-        except ValueError:
-            continue
-        visited = 0
-        while stack and visited < 50000:
-            node = stack.pop()
-            visited += 1
-            if isinstance(node, dict):
-                identifier = str(node.get("id") or "")
                 video = node.get("video")
                 if (
                     identifier
                     and (expected_id is None or identifier == expected_id)
                     and isinstance(video, dict)
-                    and not node.get("imagePost")
-                    and not any(node.get(key) for key in ("privateItem", "is_private", "forFriend", "secret"))
+                    and clip is None
+                    and not image_post
+                    and not any(node.get(key) for key in NONPUBLIC_FIELDS)
                 ):
                     urls = []
                     variants = video.get("bitrateInfo") or []
                     if isinstance(variants, list):
                         variants = [v for v in variants if isinstance(v, dict)]
-                        for variant in sorted(variants, key=lambda v: int(v.get("Bitrate") or 0), reverse=True):
+                        for variant in sorted(variants, key=_rendition_rank, reverse=True):
                             address = variant.get("PlayAddr") or {}
                             key = str(address.get("UrlKey", "")) if isinstance(address, dict) else ""
                             if "dash" not in str(variant.get("Format", "")).lower() and "bytevc2" not in key:
@@ -162,11 +157,38 @@ def parse_video_page(html: str, expected_id: str | None = None) -> tuple[str, tu
                     urls.extend(_urls(video.get("playAddr")))
                     urls.extend(_urls(video.get("PlayAddrStruct")))
                     if urls:
-                        return str(node.get("desc") or "TikTok")[:500], tuple(dict.fromkeys(urls))
+                        clip = str(node.get("desc") or "TikTok")[:500], tuple(dict.fromkeys(urls))
                 stack.extend(reversed(list(node.values())))
             elif isinstance(node, list):
                 stack.extend(reversed(node))
-    return None
+    return clip
+
+
+def parse_photo_page(html: str, expected_id: str | None = None) -> PhotoPost | None:
+    result = _publication(html, expected_id)
+    return result if isinstance(result, PhotoPost) else None
+
+
+def parse_video_page(html: str, expected_id: str | None = None) -> tuple[str, tuple[str, ...]] | None:
+    result = _publication(html, expected_id)
+    return result if isinstance(result, tuple) else None
+
+
+async def _sources(http, identifier, urls):
+    # A usable URL is already present on most landing pages. Fetch the
+    # alternate player only if the first candidate failed or is absent.
+    direct = video_candidates(urls)
+    if direct:
+        yield direct[0]
+    extra = ()
+    if identifier and len(identifier) >= 10:
+        with media_stage("tiktok_player", "TikTok"):
+            extra = await public_video_urls(http, identifier)
+    ordered = dict.fromkeys((*extra, *direct[1:]))
+    if direct:
+        ordered.pop(direct[0], None)
+    for url in list(ordered)[: 4 if direct else 5]:
+        yield url
 
 
 class TikTokPhotos:
@@ -195,7 +217,9 @@ class TikTokPhotos:
         match = re.search(r"/(?:photo|video|story|stories)/(\d+)", response.url)
         confirmed_photo = "/photo/" in link.url or "/photo/" in response.url
         try:
-            post = parse_photo_page(response.body.decode("utf-8", errors="replace"), match[1] if match else None)
+            with media_stage("classify", "TikTok"):
+                item = _publication(response.body.decode("utf-8", errors="replace"), match[1] if match else None)
+                post = item if isinstance(item, PhotoPost) else None
             if post is None and match and "/photo/" in response.url:
                 # The public photo route can omit itemStruct while the canonical
                 # video spelling exposes the same public post's complete state.
@@ -215,19 +239,16 @@ class TikTokPhotos:
         if post is None:
             if confirmed_photo:
                 raise PhotoModeError(T.SERVICES_TIKTOK_PHOTO_METADATA_UNAVAILABLE, code="photo_metadata_missing")
-            video = parse_video_page(response.body.decode("utf-8", errors="replace"), match[1] if match else None)
-            if video is None:
+            if not isinstance(item, tuple):
                 return None
-            title, urls = video
-            first_party = await public_video_urls(self.http, match[1]) if match else ()
-            urls = tuple(dict.fromkeys(first_party + video_candidates(urls)))
+            title, urls = item
             source = directory / "tiktok-source.mp4"
             last_error = None
             try:
                 # Candidate URLs are already resolved. Share one download
                 # window across them, including probes and rejected responses.
                 async with asyncio.timeout(self.settings.download_timeout):
-                    for url in urls[:5]:
+                    async for url in _sources(self.http, match[1] if match else "", urls):
                         try:
                             await self._download_candidates((url,), source, self.settings.max_download_bytes)
                             info = await self.media.probe(source)
@@ -255,6 +276,7 @@ class TikTokPhotos:
                 raise MediaError(T.SERVICES_HTTP_SOURCE_UNAVAILABLE, code="source_temporary", retryable=True) from error
             # Once a valid video is downloaded, conversion failures must not
             # restart downloads/transcodes of every alternate URL of that file.
+            source_complete(directory, self.settings)
             asset, has_audio = await self.media.compatible_video(source, directory, info=info)
             return MediaBundle(directory, link.url, link.platform, title, asset, has_audio=has_audio)
         return await self.render_post(link, directory, post)

@@ -7,6 +7,7 @@ repository owns opt-in message storage in the same SQLite database.
 
 import hashlib
 import json
+import logging
 import sqlite3
 import time
 from dataclasses import asdict
@@ -14,6 +15,7 @@ from pathlib import Path
 
 from core.errors import InvalidInlineTicket, QueueFull
 from core.fairness import RequesterRotation
+from core.instagram_apify import LOCAL_CENTS, validate_cycle
 from core.models import CHAT_TOOL_DOWNLOAD_PREFIX, CacheScope, Destination, Job, MediaBundle, RenderOptions
 from core.scheduling import DEFAULT_REQUEST_TIMEOUT, Candidate, Estimate
 from storage.business import BUSINESS_READY, BUSINESS_SCHEMA, BusinessDedup
@@ -77,7 +79,9 @@ CREATE INDEX IF NOT EXISTS guest_replies_expiry ON guest_replies(expires_at);
 
 def _request_digest(key: str) -> str:
     # Preserve routing flags without repeating Telegram IDs in a unique index.
-    prefix = next((p for p in (CHAT_TOOL_DOWNLOAD_PREFIX, "apify:", "callback:") if key.startswith(p)), "")
+    prefix = next(
+        (p for p in (CHAT_TOOL_DOWNLOAD_PREFIX, "instagram:", "apify:", "callback:") if key.startswith(p)), ""
+    )
     return prefix + "sha256:" + hashlib.sha256(key.encode()).hexdigest()
 
 
@@ -223,12 +227,13 @@ class Database(BusinessDedup, ReplyStore):
         with self.connection:
             self.connection.execute("INSERT OR REPLACE INTO state VALUES (?, ?)", (key, value))
 
-    def reserve_apify_run(self, limit: int) -> bool:
-        """Charge a potential dispatch before IPC, even if its outcome is lost."""
-        day = int(time.time() // 86400)
-        with self.connection:
-            self.connection.execute("BEGIN IMMEDIATE")
-            row = self.connection.execute("SELECT value FROM state WHERE key='apify-budget-v1'").fetchone()
+    def reserve_apify_run(self, limit: int, *, billing=None, requester=0, code="") -> bool:
+        """Commit both guards before allowing a single external POST."""
+        now = time.time()
+        day = int(now // 86400)
+        with self.connection as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT value FROM state WHERE key='apify-budget-v1'").fetchone()
             count = 0
             if row is not None:
                 saved_day, count = map(int, row[0].split(":"))
@@ -236,11 +241,55 @@ class Database(BusinessDedup, ReplyStore):
                     return False
                 if saved_day < day:
                     count = 0
+            if billing is not None:
+                start, end, used = billing
+                validate_cycle(start, end, used, now)
+                if not code or requester <= 0:
+                    return False
+                saved = db.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()
+                ledger = json.loads(saved[0]) if saved else None
+                if ledger and (start < ledger["start"] or (start != ledger["start"] and start < ledger["end"])):
+                    return False
+                if not ledger or start != ledger["start"]:
+                    ledger = {"start": start, "end": end, "spent": 0, "posts": {}, "users": {}}
+                if ledger["end"] != end:
+                    return False
+                # Never credit a delayed provider reading, a lost response or a restart.
+                ledger["spent"] = max(ledger["spent"], used)
+
+                def digest(value):
+                    return hashlib.sha256(f"{start}:{value}".encode()).hexdigest()
+
+                user = digest(f"user:{requester}")
+                post = digest(f"post:{code}")
+                total, last, daily = ledger["users"].get(user, [0, day, 0])
+                if last < day:
+                    daily = 0
+                reason = "reserved"
+                if ledger["spent"] >= LOCAL_CENTS:
+                    reason = "cycle"
+                elif count >= limit:
+                    reason = "daily"
+                elif post in ledger["posts"]:
+                    reason = "duplicate"
+                elif daily >= 3 or total >= 50:
+                    reason = "fair_use"
+                else:
+                    ledger["spent"] += 1
+                    ledger["posts"][post] = 1
+                    ledger["users"][user] = [total + 1, day, daily + 1]
+                db.execute(
+                    "INSERT OR REPLACE INTO state VALUES ('apify-cycle-v2',?)",
+                    (json.dumps(ledger, separators=(",", ":")),),
+                )
+                logging.getLogger(__name__).info(
+                    "apify_budget remaining_cents=%d outcome=%s", LOCAL_CENTS - ledger["spent"], reason
+                )
+                if reason != "reserved":
+                    return False
             if count >= limit:
                 return False
-            self.connection.execute(
-                "INSERT OR REPLACE INTO state VALUES ('apify-budget-v1', ?)", (f"{day}:{count + 1}",)
-            )
+            db.execute("INSERT OR REPLACE INTO state VALUES ('apify-budget-v1', ?)", (f"{day}:{count + 1}",))
         return True
 
     def recover(self) -> int:
@@ -523,6 +572,12 @@ class Database(BusinessDedup, ReplyStore):
                 )
             requester = self._rotation.choose(heads, active_cost=active_cost)
             job_id = self._prepare_turn(requester, now) if parallel else heads[requester]
+            queued_at = self.connection.execute(
+                "SELECT max(created_at,available_at,requested_at) FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()[0]
+            logging.getLogger(__name__).info(
+                "media_stage stage=queue elapsed_ms=%d", round(max(0, now - (queued_at or now)) * 1000)
+            )
             now = time.time()
             self.connection.execute(
                 "UPDATE jobs SET status='running',phase='prepare',attempts=attempts+1,updated_at=?,active_since=CASE WHEN active_since=0 THEN ? ELSE active_since END WHERE id=?",

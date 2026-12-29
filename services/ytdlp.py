@@ -213,7 +213,9 @@ class YtDlpAdapter:
             result = await run_process(
                 build_command(self.settings, link, directory, proxy.url, scope=self.scope, split_limit=split_limit),
                 timeout=self.settings.download_timeout,
-                progress_timeout=self.settings.extractor_timeout,
+                progress_timeout=min(12, self.settings.extractor_timeout)
+                if link.platform == "TikTok"
+                else self.settings.extractor_timeout,
                 resource="network",
                 watch_directory=directory,
                 max_disk_bytes=disk_limit,

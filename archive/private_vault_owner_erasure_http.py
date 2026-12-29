@@ -79,6 +79,8 @@ def private_vault_clear_routes(access: PrivateVaultHTTPAccess, requests: ClearVa
         now = access.recheck(request, actor)
         with vault_operation():
             operation_id = requests.confirm(actor, confirmation, now=now)
+            if access.ordinary:
+                access.ordinary.clear(actor.owner_id)
         return reply(status=202, state="requested", operation_id=operation_id)
 
     return [web.post(f"{PREFIX}/prepare", prepare), web.post(f"{PREFIX}/confirm", confirm)]

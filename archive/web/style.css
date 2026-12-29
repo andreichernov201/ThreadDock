@@ -3237,3 +3237,160 @@ dialog[open] {
 .vault-stats .calendar-months span {
   white-space: nowrap;
 }
+
+/* Account entry, including the first paint before Telegram answers. */
+.main[data-account]:not(.vault-layout-open) {
+  max-width: 480px;
+  padding-inline: 20px;
+}
+.main[data-account]:not(.vault-layout-open) > .topbar {
+  position: static;
+  justify-content: center;
+  margin: clamp(24px, 12dvh, 104px) auto 8px;
+  padding: 0;
+  min-height: 44px;
+}
+.main[data-account]:not(.vault-layout-open) > .topbar h1 {
+  margin: 0;
+  text-align: center;
+}
+.main[data-account]:not(.vault-layout-open) > #vault-status {
+  text-align: center;
+  margin: 6px auto 24px;
+}
+[data-account] #vault-media[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  margin: auto;
+}
+[data-account] #vault-media form {
+  order: 2;
+  margin: 0;
+  display: flex;
+  justify-content: flex-end;
+}
+[data-account] #vault-media form .button {
+  width: auto;
+  min-height: 44px;
+  margin: 0;
+  padding: 0 20px;
+}
+[data-account] #vault-media-status:empty,
+.vault-gallery .media-preview > span {
+  display: none;
+}
+.vault-gallery .media-preview canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+[data-account] .vault-settings .setting-footer {
+  display: flex;
+  justify-content: flex-start;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+[data-account] .vault-settings .setting-footer > .button {
+  margin: 0;
+  min-height: 44px;
+  flex: 0 1 auto;
+  width: auto;
+}
+[data-account] .vault-security form {
+  flex-basis: 100%;
+}
+[data-account] .vault-security [role=status]:empty {
+  display: none;
+}
+[data-account] .vault-stats .stats-controls {
+  align-items: end;
+  grid-template-columns: repeat(3,minmax(0,1fr));
+}
+[data-account] .vault-stats .stats-controls .field {
+  display: grid;
+  align-content: end;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  line-height: 1.3;
+}
+[data-account] .vault-stats .stats-controls :is(select,input,.button,.stats-date-field) {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 44px;
+  margin: 0;
+}
+[data-account] #archive-vault-stats-all {
+  margin: 0 0 12px;
+  min-height: 44px;
+}
+@media (max-width: 520px) {
+  [data-account] .vault-stats .stats-controls {
+    grid-template-columns: repeat(2,minmax(0,1fr));
+  }
+  [data-account] .vault-stats .stats-controls .field:first-child,
+  [data-account] .vault-stats .stats-controls .button {
+    grid-column: 1 / -1;
+  }
+  [data-account] .vault-stats .stats-controls .stats-group-field {
+    grid-column: auto;
+  }
+}
+.vault-gallery .media-preview canvas {
+  position: absolute;
+  inset: 0;
+}
+.vault-gallery .gallery {
+  grid-template-columns: repeat(auto-fit,minmax(min(100%, 148px),1fr));
+  padding: 4px 0 16px;
+  gap: 12px;
+}
+.vault-gallery .media-preview {
+  height: auto;
+  aspect-ratio: 4 / 3;
+  overflow: hidden;
+  container-type: inline-size;
+}
+.vault-gallery .media-preview .icon {
+  width: clamp(24px, 20cqw, 48px);
+  height: auto;
+  aspect-ratio: 1;
+}
+@media (max-width: 430px) {
+  .vault-gallery .gallery {
+    grid-template-columns: repeat(2,minmax(0,1fr));
+    gap: 10px;
+  }
+}
+@media (min-width: 700px) {
+  .vault-gallery .gallery {
+    grid-template-columns: repeat(auto-fill,minmax(216px,1fr));
+  }
+}
+[data-account] .history-confirm {
+  margin: auto;
+  width: min(92vw,400px);
+  border: 1px solid var(--line);
+  padding: 20px;
+  color: var(--ink);
+  background: var(--surface);
+  border-radius: 18px;
+}
+[data-account] .history-confirm::backdrop {
+  background: #000a;
+}
+[data-account] .history-confirm .button {
+  margin: 4px 0;
+  width: 100%;
+  min-height: 44px;
+}
+.main[data-account]:not(.vault-layout-open):has(> #vault-status:is([data-result=starting],[data-result=working])) > .topbar {
+  margin-top: clamp(32px, 35dvh, 360px);
+}
+[data-account] .vault-settings .danger-card .setting-footer > .button {
+  flex: 1 1 135px;
+}

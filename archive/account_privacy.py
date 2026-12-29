@@ -162,6 +162,8 @@ def privacy_routes(access, runtime):
             if row != plan[3]:
                 raise web.HTTPConflict()
             del plans[token]
+            if access.ordinary:
+                access.ordinary.clear(owner)
             with vault_operation():
                 if plan[4]:
                     runtime.clear.confirm(actor, plan[4], now=now)

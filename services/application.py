@@ -160,6 +160,7 @@ class Application:
         direct: bool = False,
         inline_ticket: str | None = None,
         from_chat_tool: bool = False,
+        instagram: bool = False,
     ) -> tuple[int, list[str]]:
         if from_chat_tool:
             if direct or inline_ticket:
@@ -169,6 +170,8 @@ class Application:
         errors: list[str] = []
         requests = []
         prefix = CHAT_TOOL_DOWNLOAD_PREFIX if from_chat_tool else "message:"
+        if (instagram or inline_ticket) and not from_chat_tool:
+            prefix = "instagram:"
         seen: set[str] = set()
         connection = self.database.connection_info(destination.business_id) if destination.business_id else None
         if (

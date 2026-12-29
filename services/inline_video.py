@@ -441,7 +441,15 @@ class InlineVideos:
                 if cached := self.result(link, context, mode, video_only=video_only):
                     return cached
                 bundle = await self.pipeline.fetch(
-                    link.url, scope=context.scope, render=context.render, audio=mode == "audio"
+                    link.url,
+                    scope=context.scope,
+                    render=context.render,
+                    audio=mode == "audio",
+                    **(
+                        {"requester": context.scope.subject}
+                        if getattr(self.settings, "apify_enabled", False) and link.platform == "Instagram"
+                        else {}
+                    ),
                 )
                 assets = bundle.items(mode)
                 if not self._supported(assets, video_only):

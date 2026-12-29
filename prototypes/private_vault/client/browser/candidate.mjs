@@ -27,6 +27,7 @@ function mountCandidate(root) {
   const privacy = account ? mountPrivacy(el, {
     run, accessLost, login: () => login, state: () => vault.status(), locale: () => locale, end: accessLost, report,
     openSettings: () => timeline.openSettings?.(),
+    confirmOrdinary: () => vault.confirmOrdinary(), modeChanged: () => timeline.refresh(),
     preference(value) {
       run(async (signal) => {
         const session = login.session;

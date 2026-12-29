@@ -10,15 +10,16 @@ import { postVaultJSON, VaultHTTPError } from "./vault_http.mjs";
 
 const route = "/api/private-vault/v2/timeline/page";
 // Allow the refs and envelope around the bounded base64 body.
-const responseBytes = TIMELINE_CIPHERTEXT_BYTES + 32 * 1024;
+const responseBytes = TIMELINE_CIPHERTEXT_BYTES + 96 * 1024 + 700 * 1024;
 
 export function timelineHttp({ context, session }) {
   const { vault_id, key_epoch } = timelineScope(context);
   const credentials = { ...session };
-  return async ({ cursor, limit }, signal) => {
+  return async ({ cursor, limit, historyCache }, signal) => {
     try {
       return await postVaultJSON(route, {
         session: credentials,
+        historyCache,
         data: { protocol: TIMELINE_PAGE_FORMAT, init_data: credentials.init_data, vault_id, key_epoch, cursor, limit },
         signal,
         maxBytes: responseBytes,

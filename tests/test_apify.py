@@ -6,9 +6,13 @@ import os
 import shutil
 import socket
 import subprocess
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -18,10 +22,10 @@ from aiogram.types import Message, Update
 
 from core.errors import MediaError
 from core.instagram_apify import APIFY_BODY_LIMIT, APIFY_REPLY, APIFY_SOCKET
-from core.models import CacheScope, Destination
+from core.models import Asset, CacheScope, Destination, MediaBundle
 from handlers import chat_tools, commands, links
 from services.apify import Apify, first_party_items, parse_entries
-from services.apify_gateway import ACTOR, HOST, MAX_CLIENTS, ApifyGateway, actor_response
+from services.apify_gateway import ACTOR, HOST, MAX_CLIENTS, ApifyGateway, actor_response, billing
 from services.apify_requests import apify_link
 from services.application import Application
 from services.cookies import media_permitted
@@ -52,6 +56,26 @@ def photo_row(code: str, url: str) -> dict:
 
 def video_row(code: str, url: str) -> dict:
     return {"type": "Video", "shortCode": code, "videoUrl": url, "url": POST, "childPosts": []}
+
+
+def limits(cost=0, cap=5):
+    now = int(time.time())
+
+    def stamp(t):
+        return datetime.fromtimestamp(t, UTC).isoformat()
+
+    return json.dumps(
+        {
+            "data": {
+                "monthlyUsageCycle": {
+                    "startAt": stamp(now // 86400 * 86400),
+                    "endAt": stamp(now // 86400 * 86400 + 172800),
+                },
+                "limits": {"maxMonthlyUsageUsd": cap},
+                "current": {"monthlyUsageUsd": cost},
+            }
+        }
+    ).encode()
 
 
 def stream(*items: bytes) -> asyncio.StreamReader:
@@ -139,6 +163,45 @@ class ApifyPolicyTests(DatabaseFixture, unittest.TestCase):
             with self.subTest(item=item), self.assertRaises(MediaError):
                 first_party_items(embed(item).decode(), CODE, 10)
 
+    def test_atomic_last_cent_reopen_and_cycle_reset(self):
+        now = int(time.time())
+        observation = (now - 10, now + 600, 499)
+        gate = threading.Barrier(2)
+
+        def run(user):
+            db = Database(self.root / self.database_name, self.root)
+            try:
+                gate.wait(timeout=5)
+                return db.reserve_apify_run(20, billing=observation, requester=user, code=str(user))
+            finally:
+                db.close()
+
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sum(pool.map(run, [7, 8])), 1)
+        reserve = self.database.reserve_apify_run
+        self.assertFalse(reserve(20, billing=(*observation[:2], 0), requester=9, code="new"))
+        with patch("storage.database.time.time", return_value=now + 620):
+            self.assertTrue(reserve(20, billing=(now + 601, now + 900, 0), requester=9, code="new"))
+            with self.assertRaises(ValueError):
+                reserve(20, billing=observation, requester=9, code="old")
+
+    def test_restart_unknown_post_and_fair_use(self):
+        now = int(time.time())
+
+        def attempt(db, user, code):
+            return db.reserve_apify_run(20, billing=(now - 10, now + 500, 0), requester=user, code=code)
+
+        self.assertTrue(attempt(self.database, 1, CODE))
+        other = Database(self.root / self.database_name, self.root)
+        self.addCleanup(other.close)
+        self.assertFalse(attempt(other, 2, CODE))
+        self.assertTrue(attempt(other, 1, "two"))
+        self.assertTrue(attempt(other, 1, "three"))
+        self.assertFalse(attempt(other, 1, "four"))
+        self.assertTrue(attempt(other, 2, "four"))
+        with self.assertRaises(ValueError):
+            billing(limits(0, 6))
+
     def test_quota_survives_reopen_and_date_rollover(self):
         with patch("storage.database.time.time", return_value=100 * 86400):
             self.assertTrue(self.database.reserve_apify_run(1))
@@ -224,6 +287,7 @@ class ApifyGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["timeout"], ["20"])
         self.assertNotIn(TOKEN, target.query)
         self.assertEqual(json.loads(body), {"directUrls": [REEL], "resultsType": "reels", "resultsLimit": 1})
+        gateway._checked = (time.monotonic(), billing(limits()))
         gate_output = Mock(drain=AsyncMock())
         with patch.object(gateway, "_run_actor", new=AsyncMock(return_value=(429, 120, b""))) as actor:
             await gateway.handle(stream(SHARE.encode() + b"\n"), gate_output)
@@ -256,6 +320,7 @@ class ApifyGatewayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disconnect_keeps_single_active_run(self):
         gateway = ApifyGateway(TOKEN)
+        gateway._checked = (100, billing(limits()))
         started, release = asyncio.Event(), asyncio.Event()
 
         async def hold(*_):
@@ -307,6 +372,9 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.upstream = AsyncMock()
         self.gateway = ApifyGateway(TOKEN)
         self.enterContext(patch.object(self.gateway, "_run_actor", self.upstream))
+        self.limits = self.enterContext(
+            patch.object(self.gateway, "_http", new=AsyncMock(return_value=(200, 0, limits())))
+        )
         self.server = Server(WorkerSettings(apify_enabled=True, threads=1))
         self.path = self.root / "media.sock"
         self.tasks = []
@@ -328,7 +396,7 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             media_mode="isolated",
             media_socket=str(self.path),
             preview_socket=str(self.root / "preview.sock"),
-            apify_allowed_user_ids=frozenset({20}),
+            apify_enabled=True,
             apify_daily_runs=1,
             chat_tools_enabled=True,
             chat_tools_owner_ids=frozenset({20}),
@@ -402,10 +470,10 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             CDN_VIDEO: _Response(200, "video/mp4", out.read_bytes()),
         }
         self.upstream.return_value = (200, 0, json.dumps([video_row(CODE, CDN_VIDEO)]).encode())
-        await self.submit(f"/apify public {SHARE}?igsh=private-marker")
+        await self.submit(f"{SHARE}?igsh=private-marker")
         job = self.database.claim()
-        self.assertEqual(job.url, SHARE)
-        self.assertTrue(job.cache_scope.apify)
+        self.assertEqual(apify_link(job.url).url, SHARE)
+        self.assertFalse(job.cache_scope.apify)
         await self.app.queue._process(job)
         self.assertEqual(self.database.get_job(job.id)["status"], "done")
         self.send_video.assert_awaited_once()
@@ -415,12 +483,48 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             self.assertFalse(options["allow_redirects"])
             self.assertNotIn("Authorization", options["headers"])
             self.assertNotIn("Cookie", options["headers"])
-        await self.submit(f"/apify public {SHARE}", message_id=2)
+        await self.submit(REEL, message_id=2)
         same = self.database.claim()
         await self.app.queue._process(same)
         self.assertEqual(self.database.get_job(same.id)["status"], "done")
         self.upstream.assert_awaited_once()
-        self.assertNotEqual(job.cache_key, CacheScope.user(20).key(apify_link(SHARE).cache_key))
+        self.limits.assert_awaited_once()
+
+    async def test_concurrent_public_group_and_business_share_work_only(self):
+        pipeline = self.app.pipeline
+
+        async def prepare(link, directory, **options):
+            await asyncio.sleep(0)
+            (directory / "photo.jpg").write_bytes(b"synthetic")
+            return MediaBundle(directory, link.url, "Instagram", "", None, (Asset("photo.jpg", "photo"),))
+
+        with patch.object(pipeline.executor, "prepare", side_effect=prepare) as source:
+            a, b = await asyncio.gather(
+                pipeline.fetch(POST, scope=CacheScope("group", -9), requester=7),
+                pipeline.fetch(POST, scope=CacheScope("business", 8, "business"), requester=8),
+            )
+        source.assert_awaited_once()
+        self.assertIsNotNone(source.await_args.kwargs["reserve"])
+        self.assertNotEqual(a.directory, b.directory)
+        self.assertFalse((a.directory / "photo.jpg").samefile(b.directory / "photo.jpg"))
+        self.assertEqual((b.directory / "photo.jpg").read_bytes(), b"synthetic")
+
+    async def test_live_rotation_requires_fresh_check(self):
+        path = self.root / "token"
+        path.write_text(TOKEN)
+        self.gateway._file = str(path)
+        await self.gateway.handle(stream(b"LIMITS\n"), Mock(drain=AsyncMock()))
+        self.limits.assert_awaited_once_with("GET /v2/users/me/limits", b"")
+        replacement = self.root / "replacement"
+        replacement.write_text(TOKEN + "2")
+        replacement.replace(path)
+        await self.gateway.handle(stream(REEL.encode() + b"\n"), Mock(drain=AsyncMock()))
+        self.upstream.assert_not_awaited()
+        await self.gateway.handle(stream(b"LIMITS\n"), Mock(drain=AsyncMock()))
+        self.assertTrue(self.gateway._token == TOKEN + "2")
+        self.upstream.return_value = (200, 0, b"[]")
+        await self.gateway.handle(stream(REEL.encode() + b"\n"), Mock(drain=AsyncMock()))
+        self.upstream.assert_awaited_once()
 
     async def test_chat_tools_and_apify_use_separate_routes(self):
         from datetime import datetime, timedelta
@@ -431,62 +535,55 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
         self.assertEqual(self.send_message.await_args.kwargs["text"], "7")
         self.assertIsNone(self.database.claim())
-        await self.submit(f"/apify public {REEL}", message_id=2)
-        pilot = self.database.claim()
-        self.assertTrue(pilot.cache_scope.apify)
-        self.database.status(pilot.id, "cancelled")
-        await self.submit(REEL, message_id=3)
+        await self.submit(REEL, message_id=2)
         self.assertFalse(self.database.claim().cache_scope.apify)
         self.upstream.assert_not_awaited()
 
-    async def test_default_off_consent_owner_and_revocation(self):
-        await self.submit(f"/apify {REEL}")
-        self.assertIn("Apify", self.answer.await_args.args[0])
-        self.assertIsNone(self.database.claim())
-        await self.submit(f"/apify public {REEL}", sender=30, chat_id=30, message_id=2)
-        await self.submit(f"/apify public {REEL}", chat_id=-10, message_id=3)
-        await self.submit(f"/apify public {REEL}", message_id=4, has_protected_content=True)
-        self.assertIsNone(self.database.claim())
-        await self.submit(f"/apify public {REEL}", message_id=5)
+    async def fallback(self, url=REEL, **options):
+        await self.submit(url, **options)
         job = self.database.claim()
-        self.app.queue.settings = replace(self.settings, apify_allowed_user_ids=frozenset())
-        await self.app.queue._process(job)
-        self.assertEqual(self.database.get_job(job.id)["status"], "cancelled")
-        self.upstream.assert_not_awaited()
-        self.assertEqual(self.calls, [])
-
-    async def test_login_redirect_stops_before_actor_and_no_repeat_after_restart(self):
-        self.responses[SHARE] = _Response(302, headers={"Location": "/accounts/login/?opaque=1"})
-        await self.submit(f"/apify public {SHARE}")
-        job = self.database.claim()
-        await self.app.queue._process(job)
-        self.assertEqual(self.database.get_job(job.id)["error_code"], "apify_public_unverified")
-        self.upstream.assert_not_awaited()
-        self.database.status(job.id, "queued")
-        retried = self.database.claim()
-        await self.app.queue._process(retried)
-        self.assertEqual(self.database.get_job(retried.id)["error_code"], "apify_uncertain")
-        self.assertEqual([url for url, _ in self.calls], [SHARE])
-
-    async def test_first_party_rate_limit_stays_terminal_and_does_not_send_actor(self):
-        self.responses[EMBED] = _Response(429, headers={"Retry-After": "120"})
-        await self.submit(f"/apify public {REEL}")
-        job = self.database.claim()
-        await self.app.queue._process(job)
-        row = self.database.get_job(job.id)
-        self.assertEqual((row["status"], row["error_code"], row["retryable"]), ("failed", "source_rate_limited", 0))
-        self.assertIsNone(self.database.claim())
-        self.upstream.assert_not_awaited()
-        self.assertEqual([url for url, _ in self.calls], [EMBED])
-
-    async def test_ordinary_link_never_selects_apify(self):
-        await self.submit(REEL)
-        job = self.database.claim()
-        self.assertFalse(job.cache_scope.apify)
         with patch("worker.server.LocalMedia.prepare", new=AsyncMock(side_effect=MediaError("fixture"))) as normal:
             await self.app.queue._process(job)
         normal.assert_awaited_once()
+        return job
+
+    async def test_new_user_ordinary_link_and_billing_fallback(self):
+        self.responses[EMBED] = _Response(200, "text/html", embed({"shortcode": CODE, "is_video": True}))
+        self.upstream.return_value = (402, 0, b"")
+        await self.fallback(sender=300, chat_id=300)
+        self.upstream.assert_awaited_once_with(REEL, "reel")
+
+    async def test_login_redirect_stops_before_actor(self):
+        self.responses[SHARE] = _Response(302, headers={"Location": "/accounts/login/?opaque=1"})
+        await self.fallback(SHARE)
+        self.limits.assert_not_awaited()
         self.upstream.assert_not_awaited()
+
+    async def test_private_and_protected_never_reach_actor(self):
+        await self.fallback(has_protected_content=True)
+        self.assertFalse(self.calls)
+        self.upstream.assert_not_awaited()
+
+    async def test_failed_limits_or_exhaustion_fall_back(self):
+        self.responses[EMBED] = _Response(200, "text/html", embed({"shortcode": CODE, "is_video": True}))
+        self.limits.return_value = (200, 0, limits(5))
+        await self.fallback()
+        self.limits.assert_awaited_once()
+        self.upstream.assert_not_awaited()
+
+    async def test_rate_limit_stays_unpaid(self):
+        self.responses[EMBED] = _Response(429, headers={"Retry-After": "120"})
+        await self.fallback()
+        self.upstream.assert_not_awaited()
+
+    async def test_actor_timeout_is_not_replayed(self):
+        self.responses[EMBED] = _Response(200, "text/html", embed({"shortcode": CODE, "is_video": True}))
+        self.upstream.return_value = (502, 0, b"")
+        await self.fallback()
+        self.gateway._starts.clear()
+        self.gateway._uncertain_until = 0
+        await self.fallback(sender=30, chat_id=30, message_id=2)
+        self.upstream.assert_awaited_once()
 
     async def test_meta_cdn_rate_limit_is_not_an_apify_error(self):
         self.responses[CDN_VIDEO] = _Response(429, headers={"Retry-After": "120"})
@@ -502,11 +599,7 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def test_unexpected_content_and_actor_billing_failure_are_terminal(self):
         self.responses[EMBED] = _Response(200, "text/html", embed({"shortcode": CODE, "is_video": True}))
         self.upstream.return_value = (402, 0, b"")
-        await self.submit(f"/apify public {REEL}")
-        job = self.database.claim()
-        await self.app.queue._process(job)
-        self.assertEqual(self.database.get_job(job.id)["error_code"], "apify_budget")
-        self.assertIsNone(self.database.claim())
+        await self.fallback()
         self.upstream.assert_awaited_once()
         self.send_video.assert_not_awaited()
         self.responses[CDN_VIDEO] = _Response(302, headers={"Location": "https://127.0.0.1/"})

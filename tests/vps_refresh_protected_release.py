@@ -34,7 +34,11 @@ class ProtectedRefreshTests(unittest.TestCase):
         current = "28ad580a4e5b5a9cd4ffbccd1990adeb1cffc56a"
         previous = "2f99f4fa79a8b1c7b449608da7549879d8faf217"
         hotfix_base = "b0ded5d6012761bea3c4f7115356ad0361d2db2b"
-        self.assertEqual(refresh.REVIEWED_PREDECESSORS, {previous, current, hotfix_base})
+        active = "21a72983c15d83f6a551d708db47a2982583a0ba"
+        self.assertEqual(refresh.REVIEWED_PREDECESSORS, {previous, current, hotfix_base, active})
+        refresh.require_vault_checkpoint_pin(active, "b" * 64)
+        with self.assertRaises(ValueError):
+            refresh.require_vault_checkpoint_pin(active, None)
         refresh.require_vault_checkpoint_pin(hotfix_base, "a" * 64)
         with self.assertRaises(ValueError):
             refresh.require_vault_checkpoint_pin(hotfix_base, None)
@@ -79,6 +83,30 @@ class ProtectedRefreshTests(unittest.TestCase):
         candidate["x-worker"]["image"] = "unrelated-worker-image"
         with self.assertRaises(ValueError):
             topology(candidate, new)
+
+    def test_only_reviewed_media_queue_delta_is_permitted(self):
+        old = Path("/releases/21a72983c15d83f6a551d708db47a2982583a0ba")
+        new = Path("/releases/new")
+        previous, candidate = self.model(old, "old"), self.model(new, "new")
+        for model, slots in [(previous, "1"), (candidate, "2")]:
+            media = model["services"]["media"]
+            media["command"] = ["--socket", "/run/media/public.sock"]
+            media["environment"] = {
+                "MEDIA_SLOTS": slots,
+                "MEDIA_COMPUTE_PROCESSES": "1",
+                "MEDIA_PUBLIC_PREPARE_SOURCE_MB": "256",
+            }
+        media["command"].append("--diagnostics")
+        self.assertTrue(refresh.compatible_topology(previous, old, candidate, new))
+        for key, value in (
+            ("MEDIA_SLOTS", "3"),
+            ("MEDIA_COMPUTE_PROCESSES", "2"),
+            ("MEDIA_PUBLIC_PREPARE_SOURCE_MB", "512"),
+        ):
+            with patch.dict(media["environment"], {key: value}):
+                self.assertFalse(refresh.compatible_topology(previous, old, candidate, new))
+        media["command"].append("--authorized")
+        self.assertFalse(refresh.compatible_topology(previous, old, candidate, new))
 
     def test_restart_starts_only_workers_then_core_from_local_images(self):
         release = Path("/releases/pinned")

@@ -429,6 +429,13 @@ class JobQueue:
             options["allow_apify_source"] = (
                 not force and job.attempts == 1 and self._active_job(job.id)["request_key"].startswith("apify:")
             )
+        elif (
+            getattr(self.settings, "apify_enabled", False)
+            and not force
+            and job.attempts == 1
+            and self._active_job(job.id)["request_key"].startswith("instagram:")
+        ):
+            options["requester"] = job.destination.requester_id
         if job.mode == "audio":
             options["audio"] = True
         if job.render != RenderOptions():

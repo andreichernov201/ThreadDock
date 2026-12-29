@@ -3,6 +3,7 @@ import { hasFields } from "./vault_wire.mjs";
 
 export const TIMELINE_PAGE_FORMAT = "threaddock.private-vault.timeline-page.v1";
 export const TIMELINE_PAGE_SIZE = 32;
+export const ACCOUNT_PAGE_SIZE = 192;
 const pageFields = ["format", "owner_id", "vault_id", "key_epoch", "cursor", "next_cursor", "records"];
 export const TIMELINE_CIPHERTEXT_BYTES = 512 * 1024;
 export const ACCOUNT_TIMELINE_WINDOW_PAGES = 32;
@@ -30,13 +31,13 @@ function validCursor(value) {
     (typeof value === "string" && value.length <= 256 && /^[A-Za-z0-9_-]+$/.test(value));
 }
 
-export function readTimelinePage(page, scope, fingerprint, cursor, seen, now) {
+export function readTimelinePage(page, scope, fingerprint, cursor, seen, now, limit = TIMELINE_PAGE_SIZE) {
   if (
     !hasFields(page, pageFields) || page.format !== TIMELINE_PAGE_FORMAT ||
     page.owner_id !== scope.owner_id || page.vault_id !== scope.vault_id || page.key_epoch !== scope.key_epoch ||
     page.cursor !== cursor || !validCursor(page.next_cursor) ||
     (page.next_cursor !== null && seen.has(page.next_cursor)) ||
-    !Array.isArray(page.records) || page.records.length > TIMELINE_PAGE_SIZE
+    !Array.isArray(page.records) || page.records.length > limit
   ) {
     throw new Error("Invalid private timeline page");
   }
