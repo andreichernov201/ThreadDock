@@ -24,7 +24,7 @@ const words = {
   },
 };
 
-export function mountPrivacy(el, { run, accessLost, login, state, locale, end, report, openSettings, preference }) {
+export function mountPrivacy(el, { run, accessLost, login, state, locale, end, report, openSettings, confirmOrdinary, modeChanged, preference }) {
   const button = (id) => {
     const node = document.createElement("button");
     node.id = "privacy-" + id;
@@ -39,7 +39,7 @@ export function mountPrivacy(el, { run, accessLost, login, state, locale, end, r
   dialog.append(warning, cancel, approve);
   const preferences = document.createElement("section");
   preferences.className = "panel setting-card";
-  const actions = accountSettings({ login, locale, accessLost });
+  const actions = accountSettings({ login, locale, accessLost, confirmOrdinary, modeChanged });
   const panel = el("vault-settings"), toggle = el("vault-capture");
   panel.classList.add("setting-card");
   const help = document.createElement("p"), protection = document.createElement("p");

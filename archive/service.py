@@ -114,6 +114,7 @@ class ArchiveService:
         self.vault_runtime = None
         self._ingress = ingress
         self._vault_connections_in_flight: dict[int, set[asyncio.Event]] = {}
+        self.history_cache = None
         self._vault_authors_in_flight: dict[int, set[asyncio.Event]] = {}
         self.previews = VideoPreviews(
             settings.ffmpeg,
@@ -226,6 +227,9 @@ class ArchiveService:
         return ArchiveIngressRoute(owner_id, mode) if info["enabled"] else None
 
     def author_policy_changed(self, sender_id: int) -> None:
+        if self.history_cache:
+            # There is deliberately no searchable author index in this cache.
+            self.history_cache.clear_all()
         for capture in self._vault_authors_in_flight.get(sender_id, ()):
             capture.set()
         if self._ingress is not None and self._ingress.invalidate_vault_author is not None:

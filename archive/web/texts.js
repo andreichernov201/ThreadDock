@@ -50,7 +50,6 @@ const RU = {
     "Идёт перенос истории. Бот продолжает сохранять новые сообщения.",
   "VAULT_TRANSFER_BLOCKED":
     "Перенос не завершён. Исходная история осталась на месте.",
-  "VAULT_TRANSFER_TRANSFERRED": "Старая история перенесена.",
   "VAULT_TRANSFER_UNAVAILABLE": "Не удалось проверить перенос старой истории.",
   "VAULT_TRANSFER_START": "Перенести старую историю",
   "VAULT_TRANSFER_CHECK": "Проверить статус",
@@ -557,7 +556,6 @@ const EN = {
     "Transferring earlier history. New entries continue to be saved.",
   "VAULT_TRANSFER_BLOCKED":
     "The transfer did not finish. The original history is still in place.",
-  "VAULT_TRANSFER_TRANSFERRED": "Earlier history has been transferred.",
   "VAULT_TRANSFER_UNAVAILABLE":
     "Could not check the transfer of earlier history.",
   "VAULT_TRANSFER_START": "Transfer earlier history",

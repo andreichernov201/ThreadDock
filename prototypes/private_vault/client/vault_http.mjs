@@ -35,7 +35,7 @@ async function bodyJSON(response, maxBytes) {
   }
 }
 
-export async function postVaultJSON(path, { session, data, signal, maxBytes = 32 * 1024 }) {
+export async function postVaultJSON(path, { session, data, signal, historyCache = false, maxBytes = 32 * 1024 }) {
   if (typeof path !== "string" || path.length > 120 || !privatePath.test(path)) {
     throw new Error("Cannot use private vault transport outside its origin");
   }
@@ -49,6 +49,7 @@ export async function postVaultJSON(path, { session, data, signal, maxBytes = 32
         Authorization: "Bearer " + session.token,
         "X-CSRF-Token": session.csrf,
       }),
+      ...(historyCache ? { "X-ThreadDock-Cache": "v1" } : {}),
       "Content-Type": "application/json",
     },
     body: JSON.stringify(data),

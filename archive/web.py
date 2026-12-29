@@ -13,6 +13,7 @@ from weakref import WeakValueDictionary
 
 from aiohttp import web
 
+from archive import ordinary_history
 from archive.analytics import statistics_for
 from archive.attachment_http import stream_attachment
 from archive.auth import AuthenticationError, hash_pin, new_token, token_hash, validate_init_data, verify_pin
@@ -164,6 +165,8 @@ def create_web_app(
 
     def revoke_vault_proofs(request):
         if vault_access is not None:
+            if vault_access.ordinary and request.get("owner"):
+                vault_access.ordinary.clear(request["owner"]["owner_id"])
             vault_access.revoke(request["session"]["token_hash"])
 
     # Never infer an identity from client-controlled forwarding headers.
@@ -209,8 +212,9 @@ def create_web_app(
                     for name in ("Origin", "Authorization", "X-CSRF-Token", "Content-Type")
                 ):
                     raise web.HTTPBadRequest()
-                if request.content_length and request.content_length > 65536:
-                    raise web.HTTPRequestEntityTooLarge(max_size=65536, actual_size=request.content_length)
+                maximum = ordinary_history.MAX_BYTES if request.path == ordinary_history.PATH else 65536
+                if request.content_length and request.content_length > maximum:
+                    raise web.HTTPRequestEntityTooLarge(max_size=maximum, actual_size=request.content_length)
             origin = request.headers.get("Origin")
             if request.path.startswith("/api/") and origin:
                 allowed = (
@@ -994,6 +998,8 @@ def create_web_app(
     app.add_routes(timeline_routes(repository.timeline))
     app.add_routes(detail_routes(repository.detail))
     if vault_access is not None:
+        if vault_access.ordinary:
+            service.history_cache = vault_access.ordinary
         app[PRIVATE_VAULT_HTTP_ACCESS] = vault_access
         if private_vault is not None:
             app.add_routes(PrivateVaultHTTP(private_vault, vault_access).routes())

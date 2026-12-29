@@ -96,3 +96,95 @@ export function candidateMedia(root, text, accessLost) {
 
   return { open, close };
 }
+
+// Draw a bounded still, never a remote URL. Discard the original after decoding.
+async function thumbnail(file, signal) {
+  if (file.type === livePhotoType) {
+    const header = new DataView(await file.slice(0, 8).arrayBuffer());
+    const end = header.getUint32(4) + 8;
+    if (header.getUint32(0) !== 0x54444c31 || end <= 8 || end >= file.size) throw new Error();
+    file = file.slice(8, end, "image/jpeg");
+  }
+  signal.throwIfAborted();
+  const video = playableAttachmentKind(file.type) === "video";
+  const source = document.createElement(video ? "video" : "img");
+  const url = URL.createObjectURL(file);
+  try {
+    await new Promise((resolve, reject) => {
+      source.onerror = reject;
+      signal.addEventListener("abort", reject, { once: true });
+      if (video) {
+        source.playsInline = source.muted = true;
+        source.preload = "auto";
+        source.onloadeddata = resolve;
+      } else source.onload = resolve;
+      source.src = url;
+    });
+    signal.throwIfAborted();
+    const w = source.videoWidth || source.naturalWidth, h = source.videoHeight || source.naturalHeight;
+    const canvas = document.createElement("canvas");
+    const scale = Math.min(1, 420 / Math.max(w, h));
+    canvas.width = Math.max(1, Math.round(w * scale));
+    canvas.height = Math.max(1, Math.round(h * scale));
+    canvas.getContext("2d").drawImage(source, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  } finally {
+    source.removeAttribute("src");
+    if (video) source.load();
+    URL.revokeObjectURL(url);
+  }
+}
+
+export function galleryPreviews(pace, accessLost) {
+  const waiting = new Map(), active = new Map(), loaders = new WeakMap();
+  function pump() {
+    while (active.size < 1 && waiting.size) {
+      const [node, load] = waiting.entries().next().value;
+      waiting.delete(node);
+      const controller = new AbortController();
+      active.set(node, controller);
+      draw(node, load, controller).finally(() => {
+        if (active.get(node) === controller) active.delete(node);
+        pump();
+      });
+    }
+  }
+  async function draw(node, load, controller) {
+    try {
+      await pace(controller.signal);
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]);
+      const file = await load(signal);
+      if (!file || signal.aborted) return;
+      const canvas = await thumbnail(file, signal);
+      if (!signal.aborted && node.isConnected) node.append(canvas);
+    } catch (error) {
+      if (!controller.signal.aborted && error instanceof TimelineAccessLost) accessLost();
+    }
+  }
+  const observer = new IntersectionObserver(entries => {
+    for (const { target, isIntersecting } of entries) {
+      if (target.isConnected && isIntersecting && !active.has(target)) {
+        waiting.set(target, loaders.get(target));
+      } else if (!isIntersecting) {
+        waiting.delete(target);
+        active.get(target)?.abort();
+        active.delete(target);
+        target.querySelector("canvas")?.remove();
+      }
+    }
+    pump();
+  });
+  return {
+    add(node, item, load) {
+      if (!["image", "video"].includes(playableAttachmentKind(item.mime_type))) return;
+      loaders.set(node, load);
+      observer.observe(node);
+    },
+    clear() {
+      observer.disconnect();
+      waiting.clear();
+      for (const controller of active.values()) controller.abort();
+      active.clear();
+    },
+  };
+}

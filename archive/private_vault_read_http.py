@@ -6,10 +6,12 @@ from typing import TYPE_CHECKING
 
 from aiohttp import web
 
+from archive import ordinary_history
 from archive.private_vault import OPAQUE_ID, positive_integer
 from archive.private_vault_enrollment import VaultAccessDenied
 from archive.private_vault_http_access import vault_operation
 from archive.private_vault_read import (
+    ACCOUNT_PAGE_RECORDS,
     PAGE_RECORDS,
     TIMELINE_FORMAT,
     InvalidReadCursor,
@@ -53,7 +55,8 @@ def _timeline_routes(
         cursor, limit = body["cursor"], body["limit"]
         if not isinstance(vault_id, str) or not OPAQUE_ID.fullmatch(vault_id) or not positive_integer(key_epoch):
             raise web.HTTPBadRequest()
-        if type(limit) is not int or not 1 <= limit <= PAGE_RECORDS:
+        maximum = ACCOUNT_PAGE_RECORDS if access.account_mode else PAGE_RECORDS
+        if type(limit) is not int or not 1 <= limit <= maximum:
             raise web.HTTPBadRequest()
         try:
             with vault_operation(), open_view(actor.owner_id) as history:
@@ -82,8 +85,29 @@ def _timeline_routes(
                 "cursor": cursor,
                 "next_cursor": next_cursor,
                 "records": records,
+                **(
+                    access.ordinary.page(actor, scope, records, now)
+                    if access.ordinary and request.headers.get("X-ThreadDock-Cache") == "v1"
+                    else {}
+                ),
             },
             headers={"Cache-Control": "no-store"},
         )
 
-    return [web.post(TIMELINE_PATH, page)]
+    routes = [web.post(TIMELINE_PATH, page)]
+    if access.ordinary:
+
+        async def cache(request):
+            actor, _, body = await access.authorize(
+                request, protocol=ordinary_history.PROTOCOL, fields={"ticket", "rows"}
+            )
+            with vault_operation(), open_view(actor.owner_id) as history:
+                scope = history.scope(actor.owner_id)
+                now = access.recheck(request, actor)
+                if scope.owner_id != actor.owner_id:
+                    raise VaultAccessDenied("Wrong cache owner")
+                access.ordinary.accept(actor, scope, body, now)
+            return web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
+
+        routes.append(web.post(ordinary_history.PATH, cache))
+    return routes

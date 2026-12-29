@@ -4,6 +4,7 @@ import asyncio
 import html
 import json
 import logging
+import re
 import secrets
 import time
 from contextlib import contextmanager
@@ -77,6 +78,7 @@ def settings(service, owner):
     if not options.get("notices"):
         result["hide_content"] = True
     result.update(
+        ordinary=bool(options.get("ordinary")),
         read_mode=source["read_mode"] if options.get("read") else "none",
         selected=options.get("selected", []),
         group=options.get("group"),
@@ -162,7 +164,19 @@ def routes(access, service):
                     raise web.HTTPBadGateway() from None
                 access.recheck(request, actor)
                 return web.json_response({"ok": True})
-            if section == "read" and values.keys() == {"read_mode", "selected"}:
+            if section == "history-mode" and values.keys() == {"mode", "confirmation"}:
+                if (
+                    values["mode"] == "ordinary"
+                    and isinstance(values["confirmation"], str)
+                    and re.fullmatch(r"[a-f0-9]{64}", values["confirmation"])
+                ):
+                    options["ordinary"] = values["confirmation"]
+                elif values == {"mode": "vault", "confirmation": None}:
+                    options.pop("ordinary", None)
+                else:
+                    raise web.HTTPBadRequest()
+                access.ordinary.clear(owner)
+            elif section == "read" and values.keys() == {"read_mode", "selected"}:
                 selected = values["selected"]
                 if (
                     values["read_mode"] not in ("all", "none", "selected")

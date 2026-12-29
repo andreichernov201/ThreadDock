@@ -61,6 +61,10 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     const first = await open(375);
     await first.locator("#vault-create").waitFor();
     await screenshot(first, "create");
+    const statusBox = await first.locator("#vault-status").boundingBox();
+    const headingBox = await first.locator(".topbar h1").first().boundingBox();
+    const shield = await first.locator(".vault-symbol").boundingBox();
+    assert.ok(Math.abs((shield.x + headingBox.x + headingBox.width) / 2 - (statusBox.x + statusBox.width/2)) < 2);
     await first.locator("#vault-create").click();
     await first.locator("#vault-status[data-result=ready]").waitFor({state:"attached"});
     assert.equal(storage.size, 1);
@@ -356,7 +360,9 @@ test("history transfer uses the signed account session and leaves new entries vi
     await page.locator('#vault-history-transfer[data-state="queued"]').waitFor();
     await page.locator('#vault-history-transfer[data-state="working"]').waitFor();
     await page.getByRole("button", { name: /Synthetic candidate visible history/ }).waitFor();
-    await page.locator('#vault-history-transfer[data-state="transferred"]').waitFor({ timeout: 10000 });
+    await page.locator('#vault-history-transfer[data-state="transferred"]').waitFor({ state: "attached", timeout: 10000 });
+    assert.ok(await banner.isHidden());
+    assert.ok(!(await banner.textContent()).includes("перенесена"));
     await page.getByRole("button", { name: /Synthetic candidate visible history/ }).waitFor();
   } finally {
     await browser.close();
@@ -405,6 +411,27 @@ test("encrypted photos, videos and voice notes open in the feed detail and relea
       await player.waitFor({state:"detached"});
       assert.ok(await page.evaluate((url) => window.revoked.has(url), url));
     }
+    await tab(page, "gallery").click();
+    await page.locator(".media-preview canvas").nth(1).waitFor({timeout:10000});
+    await screenshot(page, "previews");
+    for (const [width, height] of [[390,812], [812,390], [1080,812], [320,812]]) {
+      await page.setViewportSize({width,height});
+      const tile = page.locator('.media-preview[aria-label="sample.png"]');
+      await tile.scrollIntoViewIfNeeded();
+      const frame = await tile.boundingBox();
+      const preview = await tile.locator("canvas").boundingBox();
+      assert.ok(Math.abs(frame.width - preview.width) <= 1 && Math.abs(frame.height - preview.height) <= 1);
+      await screenshot(page, "previews-" + width);
+    }
+    await page.locator('.media-preview[aria-label="sample.png"]').click();
+    await page.locator("#vault-media img").waitFor();
+    await screenshot(page, "modal");
+    const close = await page.locator("#vault-media button").boundingBox();
+    const photo = await page.locator("#vault-media img").boundingBox();
+    assert.ok(close.y >= photo.y + photo.height && Math.abs(close.x + close.width - photo.x - photo.width) <= 2);
+    await page.locator("#vault-media button").click();
+    await tab(page, "feed").click();
+    assert.equal(await page.locator(".media-preview canvas").count(), 0);
   } finally {
     await browser.close();
     await server.close();
@@ -484,7 +511,7 @@ test("the complete signed feed sorts retained rows by event time, not encrypted 
     assert.equal(await rows.count(), count);
     const expected = Array.from({ length: count }, (_, index) => "Scoped history " + String(count - 1 - index).padStart(3, "0"));
     assert.deepEqual(await rows.allTextContents(), expected);
-    assert.equal(dataRequests.length, Math.ceil(count / 32));
+    assert.equal(dataRequests.length, Math.ceil(count / 192));
     if (count === 788) {
       const elapsed = dataRequests.at(-1).at - dataRequests[0].at;
       assert.ok(elapsed >= (dataRequests.length - 11) * 2600 - 750, "respects the owner read pacing budget");
@@ -538,6 +565,15 @@ test("mixed feed uses yellow edit marks and saves Telegram notification preferen
     assert.equal(await page.locator('[data-statistics="messages"] .dashboard-metric strong').first().innerText(), "5");
     assert.equal(await page.locator('[data-statistics="archive"] .dashboard-metric strong').innerText(), "5");
     assert.equal(await page.locator(".vault-stats input[type=range]").count(), 0);
+    for (const width of [320,375,430,768,1080]) {
+      await page.setViewportSize({width,height:812});
+      const boxes = await page.locator(".stats-controls select").evaluateAll(nodes =>
+        nodes.map(n => n.getBoundingClientRect().toJSON()));
+      assert.equal(boxes.length,3);
+      assert.ok(boxes.every(box => box.height === 44 && box.x >= 0 && box.right <= width));
+      assert.ok(Math.abs(boxes[1].y-boxes[2].y)<1);
+    }
+    await page.setViewportSize({width:390,height:812});
     await page.locator("#stats-days").selectOption("7");
     assert.equal(await page.locator(".calendar-cell").count(), 7);
     await page.locator(".vault-columns").first().press("Home");
@@ -556,6 +592,9 @@ test("mixed feed uses yellow edit marks and saves Telegram notification preferen
     await screenshot(page, "notices");
     await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
     await screenshot(page, "security");
+    const pinButton = await page.locator("#archive-pin-edit").boundingBox();
+    const pinLabel = await page.locator(".setting-card:has(#archive-pin-edit) h2").boundingBox();
+    assert.ok(Math.abs(pinButton.x - pinLabel.x) < 2);
     assert.ok(await page.locator("#vault-auto_lock").isHidden());
     await enabled.uncheck();
     await card.locator("button").click();
@@ -564,6 +603,60 @@ test("mixed feed uses yellow edit marks and saves Telegram notification preferen
     const next = await open(390);
     await tab(next, "settings").click();
     assert.equal(await next.locator("#vault-notices input").first().isChecked(), false);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
+
+test("standard mode requires confirmation, warms only ordinary rows and clears on return to Vault", async () => {
+  const { server, browser, sent, open, screenshot } = await accountFixture();
+  try {
+    const first = await open(375);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    await server.send({ op: "capture", owner: 41 });
+    const page = await open(390);
+    await page.getByRole("button", { name: /Synthetic candidate visible history/ }).waitFor();
+    await tab(page, "settings").click();
+    const change = page.locator("#history-mode .setting-footer button");
+    await change.click();
+    await screenshot(page, "confirm");
+    await page.locator(".history-confirm .subtle").click();
+    assert.ok(!sent.some(body => body.includes("Synthetic candidate visible history")));
+    await change.click();
+    const cached = page.waitForResponse(r => r.url().endsWith("/timeline/cache"), {timeout:8000});
+    await page.locator(".history-confirm .primary").click();
+    assert.equal((await cached).status(), 200);
+    assert.ok(!sent.some(body => body.includes("Synthetic candidate visible history")));
+    await page.getByText("Вернуться в Vault", {exact:true}).waitFor();
+    const responses = [];
+    async function reopen() {
+      const view = await open(390, async p => p.on("response", r => {
+        if (r.url().endsWith("/timeline/page")) responses.push(r.json());
+      }));
+      await view.getByRole("button", {name:/Synthetic candidate visible history/}).waitFor();
+      return view;
+    }
+    const warm = await reopen();
+    assert.ok(Object.keys((await responses.at(-1)).ordinary.hits).length > 0);
+    let attempts = 0;
+    const damaged = await open(390, async p => p.route("**/timeline/page", async route => {
+      attempts++;
+      if (attempts > 1) return route.continue();
+      const response = await route.fetch();
+      const body = await response.json();
+      for (const key of Object.keys(body.ordinary.hits)) body.ordinary.hits[key] = "damaged";
+      return route.fulfill({response, json:body});
+    }));
+    await damaged.getByRole("button", {name:/Synthetic candidate visible history/}).waitFor();
+    assert.equal(attempts,2);
+    await tab(warm, "settings").click();
+    await warm.locator("#history-mode .setting-footer button").click();
+    await warm.getByText("Перейти в обычный режим", {exact:true}).waitFor();
+    await reopen();
+    assert.equal((await responses.at(-1)).ordinary, undefined);
   } finally {
     await browser.close();
     await server.close();

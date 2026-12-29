@@ -56,6 +56,7 @@ const MODULES = [
     "device_keys.mjs",
     "envelope.mjs",
     "hpke_vault.mjs",
+    "ordinary_history.mjs",
     "paired_http.mjs",
     "paired_proof.mjs",
     "paired_proof_wire.mjs",

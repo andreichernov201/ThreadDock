@@ -1,3 +1,4 @@
+import { galleryPreviews } from "./candidate_media.mjs";
 import { versionText } from "./archive_diff.mjs";
 import { catalogs } from "../archive_texts.js";
 import { ACCOUNT_TIMELINE_WINDOW_PAGES } from "../timeline_page.mjs";
@@ -117,6 +118,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   let summary, activeSearch = "", archiveComplete = false, omitted = false, searchDone = false;
   let chat = "";
   const pace = archivePacer();
+  const previews = galleryPreviews(pace, accessLost);
   const origins = new Map();
   const copy = () => catalogs[locale()];
   const format = (options) => new Intl.DateTimeFormat(locale(), options);
@@ -208,17 +210,20 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
 
   function navigate(tab) {
     if (!model || !Object.hasOwn(tabs, tab)) return;
-    if (active !== tab) stopScan();
+    if (active !== tab && request?.kind !== "feed") stopScan();
     closeDetails();
     media.close();
     const leaveStats = active === "stats" && tab !== "stats";
     active = tab;
     if (active === "settings") settings(archiveData(model).chats);
-    if (leaveStats) {
-      summary = undefined;
-      if (later) return refresh();
+    if (leaveStats && later) {
+      const completed = summary;
+      reset();
+      summary = completed;
+      return opening();
     }
     render();
+    if (tab === "stats" && !request && !summary?.complete && !archiveComplete) scan("stats");
   }
 
   function eventCard(event) {
@@ -317,6 +322,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       const { kind, filename, size } = attachment;
       const card = element("article", "media-card");
       const preview = button(filename, "media-preview", mediaIcons[kind] ?? kind);
+      preview.setAttribute("aria-label", filename);
       preview.dataset.kind = kind;
       preview.disabled = !available;
       preview.onclick = () => play(version, index, filename);
@@ -328,6 +334,10 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
         element("span", "badge" + (available ? " green" : ""), available ? c.SAVED : c.MEDIA_UNAVAILABLE));
       const protectedMedia = attachment.protected ?? version.protected;
       const ephemeral = attachment.ephemeral ?? version.ephemeral;
+      if (available && protectedMedia === false && ephemeral === false) {
+        const view = model;
+        previews.add(preview, attachment, signal => view.media(version.id, index, signal));
+      }
       if (available && protectedMedia) info.append(element("span", "badge media-tag", c.PROTECTED_ATTACHMENT));
       if (ephemeral) info.append(element("span", "badge media-tag", c.MEDIA_EPHEMERAL));
       card.append(preview, info);
@@ -346,6 +356,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     const totals = metricIndex();
     const complete = !summary && totals.collect(data, model.expiresSoonest()) && archiveComplete;
     const index = summary ?? totals.result(complete);
+    if (complete) summary = index;
     scanStats.textContent = c.VAULT_ARCHIVE_STATS_ALL;
     scanStats.hidden = index.complete;
     scanStats.disabled = Boolean(request);
@@ -542,6 +553,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       if (invalid) feed.replaceChildren(empty(c.VAULT_ARCHIVE_DATES));
       else showFeed(data);
     } else feed.replaceChildren();
+    previews.clear();
     if (active === "gallery") showGallery(data);
     else gallery.replaceChildren();
     if (active === "stats") showStats(data);
@@ -630,13 +642,17 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     const running = start("feed");
     try {
       const result = await scanArchive(running.view, {
-        pace, signal: running.controller.signal, mode: "feed", budget: active === "feed" ? ACCOUNT_TIMELINE_WINDOW_PAGES : 1,
+        pace, signal: running.controller.signal, mode: "feed", budget: ACCOUNT_TIMELINE_WINDOW_PAGES,
         step(page, index) {
           updatePage(page);
-          if (!index || !page.more || index % 4 === 3) render();
+          if (!index || (page.more && index % 4 === 3 && active !== "gallery")) render();
         },
       });
       if (request === running && result.page?.status !== "loaded" && result.page) updatePage(result.page);
+      if (request === running && active === "stats" && full && !summary?.complete) {
+        done(running);
+        return scan("stats");
+      }
     } catch {
       if (request === running) status = "failed";
     } finally { done(running); }
@@ -713,6 +729,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   });
 
   function hide() {
+    previews.clear();
     stopScan();
     model?.lock();
     model = summary = undefined;
