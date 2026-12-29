@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from importlib.util import find_spec
@@ -169,8 +170,10 @@ class OwnerVaultErasureTests(unittest.IsolatedAsyncioTestCase):
         return target
 
     def apply(self, *, witness=None):
+        # HTTP confirmation uses wall time, which can pass the synthetic replay time on slow runners.
+        replay_at = max(self.fx.now + 20, int(time.time()))
         receipt = (witness or self.witness).replay_stopped(
-            self.db, self.objects, author_key=self.fx.author_key, now=self.fx.now + 20
+            self.db, self.objects, author_key=self.fx.author_key, now=replay_at
         )
         self.expected = receipt.checkpoint
         return receipt
