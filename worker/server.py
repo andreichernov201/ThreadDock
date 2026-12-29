@@ -30,7 +30,7 @@ def require_chat_worker(settings: WorkerSettings) -> None:
         raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="worker_unavailable")
 
 
-async def execute(settings: WorkerSettings, op: str, params: dict, directory: Path):
+async def execute(settings: WorkerSettings, op: str, params: dict, directory: Path, *, verified=None):
     if op in wire.CHAT_OPERATIONS:
         require_chat_worker(settings)
         if op == "chat_transform":
@@ -78,8 +78,12 @@ async def execute(settings: WorkerSettings, op: str, params: dict, directory: Pa
         )
         media = LocalMedia(settings, http, cobalt=cobalt)
         if op == "resolve":
-            wire.fields(params, "url")
             wire.check(link.is_short)
+            if "apify" in params:
+                wire.fields(params, "url", "apify")
+                wire.check(wire.flag(params["apify"]) and settings.apify_enabled and not settings.profile)
+                return {"url": (await Apify(http, settings).resolve_share(link)).url}, []
+            wire.fields(params, "url")
             return {"url": (await media.resolve(link)).url}, []
         keys = ("url", "photo_seconds", "live_limit", "prefer_tiktok_page")
         if "apify" in params:
@@ -87,7 +91,8 @@ async def execute(settings: WorkerSettings, op: str, params: dict, directory: Pa
             wire.check(wire.flag(params["apify"]) and settings.apify_enabled and not settings.profile)
             render = RenderOptions(wire.integer(params["photo_seconds"], 10), wire.integer(params["live_limit"], 10))
             wire.check(not wire.flag(params["prefer_tiktok_page"]))
-            return wire.encode_bundle(await Apify(http, settings).prepare(link, directory, render), settings)
+            wire.check(verified is not None)
+            return wire.encode_bundle(await Apify(http, settings).prepare(link, directory, render, verified), settings)
         wire.fields(params, *keys)
         render = RenderOptions(wire.integer(params["photo_seconds"], 10), wire.integer(params["live_limit"], 10))
         prefer = wire.flag(params["prefer_tiktok_page"])
@@ -260,7 +265,23 @@ class Server:
                 extraction = settings
                 if op == "prepare" and settings.public_prepare_source_bytes > settings.max_download_bytes:
                     extraction = replace(settings, max_download_bytes=settings.public_prepare_source_bytes)
-                body, files = await _race(execute(extraction, op, params, directory), _watch_disconnect(reader))
+                options = {}
+                if op == "prepare" and "apify" in params:
+                    wire.check(wire.flag(params["apify"]) and settings.apify_enabled and not settings.profile)
+                    link = normalize_url(wire.string(params.get("url"), 8192))
+                    async with PublicHttp(download_timeout=settings.download_timeout) as http:
+                        verified, (start, end, used) = await _race(
+                            Apify(http, settings).preflight(link), _watch_disconnect(reader)
+                        )
+                    await wire.send(
+                        writer, attempt, "reserve", {"url": verified[0].url, "start": start, "end": end, "used": used}
+                    )
+                    _, kind, decision = await wire.receive(reader, attempt)
+                    wire.check(kind == "reserved" and decision == {})
+                    options["verified"] = verified
+                body, files = await _race(
+                    execute(extraction, op, params, directory, **options), _watch_disconnect(reader)
+                )
                 if op == "prepare" and sum(size for _, size in body["files"]) > settings.max_download_bytes * 2:
                     raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
                 streaming.set()

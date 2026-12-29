@@ -1,4 +1,4 @@
-"""Public, individually consented Instagram comparison using Apify metadata."""
+"""Public Instagram extraction using verified Apify metadata."""
 
 import asyncio
 import json
@@ -18,6 +18,7 @@ from core.instagram_apify import (
     APIFY_RESTRICTIONS,
     APIFY_SOCKET,
     APIFY_VISIBILITY,
+    LIMITS,
 )
 from core.models import MediaBundle, RenderOptions
 from services.apify_requests import apify_link, post_code
@@ -160,7 +161,7 @@ class Apify:
     def __init__(self, http: PublicHttp, settings):
         self.http, self.settings = http, settings
 
-    async def verify_public(self, link: VideoLink) -> tuple[VideoLink, tuple[tuple[str, str], ...]]:
+    async def resolve_share(self, link: VideoLink) -> VideoLink:
         candidate = apify_link(link.url)
         if candidate is None or link.platform != "Instagram":
             raise failure("apify_public_unverified")
@@ -186,6 +187,20 @@ class Apify:
                 if target is None:
                     raise failure("apify_public_unverified")
                 candidate = target
+            return candidate
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            raise failure("apify_public_unverified") from None
+
+    async def verify_public(self, link: VideoLink) -> tuple[VideoLink, tuple[tuple[str, str], ...]]:
+        candidate = await self.resolve_share(link)
+        options = {
+            "proxy": self.http.proxy.url,
+            "allow_redirects": False,
+            "auto_decompress": False,
+            "headers": {"Accept-Encoding": "identity"},
+            "timeout": PUBLIC_TIMEOUT,
+        }
+        try:
             code = post_code(candidate.url)
             if not code:
                 raise failure("apify_public_unverified")
@@ -210,11 +225,15 @@ class Apify:
     async def entries(self, canonical: VideoLink, expected: tuple[tuple[str, str], ...]) -> list[tuple[str, dict]]:
         if not post_code(canonical.url):
             raise failure("apify_public_unverified")
+        return parse_entries(await self.exchange(canonical.url), canonical, expected)
+
+    @staticmethod
+    async def exchange(command: str) -> bytes:
         writer = None
         try:
             async with asyncio.timeout(APIFY_ACTOR_SECONDS + 8):
                 reader, writer = await asyncio.open_unix_connection(str(APIFY_SOCKET))
-                writer.write(canonical.url.encode("ascii") + b"\n")
+                writer.write(command.encode("ascii") + b"\n")
                 await writer.drain()
                 status, _, size = APIFY_REPLY.unpack(await reader.readexactly(APIFY_REPLY.size))
                 if status == 429:
@@ -228,7 +247,7 @@ class Apify:
                 payload = await reader.readexactly(size)
                 if await reader.read(1):
                     raise failure("apify_invalid_response")
-            return parse_entries(payload, canonical, expected)
+            return payload
         except (OSError, TimeoutError, asyncio.IncompleteReadError):
             raise failure() from None
         finally:
@@ -270,10 +289,18 @@ class Apify:
         except (aiohttp.ClientError, TimeoutError):
             raise failure() from None
 
-    async def prepare(self, link: VideoLink, directory: Path, render: RenderOptions) -> MediaBundle:
+    async def preflight(self, link):
+        with media_stage("instagram_apify_public_check", "Instagram"):
+            verified = await self.verify_public(link)
+        async with asyncio.timeout(5):
+            payload = await self.exchange("LIMITS")
+        if len(payload) != LIMITS.size:
+            raise failure()
+        return verified, LIMITS.unpack(payload)
+
+    async def prepare(self, link: VideoLink, directory: Path, render: RenderOptions, verified) -> MediaBundle:
         with media_stage("instagram_apify", "Instagram"):
-            with media_stage("instagram_apify_public_check", "Instagram"):
-                canonical, expected = await self.verify_public(link)
+            canonical, expected = verified
             with media_stage("instagram_apify_actor", "Instagram"):
                 entries = await self.entries(canonical, expected)
             settings = replace(

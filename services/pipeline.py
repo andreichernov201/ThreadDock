@@ -88,6 +88,7 @@ class MediaPipeline:
 
             self.local = LocalMedia(settings, http)
         self.locks = KeyedLocks()
+        self._public_posts = {}
         self._instagram_retry_at = 0.0
         self._instagram_probe = asyncio.Lock()
         self.media_root = media_root if media_root is not None else settings.data_dir
@@ -169,13 +170,16 @@ class MediaPipeline:
         render: RenderOptions = RenderOptions(),
         audio: bool = False,
         allow_apify_source: bool = False,
+        requester: int = 0,
     ) -> MediaBundle:
         cookie_path(self.settings, scope)
         link = normalize_url(url)
+        if force or not self.settings.apify_enabled or scope.cookie_profile or not apify_link(url):
+            requester = 0
         if scope.apify and (
             self.settings.media_mode != "isolated"
             or scope.kind != "user"
-            or scope.subject not in self.settings.apify_allowed_user_ids
+            or not self.settings.apify_enabled
             or scope.cookie_profile
             or apify_link(url) != link
             or link.url != url
@@ -197,7 +201,14 @@ class MediaPipeline:
                         with media_stage("resolve_share", link.platform):
                             async with self._source_request(link, confirm_probe=False):
                                 resolver = self.local if self.local is not None else self._remote(scope)
-                                link = await resolver.resolve(link)
+                                if requester and isinstance(resolver, RemoteMedia):
+                                    try:
+                                        link = await resolver.resolve(link, apify=True)
+                                    except MediaError:
+                                        requester = 0
+                                        logger.info("instagram_fallback reason=share")
+                                else:
+                                    link = await resolver.resolve(link)
                         if link.is_live:
                             raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
                         resolved_key = scope.key(render.cache_key(link.cache_key))
@@ -216,6 +227,7 @@ class MediaPipeline:
                     render=render,
                     audio=audio,
                     allow_apify_source=allow_apify_source,
+                    requester=requester,
                 )
                 cookie_path(self.settings, scope)
                 return result
@@ -248,6 +260,63 @@ class MediaPipeline:
             return RemoteMedia(self.settings, scope.cookie_profile, admission=self.admission)
         return self.executor
 
+    async def _instagram(self, executor, link, directory, render, requester, diagnostic):
+        candidate = apify_link(link.url)
+        if not candidate:
+            raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="permission_revoked")
+        # Only live, unauthenticated public requests with identical render options
+        # can join. Publish separate names and manifests for each audience.
+        key = (candidate.cache_key, render, diagnostic)
+        if key in self._public_posts:
+            waiter = asyncio.get_running_loop().create_future()
+            self._public_posts[key].append((directory, waiter))
+            return await waiter
+        waiters = self._public_posts[key] = []
+
+        def reserve(code, start, end, used):
+            if not self.database.reserve_apify_run(
+                self.settings.apify_daily_runs, billing=(start, end, used), requester=requester, code=code
+            ):
+                raise MediaError(T.text("HANDLERS_APIFY_BUDGET"), code="apify_budget")
+
+        try:
+            try:
+                result = await executor.prepare(
+                    candidate, directory, render=render, prefer_tiktok_page=False, reserve=reserve
+                )
+            except MediaError as error:
+                if diagnostic:
+                    raise
+                logger.info("instagram_fallback reason=%s", error.code)
+                for path in directory.iterdir():
+                    path.unlink()
+                result = await executor.prepare(link, directory, render=render, prefer_tiktok_page=False)
+            for target, future in waiters:
+                if future.done():
+                    continue
+                try:
+                    for name in {asset.filename for asset in result.assets}:
+                        if future.done():
+                            break
+                        with (directory / name).open("rb") as src, (target / name).open("xb") as dst:
+                            while chunk := src.read(256 * 1024):
+                                dst.write(chunk)
+                                await asyncio.sleep(0)
+                                if future.done():
+                                    break
+                    if future.done():
+                        continue
+                    future.set_result(replace(result, directory=target))
+                except OSError as error:
+                    if not future.done():
+                        future.set_exception(error)
+            return result
+        finally:
+            del self._public_posts[key]
+            for _, future in waiters:
+                if not future.done():
+                    future.set_exception(MediaError(T.DOWNLOAD_UNAVAILABLE, code="worker_unavailable", retryable=True))
+
     async def _fetch(
         self,
         link: VideoLink,
@@ -259,6 +328,7 @@ class MediaPipeline:
         render: RenderOptions,
         audio: bool,
         allow_apify_source: bool,
+        requester: int,
     ) -> MediaBundle:
         isolated = self.local is None
         executor = self._remote(scope) if isolated else (None if scope.cookie_profile else self.executor)
@@ -285,13 +355,11 @@ class MediaPipeline:
         try:
             async with asyncio.timeout(self.settings.download_timeout + self.settings.process_timeout * 2):
                 async with self._source_request(link, confirm_probe=not scope.apify):
-                    if scope.apify:
+                    if scope.apify or requester:
                         if not isinstance(executor, RemoteMedia):
                             raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="permission_revoked")
-                        if not self.database.reserve_apify_run(self.settings.apify_daily_runs):
-                            raise MediaError(T.text("HANDLERS_APIFY_BUDGET"), code="apify_budget")
-                        bundle = await executor.prepare(
-                            link, directory, render=render, prefer_tiktok_page=False, apify=True
+                        bundle = await self._instagram(
+                            executor, link, directory, render, scope.subject if scope.apify else requester, scope.apify
                         )
                     elif executor is None:
                         bundle = await self._local().prepare(link, directory, render, prefer_tiktok_page, scope)

@@ -222,9 +222,9 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             send_media_group=AsyncMock(side_effect=send_group),
         )
 
-    async def telegram(self, url=URL):
+    async def telegram(self, url=URL, *, apify=False):
         bot = self.fake_bot()
-        settings = replace(self.settings, media_mode="isolated", media_socket=str(self.media_path))
+        settings = replace(self.settings, media_mode="isolated", media_socket=str(self.media_path), apify_enabled=apify)
         app = Application(settings, self.database, bot, None)
         await handle_links(incoming(url), app)
         job = self.database.claim()
@@ -265,6 +265,16 @@ class CobaltFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             "-movflags",
             "+faststart",
         )
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is not installed")
+    async def test_worker_without_apify_immediately_uses_cobalt(self):
+        self.items["a"] = (self.reel(), "video/mp4", 0)
+        with self.assertLogs("services.pipeline", level="INFO") as logs:
+            bot, row = await self.telegram(apify=True)
+        self.assertIn("instagram_fallback", " ".join(logs.output))
+        self.assertEqual(row["status"], "done")
+        self.assertEqual(self.downloads, ["a"])
+        bot.send_video.assert_awaited_once()
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is not installed")
     async def test_video_goes_through_telegram_handler_queue_ipc_and_cobalt(self):

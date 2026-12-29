@@ -230,6 +230,12 @@ if any((values.get(key) or '').strip() for key in ('APIFY_API_TOKEN', 'APIFY_API
 owners_raw = (values.get('APIFY_ALLOWED_USER_IDS') or '').strip()
 owners = [value.strip() for value in owners_raw.split(',') if value.strip()]
 allowed = globals().get('ALLOW_APIFY', False)
+enabled = (values.get('APIFY_ENABLED', 'true' if owners else 'false') or '').strip().lower()
+if enabled not in ('true','false','1','0','yes','no'):
+    raise SystemExit(1)
+automatic = enabled in ('true','1','yes')
+if automatic and not allowed:
+    raise SystemExit(1)
 if owners_raw and not (
     allowed and 1 <= len(owners) <= 64
     and all(re.fullmatch(r'[1-9][0-9]{0,18}', user) and int(user) < 2**63 for user in owners)
@@ -242,7 +248,7 @@ if not (
     and int(daily) <= globals().get('APIFY_DAILY_MAX', 20)
 ):
     raise SystemExit(1)
-print('protected-apify-config-active' if owners else 'protected-dormant-config-ok')
+print('protected-apify-config-active' if automatic else 'protected-dormant-config-ok')
 """
 
 

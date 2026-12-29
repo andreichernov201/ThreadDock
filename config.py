@@ -112,6 +112,7 @@ class Settings:
     database_key_version: int | None = None
     attachment_key_version: int | None = None
     public_prepare_source_bytes: int = 0
+    apify_enabled: bool = False
     apify_allowed_user_ids: frozenset[int] = frozenset()
     apify_daily_runs: int = 10
     chat_tools_enabled: bool = False
@@ -182,7 +183,7 @@ class Settings:
         ):
             raise ValueError("Key settings require explicit STORAGE_MODE=sqlcipher")
         if any(user_id <= 0 for user_id in self.apify_allowed_user_ids) or (
-            self.apify_allowed_user_ids and self.media_mode != "isolated"
+            (self.apify_enabled or self.apify_allowed_user_ids) and self.media_mode != "isolated"
         ):
             raise ValueError("APIFY_ALLOWED_USER_IDS requires isolated media and positive user IDs")
         if type(self.apify_daily_runs) is not int or not 1 <= self.apify_daily_runs <= APIFY_DAILY_MAX:
@@ -313,6 +314,7 @@ def load_settings(*, require_token: bool = True) -> Settings:
         deno=os.getenv("DENO_EXECUTABLE", "deno"),
         cookies_file=(PROJECT_ROOT / cookies).resolve() if cookies else None,
         cookies_allowed_user_ids=_ids("COOKIES_ALLOWED_USER_IDS"),
+        apify_enabled=_boolean("APIFY_ENABLED", bool(_ids("APIFY_ALLOWED_USER_IDS"))),
         apify_allowed_user_ids=_ids("APIFY_ALLOWED_USER_IDS"),
         apify_daily_runs=_integer("APIFY_DAILY_RUNS", 10, maximum=APIFY_DAILY_MAX),
         tiktok_live_photos=_boolean("TIKTOK_LIVE_PHOTOS", True),

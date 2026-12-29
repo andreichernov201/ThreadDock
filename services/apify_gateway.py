@@ -10,8 +10,9 @@ import stat
 from collections import deque
 from contextlib import suppress
 from datetime import UTC, datetime
+from decimal import ROUND_CEILING, Decimal, DecimalException
 from email.utils import parsedate_to_datetime
-from time import monotonic
+from time import monotonic, time
 from urllib.parse import urlencode
 
 from core.instagram_apify import (
@@ -22,6 +23,9 @@ from core.instagram_apify import (
     APIFY_REPLY,
     APIFY_RESTRICTIONS,
     APIFY_VISIBILITY,
+    LIMITS,
+    LOCAL_CENTS,
+    validate_cycle,
 )
 from services.network import SafeProxy
 
@@ -48,7 +52,15 @@ def read_token(path: str) -> str:
         if not os.path.isabs(path):
             raise ValueError
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            info = os.fstat(stream.fileno())
+            if path == "/run/secrets/threaddock-apify/token" and (
+                info.st_uid != 10003
+                or info.st_gid != 10001
+                or stat.S_IMODE(info.st_mode) != 0o400
+                or info.st_nlink != 1
+            ):
+                raise ValueError
+            if not stat.S_ISREG(info.st_mode):
                 raise ValueError
             value = stream.read(513).strip()
         if not re.fullmatch(rb"[A-Za-z0-9_-]{16,256}", value):
@@ -142,10 +154,33 @@ async def actor_response(reader) -> tuple[int, int, bytes]:
     return 200, 0, await actor_body(reader, headers)
 
 
+def billing(payload: bytes) -> bytes:
+    data = json.loads(payload, parse_float=Decimal, parse_int=Decimal)["data"]
+    cycle = data["monthlyUsageCycle"]
+
+    def timestamp(name):
+        instant = datetime.fromisoformat(cycle[name])
+        if instant.tzinfo is None:
+            raise ValueError
+        return int(instant.timestamp())
+
+    start, end = timestamp("startAt"), timestamp("endAt")
+    cap = data["limits"]["maxMonthlyUsageUsd"]
+    cost = data["current"]["monthlyUsageUsd"]
+    if not (isinstance(cap, Decimal) and isinstance(cost, Decimal) and 0 < cap <= 5 and 0 <= cost <= 5):
+        raise ValueError
+    # Treat any gap below five dollars as unavailable.
+    used = int(((cost + 5 - cap) * 100).to_integral_value(rounding=ROUND_CEILING))
+    validate_cycle(start, end, used, time())
+    return LIMITS.pack(start, end, used)
+
+
 class ApifyGateway:
     """An attacker in the worker gets no secret and cannot change the API target."""
 
-    def __init__(self, token: str):
+    def __init__(self, token: str, *, token_file: str = ""):
+        self._file = token_file
+        self._checked = None
         self._token = token
         self._clients = 0
         self._active: asyncio.Task | None = None
@@ -158,13 +193,32 @@ class ApifyGateway:
             {"directUrls": [url], "resultsType": "reels" if kind == "reel" else "posts", "resultsLimit": 1},
             separators=(",", ":"),
         ).encode("ascii")
+        return await self._http(f"POST {ACTOR}?{urlencode(RESULTS)}", body)
+
+    async def _limits(self):
+        try:
+            if self._file:
+                self._token = read_token(self._file)
+            async with asyncio.timeout(4):
+                status, delay, payload = await self._http("GET /v2/users/me/limits", b"")
+            if status != 200:
+                return status, delay, b""
+            observed = billing(payload)
+            _, _, used = LIMITS.unpack(observed)
+            if used < LOCAL_CENTS:
+                self._checked = (monotonic(), observed)
+            return 200, 0, observed
+        except (ValueError, KeyError, TypeError, DecimalException, OverflowError, TimeoutError, RecursionError):
+            return 503, 0, b""
+
+    async def _http(self, target, body):
         writer = None
         try:
             async with asyncio.timeout(APIFY_HTTP_SECONDS):
                 reader, writer = await SafeProxy.connect_public(HOST, 443)
                 await writer.start_tls(ssl.create_default_context(), server_hostname=HOST, ssl_handshake_timeout=4)
                 request = (
-                    f"POST {ACTOR}?{urlencode(RESULTS)} HTTP/1.1\r\n"
+                    f"{target} HTTP/1.1\r\n"
                     f"Host: {HOST}\r\nAuthorization: Bearer {self._token}\r\n"
                     f"Content-Length: {len(body)}\r\n"
                     "Content-Type: application/json\r\nAccept: application/json\r\n"
@@ -199,7 +253,8 @@ class ApifyGateway:
                 if not line.endswith(b"\n"):
                     return
                 url = line[:-1].decode("ascii")
-                if not (match := APIFY_PUBLIC_POST.fullmatch(url)):
+                match = APIFY_PUBLIC_POST.fullmatch(url)
+                if not match and url != "LIMITS":
                     return
             now = monotonic()
             while self._starts and now - self._starts[0] >= 86400:
@@ -215,8 +270,18 @@ class ApifyGateway:
             ):
                 result = (503, 0, b"")
             else:
-                self._starts.append(now)
-                self._active = asyncio.create_task(self._invoke(url, match["kind"]))
+                if not match:
+                    self._checked = None
+                    self._active = asyncio.create_task(self._limits())
+                else:
+                    checked, self._checked = self._checked, None
+                    if not checked or now - checked[0] > 8:
+                        raise ValueError
+                    validate_cycle(*LIMITS.unpack(checked[1]), time())
+                    if self._file and read_token(self._file) != self._token:
+                        raise ValueError
+                    self._starts.append(now)
+                    self._active = asyncio.create_task(self._invoke(url, match["kind"]))
                 # Closing the worker request must not release admission or
                 # permit a second POST while the first is still unsettled.
                 result = await asyncio.shield(self._active)

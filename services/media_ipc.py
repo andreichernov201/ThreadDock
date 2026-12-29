@@ -13,6 +13,7 @@ from core import texts as T
 from core.errors import MediaError
 from core.models import Asset, MediaBundle, RenderOptions
 from services import media_wire as wire
+from services.apify_requests import apify_link, post_code
 from services.chat_tools import conversion_wire
 from services.cookies import remote_profile
 from services.links import VideoLink
@@ -92,7 +93,7 @@ class RemoteMedia:
         return client
 
     @asynccontextmanager
-    async def _request(self, op: str, request: dict, source: Path | None = None):
+    async def _request(self, op: str, request: dict, source: Path | None = None, *, reserve=None):
         if (self.profile == wire.OFFLINE and op != "preview") or (
             (self.profile == wire.OFFLINE_CHAT) != (op in wire.CHAT_OPERATIONS)
         ):
@@ -109,7 +110,7 @@ class RemoteMedia:
                 if loop.time() >= deadline:
                     raise TimeoutError
                 if request.get("apify") is True:
-                    wire.check(not self.profile and op == "prepare")
+                    wire.check(not self.profile and op in {"prepare", "resolve"})
                     # Keep the optional paid route on its configured main worker.
                     reader, writer = await connect(self.socket, attempt, self.profile)
                 else:
@@ -128,6 +129,19 @@ class RemoteMedia:
                         _, kind, body = await wire.receive(reader, attempt)
                         if kind == "heartbeat":
                             wire.fields(body)
+                            continue
+                        if kind == "reserve":
+                            wire.check(reserve is not None and request.get("apify") is True)
+                            wire.fields(body, "url", "start", "end", "used")
+                            url = wire.string(body["url"], 256)
+                            canonical = apify_link(url, shares=False)
+                            original = request["url"]
+                            wire.check(
+                                canonical and canonical.url == url and (original == url or "/share/" in original)
+                            )
+                            reserve(post_code(url), body["start"], body["end"], body["used"])
+                            reserve = None
+                            await wire.send(writer, attempt, "reserved", {})
                             continue
                         if kind == "upload":
                             wire.fields(body)
@@ -153,7 +167,7 @@ class RemoteMedia:
                                 retryable=wire.flag(body["retryable"]),
                                 retry_after=wire.number(delay, maximum) if delay is not None else None,
                             )
-                        wire.check(kind == "result" and pending is None)
+                        wire.check(kind == "result" and pending is None and reserve is None)
                         yield reader, body
                         async with asyncio.timeout(wire.IDLE):
                             wire.check(not await reader.read(1))
@@ -167,8 +181,11 @@ class RemoteMedia:
         except (ValueError, TypeError, RecursionError, OverflowError) as exc:
             raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="invalid_output") from exc
 
-    async def resolve(self, link: VideoLink) -> VideoLink:
-        async with self._request("resolve", {"url": link.url}) as (_, body):
+    async def resolve(self, link: VideoLink, *, apify=False) -> VideoLink:
+        params = {"url": link.url}
+        if apify:
+            params["apify"] = True
+        async with self._request("resolve", params) as (_, body):
             wire.fields(body, "url")
             url = wire.string(body["url"], 8192)
             target = link if link.url == url else link.short_target(url)
@@ -182,7 +199,7 @@ class RemoteMedia:
         *,
         render: RenderOptions,
         prefer_tiktok_page: bool,
-        apify: bool = False,
+        reserve=None,
     ) -> MediaBundle:
         params = {
             "url": link.url,
@@ -190,11 +207,11 @@ class RemoteMedia:
             "live_limit": render.live_limit,
             "prefer_tiktok_page": prefer_tiktok_page,
         }
-        if apify:
+        if reserve is not None:
             params["apify"] = True
         if not self.profile and self.public_prepare_source_bytes > self.limits["max_download_bytes"]:
             params["source_limit_bytes"] = self.public_prepare_source_bytes
-        async with self._request("prepare", params) as (reader, body):
+        async with self._request("prepare", params, **({"reserve": reserve} if reserve else {})) as (reader, body):
             bundle, files = wire.decode_bundle(body, self.limits, link, directory)
             for path, size in files:
                 await wire.receive_file(reader, path, size, output=True)

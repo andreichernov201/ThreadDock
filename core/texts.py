@@ -165,15 +165,12 @@ HANDLERS_CALLBACKS_JOB_EXPIRED = "Срок действия запроса ис�
 HANDLERS_CALLBACKS_SENDER_ONLY = "Эта кнопка доступна отправителю ссылки."
 HANDLERS_CALLBACKS_DELIVERY_UNAVAILABLE = "Отправка сейчас недоступна."
 HANDLERS_CALLBACKS_QUEUED = "Загрузка…"
-HANDLERS_APIFY_HELP = "Apify получает ссылку и может сохранить её в истории запуска. Используйте только общедоступные материалы, которые вам разрешено сохранять: /apify public <ссылка Instagram>. Обычная ссылка идёт стандартным путём."
-HANDLERS_APIFY_DISABLED = "Сравнение с Apify не включено для этого чата."
 HANDLERS_APIFY_UNVERIFIED = "Не удалось подтвердить, что публикация доступна без входа. Ссылка не отправлена в Apify."
-HANDLERS_APIFY_BUDGET = "Достигнут лимит пробных запусков Apify."
+HANDLERS_APIFY_BUDGET = "Достигнут лимит запусков Apify."
 HANDLERS_APIFY_RATE_LIMITED = "Apify временно ограничил запросы. Автоматического повтора не будет."
 HANDLERS_APIFY_LOST = "Результат Apify недоступен. Повторный платный запуск для этого задания отключён."
 HANDLERS_APIFY_FAILED = "Apify не вернул подходящий файл. Автоматического повтора не будет."
-HANDLERS_APIFY_QUEUED = "Проверка Apify в очереди."
-HANDLERS_COMMANDS_HELP = "Отправьте ссылку в личный чат с ботом. В /settings можно выбрать формат фото, а в /status проверить загрузки.\n\nВ группе администратор включает загрузки командой /enable и отключает их командой /disable. Для фото можно выбрать альбомы (/photos) или слайдшоу с музыкой (/slideshow).\n\nЧтобы отправить публикацию через инлайн, введите в поле сообщения имя бота с @ и ссылку.\n\nВ Telegram Business бот обрабатывает ссылки, пока может отвечать в чате. Если его подключили оба собеседника, результат придёт один раз.\n\nОткройте /archive в личном чате с ботом. Сохранение переписок включается в настройках архива. Команда /optout запрещает сохранять ваши сообщения во всех архивах, /optin снова разрешает сохранять новые.\n\nПоддерживаются TikTok, Instagram, YouTube, VK, X, Reddit, Pinterest и Vimeo. Фото и аудио зависят от публикации."
+HANDLERS_COMMANDS_HELP = "Загрузка по ссылке доступна в личном чате с ботом. Для загрузки из Instagram бот может передать Apify публичную ссылку без параметров. В /settings можно выбрать формат фото, а в /status проверить загрузки.\n\nВ группе администратор включает загрузки командой /enable и отключает их командой /disable. Для фото можно выбрать альбомы (/photos) или слайдшоу с музыкой (/slideshow).\n\nЧтобы отправить публикацию через инлайн, введите в поле сообщения имя бота с @ и ссылку.\n\nВ Telegram Business бот обрабатывает ссылки, пока может отвечать в чате. Если его подключили оба собеседника, результат придёт один раз.\n\nОткройте /archive в личном чате с ботом. Сохранение переписок включается в настройках архива. Команда /optout запрещает сохранять ваши сообщения во всех архивах, /optin снова разрешает сохранять новые.\n\nПоддерживаются TikTok, Instagram, YouTube, VK, X, Reddit, Pinterest и Vimeo. Фото и аудио зависят от публикации."
 HANDLERS_COMMANDS_GROUP_ONLY = "Эту команду может отправить администратор в чате группы."
 HANDLERS_COMMANDS_GROUP_ADMIN_ONLY = "Изменить эту настройку может администратор группы."
 HANDLERS_COMMANDS_GROUP_ENABLED = "В этой группе включена загрузка по ссылкам."
@@ -620,15 +617,12 @@ TELEGRAM_EN = {
     "HANDLERS_COMMANDS_GROUP_DISABLED": "Automatic downloads are off in this group.",
     "HANDLERS_COMMANDS_GROUP_ENABLED": "Automatic downloads are on in this group.",
     "HANDLERS_COMMANDS_GROUP_ONLY": "Only group admins can use this command in a group.",
-    "HANDLERS_APIFY_HELP": "Apify receives the link and may keep it in its run history. Use only public media you have permission to save: /apify public <Instagram link>. A plain link uses the normal route.",
-    "HANDLERS_APIFY_DISABLED": "The Apify comparison is not enabled for this chat.",
     "HANDLERS_APIFY_UNVERIFIED": "Could not verify access without signing in. The link was not sent to Apify.",
-    "HANDLERS_APIFY_BUDGET": "The Apify trial run limit has been reached.",
+    "HANDLERS_APIFY_BUDGET": "The Apify run limit has been reached.",
     "HANDLERS_APIFY_RATE_LIMITED": "Apify is temporarily limiting requests. This run will not be retried automatically.",
     "HANDLERS_APIFY_LOST": "The Apify result is unavailable. A second paid run is disabled for this job.",
     "HANDLERS_APIFY_FAILED": "Apify did not return a usable file. This run will not be retried automatically.",
-    "HANDLERS_APIFY_QUEUED": "Apify comparison queued.",
-    "HANDLERS_COMMANDS_HELP": "Send a link in a private chat with the bot. Choose a photo format in /settings and check your downloads with /status.\n\nGroup admins can turn downloads on with /enable or off with /disable. Use /photos for albums or /slideshow for slideshows with music.\n\nTo send a post inline, type the bot’s @username followed by the link in the message field.\n\nIn Telegram Business chats, the bot handles links while it can reply. If both people connect the bot, the result is sent only once.\n\nOpen /archive in your private chat with the bot and turn on archiving in the app settings. Use /optout to exclude your messages from all archives. Use /optin to allow new messages again.\n\nSupported sites: TikTok, Instagram, YouTube, VK, X, Reddit, Pinterest and Vimeo. Photos and audio depend on the post.",
+    "HANDLERS_COMMANDS_HELP": "For Instagram downloads, the bot may send Apify the public link without parameters. Send a link in a private chat with the bot. Choose a photo format in /settings and check your downloads with /status.\n\nGroup admins can turn downloads on with /enable or off with /disable. Use /photos for albums or /slideshow for slideshows with music.\n\nTo send a post inline, type the bot’s @username followed by the link in the message field.\n\nIn Telegram Business chats, the bot handles links while it can reply. If both people connect the bot, the result is sent only once.\n\nOpen /archive in your private chat with the bot and turn on archiving in the app settings. Use /optout to exclude your messages from all archives. Use /optin to allow new messages again.\n\nSupported sites: TikTok, Instagram, YouTube, VK, X, Reddit, Pinterest and Vimeo. Photos and audio depend on the post.",
     "HANDLERS_COMMANDS_NO_JOBS": "No downloads.",
     "HANDLERS_COMMANDS_STATUS_DONE": "Complete",
     "HANDLERS_COMMANDS_STATUS_FAILED": "Failed",
