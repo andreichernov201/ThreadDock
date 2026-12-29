@@ -264,14 +264,6 @@ class MediaPipeline:
         candidate = apify_link(link.url)
         if not candidate:
             raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="permission_revoked")
-        # Only live, unauthenticated public requests with identical render options
-        # can join. Publish separate names and manifests for each audience.
-        key = (candidate.cache_key, render, diagnostic)
-        if key in self._public_posts:
-            waiter = asyncio.get_running_loop().create_future()
-            self._public_posts[key].append((directory, waiter))
-            return await waiter
-        waiters = self._public_posts[key] = []
 
         def reserve(code, start, end, used):
             if not self.database.reserve_apify_run(
@@ -280,17 +272,28 @@ class MediaPipeline:
                 raise MediaError(T.text("HANDLERS_APIFY_BUDGET"), code="apify_budget")
 
         try:
-            try:
-                result = await executor.prepare(
-                    candidate, directory, render=render, prefer_tiktok_page=False, reserve=reserve
-                )
-            except MediaError as error:
-                if diagnostic:
-                    raise
-                logger.info("instagram_fallback reason=%s", error.code)
-                for path in directory.iterdir():
-                    path.unlink()
-                result = await executor.prepare(link, directory, render=render, prefer_tiktok_page=False)
+            return await executor.prepare(
+                candidate, directory, render=render, prefer_tiktok_page=False, reserve=reserve
+            )
+        except MediaError as error:
+            if diagnostic:
+                raise
+            logger.info("instagram_fallback reason=%s", error.code)
+            for path in directory.iterdir():
+                path.unlink()
+            return await executor.prepare(link, directory, render=render, prefer_tiktok_page=False)
+
+    async def _public_prepare(self, key, directory, prepare):
+        # Only live, unauthenticated public requests with identical render options
+        # can join. Publish separate names and manifests for each audience.
+        if key in self._public_posts:
+            waiter = asyncio.get_running_loop().create_future()
+            self._public_posts[key].append((directory, waiter))
+            return await waiter
+        waiters = self._public_posts[key] = []
+
+        try:
+            result = await prepare()
             for target, future in waiters:
                 if future.done():
                     continue
@@ -355,18 +358,36 @@ class MediaPipeline:
         try:
             async with asyncio.timeout(self.settings.download_timeout + self.settings.process_timeout * 2):
                 async with self._source_request(link, confirm_probe=not scope.apify):
-                    if scope.apify or requester:
-                        if not isinstance(executor, RemoteMedia):
-                            raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="permission_revoked")
-                        bundle = await self._instagram(
-                            executor, link, directory, render, scope.subject if scope.apify else requester, scope.apify
-                        )
-                    elif executor is None:
-                        bundle = await self._local().prepare(link, directory, render, prefer_tiktok_page, scope)
-                    else:
-                        bundle = await executor.prepare(
+
+                    async def prepare():
+                        if scope.apify or requester:
+                            if not isinstance(executor, RemoteMedia):
+                                raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="permission_revoked")
+                            return await self._instagram(
+                                executor,
+                                link,
+                                directory,
+                                render,
+                                scope.subject if scope.apify else requester,
+                                scope.apify,
+                            )
+                        if executor is None:
+                            return await self._local().prepare(link, directory, render, prefer_tiktok_page, scope)
+                        return await executor.prepare(
                             link, directory, render=render, prefer_tiktok_page=prefer_tiktok_page
                         )
+
+                    shareable = (
+                        isolated
+                        and not force
+                        and not scope.cookie_profile
+                        and not scope.apify
+                        and (requester or (link.platform == "TikTok" and link.publication_id and not link.comment_id))
+                    )
+                    if shareable:
+                        bundle = await self._public_prepare((link.cache_key, render), directory, prepare)
+                    else:
+                        bundle = await prepare()
                 if comment_task:
                     bundle = replace(bundle, source_url=comment_link.url, comment=await comment_task)
                 cookie_path(self.settings, scope)

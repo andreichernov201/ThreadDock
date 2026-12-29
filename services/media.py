@@ -9,6 +9,7 @@ import re
 import tempfile
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import BinaryIO
 
@@ -17,6 +18,7 @@ from core import texts as T
 from core.errors import MediaError
 from core.models import Asset
 from core.scheduling import Estimate
+from services.media_stages import media_stage
 from services.processes import run_process
 from services.quality import MediaInfo, Strategy, plan_quality
 
@@ -233,6 +235,11 @@ def video_estimate(info: MediaInfo, *, transcode: bool) -> Estimate:
         fps=info.frame_rate or 30,
         codec=info.video_codec,
         transcode=transcode,
+        interactive=info.copy_video
+        and info.copy_audio
+        and info.duration <= 12
+        and 0 < info.width * info.height <= 1280 * 720
+        and info.frame_rate <= 60,
     )
 
 
@@ -246,6 +253,10 @@ class MediaTools:
         )
 
     async def probe(self, path: Path) -> MediaInfo:
+        with media_stage("ffprobe", "media"):
+            return await self._probe(path)
+
+    async def _probe(self, path):
         result = await run_process(
             [
                 self.settings.ffprobe,
@@ -275,6 +286,20 @@ class MediaTools:
     async def ffmpeg(
         self, arguments: list[str], directory: Path, *, hardware: bool = False, estimate: Estimate = Estimate()
     ) -> None:
+        stage = "ffmpeg"
+        if arguments[-2:] == ["null", "-"]:
+            stage = "decode"
+        elif "-c:v" in arguments:
+            stage = (
+                "remux"
+                if arguments[arguments.index("-c:v") + 1] == "copy"
+                and ("-c:a" not in arguments or arguments[arguments.index("-c:a") + 1] == "copy")
+                else "transcode"
+            )
+        with media_stage(stage, "media"):
+            await self._ffmpeg(arguments, directory, hardware, estimate)
+
+    async def _ffmpeg(self, arguments, directory, hardware, estimate):
         try:
             result = await run_process(
                 [
@@ -374,6 +399,15 @@ class MediaTools:
                     else self.encoder_threads
                 )
                 options += ["-c:v", "libx264", "-preset", plan.preset, "-threads:v", str(threads)]
+                if (
+                    self.encoder_threads == 1
+                    and plan.preset == "superfast"
+                    and info.video_codec == "hevc"
+                    and info.frame_rate > 30
+                ):
+                    # Fixed B-frame placement avoids lookahead on the single-core
+                    # path. Keep the two-second GOP, rate control and frame rate.
+                    options += ["-x264-params", "b-adapt=0:scenecut=0"]
                 if not fit:
                     options += ["-crf", str(plan.crf)]
             if fit:
@@ -391,7 +425,19 @@ class MediaTools:
         if video or audio:
             mapping = (["-map", "0:V:0"] if video else []) + (["-map", "0:a:0"] if audio else [])
             await self.ffmpeg(
-                [*STRICT_DECODE, *LOCAL_INPUT, "-i", str(path), *mapping, "-f", "null", "-"],
+                # Validate every packet and decode every frame. Deblocking only
+                # changes reconstructed pixels that the null sink discards.
+                [
+                    *STRICT_DECODE,
+                    *LOCAL_INPUT,
+                    *(["-skip_loop_filter", "all"] if video and info.copy_video else []),
+                    "-i",
+                    str(path),
+                    *mapping,
+                    "-f",
+                    "null",
+                    "-",
+                ],
                 directory,
                 estimate=video_estimate(info, transcode=video),
             )
@@ -417,6 +463,8 @@ class MediaTools:
         ]
         output_args = ["-movflags", "+faststart", str(target)]
         estimate = video_estimate(info, transcode=fit or not info.copy_video)
+        if fit and estimate.interactive:
+            estimate = replace(estimate, interactive=False)
         try:
             await self.ffmpeg(
                 input_args + self._transcode_options(info, fit, fraction, hardware) + output_args,
@@ -454,6 +502,7 @@ class MediaTools:
         expected_streams = 2 if info.audio_codec else 1
         # Extra tracks can account for the excess size. Try to discard them before resizing.
         fit = oversized and (not stream_copy or info.stream_count <= expected_streams)
+        decoded = False
         if (
             not oversized
             and stream_copy
@@ -463,6 +512,7 @@ class MediaTools:
             and _faststart_mp4(source, source_size)
         ):
             await self._verify_decode(source, directory, info, video=True, audio=bool(info.audio_codec))
+            decoded = True
             try:
                 if source != target:
                     target.hardlink_to(source)
@@ -513,8 +563,9 @@ class MediaTools:
                 candidate,
                 directory,
                 verified,
-                video=not fit and info.copy_video,
-                audio=plan_quality(info, self.settings.max_upload_bytes, fraction, fit, self.strategy).copy_audio,
+                video=not decoded and not fit and info.copy_video,
+                audio=not decoded
+                and plan_quality(info, self.settings.max_upload_bytes, fraction, fit, self.strategy).copy_audio,
             )
             candidate.replace(target)
         finally:

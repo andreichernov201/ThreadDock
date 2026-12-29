@@ -572,6 +572,12 @@ class Database(BusinessDedup, ReplyStore):
                 )
             requester = self._rotation.choose(heads, active_cost=active_cost)
             job_id = self._prepare_turn(requester, now) if parallel else heads[requester]
+            queued_at = self.connection.execute(
+                "SELECT max(created_at,available_at,requested_at) FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()[0]
+            logging.getLogger(__name__).info(
+                "media_stage stage=queue elapsed_ms=%d", round(max(0, now - (queued_at or now)) * 1000)
+            )
             now = time.time()
             self.connection.execute(
                 "UPDATE jobs SET status='running',phase='prepare',attempts=attempts+1,updated_at=?,active_since=CASE WHEN active_since=0 THEN ? ELSE active_since END WHERE id=?",

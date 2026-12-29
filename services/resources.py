@@ -4,6 +4,7 @@ import asyncio
 import shutil
 import time
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -71,6 +72,43 @@ def metrics(directory: Path, root: Path = Path("/sys/fs/cgroup")) -> list[str]:
             if key in {"oom", "oom_kill", "usage_usec", "throttled_usec", "nr_throttled"} and value.isdigit():
                 values[key + "_total"] = int(value)
     return [f"threaddock_{key} {value}" for key, value in values.items()]
+
+
+# Large progressive inputs share one tmpfs. Release the download permit
+# early only once the remaining output bounds fit alongside the next job.
+_source_release = ContextVar("source_release", default=None)
+
+
+@asynccontextmanager
+async def source_permit(lock):
+    if lock is None:
+        yield
+        return
+    await lock.acquire()
+    held = True
+
+    def release():
+        nonlocal held
+        if held:
+            held = False
+            lock.release()
+
+    token = _source_release.set(release)
+    try:
+        yield
+    finally:
+        _source_release.reset(token)
+        release()
+
+
+def source_complete(directory, settings):
+    release = _source_release.get()
+    if release is None:
+        return
+    state = sample(directory)
+    needed = settings.max_download_bytes + 2 * settings.max_upload_bytes + 16 * 1024**2
+    if state.free >= needed and state.fraction < 0.6 and state.ram < 2 and state.io < 10:
+        release()
 
 
 class Governor:

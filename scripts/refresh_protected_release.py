@@ -112,6 +112,27 @@ def topology(model, release):
     return comparable
 
 
+def compatible_topology(old, previous, new, candidate):
+    before, after = topology(old, previous), topology(new, candidate)
+    if before == after:
+        return True
+    # The reviewed public worker adds one bounded lane for short requests.
+    # All other fields, including compute limits and mounts, must still match.
+    media = before["services"]["media"]
+    env = media.get("environment", {})
+    if (
+        previous.name not in REVIEWED_PREDECESSORS
+        or media.get("command") != ["--socket", "/run/media/public.sock"]
+        or env.get("MEDIA_SLOTS") != "1"
+        or env.get("MEDIA_COMPUTE_PROCESSES") != "1"
+        or env.get("MEDIA_PUBLIC_PREPARE_SOURCE_MB") != "256"
+    ):
+        return False
+    media["command"].append("--diagnostics")
+    env["MEDIA_SLOTS"] = "2"
+    return before == after
+
+
 def running(release, model, images, volume, restart_policy="unless-stopped"):
     ids = []
     for service in RUNTIME:
@@ -605,7 +626,7 @@ def refresh(
             set(old["services"]) == set(new_base["services"]) == {*RUNTIME, "caddy", "backup"},
             "Refresh requires the supported public-worker layout",
         )
-        require(topology(old, previous) == topology(new_base, candidate), "Runtime topology differs")
+        require(compatible_topology(old, previous, new_base, candidate), "Runtime topology differs")
         require_dormant(new_base)
         old = apify.runtime_model(old, apify.profile_directory(previous, protected))
         apify_directory = None if abort_before_write else apify.profile_directory(candidate, protected)

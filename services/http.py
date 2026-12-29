@@ -85,6 +85,13 @@ def response_error(status: int, headers: Mapping[str, str]) -> MediaError:
     )
 
 
+def transfer_window(received: int, total: int | None, elapsed: float) -> float:
+    """Grace for small bursts, then budget from the observed byte rate."""
+    if received <= 0 or elapsed <= 0 or not total or received >= total:
+        return 16.0
+    return max(12.0, 5 + 2 * (total - received) * elapsed / received)
+
+
 class PublicHttp:
     def __init__(self, *, download_timeout: float = 300):
         self.file_timeout = aiohttp.ClientTimeout(total=download_timeout, connect=8, sock_read=8)
@@ -200,7 +207,8 @@ class PublicHttp:
             raise
         finally:
             logger.info(
-                "media_stage stage=direct_http outcome=%s elapsed_ms=%d",
+                "media_stage stage=%s outcome=%s elapsed_ms=%d",
+                "file_download" if destination is not None else "metadata_http",
                 outcome,
                 round((time.monotonic() - started) * 1000),
             )
@@ -239,20 +247,28 @@ class PublicHttp:
                 if destination is not None
                 else nullcontext()
             )
-            with output as file:
-                if file is not None:
-                    temporary = Path(file.name)
-                async for chunk in response.content.iter_chunked(65536):
-                    size += len(chunk)
-                    if size > limit:
-                        raise MediaError(T.SERVICES_HTTP_SOURCE_TOO_LARGE, code="file_too_large")
-                    if budget is not None:
-                        budget.reserve(len(chunk))
-                        reserved += len(chunk)
-                    if file is None:
-                        body.extend(chunk)
-                    else:
-                        file.write(chunk)
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+            measured = 0
+            async with asyncio.timeout(16 if destination is not None else None) as progress:
+                with output as file:
+                    if file is not None:
+                        temporary = Path(file.name)
+                    async for chunk in response.content.iter_chunked(65536):
+                        size += len(chunk)
+                        if size > limit:
+                            raise MediaError(T.SERVICES_HTTP_SOURCE_TOO_LARGE, code="file_too_large")
+                        if budget is not None:
+                            budget.reserve(len(chunk))
+                            reserved += len(chunk)
+                        if file is None:
+                            body.extend(chunk)
+                        else:
+                            file.write(chunk)
+                            if size - measured >= 16384:
+                                now = loop.time()
+                                measured = size
+                                progress.reschedule(now + transfer_window(size, response.content_length, now - start))
             if size == 0:
                 raise MediaError(T.SERVICES_HTTP_EMPTY_FILE, code="empty_response", retryable=True)
             if temporary is not None:

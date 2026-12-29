@@ -85,14 +85,17 @@ class ComputeSlots:
 class _Slots:
     network: asyncio.Semaphore
     compute: ComputeSlots
+    light: asyncio.Semaphore | None
 
 
 _slots: ContextVar[_Slots | None] = ContextVar("process_slots", default=None)
 
 
 @contextmanager
-def process_limits(*, network: int, compute: int):
-    token = _slots.set(_Slots(asyncio.Semaphore(network), ComputeSlots(compute)))
+def process_limits(*, network: int, compute: int, overlap=False):
+    token = _slots.set(
+        _Slots(asyncio.Semaphore(network), ComputeSlots(compute), asyncio.Semaphore(1) if overlap else None)
+    )
     try:
         yield
     finally:
@@ -230,6 +233,7 @@ async def _run_process(
         if not watch_directory or not max_disk_bytes:
             raise ValueError("A progress timeout requires a bounded output directory")
         high_water = directory_size(watch_directory)
+        last_progress = asyncio.get_running_loop().time()
         poll = min(poll, progress_timeout / 4)
     flags = (
         {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
@@ -266,9 +270,15 @@ async def _run_process(
                         raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
                     # Reuse the disk guard. A rename, a rewrite or a heartbeat is
                     # not progress. Never move the outer download/request timers.
-                    if progress_timeout is not None and size - high_water >= 65536:
+                    if progress_timeout is not None and size - high_water >= 16384:
+                        now = asyncio.get_running_loop().time()
+                        # A slow but advancing transfer gets a wider idle window
+                        # than a stalled fast mirror. The outer deadline still wins.
+                        seconds_per_block = (now - last_progress) * 16384 / (size - high_water)
+                        window = min(progress_timeout, max(8, 4 * seconds_per_block))
                         high_water = size
-                        idle.reschedule(asyncio.get_running_loop().time() + progress_timeout)
+                        last_progress = now
+                        idle.reschedule(now + window)
                     await asyncio.wait(tasks, timeout=poll, return_when=asyncio.FIRST_EXCEPTION)
         stdout, stderr, returncode = await asyncio.gather(*tasks)
         if watch_directory and max_disk_bytes and directory_size(watch_directory) > max_disk_bytes:
@@ -295,7 +305,10 @@ async def run_process(
     slots = _slots.get()
     permit = nullcontext()
     if slots and resource == "compute":
-        permit = slots.compute.permit(estimate, timeout)
+        if slots.light and estimate.interactive:
+            permit = slots.light
+        else:
+            permit = slots.compute.permit(estimate, timeout)
     elif slots and resource == "network":
         permit = slots.network
     started = time.monotonic()

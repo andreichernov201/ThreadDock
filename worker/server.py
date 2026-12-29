@@ -2,8 +2,10 @@
 
 import asyncio
 import hashlib
+import logging
 import shutil
 import tempfile
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -21,7 +23,7 @@ from services.local_media import LocalMedia
 from services.media import MediaTools
 from services.preview import PREVIEW_BYTES, VIDEO_FORMATS, preview_command
 from services.processes import run_process
-from services.resources import Governor
+from services.resources import Governor, source_permit
 from worker.settings import WorkerSettings
 
 
@@ -144,6 +146,11 @@ class Server:
         self.settings = settings
         self.slot = asyncio.Semaphore(settings.slots)
         self.governor = Governor(settings.slots)
+        self.large_source = (
+            asyncio.Lock()
+            if settings.public_prepare_source_bytes > settings.max_download_bytes and settings.slots > 1
+            else None
+        )
         self.active = set()
         self.clients = set()
 
@@ -222,7 +229,15 @@ class Server:
                 )
 
     async def _lease(self, reader, writer, attempt, settings, op, params, streaming):
-        async with self.slot, self.governor.admit(Path(tempfile.gettempdir())) as limit:
+        queued = time.monotonic()
+        async with (
+            self.slot,
+            source_permit(self.large_source if op != "resolve" else None),
+            self.governor.admit(Path(tempfile.gettempdir())) as limit,
+        ):
+            logging.getLogger("services.media_stages").info(
+                "media_stage stage=worker_queue elapsed_ms=%d", round((time.monotonic() - queued) * 1000)
+            )
             if limit < settings.slots:
                 settings = replace(settings, threads=1)
             with tempfile.TemporaryDirectory(prefix="media-") as tmp:

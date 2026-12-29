@@ -100,6 +100,7 @@ def authorized_model(
     # The pair shares the existing 832 MiB envelope; this is a limit, not a workload result.
     require(int(public["mem_limit"]) == int(public["memswap_limit"]) == 832 * 1024**2)
     public["mem_limit"] = public["memswap_limit"] = str(416 * 1024**2)
+    public["environment"]["MEDIA_SLOTS"] = "1"
     worker = deepcopy(public)
     worker["command"] = ["--socket", AUTH_SOCKET, "--authorized"]
     worker["healthcheck"]["test"] = ["CMD", "python", "-m", "worker", *worker["command"], "--check"]

@@ -56,17 +56,19 @@ class RemoteMedia:
             raise MediaError(T.text("SERVICES_DELIVERY_PERMISSION_REVOKED"), code="permission_revoked")
         self.socket = settings.media_auth_socket if profile else settings.media_socket
         self.sockets = (self.socket,) if profile else (self.socket, *settings.extra_media_sockets)
-        self.cursor = 0
+        self.cursors = {}
         self.profile = profile
         self.limits = {key: getattr(settings, key) for key in wire.LIMITS}
         self.public_prepare_source_bytes = settings.public_prepare_source_bytes
         self.timeout = settings.request_timeout
         self.admission = admission
 
-    async def _connect(self, attempt: str):
+    async def _connect(self, attempt: str, op: str = "prepare"):
         # Only fail over before dispatch. Invalid handshakes fail closed.
-        start = self.cursor
-        self.cursor = (start + 1) % len(self.sockets)
+        # A short-link resolve followed by prepare must not send every
+        # expensive job to the same member of a two-node pool.
+        start = self.cursors.get(op, 0)
+        self.cursors[op] = (start + 1) % len(self.sockets)
         for offset in range(len(self.sockets)):
             path = self.sockets[(start + offset) % len(self.sockets)]
             try:
@@ -114,7 +116,7 @@ class RemoteMedia:
                     # Keep the optional paid route on its configured main worker.
                     reader, writer = await connect(self.socket, attempt, self.profile)
                 else:
-                    reader, writer = await self._connect(attempt)
+                    reader, writer = await self._connect(attempt, op)
                 try:
                     if source:
                         request["size"] = wire.file_size(source, self.limits["max_download_bytes"])
