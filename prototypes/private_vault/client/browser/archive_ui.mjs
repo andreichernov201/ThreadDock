@@ -118,7 +118,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   let summary, activeSearch = "", archiveComplete = false, omitted = false, searchDone = false;
   let chat = "";
   const pace = archivePacer();
-  const previews = galleryPreviews(pace, accessLost);
+  let previews;
   const origins = new Map();
   const copy = () => catalogs[locale()];
   const format = (options) => new Intl.DateTimeFormat(locale(), options);
@@ -553,9 +553,12 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       if (invalid) feed.replaceChildren(empty(c.VAULT_ARCHIVE_DATES));
       else showFeed(data);
     } else feed.replaceChildren();
-    previews.clear();
-    if (active === "gallery") showGallery(data);
-    else gallery.replaceChildren();
+    previews?.clear();
+    previews = undefined;
+    if (active === "gallery") {
+      previews = galleryPreviews(pace, accessLost, model.ordinaryMode);
+      showGallery(data);
+    } else gallery.replaceChildren();
     if (active === "stats") showStats(data);
     else stats.replaceChildren();
     if (selected && !data.events.some((event) => event.id === selected)) closeDetails();
@@ -729,7 +732,8 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   });
 
   function hide() {
-    previews.clear();
+    previews?.clear();
+    previews = undefined;
     stopScan();
     model?.lock();
     model = summary = undefined;
