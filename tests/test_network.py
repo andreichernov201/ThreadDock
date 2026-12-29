@@ -63,6 +63,49 @@ class NetworkTests(unittest.IsolatedAsyncioTestCase):
                 connect.assert_awaited_once_with("8.8.8.8", 443, family=socket.AF_INET)
                 dns.assert_awaited_once()
 
+    async def test_instagram_prefers_checked_ipv6_only_for_first_party_hosts(self):
+        v4, v6 = "8.8.8.8", "2606:4700:4700::1111"
+        for host, expected in (
+            ("www.instagram.com", v6),
+            ("i.instagram.com", v6),
+            ("instagram.com.example.org", v4),
+            ("api.apify.com", v4),
+        ):
+            with (
+                self.subTest(host=host),
+                patch.object(
+                    asyncio.get_running_loop(),
+                    "getaddrinfo",
+                    AsyncMock(return_value=[dns_answer(v4), dns_answer(v6, socket.AF_INET6)]),
+                ) as dns,
+                patch("services.network.asyncio.open_connection", AsyncMock(return_value=("r", "w"))) as dial,
+            ):
+                await SafeProxy.connect_public(host, 443)
+                dns.assert_awaited_once()
+                self.assertEqual(dial.await_args.args, (expected, 443))
+
+    async def test_instagram_ipv4_fallback_and_mixed_dns_rejection(self):
+        v4 = dns_answer("8.8.8.8")
+        v6 = dns_answer("2606:4700:4700::1111", socket.AF_INET6)
+        with (
+            patch.object(
+                asyncio.get_running_loop(),
+                "getaddrinfo",
+                AsyncMock(side_effect=[[v4, v6], [v4], [v6, dns_answer("127.0.0.1")]]),
+            ),
+            patch(
+                "services.network.asyncio.open_connection", AsyncMock(side_effect=[OSError(), ("r", "w"), ("r", "w")])
+            ) as dial,
+        ):
+            for _ in range(2):
+                self.assertEqual(await SafeProxy.connect_public("www.instagram.com", 443), ("r", "w"))
+            with self.assertRaises(UnsafeAddressError):
+                await SafeProxy.connect_public("www.instagram.com", 443)
+            self.assertEqual(
+                [call.kwargs["family"] for call in dial.await_args_list],
+                [socket.AF_INET6, socket.AF_INET, socket.AF_INET],
+            )
+
     async def test_stalled_dns_address_does_not_consume_the_connection_window(self):
         async def dial(ip, port, *, family):
             if family == socket.AF_INET6:

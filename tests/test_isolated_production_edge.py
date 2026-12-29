@@ -144,6 +144,21 @@ class ProtectedProductionEdgeTests(unittest.TestCase):
             ["egress"],
         )
 
+    def test_ipv6_network_is_exclusive_to_egress(self):
+        self.verify(self.production)
+        self.assertEqual(
+            [
+                role
+                for role, service in self.production["services"].items()
+                if "instagram-v6" in service.get("networks", {})
+            ],
+            ["egress"],
+        )
+        drift = deepcopy(self.production)
+        drift["networks"]["instagram-v6"]["enable_ipv4"] = True
+        with self.assertRaises(ValueError):
+            self.verify(drift)
+
     def test_isolated_https_preserves_old_certs_without_exposing_core(self):
         self.verify(self.production)
         self.assertIn("reverse_proxy bot:8080", (ROOT / "Caddyfile").read_text())

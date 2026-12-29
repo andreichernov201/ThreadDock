@@ -1,6 +1,9 @@
 # Apply after compose.isolated-candidate.yaml and compose.isolated-protected.yaml.
 # Render and verify before the maintenance window. The host cutover controls restart.
 services:
+  egress:
+    networks:
+      instagram-v6: {}
   bot:
     ports: !reset []
     networks:
@@ -58,3 +61,8 @@ networks:
   archive-ingress:
     internal: true
   edge-outbound: {}
+  instagram-v6:
+    enable_ipv4: false
+    enable_ipv6: true
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"

@@ -479,6 +479,8 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.send_video.assert_awaited_once()
         self.upstream.assert_awaited_once_with(REEL, "reel")
         self.assertEqual([url for url, _ in self.calls], [SHARE, EMBED, CDN_VIDEO])
+        for _, options in self.calls[:2]:
+            self.assertIn("aiohttp/", options["headers"]["User-Agent"])
         for _, options in self.calls:
             self.assertFalse(options["allow_redirects"])
             self.assertNotIn("Authorization", options["headers"])

@@ -15,6 +15,20 @@ def require(condition: bool) -> None:
         raise ValueError("Isolated production Compose policy refused")
 
 
+def add_egress_ipv6(model: dict) -> None:
+    network = "instagram-v6"
+    require(network not in model["networks"])
+    require(model["services"]["egress"]["networks"] == {"outbound": None})
+    model["services"]["egress"]["networks"][network] = {}
+    model["networks"][network] = {
+        "name": f"{model['name']}_{network}",
+        "enable_ipv4": False,
+        "enable_ipv6": True,
+        "driver_opts": {"com.docker.network.bridge.enable_icc": "false"},
+        "ipam": {},
+    }
+
+
 def check_production_edge(model: dict, protected: dict, *, domain: str, caddy_sha256: str, caddyfile: Path) -> None:
     """Compare with the already verified protected model rendered for the same project."""
     require(caddyfile.is_file() and not caddyfile.is_symlink())
@@ -29,6 +43,8 @@ def check_production_edge(model: dict, protected: dict, *, domain: str, caddy_sh
     require(all(service.get("restart") == "no" for service in protected["services"].values()))
 
     expected = deepcopy(protected)
+    if "instagram-v6" in model["networks"]:
+        add_egress_ipv6(expected)
     project = expected["name"]
     # Preserve the entire verified Core, worker and Backup definitions, except for routing.
     bot = expected["services"]["bot"]

@@ -21,6 +21,7 @@ from scripts import maintenance_snapshot
 from scripts.activate_protected_production import COMMIT_LABEL, MODEL_LABEL, _paths, compose_sha256
 from scripts.begin_protected_release import BASE, COMMIT, HEX, _directory, _file, _sync, _unique
 from scripts.check_web import check_public_app
+from scripts.isolated_production_edge import add_egress_ipv6
 from scripts.prepare_protected_production import PROJECT, HostPins, prepare_model
 from scripts.protected_cutover_fence import WRITES_ALLOWED, locked_cutover
 from scripts.release_images import compose_environment
@@ -114,6 +115,12 @@ def topology(model, release):
 
 def compatible_topology(old, previous, new, candidate):
     before, after = topology(old, previous), topology(new, candidate)
+    if "instagram-v6" in after.get("networks", {}) and "instagram-v6" not in before.get("networks", {}):
+        if previous.name not in REVIEWED_PREDECESSORS or before["services"]["egress"].get("networks") != {
+            "outbound": None
+        }:
+            return False
+        add_egress_ipv6(before)
     if before == after:
         return True
     # The reviewed public worker adds one bounded lane for short requests.
