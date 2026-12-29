@@ -285,11 +285,14 @@ class Server:
                     wire.check(wire.flag(params["apify"]) and settings.apify_enabled and not settings.profile)
                     link = normalize_url(wire.string(params.get("url"), 8192))
                     async with PublicHttp(download_timeout=settings.download_timeout) as http:
-                        verified, (start, end, used) = await _race(
+                        verified, (start, end, remaining_cents) = await _race(
                             Apify(http, settings).preflight(link), _watch_disconnect(reader)
                         )
                     await wire.send(
-                        writer, attempt, "reserve", {"url": verified[0].url, "start": start, "end": end, "used": used}
+                        writer,
+                        attempt,
+                        "reserve",
+                        {"url": verified[0].url, "start": start, "end": end, "remaining_cents": remaining_cents},
                     )
                     _, kind, decision = await wire.receive(reader, attempt)
                     wire.check(kind == "reserved" and decision == {})

@@ -15,7 +15,6 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
 
-from core.instagram_apify import APIFY_DAILY_MAX
 from scripts import isolated_production_apify as apify
 from scripts import maintenance_snapshot
 from scripts.activate_protected_production import COMMIT_LABEL, MODEL_LABEL, _paths, compose_sha256
@@ -270,12 +269,6 @@ if owners_raw and not (
     and len(set(owners)) == len(owners)
 ):
     raise SystemExit(1)
-daily = values.get('APIFY_DAILY_RUNS', '10')
-if not (
-    isinstance(daily, str) and re.fullmatch(r'[1-9][0-9]?', daily.strip())
-    and int(daily) <= globals().get('APIFY_DAILY_MAX', 20)
-):
-    raise SystemExit(1)
 print('protected-apify-config-active' if automatic else 'protected-dormant-config-ok')
 """
 
@@ -328,7 +321,7 @@ def offline_config_probe(image, user, source, target, script):
 
 
 def runtime_config_probe(allow_apify):
-    return f"ALLOW_APIFY = {allow_apify}; APIFY_DAILY_MAX = {APIFY_DAILY_MAX}\n" + DORMANT_PROBE
+    return f"ALLOW_APIFY = {allow_apify}\n" + DORMANT_PROBE
 
 
 def verify_runtime_config(model, core_env, directory=None):

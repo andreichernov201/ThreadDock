@@ -3,7 +3,6 @@ services:
   bot:
     environment:
       APIFY_ENABLED: ${APIFY_ENABLED:-true}
-      APIFY_DAILY_RUNS: ${APIFY_DAILY_RUNS:-10}
   media:
     environment:
       MEDIA_APIFY_SOCKET: /run/egress/apify.sock
