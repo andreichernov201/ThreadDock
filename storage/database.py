@@ -15,7 +15,7 @@ from pathlib import Path
 
 from core.errors import InvalidInlineTicket, QueueFull
 from core.fairness import RequesterRotation
-from core.instagram_apify import LOCAL_CENTS, validate_cycle
+from core.instagram_apify import validate_cycle
 from core.models import CHAT_TOOL_DOWNLOAD_PREFIX, CacheScope, Destination, Job, MediaBundle, RenderOptions
 from core.scheduling import DEFAULT_REQUEST_TIMEOUT, Candidate, Estimate
 from storage.business import BUSINESS_READY, BUSINESS_SCHEMA, BusinessDedup
@@ -227,69 +227,28 @@ class Database(BusinessDedup, ReplyStore):
         with self.connection:
             self.connection.execute("INSERT OR REPLACE INTO state VALUES (?, ?)", (key, value))
 
-    def reserve_apify_run(self, limit: int, *, billing=None, requester=0, code="") -> bool:
-        """Commit both guards before allowing a single external POST."""
-        now = time.time()
-        day = int(now // 86400)
+    def reserve_apify_run(self, *, billing, code: str) -> bool:
+        """Claim a post before the paid request, including uncertain outcomes."""
+        start, end, remaining = billing
+        validate_cycle(start, end, remaining, time.time())
+        if not code or not remaining:
+            return False
+        post = hashlib.sha256(f"{start}:post:{code}".encode()).hexdigest()
         with self.connection as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT value FROM state WHERE key='apify-budget-v1'").fetchone()
-            count = 0
-            if row is not None:
-                saved_day, count = map(int, row[0].split(":"))
-                if saved_day > day or count < 0:
-                    return False
-                if saved_day < day:
-                    count = 0
-            if billing is not None:
-                start, end, used = billing
-                validate_cycle(start, end, used, now)
-                if not code or requester <= 0:
-                    return False
-                saved = db.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()
-                ledger = json.loads(saved[0]) if saved else None
-                if ledger and (start < ledger["start"] or (start != ledger["start"] and start < ledger["end"])):
-                    return False
-                if not ledger or start != ledger["start"]:
-                    ledger = {"start": start, "end": end, "spent": 0, "posts": {}, "users": {}}
-                if ledger["end"] != end:
-                    return False
-                # Never credit a delayed provider reading, a lost response or a restart.
-                ledger["spent"] = max(ledger["spent"], used)
-
-                def digest(value):
-                    return hashlib.sha256(f"{start}:{value}".encode()).hexdigest()
-
-                user = digest(f"user:{requester}")
-                post = digest(f"post:{code}")
-                total, last, daily = ledger["users"].get(user, [0, day, 0])
-                if last < day:
-                    daily = 0
-                reason = "reserved"
-                if ledger["spent"] >= LOCAL_CENTS:
-                    reason = "cycle"
-                elif count >= limit:
-                    reason = "daily"
-                elif post in ledger["posts"]:
-                    reason = "duplicate"
-                elif daily >= 3 or total >= 50:
-                    reason = "fair_use"
-                else:
-                    ledger["spent"] += 1
-                    ledger["posts"][post] = 1
-                    ledger["users"][user] = [total + 1, day, daily + 1]
-                db.execute(
-                    "INSERT OR REPLACE INTO state VALUES ('apify-cycle-v2',?)",
-                    (json.dumps(ledger, separators=(",", ":")),),
-                )
-                logging.getLogger(__name__).info(
-                    "apify_budget remaining_cents=%d outcome=%s", LOCAL_CENTS - ledger["spent"], reason
-                )
-                if reason != "reserved":
-                    return False
-            if count >= limit:
+            saved = db.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()
+            ledger = json.loads(saved[0]) if saved else None
+            if ledger and start != ledger["start"] and start < ledger["end"]:
                 return False
-            db.execute("INSERT OR REPLACE INTO state VALUES ('apify-budget-v1', ?)", (f"{day}:{count + 1}",))
+            if not ledger or start != ledger["start"]:
+                ledger = {"start": start, "end": end, "posts": {}}
+            if ledger["end"] != end or post in ledger["posts"]:
+                return False
+            ledger["posts"][post] = 1
+            db.execute(
+                "INSERT OR REPLACE INTO state VALUES ('apify-cycle-v2',?)", (json.dumps(ledger, separators=(",", ":")),)
+            )
+        logging.getLogger(__name__).info("apify_budget remaining_cents=%d", remaining)
         return True
 
     def recover(self) -> int:

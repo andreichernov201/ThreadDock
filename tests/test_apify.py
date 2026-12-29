@@ -163,7 +163,7 @@ class ApifyPolicyTests(DatabaseFixture, unittest.TestCase):
             with self.subTest(item=item), self.assertRaises(MediaError):
                 first_party_items(embed(item).decode(), CODE, 10)
 
-    def test_atomic_last_cent_reopen_and_cycle_reset(self):
+    def test_atomic_same_post_and_cycle_reset(self):
         now = int(time.time())
         observation = (now - 10, now + 600, 499)
         gate = threading.Barrier(2)
@@ -172,48 +172,32 @@ class ApifyPolicyTests(DatabaseFixture, unittest.TestCase):
             db = Database(self.root / self.database_name, self.root)
             try:
                 gate.wait(timeout=5)
-                return db.reserve_apify_run(20, billing=observation, requester=user, code=str(user))
+                return db.reserve_apify_run(billing=observation, code=CODE)
             finally:
                 db.close()
 
         with ThreadPoolExecutor(2) as pool:
             self.assertEqual(sum(pool.map(run, [7, 8])), 1)
         reserve = self.database.reserve_apify_run
-        self.assertFalse(reserve(20, billing=(*observation[:2], 0), requester=9, code="new"))
+        self.assertFalse(reserve(billing=(*observation[:2], 0), code="new"))
         with patch("storage.database.time.time", return_value=now + 620):
-            self.assertTrue(reserve(20, billing=(now + 601, now + 900, 0), requester=9, code="new"))
+            self.assertTrue(reserve(billing=(now + 601, now + 900, 1), code="new"))
             with self.assertRaises(ValueError):
-                reserve(20, billing=observation, requester=9, code="old")
+                reserve(billing=observation, code="old")
 
-    def test_restart_unknown_post_and_fair_use(self):
+    def test_no_local_quota_and_restart_keeps_duplicate_guard(self):
         now = int(time.time())
-
-        def attempt(db, user, code):
-            return db.reserve_apify_run(20, billing=(now - 10, now + 500, 0), requester=user, code=code)
-
-        self.assertTrue(attempt(self.database, 1, CODE))
+        cycle = (now - 10, now + 500, 1)
+        for i in range(55):
+            self.assertTrue(self.database.reserve_apify_run(billing=cycle, code=str(i)))
         other = Database(self.root / self.database_name, self.root)
         self.addCleanup(other.close)
-        self.assertFalse(attempt(other, 2, CODE))
-        self.assertTrue(attempt(other, 1, "two"))
-        self.assertTrue(attempt(other, 1, "three"))
-        self.assertFalse(attempt(other, 1, "four"))
-        self.assertTrue(attempt(other, 2, "four"))
-        with self.assertRaises(ValueError):
-            billing(limits(0, 6))
+        self.assertFalse(other.reserve_apify_run(billing=cycle, code="54"))
+        self.assertTrue(other.reserve_apify_run(billing=cycle, code="55"))
+        from core.instagram_apify import LIMITS
 
-    def test_quota_survives_reopen_and_date_rollover(self):
-        with patch("storage.database.time.time", return_value=100 * 86400):
-            self.assertTrue(self.database.reserve_apify_run(1))
-            self.assertFalse(self.database.reserve_apify_run(1))
-            other = Database(self.root / self.database_name, self.root)
-            self.addCleanup(other.close)
-            self.assertFalse(other.reserve_apify_run(1))
-        with patch("storage.database.time.time", return_value=101 * 86400):
-            self.assertTrue(other.reserve_apify_run(1))
-            self.assertFalse(self.database.reserve_apify_run(1))
-        with patch("storage.database.time.time", return_value=99 * 86400):
-            self.assertFalse(other.reserve_apify_run(20))
+        self.assertEqual(LIMITS.unpack(billing(limits(0, 60)))[2], 6000)
+        self.assertEqual(LIMITS.unpack(billing(limits(4.999, 5)))[2], 1)
 
     def test_disabled_default_and_recheck_scopes(self):
         settings = replace(
@@ -282,7 +266,7 @@ class ApifyGatewayTests(unittest.IsolatedAsyncioTestCase):
         target = urlsplit(headers.splitlines()[0].split()[1].decode())
         self.assertEqual(target.path, ACTOR)
         params = parse_qs(target.query)
-        self.assertEqual(params["maxTotalChargeUsd"], ["0.01"])
+        self.assertNotIn("maxTotalChargeUsd", params)
         self.assertEqual(params["restartOnError"], ["false"])
         self.assertEqual(params["timeout"], ["20"])
         self.assertNotIn(TOKEN, target.query)
@@ -397,7 +381,6 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             media_socket=str(self.path),
             preview_socket=str(self.root / "preview.sock"),
             apify_enabled=True,
-            apify_daily_runs=1,
             chat_tools_enabled=True,
             chat_tools_owner_ids=frozenset({20}),
         )
@@ -582,7 +565,6 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.responses[EMBED] = _Response(200, "text/html", embed({"shortcode": CODE, "is_video": True}))
         self.upstream.return_value = (502, 0, b"")
         await self.fallback()
-        self.gateway._starts.clear()
         self.gateway._uncertain_until = 0
         await self.fallback(sender=30, chat_id=30, message_id=2)
         self.upstream.assert_awaited_once()

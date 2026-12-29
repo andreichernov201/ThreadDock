@@ -10,7 +10,6 @@ from dotenv import load_dotenv
 
 from core import image_policy
 from core import texts as T
-from core.instagram_apify import APIFY_DAILY_MAX
 from core.scheduling import DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT
 from services.chat_tools.commands import PREFIXES
 
@@ -114,7 +113,6 @@ class Settings:
     public_prepare_source_bytes: int = 0
     apify_enabled: bool = False
     apify_allowed_user_ids: frozenset[int] = frozenset()
-    apify_daily_runs: int = 10
     chat_tools_enabled: bool = False
     chat_tools_owner_ids: frozenset[int] = frozenset()
     chat_tools_test_owner_ids: frozenset[int] = frozenset()
@@ -186,8 +184,6 @@ class Settings:
             (self.apify_enabled or self.apify_allowed_user_ids) and self.media_mode != "isolated"
         ):
             raise ValueError("APIFY_ALLOWED_USER_IDS requires isolated media and positive user IDs")
-        if type(self.apify_daily_runs) is not int or not 1 <= self.apify_daily_runs <= APIFY_DAILY_MAX:
-            raise ValueError("Invalid APIFY_DAILY_RUNS")
         if self.media_mode not in {"local", "isolated"}:
             raise ValueError("Invalid MEDIA_MODE")
         if type(self.media_shared_slots) is not int or not 0 <= self.media_shared_slots <= 16:
@@ -316,7 +312,6 @@ def load_settings(*, require_token: bool = True) -> Settings:
         cookies_allowed_user_ids=_ids("COOKIES_ALLOWED_USER_IDS"),
         apify_enabled=_boolean("APIFY_ENABLED", bool(_ids("APIFY_ALLOWED_USER_IDS"))),
         apify_allowed_user_ids=_ids("APIFY_ALLOWED_USER_IDS"),
-        apify_daily_runs=_integer("APIFY_DAILY_RUNS", 10, maximum=APIFY_DAILY_MAX),
         tiktok_live_photos=_boolean("TIKTOK_LIVE_PHOTOS", True),
         groups_enabled=_ids("ALLOWED_GROUP_IDS"),
         business_enabled=_boolean("ENABLE_BUSINESS", True),

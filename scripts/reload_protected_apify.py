@@ -79,7 +79,7 @@ def reload(*, apply):
                     + apify.STAT_STAMP
                     + """
 import os
-if any(key in os.environ for key in ("APIFY_ENABLED", "APIFY_ALLOWED_USER_IDS", "APIFY_DAILY_RUNS", "APIFY_API_TOKEN", "APIFY_API_TOKEN_FILE")):
+if any(key in os.environ for key in ("APIFY_ENABLED", "APIFY_ALLOWED_USER_IDS", "APIFY_API_TOKEN", "APIFY_API_TOKEN_FILE")):
     raise SystemExit(1)
 print(*stamp(os.stat('/app/.env')))
 """

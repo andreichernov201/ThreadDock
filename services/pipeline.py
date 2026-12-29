@@ -260,15 +260,13 @@ class MediaPipeline:
             return RemoteMedia(self.settings, scope.cookie_profile, admission=self.admission)
         return self.executor
 
-    async def _instagram(self, executor, link, directory, render, requester, diagnostic):
+    async def _instagram(self, executor, link, directory, render, diagnostic):
         candidate = apify_link(link.url)
         if not candidate:
             raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="permission_revoked")
 
-        def reserve(code, start, end, used):
-            if not self.database.reserve_apify_run(
-                self.settings.apify_daily_runs, billing=(start, end, used), requester=requester, code=code
-            ):
+        def reserve(code, start, end, remaining_cents):
+            if not self.database.reserve_apify_run(billing=(start, end, remaining_cents), code=code):
                 raise MediaError(T.text("HANDLERS_APIFY_BUDGET"), code="apify_budget")
 
         try:
@@ -368,7 +366,6 @@ class MediaPipeline:
                                 link,
                                 directory,
                                 render,
-                                scope.subject if scope.apify else requester,
                                 scope.apify,
                             )
                         if executor is None:

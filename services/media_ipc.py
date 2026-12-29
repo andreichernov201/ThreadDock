@@ -134,14 +134,14 @@ class RemoteMedia:
                             continue
                         if kind == "reserve":
                             wire.check(reserve is not None and request.get("apify") is True)
-                            wire.fields(body, "url", "start", "end", "used")
+                            wire.fields(body, "url", "start", "end", "remaining_cents")
                             url = wire.string(body["url"], 256)
                             canonical = apify_link(url, shares=False)
                             original = request["url"]
                             wire.check(
                                 canonical and canonical.url == url and (original == url or "/share/" in original)
                             )
-                            reserve(post_code(url), body["start"], body["end"], body["used"])
+                            reserve(post_code(url), body["start"], body["end"], body["remaining_cents"])
                             reserve = None
                             await wire.send(writer, attempt, "reserved", {})
                             continue

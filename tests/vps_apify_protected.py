@@ -113,7 +113,6 @@ class ApifyTopologyTests(unittest.TestCase):
             os.environ["APIFY_ALLOWED_USER_IDS"] = "13"
             os.environ["APIFY_DAILY_RUNS"] = "3"
             settings = load_settings(require_token=False)
-            self.assertEqual(settings.apify_daily_runs, 3)
             request = SimpleNamespace(chat_id=13, requester_id=13, business_id=None)
             self.assertTrue(apify_allowed(settings, request))
             request.chat_id = -123
@@ -210,7 +209,6 @@ class ApifyTopologyTests(unittest.TestCase):
                 ("ENABLE_CHAT_TOOLS", "true"),
                 ("APIFY_API_TOKEN", "fixture-token"),
                 ("APIFY_ALLOWED_USER_IDS", "13,13"),
-                ("APIFY_DAILY_RUNS", "21"),
             ):
                 with patch.dict(core, {key: value}), self.assertRaises(SystemExit):
                     exec(refresh.DORMANT_PROBE, {"ALLOW_APIFY": True})
