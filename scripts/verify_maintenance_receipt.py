@@ -149,7 +149,12 @@ VAULT_REFRESH_SCHEMA = "threaddock-protected-vault-refresh-offsite-v2"
 VAULT_REFRESH_REPORT = "threaddock-protected-vault-refresh-verified-v2"
 ACCOUNT_VAULT_PREDECESSOR = "28ad580a4e5b5a9cd4ffbccd1990adeb1cffc56a"
 ACCOUNT_VAULT_PREDECESSORS = frozenset(
-    {ACCOUNT_VAULT_PREDECESSOR, "b0ded5d6012761bea3c4f7115356ad0361d2db2b", "21a72983c15d83f6a551d708db47a2982583a0ba"}
+    {
+        "0acb8002f09a3a9a3e18e36f497100b2064112b4",
+        ACCOUNT_VAULT_PREDECESSOR,
+        "b0ded5d6012761bea3c4f7115356ad0361d2db2b",
+        "21a72983c15d83f6a551d708db47a2982583a0ba",
+    }
 )
 
 

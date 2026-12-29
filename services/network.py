@@ -103,6 +103,11 @@ class SafeProxy:
     @staticmethod
     async def connect_public(host: str, port: int):
         addresses = await resolve_public_addresses(host, port)
+        # On dual-stack bridges libc may prefer IPv4 even when Instagram
+        # only serves anonymous public metadata over IPv6. Keep DNS order
+        # within each family and the ordinary IPv4 fallback on connect failure.
+        if host.lower() in {"instagram.com", "www.instagram.com", "i.instagram.com", "m.instagram.com"}:
+            addresses = sorted(addresses, key=lambda item: item[0] != socket.AF_INET6)
         last_error: OSError | None = None
         for index, (family, address) in enumerate(addresses):
             try:

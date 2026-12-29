@@ -169,7 +169,7 @@ class Apify:
             "proxy": self.http.proxy.url,
             "allow_redirects": False,
             "auto_decompress": False,
-            "headers": {"Accept-Encoding": "identity"},
+            "headers": {"Accept-Encoding": "identity", "User-Agent": aiohttp.http.SERVER_SOFTWARE},
             "timeout": PUBLIC_TIMEOUT,
         }
         try:
@@ -197,7 +197,7 @@ class Apify:
             "proxy": self.http.proxy.url,
             "allow_redirects": False,
             "auto_decompress": False,
-            "headers": {"Accept-Encoding": "identity"},
+            "headers": {"Accept-Encoding": "identity", "User-Agent": aiohttp.http.SERVER_SOFTWARE},
             "timeout": PUBLIC_TIMEOUT,
         }
         try:

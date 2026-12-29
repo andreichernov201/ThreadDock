@@ -35,7 +35,11 @@ class ProtectedRefreshTests(unittest.TestCase):
         previous = "2f99f4fa79a8b1c7b449608da7549879d8faf217"
         hotfix_base = "b0ded5d6012761bea3c4f7115356ad0361d2db2b"
         active = "21a72983c15d83f6a551d708db47a2982583a0ba"
-        self.assertEqual(refresh.REVIEWED_PREDECESSORS, {previous, current, hotfix_base, active})
+        deployed = "0acb8002f09a3a9a3e18e36f497100b2064112b4"
+        self.assertEqual(refresh.REVIEWED_PREDECESSORS, {previous, current, hotfix_base, active, deployed})
+        refresh.require_vault_checkpoint_pin(deployed, "b" * 64)
+        with self.assertRaises(ValueError):
+            refresh.require_vault_checkpoint_pin(deployed, None)
         refresh.require_vault_checkpoint_pin(active, "b" * 64)
         with self.assertRaises(ValueError):
             refresh.require_vault_checkpoint_pin(active, None)
