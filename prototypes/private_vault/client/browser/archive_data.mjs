@@ -1,17 +1,17 @@
-import { sourceChat } from "../timeline_entry.mjs";
+import { reportingKey, sourceChat } from "../timeline_entry.mjs";
 
 const categories = Object.freeze({
   edited: "edited",
   deleted: "deleted",
   unknown_deleted: "deleted",
   view_once: "view_once",
-  disappearing: "disappearing",
-  reply_media: "disappearing",
-  protected_media: "attachment",
+  disappearing: "view_once",
+  reply_media: "view_once",
+  protected_media: "view_once",
   profile: "profile",
 });
 
-export const archiveCategories = Object.freeze(["deleted", "edited", "view_once", "disappearing", "attachment", "profile"]);
+export const archiveCategories = Object.freeze(["deleted", "edited", "view_once", "profile"]);
 
 function currentCategory(version) {
   if (version.kind === "edit") return "edited";
@@ -80,8 +80,10 @@ export function archiveData(model) {
     }
     return [{ ...event, chat, category }];
   }).sort((a, b) => b.occurred_at - a.occurred_at ||
-    (b.source_event_id ?? 0) - (a.source_event_id ?? 0));
-  gallery.sort((a, b) => b.version.changed_at - a.version.changed_at);
+    (b.source_event_id ?? 0) - (a.source_event_id ?? 0) ||
+    (reportingKey(b.version)?.order ?? 0) - (reportingKey(a.version)?.order ?? 0));
+  gallery.sort((a, b) => b.version.changed_at - a.version.changed_at ||
+    (reportingKey(b.version)?.order ?? 0) - (reportingKey(a.version)?.order ?? 0));
   return { groups, events, chats, gallery, keywords };
 }
 

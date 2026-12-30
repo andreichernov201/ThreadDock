@@ -185,9 +185,9 @@ class ApifyPolicyTests(DatabaseFixture, unittest.TestCase):
             with self.assertRaises(ValueError):
                 reserve(billing=observation, code="old")
 
-    def test_no_local_quota_and_restart_keeps_duplicate_guard(self):
+    def test_free_cycle_reservations_survive_restart_and_lagging_account_balance(self):
         now = int(time.time())
-        cycle = (now - 10, now + 500, 1)
+        cycle = (now - 10, now + 500, 56)
         for i in range(55):
             self.assertTrue(self.database.reserve_apify_run(billing=cycle, code=str(i)))
         other = Database(self.root / self.database_name, self.root)
@@ -195,11 +195,13 @@ class ApifyPolicyTests(DatabaseFixture, unittest.TestCase):
         self.assertFalse(other.reserve_apify_run(billing=cycle, code="54"))
         self.assertTrue(other.reserve_apify_run(billing=cycle, code="55"))
         saved = other.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()
-        self.assertEqual(json.loads(saved[0])["remaining_cents"], 1)
+        self.assertEqual(json.loads(saved[0])["remaining_cents"], 56)
+        self.assertEqual(json.loads(saved[0])["available_cents"], 0)
+        self.assertFalse(other.reserve_apify_run(billing=(*cycle[:2], 500), code="56"))
         from core.instagram_apify import LIMITS
 
-        self.assertEqual(LIMITS.unpack(billing(limits(0, 60)))[2], 6000)
-        self.assertEqual(LIMITS.unpack(billing(limits(4.999, 5)))[2], 1)
+        self.assertEqual(LIMITS.unpack(billing(limits(0, 60)))[2], 500)
+        self.assertEqual(LIMITS.unpack(billing(limits(4.999, 5)))[2], 0)
 
     def test_disabled_default_and_recheck_scopes(self):
         settings = replace(
@@ -268,7 +270,7 @@ class ApifyGatewayTests(unittest.IsolatedAsyncioTestCase):
         target = urlsplit(headers.splitlines()[0].split()[1].decode())
         self.assertEqual(target.path, ACTOR)
         params = parse_qs(target.query)
-        self.assertNotIn("maxTotalChargeUsd", params)
+        self.assertEqual(params["maxTotalChargeUsd"], ["0.01"])
         self.assertEqual(params["restartOnError"], ["false"])
         self.assertEqual(params["timeout"], ["20"])
         self.assertNotIn(TOKEN, target.query)

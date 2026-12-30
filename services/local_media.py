@@ -6,10 +6,8 @@ from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from core import texts as T
 from core.errors import MediaError
 from core.models import Asset, CacheScope, MediaBundle, RenderOptions
-from services.cobalt import Cobalt, CobaltConnectionUnavailable, IncompletePicker, public_post
 from services.comments import TikTokComments
 from services.gallery import GalleryAdapter
 from services.http import PublicHttp
@@ -17,7 +15,6 @@ from services.instagram import InstagramEmbed, InstagramGalleryError, video_post
 from services.links import LinkError, VideoLink
 from services.media import MediaTools
 from services.media_stages import media_stage
-from services.processes import remove_directory
 from services.tiktok import PhotoModeError, TikTokPhotos
 from services.youtube_posts import YouTubePosts
 from services.ytdlp import YtDlpAdapter
@@ -46,9 +43,8 @@ def preserve_limits(error: MediaError) -> None:
 class LocalMedia:
     """Local extraction only. No cache, delivery, Telegram session or database."""
 
-    def __init__(self, settings, http: PublicHttp, *, cobalt: Cobalt | None = None):
+    def __init__(self, settings, http: PublicHttp):
         self.settings, self.http = settings, http
-        self.cobalt = cobalt
         self.tools = MediaTools(settings)
         self.video = YtDlpAdapter(settings)
         self.photos = TikTokPhotos(settings, http, self.tools)
@@ -57,10 +53,7 @@ class LocalMedia:
         self.comments = TikTokComments(http)
         self.youtube_posts = YouTubePosts(http, settings.max_photos)
 
-    async def resolve(self, link: VideoLink, *, prefer_cobalt: bool = True) -> VideoLink:
-        if prefer_cobalt and self.cobalt is not None and link.is_short and public_post(link):
-            # Leave native Instagram share links to Cobalt; do not make a second upstream request.
-            return link
+    async def resolve(self, link: VideoLink) -> VideoLink:
         if link.is_short_tiktok:
             return await self.comments.resolve(link)
         try:
@@ -97,49 +90,11 @@ class LocalMedia:
         bundle = None
         photo_error = None
         instagram_gallery = False
-        cobalt_count = 0
         if link.youtube_post_id:
             with media_stage("youtube_post", link.platform):
                 entries = await self.youtube_posts.entries(link)
                 return await gallery.render_entries(link, directory, entries)
-        if self.cobalt is not None and not scope.cookie_profile and (post := public_post(link)):
-            trial = directory / "cobalt"
-            trial.mkdir()
-            published = False
-            try:
-                with media_stage("instagram_cobalt", link.platform):
-                    async with self.cobalt as cobalt:
-                        entries = await cobalt.entries(post, settings.max_photos)
-                        cobalt_count = len(entries) if len(entries) > 1 else 0
-                        result = await gallery.render_entries(link, trial, entries, fetch=cobalt.download)
-                published = True
-                return result
-            except CobaltConnectionUnavailable:
-                if link.is_short:
-                    link = await self.resolve(link, prefer_cobalt=False)
-                    if link.is_live:
-                        raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
-                    instagram_video = video_post_id(link.url) is not None
-                logger.info("media_stage stage=instagram_cobalt_fallback code=source_temporary")
-            except MediaError as error:
-                # A concurrent album tunnel may have reported 429 before another failed.
-                preserve_limits(self.cobalt.cooldown or error)
-                if link.is_short or error.code in {
-                    "authentication",
-                    "instagram_share_login_required",
-                    "private",
-                    "restricted",
-                }:
-                    # For a share URL Cobalt already tried the redirect. Don't repeat it elsewhere.
-                    raise
-                if isinstance(error, IncompletePicker):
-                    cobalt_count = error.count
-                instagram_gallery = cobalt_count > 1
-                logger.info("media_stage stage=instagram_cobalt_fallback code=%s", error.code)
-            finally:
-                if not published:
-                    remove_directory(trial, directory)
-        if instagram_video and not instagram_gallery:
+        if instagram_video:
             try:
                 with media_stage("instagram_metadata", link.platform):
                     entries = await instagram.entries(link)
@@ -181,8 +136,6 @@ class LocalMedia:
                 try:
                     with media_stage("gallery", link.platform):
                         bundle = await gallery.download(link, directory)
-                        if cobalt_count > 1 and len(bundle.media or bundle.originals) != cobalt_count:
-                            raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="unavailable")
                 except MediaError as error:
                     preserve_limits(error)
                     logger.info("gallery_probe_failed platform=%s code=%s", link.platform, error.code)

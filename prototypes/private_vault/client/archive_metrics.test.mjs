@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { metricIndex, metrics, period } from "./browser/archive_metrics.mjs";
+import { archiveData, matchingEvents } from "./browser/archive_data.mjs";
 import { timelineVersion } from "./timeline_entry.mjs";
 
 const now = new Date(2026, 1, 7, 13);
@@ -117,4 +118,14 @@ test("calendar ranges include the final day and preserve local boundaries across
         if (previous === undefined) delete process.env.TZ;
         else process.env.TZ = previous;
     }
+});
+
+test("equal-second feed uses Telegram update order across the combined display category", () => {
+    const versions = [version(1, t, false, "x", 1), version(2, t - 1, true, "y", 2)];
+    const events = ["protected_media", "reply_media", "view_once"].map((kind, i) => ({
+        id: String(i), group_id: "g", kind, occurred_at: t, version: versions[i % 2],
+    }));
+    const data = archiveData({ snapshot: () => [{ id: "g", versions }], events: () => events });
+    assert.deepEqual(matchingEvents(data.events, { mode: "view_once" }).map(e => e.id), ["1", "0", "2"]);
+    assert.equal(data.events[0].kind, "reply_media");
 });

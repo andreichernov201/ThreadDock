@@ -1400,6 +1400,19 @@ class ServiceTests(ArchiveFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r[0] for r in rows], ["uncertain", "uncertain"])
         self.assertEqual(self.bot.send_message.await_count, 1)
 
+    async def test_partial_download_never_becomes_ready(self):
+        for size in (0, 4):
+            identifier = self.ingest(telegram_id=size + 1, media=[self.photo(size=size)], protected=True)
+            media = self.repo.message(10, identifier)["media"][0]["id"]
+
+            async def download(file_id, *, destination, expected=size, **kwargs):
+                destination.write(b"abc" if expected else b"")
+
+            self.bot.download.side_effect = download
+            await self.service._save_media({"kind": "media", "payload": {"media_id": media}}, self.repo.owner(10))
+            self.assertFalse(self.repo.media(10, media)["local_path"])
+            self.assertEqual(self.repo.media(10, media)["status"], "protected")
+
     async def test_protected_media_attempts_bot_api_download(self):
         identifier = self.ingest(media=[self.photo()], protected=True)
         media = self.repo.message(10, identifier)["media"][0]["id"]

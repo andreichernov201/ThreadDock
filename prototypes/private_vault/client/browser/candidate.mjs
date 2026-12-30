@@ -53,7 +53,51 @@ function mountCandidate(root) {
     locale: () => locale, accessLost, changed: () => timeline.refresh(),
   }) : null;
 
-  let pinTimer, lockStarted;
+  let pinTimer, lockStarted, suspended, graceTimer, activity;
+  let lastPing = performance.now();
+  function cancelGrace() {
+    clearTimeout(graceTimer);
+    suspended = undefined;
+    document.documentElement.classList.remove("archive-suspended");
+  }
+
+  async function renew() {
+    activity?.abort();
+    const pending = new AbortController();
+    activity = pending;
+    const session = login.session;
+    lastPing = performance.now();
+    try {
+      const result = await postVaultJSON("/api/private-vault/v2/activity", {
+        session, signal: AbortSignal.any([pending.signal, AbortSignal.timeout(8000)]),
+        data: { protocol: "threaddock.account.activity.v1", init_data: session.init_data },
+      });
+      if (pending.signal.aborted || ended || !Number.isSafeInteger(result.expires)) return false;
+      launch.expires = result.expires * 1000;
+      if (launch.expires <= Date.now()) return false;
+      clearTimeout(expiry);
+      expiry = setTimeout(accessLost, launch.expires - Date.now());
+      if (login.hasPin) scheduleLock();
+      return true;
+    } catch (error) {
+      if (!pending.signal.aborted && error instanceof VaultHTTPError &&
+        [401, 403, 423].includes(error.status)) accessLost();
+      return false;
+    } finally {
+      if (activity === pending) activity = undefined;
+    }
+  }
+
+  function interacted(event) {
+    if (event.type === "timeupdate" && event.target.paused) return;
+    if (!event.isTrusted || !account || !login || pin || operation || ended || document.hidden ||
+      suspended || activity || vault?.status().phase !== "ready") return;
+    if (performance.now() - lastPing >= Math.min(30000, login.autoLock * 400)) renew();
+  }
+  for (const name of ["pointerdown", "keydown", "wheel", "touchmove", "timeupdate"]) {
+    document.addEventListener(name, interacted, { passive: true, capture: true });
+  }
+
   function scheduleLock() {
     lockStarted = performance.now();
     clearTimeout(pinTimer);
@@ -165,6 +209,8 @@ function mountCandidate(root) {
   }
 
   function clearView() {
+    activity?.abort();
+    cancelGrace();
     historyTransfer?.cancel();
     privacy?.clear();
     pinPanel?.clear();
@@ -415,7 +461,17 @@ function mountCandidate(root) {
   // Only resume a previously visible account. Never replay a consent,
   // PIN, enrollment, transfer or explicit lock when a WebView returns.
   let resume = false;
-  function foregrounded() {
+  async function foregrounded() {
+    if (suspended && !document.hidden && !ended) {
+      const state = suspended;
+      if (state.checking) return;
+      state.checking = true;
+      const valid = Date.now() < state.until && Date.now() < launch.expires && await renew();
+      if (suspended !== state || ended) return;
+      if (valid && !document.hidden && Date.now() < state.until) return cancelGrace();
+      cancelGrace();
+      backgrounded();
+    }
     if (!resume || document.hidden || ended) return;
     resume = false;
     if (Date.now() >= launch.expires) return accessLost();
@@ -439,10 +495,22 @@ function mountCandidate(root) {
     render();
   }
 
+  function conceal() {
+    if (suspended) return;
+    if (!account || !login || login.hasPin || operation || vault?.status().phase !== "ready" ||
+      !timeline.canResume() || document.querySelector("dialog[open]")) return backgrounded();
+    document.documentElement.classList.add("archive-suspended");
+    suspended = { until: Date.now() + 60000 };
+    graceTimer = setTimeout(() => {
+      cancelGrace();
+      backgrounded();
+      if (!document.hidden) foregrounded();
+    }, 60000);
+  }
   globalThis.addEventListener("pagehide", backgrounded);
   globalThis.addEventListener("pageshow", foregrounded);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) backgrounded();
+    if (document.hidden) conceal();
     else foregrounded();
   });
 

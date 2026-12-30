@@ -20,6 +20,10 @@ DOCKER = ("/usr/bin/docker", "--host", "unix:///var/run/docker.sock")
 # Pass only the fixed health CLI schema across the container boundary.
 SCALARS = {
     "ready",
+    "context_probe_ok",
+    "context_percent",
+    "apify_remaining_cents",
+    "apify_reserved_posts",
     "heartbeat_age_seconds",
     "oldest_queued_seconds",
     "prepared_total",

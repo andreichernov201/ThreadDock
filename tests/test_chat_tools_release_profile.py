@@ -130,7 +130,7 @@ class ChatToolsReleaseProfileTests(unittest.TestCase):
                 change(bad)
                 check_overlay(base, bad, DIGEST)
 
-    def test_live_sized_host_rejects_independent_worker_and_cobalt_caps(self):
+    def test_live_sized_host_rejects_independent_worker_and_external_caps(self):
         _, expanded = model_fixture()
         for host in (1962, 2048, 2303):
             with self.subTest(host=host), self.assertRaisesRegex(ValueError, "at least 2304 MiB"):

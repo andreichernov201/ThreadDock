@@ -44,7 +44,6 @@ def base_model():
             "media": {
                 "environment": {
                     "MEDIA_EGRESS_SOCKET": "/run/egress/connect.sock",
-                    "MEDIA_COBALT_SOCKET": "/run/cobalt/api.sock",
                 },
                 "network_mode": "none",
                 "volumes": [gateway(True)],
@@ -52,7 +51,7 @@ def base_model():
             "egress": {
                 "image": "verified-gateway-image",
                 "user": apify.EGRESS_USER,
-                "environment": {"ENABLE_COBALT_EGRESS": "1"},
+                "environment": {},
                 "volumes": [gateway(False)],
             },
             "preview": {},
@@ -81,13 +80,11 @@ class ApifyTopologyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             apify.profile_directory(release, self.folder)
 
-    def test_only_egress_sees_secret_path_while_apify_and_cobalt_share_existing_worker(self):
+    def test_only_egress_sees_secret_path_while_apify_uses_existing_worker(self):
         base = base_model()
         updated = apify.runtime_model(base, self.directory)
         services = updated["services"]
         self.assertEqual(set(services), set(base["services"]))
-        self.assertEqual(services["media"]["environment"]["MEDIA_COBALT_SOCKET"], "/run/cobalt/api.sock")
-        self.assertEqual(services["egress"]["environment"]["ENABLE_COBALT_EGRESS"], "1")
         self.assertEqual(services["egress"]["environment"]["APIFY_API_TOKEN_FILE"], apify.TOKEN_MOUNT)
         self.assertEqual(
             services["egress"]["volumes"][-1],

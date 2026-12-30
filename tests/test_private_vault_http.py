@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlencode
 
-from aiohttp import ClientTimeout
+from aiohttp import ClientTimeout, web
 from aiohttp.test_utils import TestClient, TestServer
 
 from archive import private_vault_http as http
@@ -31,6 +31,20 @@ FIXTURE_KIND = http.RecipientKind.AGE_PQ
 OWNER = 10
 OTHER = 20
 PROD, TEST = telegram.TelegramEnvironment.PRODUCTION, telegram.TelegramEnvironment.TEST
+
+
+class LaunchBindingTests(unittest.TestCase):
+    def test_activity_is_bound_to_login_session_owner_and_exact_assertion(self):
+        vault = access.PrivateVaultHTTPAccess(SimpleNamespace(), bot_id=1, account_mode=True)
+        session = {"token_hash": token_hash("fixture"), "owner_id": OWNER}
+        deadline = int(time.time()) + 3600
+        vault.bind_launch("fixture", OWNER, "signed", deadline)
+        self.assertEqual(vault.launch_deadline(session, "signed"), deadline)
+        self.assertEqual(vault.launch_deadline(dict(session, token_hash=token_hash("other")), "signed"), 0)
+        with self.assertRaises(web.HTTPUnauthorized):
+            vault.launch_deadline(dict(session, owner_id=OTHER), "signed")
+        with self.assertRaises(web.HTTPUnauthorized):
+            vault.launch_deadline(session, "changed")
 
 
 class HttpFixture(ArchiveFixture, unittest.IsolatedAsyncioTestCase):

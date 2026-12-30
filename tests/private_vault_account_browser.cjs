@@ -110,7 +110,8 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     assert.ok(await audio.evaluate((node) => node.controls && node.paused));
     assert.ok(await other.locator("#vault-media").isHidden());
     await screenshot(other, "inline-audio");
-    await other.locator("#archive-vault-details").getByRole("button", { name: /synthetic-private-placeholder\.wav/ }).waitFor();
+    assert.equal(await other.locator("#archive-vault-details .attachment-title").textContent(), "synthetic-private-placeholder.wav");
+    assert.equal(await other.locator("#archive-vault-details .media-attachment").count(), 0);
     await other.locator("#archive-vault-details .record-toolbar button").click();
     assert.ok(await audio.evaluate((node) => node.paused && !node.hasAttribute("src")));
     await tab(other, "settings").click();
@@ -155,6 +156,18 @@ test("returning to Telegram reopens an unlocked archive within the original sign
     });
     const row = page.getByRole("button", {name: /Synthetic candidate visible history/});
     await row.waitFor();
+    const visibility = hidden => page.evaluate(hidden => {
+      Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+    await page.getByRole("button", { name: "Поиск", exact: true }).click();
+    await page.locator("#global-search").fill("Synthetic");
+    await visibility(true);
+    await row.waitFor({state: "hidden"});
+    await page.clock.fastForward(30000);
+    await visibility(false);
+    await row.waitFor();
+    assert.equal(await page.locator("#global-search").inputValue(), "Synthetic");
     const transition = type => page.evaluate(type => window.dispatchEvent(new Event(type)), type);
     await transition("pagehide");
     await row.waitFor({state: "detached"});
@@ -251,6 +264,12 @@ test("Vault authorization binds Telegram, CSRF, revocation and concurrent PIN at
       assert.equal((await post("auth", { init_data: await assertion(41, opt) })).status(), 401);
     }
     const owner = await session(a), stale = await session(a), other = await session(b);
+    const activity = "private-vault/v2/activity";
+    const ping = { protocol: "threaddock.account.activity.v1", init_data: a };
+    assert.equal((await post(activity, ping, owner)).status(), 200);
+    assert.equal((await post(activity, {...ping, init_data: b}, owner)).status(), 401);
+    assert.equal((await post(activity, ping, other)).status(), 423);
+    assert.equal((await post(activity, ping, {...owner, "X-CSRF-Token": ""})).status(), 403);
     const actions = "private-vault/v2/actions";
     const load = {protocol: "threaddock.account.actions.v1", init_data: a, section: "load", values: {}};
     assert.equal((await post(actions, load, {...owner, "X-CSRF-Token": ""})).status(), 403);

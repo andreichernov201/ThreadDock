@@ -245,6 +245,7 @@ def video_estimate(info: MediaInfo, *, transcode: bool) -> Estimate:
 
 class MediaTools:
     def __init__(self, settings: Settings, *, strategy: Strategy = Strategy.BALANCED):
+        self.render_nodes = None
         self.strategy = strategy
         self.settings = settings
         cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
@@ -445,6 +446,32 @@ class MediaTools:
     async def _render_video(
         self, source: Path, target: Path, directory: Path, info: MediaInfo, *, fit: bool, fraction: float
     ) -> str:
+        if self.render_nodes is not None and (fit or not info.copy_video) and not source.is_symlink():
+            plan = plan_quality(info, self.settings.max_upload_bytes, fraction, fit, self.strategy)
+            if await self.render_nodes.render(source, target, info, plan, self.settings.max_upload_bytes):
+                try:
+                    if _faststart_mp4(target, target.stat().st_size):
+                        result = await self.probe(target)
+                        if (
+                            result.copy_video
+                            and result.copy_audio
+                            and result.stream_count == 1 + bool(info.audio_codec)
+                            and bool(result.audio_codec) == bool(info.audio_codec)
+                            and abs(result.duration - info.duration) <= 0.5
+                            and result.video_duration + 0.5 >= info.video_duration
+                            and result.audio_duration + 0.5 >= info.audio_duration
+                            and 0 < result.width <= info.width
+                            and 0 < result.height <= info.height
+                        ):
+                            await self._verify_decode(
+                                target, directory, result, video=True, audio=bool(info.audio_codec)
+                            )
+                            return "remote_nvenc"
+                except (MediaError, OSError):
+                    pass
+                logger.info("media_stage stage=remote_render outcome=invalid")
+            # An interrupted or rejected transfer cannot become a Telegram result.
+            target.unlink(missing_ok=True)
         hardware = (
             self.settings.video_encoder == "h264_nvenc"
             and (fit or not info.copy_video)
@@ -565,6 +592,7 @@ class MediaTools:
                 verified,
                 video=not decoded and not fit and info.copy_video,
                 audio=not decoded
+                and encoder != "remote_nvenc"
                 and plan_quality(info, self.settings.max_upload_bytes, fraction, fit, self.strategy).copy_audio,
             )
             candidate.replace(target)

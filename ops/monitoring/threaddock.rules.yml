@@ -21,6 +21,12 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: A required ThreadDock worker is not healthy
+      - alert: ThreadDockArchiveCapacity
+        expr: (threaddock_context_percent >= 80 or threaddock_context_probe_ok == 0) and on(job, instance) threaddock:monitor_fresh
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: ThreadDock temporary archive is nearing capacity or cannot be measured
       - alert: ThreadDockQueueWaiting
         expr: threaddock_oldest_queued_seconds > 120 and on(job, instance) threaddock:monitor_fresh
         for: 5m

@@ -118,10 +118,26 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   let summary, activeSearch = "", archiveComplete = false, omitted = false, searchDone = false;
   let chat = "";
   const pace = archivePacer();
-  let previews;
+  let previews, galleryData, projection;
+  function currentData() {
+    if (!projection || projection.expires <= Date.now() / 1000) {
+      const data = archiveData(model);
+      projection = { data, expires: model.expiresSoonest() };
+      if (archiveComplete && !summary) {
+        const totals = metricIndex();
+        if (totals.collect(data, projection.expires)) summary = totals.result(true);
+      }
+    }
+    return projection.data;
+  }
   const origins = new Map();
   const copy = () => catalogs[locale()];
-  const format = (options) => new Intl.DateTimeFormat(locale(), options);
+  const formats = new Map();
+  function format(options) {
+    const key = locale() + JSON.stringify(options);
+    if (!formats.has(key)) formats.set(key, new Intl.DateTimeFormat(locale(), options));
+    return formats.get(key);
+  }
 
   function place(id, target) {
     const node = el(id);
@@ -176,7 +192,6 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     const c = copy();
     const label = {
       unknown_deleted: c.MESSAGE_DELETED, profile: c.PROFILE_CHANGED,
-      reply_media: c.REPLY_MEDIA, protected_media: c.PROTECTED_ATTACHMENT,
     };
     return Object.hasOwn(label, event.kind) ? label[event.kind] : c.EVENT_NAMES[event.category] ?? c.SERVICE_MESSAGE;
   }
@@ -215,7 +230,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     media.close();
     const leaveStats = active === "stats" && tab !== "stats";
     active = tab;
-    if (active === "settings") settings(archiveData(model).chats);
+    if (active === "settings") settings(currentData().chats);
     if (leaveStats && later) {
       const completed = summary;
       reset();
@@ -338,8 +353,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
         const view = model;
         previews.add(preview, attachment, signal => view.media(version.id, index, signal));
       }
-      if (available && protectedMedia) info.append(element("span", "badge media-tag", c.PROTECTED_ATTACHMENT));
-      if (ephemeral) info.append(element("span", "badge media-tag", c.MEDIA_EPHEMERAL));
+      if (ephemeral || (available && protectedMedia)) info.append(element("span", "badge media-tag", c.EVENT_NAMES.view_once));
       card.append(preview, info);
       return card;
     });
@@ -370,7 +384,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
 
   function showDetails(id) {
     if (request?.kind !== "feed") stopScan();
-    const data = archiveData(model);
+    const data = currentData();
     const event = data.events.find((item) => item.id === id);
     if (!event) return closeDetails();
     selected = id;
@@ -410,9 +424,18 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     else if (!event.version?.media?.length) content.append(element("p", "muted", c.UNKNOWN_MESSAGE));
     details.append(content);
     const preview = element("div", "record-preview");
-    function attachments(parent, version) {
+    const shown = new Set();
+    function attachments(parent, version, inline = -1) {
       version.media.forEach(({ filename, kind }, index) => {
+        const file = version.media[index];
+        const id = file.attachment_id ?? file.id;
+        if (id && shown.has(id)) return;
+        if (id && model.canPlay(version.id, index)) shown.add(id);
         const label = c.ATTACHMENT_TYPES[kind] ?? c.ATTACHMENT;
+        if (index === inline && version.media.length === 1) {
+          parent.append(element("strong", "attachment-title", filename || label));
+          return;
+        }
         const item = button(filename || label, "media-attachment", mediaIcons[kind] ?? kind);
         item.disabled = !model.canPlay(version.id, index);
         item.lastChild.append(element("small", "", label + " · " + (item.disabled ? c.MEDIA_UNAVAILABLE : c.SAVED)));
@@ -426,9 +449,9 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       });
     }
     if (current) {
-      attachments(content, current);
       // Never substitute a different revision for an unavailable attachment.
       const first = current.media.findIndex((_, i) => model.canPlay(current.id, i));
+      attachments(content, current, first);
       if (first >= 0) {
         content.append(preview);
         play(current, first, current.media[first].filename, preview);
@@ -491,7 +514,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
 
   function render() {
     if (!model) return;
-    const c = copy(), data = archiveData(model);
+    const c = copy(), data = currentData();
     title.textContent = c[tabs[active]];
     actions.replaceChildren();
     feedActions.replaceChildren();
@@ -553,12 +576,15 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       if (invalid) feed.replaceChildren(empty(c.VAULT_ARCHIVE_DATES));
       else showFeed(data);
     } else feed.replaceChildren();
-    previews?.clear();
-    previews = undefined;
-    if (active === "gallery") {
-      previews = galleryPreviews(pace, accessLost, model.ordinaryMode);
-      showGallery(data);
-    } else gallery.replaceChildren();
+    if (active !== "gallery" || galleryData !== data) {
+      previews?.clear();
+      previews = galleryData = undefined;
+      if (active === "gallery") {
+        galleryData = data;
+        previews = galleryPreviews(pace, accessLost, model.ordinaryMode);
+        showGallery(data);
+      } else gallery.replaceChildren();
+    }
     if (active === "stats") showStats(data);
     else stats.replaceChildren();
     if (selected && !data.events.some((event) => event.id === selected)) closeDetails();
@@ -581,6 +607,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   }
 
   function updatePage(page) {
+    projection = undefined;
     if (page.status === "loaded") {
       more = page.more;
       full = page.windowFull;
@@ -617,6 +644,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
 
   function advance() {
     if (!model.nextWindow()) return false;
+    projection = undefined;
     closeDetails();
     media.close();
     later = true;
@@ -664,6 +692,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   function reset() {
     stopScan();
     model.cancel();
+    projection = undefined;
     closeDetails();
     media.close();
     more = true;
@@ -682,11 +711,14 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     const query = search.value.trim();
     const continuing = kind === "search" && activeSearch === query && full;
     if (kind === "search" && !query) return;
-    if (continuing) {
+    const totals = kind === "stats" ? metricIndex() : null;
+    if (totals && full && !later && !omitted && model.canAdvanceWindow) {
+      // The first window has already been authenticated and decrypted.
+      if (!totals.collect(currentData(), model.expiresSoonest()) || !advance()) return;
+    } else if (continuing) {
       if (!advance()) return;
     } else reset();
     const running = start(kind);
-    const totals = kind === "stats" ? metricIndex() : null;
     let bound = false;
     if (kind === "search") activeSearch = query;
     try {
@@ -695,7 +727,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
         step(page, index) {
           updatePage(page);
           if (page.windowFull || !page.more) {
-            const data = archiveData(model);
+            const data = currentData();
             if (totals && !totals.collect(data, model.expiresSoonest())) {
               bound = true;
               return true;
@@ -708,14 +740,14 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
               full = archiveComplete = false;
             }
           }
-          if (index % 4 === 0) render();
+          if (!totals && index % 4 === 0) render();
         },
       });
       if (request !== running) return;
       if (result.page && result.page.status !== "loaded") updatePage(result.page);
       if (request !== running) return;
       if (totals && status !== "reset") {
-        if (result.incomplete && !bound) totals.collect(archiveData(model), model.expiresSoonest());
+        if (result.incomplete && !bound) totals.collect(currentData(), model.expiresSoonest());
         summary = totals.result(!result.incomplete && !bound && !omitted);
       }
       if (kind === "search") searchDone = !result.incomplete && !omitted;
@@ -736,7 +768,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     previews = undefined;
     stopScan();
     model?.lock();
-    model = summary = undefined;
+    model = summary = projection = galleryData = undefined;
     statsFilter = defaultFilters();
     clearTimeout(expiry);
     closeDetails();
@@ -773,6 +805,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     hide,
     refresh,
     updateState(state) { captureState = state; renderState(state); },
+    canResume: () => Boolean(model && active !== "settings" && !dialog.open),
     updateLock: render,
     openSettings: () => navigate("settings"),
   };

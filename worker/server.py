@@ -15,7 +15,6 @@ from core.errors import MediaError
 from core.models import RenderOptions
 from services import media_wire as wire
 from services.apify import Apify
-from services.cobalt import Cobalt
 from services.cookies import local_scope
 from services.http import PublicHttp
 from services.links import normalize_url
@@ -73,12 +72,7 @@ async def execute(settings: WorkerSettings, op: str, params: dict, directory: Pa
     link = normalize_url(wire.string(params.get("url"), 8192))
     wire.check(not link.is_live)
     async with PublicHttp(download_timeout=settings.download_timeout) as http:
-        cobalt = (
-            Cobalt(settings.cobalt_socket, settings.download_timeout)
-            if settings.cobalt_socket and not settings.profile
-            else None
-        )
-        media = LocalMedia(settings, http, cobalt=cobalt)
+        media = LocalMedia(settings, http)
         if op == "resolve":
             wire.check(link.is_short)
             if "apify" in params:

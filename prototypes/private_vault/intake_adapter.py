@@ -4,6 +4,7 @@ import asyncio
 import errno
 import hmac
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -56,9 +57,11 @@ TELEGRAM_FILE_ID = re.compile(r"[A-Za-z0-9_-]{1,512}")
 
 
 def _at_capacity(error: Exception) -> bool:
+    if isinstance(error, HiddenContextFull):
+        logging.getLogger(__name__).warning("private_archive_capacity limit=hidden_context")
+        return True
     return (
-        isinstance(error, HiddenContextFull)
-        or isinstance(error, OSError)
+        isinstance(error, OSError)
         and error.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}
         or isinstance(error, sqlite3.Error)
         and getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL

@@ -43,14 +43,14 @@ class LoggingTests(unittest.TestCase):
                 enable_media_diagnostics()
             loggers[1].info("raw transport text contains sensitive content")
             loggers[0].info("media_stage stage=video_prepare outcome=error")
-            loggers[1].info("media_stage stage=instagram_cobalt_fallback code=source_temporary")
+            loggers[1].info("media_stage stage=instagram_apify_fallback code=source_temporary")
         finally:
             for logger, (handlers, level, propagate) in zip(loggers, original, strict=True):
                 logger.handlers[:] = handlers
                 logger.setLevel(level)
                 logger.propagate = propagate
         self.assertIn("stage=video_prepare outcome=error", stream.getvalue())
-        self.assertIn("stage=instagram_cobalt_fallback code=source_temporary", stream.getvalue())
+        self.assertIn("stage=instagram_apify_fallback code=source_temporary", stream.getvalue())
         self.assertNotIn("sensitive content", stream.getvalue())
 
     def test_context_redaction_and_no_log_injection(self):

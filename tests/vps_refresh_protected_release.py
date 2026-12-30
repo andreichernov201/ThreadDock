@@ -30,6 +30,15 @@ class ProtectedRefreshTests(unittest.TestCase):
             "x-worker": {"image": image},
         }
 
+    def test_previous_socket_description_never_mutates_candidate(self):
+        model = {"services": {role: {"volumes": []} for role in ("media", "egress")}, "volumes": {}}
+        previous = refresh.predecessor_mounts(model)
+        self.assertEqual(len(previous["volumes"]), 2)
+        self.assertTrue(previous["services"]["media"]["volumes"][0]["read_only"])
+        self.assertFalse(model["volumes"])
+        with self.assertRaises(ValueError):
+            refresh.predecessor_mounts(previous)
+
     def test_account_vault_requires_independent_pin_from_exact_reviewed_predecessor(self):
         current = "28ad580a4e5b5a9cd4ffbccd1990adeb1cffc56a"
         previous = "2f99f4fa79a8b1c7b449608da7549879d8faf217"
@@ -37,6 +46,10 @@ class ProtectedRefreshTests(unittest.TestCase):
         active = "21a72983c15d83f6a551d708db47a2982583a0ba"
         deployed = "0acb8002f09a3a9a3e18e36f497100b2064112b4"
         instagram = "5c9746d09d7b12172954a076ce988f6dca3e4b6e"
+        gallery = "5dff12465abd16873d367a94ba86f74509eaabe8"
+        refresh.require_vault_checkpoint_pin(gallery, "b" * 64)
+        with self.assertRaises(ValueError):
+            refresh.require_vault_checkpoint_pin(gallery, None)
         account_limits = "94b6487a032f318ac3dd8402bfc552b40476eb8a"
         refresh.require_vault_checkpoint_pin(account_limits, "b" * 64)
         with self.assertRaises(ValueError):
@@ -45,7 +58,8 @@ class ProtectedRefreshTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             refresh.require_vault_checkpoint_pin(instagram, None)
         self.assertEqual(
-            refresh.REVIEWED_PREDECESSORS, {previous, current, hotfix_base, active, deployed, instagram, account_limits}
+            refresh.REVIEWED_PREDECESSORS,
+            {previous, current, hotfix_base, active, deployed, instagram, account_limits, gallery},
         )
         refresh.require_vault_checkpoint_pin(deployed, "b" * 64)
         with self.assertRaises(ValueError):
@@ -237,6 +251,7 @@ class ProtectedRefreshPublicationTests(unittest.TestCase):
                 manifest=self.manifest,
                 _authorization=lambda *args: (None, None),
                 prepare_model=self.model,
+                predecessor_mounts=lambda model: model,
                 require_reviewed_upgrade=lambda *_: None,
                 _paths=lambda *_: None,
                 wait_for_offsite=self.offsite,

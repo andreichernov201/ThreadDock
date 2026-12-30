@@ -15,7 +15,7 @@ from pathlib import Path
 
 from core.errors import InvalidInlineTicket, QueueFull
 from core.fairness import RequesterRotation
-from core.instagram_apify import validate_cycle
+from core.instagram_apify import FREE_CYCLE_CENTS, RUN_CENTS, validate_cycle
 from core.models import CHAT_TOOL_DOWNLOAD_PREFIX, CacheScope, Destination, Job, MediaBundle, RenderOptions
 from core.scheduling import DEFAULT_REQUEST_TIMEOUT, Candidate, Estimate
 from storage.business import BUSINESS_READY, BUSINESS_SCHEMA, BusinessDedup
@@ -244,6 +244,13 @@ class Database(BusinessDedup, ReplyStore):
                 ledger = {"start": start, "end": end, "posts": {}}
             if ledger["end"] != end or post in ledger["posts"]:
                 return False
+            # Provider observations may lag or overlap. Never release a reservation
+            # on a timeout, restart or later increase of the account spending limit.
+            ceiling = FREE_CYCLE_CENTS - len(ledger["posts"]) * RUN_CENTS
+            available = min(remaining, ceiling, ledger.get("available_cents", ceiling))
+            if available < RUN_CENTS:
+                return False
+            ledger["available_cents"] = available - RUN_CENTS
             ledger["posts"][post] = 1
             ledger["remaining_cents"] = remaining
             db.execute(

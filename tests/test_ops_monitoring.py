@@ -135,3 +135,23 @@ class LinuxHostOpsTest(unittest.TestCase):
         )
         with patch.object(monitor, "DOCKER", command):
             self.assertEqual(monitor.docker(), (1, "threaddock_ready 0\n"))
+
+
+class PanelTests(unittest.TestCase):
+    def test_only_fresh_known_numeric_fields_are_rendered(self):
+        from ops.panel import report
+
+        snapshot = """threaddock_monitor_collected_timestamp_seconds 100
+threaddock_ready 1
+threaddock_apify_remaining_cents 123
+threaddock_context_percent 90
+threaddock_jobs{queue="jobs",state="queued"} 3
+threaddock_unknown private_marker
+"""
+        view = report(snapshot, 150)
+        self.assertIn("1.23 USD", view)
+        self.assertIn("90%", view)
+        self.assertNotIn("private_marker", view)
+        self.assertNotIn("Core OK", report(snapshot, 281))
+        with self.assertRaises(ValueError):
+            report(snapshot + "threaddock_ready 0", 150)

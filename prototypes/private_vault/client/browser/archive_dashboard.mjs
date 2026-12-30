@@ -473,6 +473,7 @@ export function dashboard(root, index, data, filter, apply, c, lang, note) {
     totals.append(metric(c.STATS_ARCHIVE_TOTAL, current.events, prior.events));
     const kinds = node("ul", "dashboard-event-counts");
     for (const [key, title] of Object.entries(c.EVENT_NAMES)) {
+        if (key === "attachment" || key === "disappearing") continue;
         const n = current.kinds.get(key) ?? 0;
         const li = node("li"), label = node("span");
         label.append(

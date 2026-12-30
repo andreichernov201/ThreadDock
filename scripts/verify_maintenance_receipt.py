@@ -152,6 +152,7 @@ ACCOUNT_VAULT_PREDECESSORS = frozenset(
     {
         "0acb8002f09a3a9a3e18e36f497100b2064112b4",
         "5c9746d09d7b12172954a076ce988f6dca3e4b6e",
+        "5dff12465abd16873d367a94ba86f74509eaabe8",
         "94b6487a032f318ac3dd8402bfc552b40476eb8a",
         ACCOUNT_VAULT_PREDECESSOR,
         "b0ded5d6012761bea3c4f7115356ad0361d2db2b",

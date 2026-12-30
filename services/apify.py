@@ -306,5 +306,9 @@ class Apify:
             settings = replace(
                 self.settings, slideshow_seconds=render.photo_seconds, live_photo_limit=render.live_limit
             )
-            gallery = GalleryAdapter(settings, self.http, MediaTools(settings))
+            # Only verified public posts enter this branch. Other tools, including
+            # archive previews, authenticated downloads and uploads, get no node.
+            tools = MediaTools(settings)
+            tools.render_nodes = getattr(settings, "render_nodes", None)
+            gallery = GalleryAdapter(settings, self.http, tools)
             return await gallery.render_entries(link, directory, entries, fetch=self.download)

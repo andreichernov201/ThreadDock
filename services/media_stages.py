@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
-_PROVIDERS = {"instagram_apify", "instagram_cobalt", "instagram_metadata", "gallery", "video_extractor"}
+_PROVIDERS = {"instagram_apify", "instagram_metadata", "gallery", "video_extractor"}
 _recent = defaultdict(lambda: deque(maxlen=128))
 
 

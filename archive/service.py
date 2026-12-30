@@ -767,6 +767,8 @@ class ArchiveService:
         async def receive(output):
             writer = LimitedWriter(output, limit)
             await self.bot.download(media["file_id"], destination=writer, timeout=30 if urgent else 60)
+            if not writer.written or (media["size"] and media["size"] != writer.written):
+                raise OSError("Incomplete archive download")
             return writer.written
 
         if not self.protected:
@@ -778,8 +780,6 @@ class ArchiveService:
         # The plaintext descriptor has no directory entry and never touches the data volume.
         with self.scratch.reserve(limit), tempfile.TemporaryFile(dir=self.scratch.root) as output:
             size = await receive(output)
-            if not size or (media["size"] and media["size"] != size):
-                raise OSError("Incomplete archive download")
             ref = BlobRef(media["owner_id"], media["id"], size)
             await finish_io(self.protected.seal_partial, ref, output, partial)
             return size

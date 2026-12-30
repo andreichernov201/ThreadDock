@@ -17,10 +17,10 @@ class HiddenContextFull(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class HiddenContextBudget:
-    per_vault_objects: int = 1024
-    per_vault_bytes: int = 64 * MIB
-    all_vaults_objects: int = 8192
-    all_vaults_bytes: int = 256 * MIB
+    per_vault_objects: int = 8192
+    per_vault_bytes: int = 256 * MIB
+    all_vaults_objects: int = 32768
+    all_vaults_bytes: int = 1024 * MIB
 
     def __post_init__(self) -> None:
         if (

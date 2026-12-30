@@ -7,6 +7,7 @@ import os
 import signal
 import socket
 import uuid
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
 
@@ -66,7 +67,7 @@ async def main(args, *, diagnostics=False):
     if chat_tools and not args.offline:
         raise ValueError("Chat tools require the offline profile")
     if args.offline:
-        if args.authorized or os.getenv("MEDIA_EGRESS_SOCKET") or settings.cobalt_socket or settings.apify_enabled:
+        if args.authorized or os.getenv("MEDIA_EGRESS_SOCKET") or settings.apify_enabled:
             raise ValueError("Invalid offline profile")
         settings = replace(settings, profile=OFFLINE_CHAT if chat_tools else OFFLINE)
     if args.check:
@@ -89,19 +90,30 @@ async def main(args, *, diagnostics=False):
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
-    worker = Server(settings)
     os.umask(0o077)
-    with (
-        process_limits(
-            network=settings.network_processes,
-            compute=settings.compute_processes,
-            overlap=settings.slots == 2
-            and settings.compute_processes == 1
-            and settings.public_prepare_source_bytes > settings.max_download_bytes
-            and not settings.profile,
-        ),
-        bind(args.socket) as sock,
-    ):
+    async with AsyncExitStack() as stack:
+        if speed := getattr(args, "render_mbps", 0):
+            if args.offline or args.authorized or settings.profile or not settings.apify_enabled:
+                raise ValueError("Nodes require the isolated public source profile")
+            from services.render_nodes import RenderNodes
+
+            nodes = RenderNodes(speed)
+            bridge = stack.enter_context(bind(args.socket.with_name("render.sock")))
+            await stack.enter_async_context(await asyncio.start_unix_server(nodes.accept, sock=bridge))
+            stack.callback(nodes.close)
+            settings = replace(settings, render_nodes=nodes)
+        worker = Server(settings)
+        stack.enter_context(
+            process_limits(
+                network=settings.network_processes,
+                compute=settings.compute_processes,
+                overlap=settings.slots == 2
+                and settings.compute_processes == 1
+                and settings.public_prepare_source_bytes > settings.max_download_bytes
+                and not settings.profile,
+            )
+        )
+        sock = stack.enter_context(bind(args.socket))
         server = await asyncio.start_unix_server(worker.handle, sock=sock)
         try:
             await stop.wait()
@@ -120,6 +132,7 @@ if __name__ == "__main__":
         "--chat-tools", action="store_true", help="Enable chat conversion on a networkless offline worker"
     )
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--render-mbps", type=int, default=0)
     parser.add_argument("--diagnostics", action="store_true", help="Log public media stages without source links")
     try:
         args = parser.parse_args()

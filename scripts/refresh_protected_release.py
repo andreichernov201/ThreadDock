@@ -112,6 +112,39 @@ def topology(model, release):
     return comparable
 
 
+def predecessor_mounts(model):
+    """Reconstruct only the old Compose digest and pre-write rollback inputs.
+
+    Release 0.5.x included two optional socket mounts. Never apply this
+    descriptor to the new model or start a companion service.
+    """
+    result = deepcopy(model)
+    options = "size=1m,nr_inodes=32,uid=10003,gid=10001,mode=0750,nosuid,nodev,noexec"
+    for role, name, target, env, value in (
+        ("egress", "cobalt-egress", "/run/egress-cobalt", "ENABLE_COBALT_EGRESS", "1"),
+        ("media", "cobalt-api", "/run/cobalt", "MEDIA_COBALT_SOCKET", "/run/cobalt/api.sock"),
+    ):
+        service = result["services"][role]
+        require(name not in result["volumes"] and env not in service.get("environment", {}), "Unexpected old socket")
+        require(all(m["target"] != target for m in service["volumes"]), "Duplicate old mount")
+        result["volumes"][name] = {
+            "name": f"{PROJECT}_{name}",
+            "driver": "local",
+            "driver_opts": {"type": "tmpfs", "device": "tmpfs", "o": options},
+        }
+        service.setdefault("environment", {})[env] = value
+        service["volumes"].append(
+            {
+                "type": "volume",
+                "source": name,
+                "target": target,
+                "volume": {},
+                **({"read_only": True} if role == "media" else {}),
+            }
+        )
+    return result
+
+
 def compatible_topology(old, previous, new, candidate):
     before, after = topology(old, previous), topology(new, candidate)
     if "instagram-v6" in after.get("networks", {}) and "instagram-v6" not in before.get("networks", {}):
@@ -628,6 +661,8 @@ def refresh(
         )
         require(compatible_topology(old, previous, new_base, candidate), "Runtime topology differs")
         require_dormant(new_base)
+        if before in REVIEWED_PREDECESSORS:
+            old = predecessor_mounts(old)
         old = apify.runtime_model(old, apify.profile_directory(previous, protected))
         apify_directory = None if abort_before_write else apify.profile_directory(candidate, protected)
         new = apify.runtime_model(new_base, apify_directory)

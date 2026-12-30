@@ -61,7 +61,7 @@ with TemporaryDirectory() as directory:
 """,
             "services.local_media",
             "services.media",
-            "services.cobalt",
+            "services.apify",
             "services.gallery",
             "services.instagram",
             "services.tiktok",

@@ -160,6 +160,7 @@ export function galleryPreviews(pace, accessLost, ordinary = false) {
     }
   }
   const waiting = new Map(), active = new Map(), loaders = new WeakMap();
+  const visible = new Set();
   function pump() {
     while (!closed && active.size < 1 && waiting.size) {
       const [node, load] = waiting.entries().next().value;
@@ -167,7 +168,10 @@ export function galleryPreviews(pace, accessLost, ordinary = false) {
       const controller = new AbortController();
       active.set(node, controller);
       draw(node, load, controller).finally(() => {
-        if (active.get(node) === controller) active.delete(node);
+        active.delete(node);
+        if (!closed && controller.signal.aborted && visible.has(node) && !node.querySelector("canvas")) {
+          waiting.set(node, load);
+        }
         pump();
       });
     }
@@ -187,18 +191,20 @@ export function galleryPreviews(pace, accessLost, ordinary = false) {
   const observer = new IntersectionObserver(entries => {
     if (closed) return;
     for (const { target, isIntersecting } of entries) {
-      if (target.isConnected && isIntersecting && !active.has(target)) {
+      if (target.isConnected && isIntersecting) {
+        visible.add(target);
+        if (active.has(target)) continue;
         take(target);
         if (!target.querySelector("canvas")) waiting.set(target, loaders.get(target));
       } else if (!isIntersecting) {
         waiting.delete(target);
         active.get(target)?.abort();
-        active.delete(target);
+        visible.delete(target);
         retain(target);
       }
     }
     pump();
-  }, { rootMargin: ordinary ? "240px 0px" : "0px" });
+  }, { rootMargin: ordinary ? "240px 0px" : "120px 0px" });
   return {
     add(node, item, load) {
       if (!["image", "video"].includes(playableAttachmentKind(item.mime_type))) return;
@@ -212,6 +218,7 @@ export function galleryPreviews(pace, accessLost, ordinary = false) {
       recent.clear();
       bytes = 0;
       waiting.clear();
+      visible.clear();
       for (const controller of active.values()) controller.abort();
       active.clear();
     },

@@ -9,7 +9,7 @@ import ssl
 import stat
 from contextlib import suppress
 from datetime import UTC, datetime
-from decimal import ROUND_CEILING, Decimal, DecimalException
+from decimal import ROUND_FLOOR, Decimal, DecimalException
 from email.utils import parsedate_to_datetime
 from time import monotonic, time
 from urllib.parse import urlencode
@@ -21,7 +21,9 @@ from core.instagram_apify import (
     APIFY_REPLY,
     APIFY_RESTRICTIONS,
     APIFY_VISIBILITY,
+    FREE_CYCLE_CENTS,
     LIMITS,
+    RUN_CENTS,
     validate_cycle,
 )
 from services.network import SafeProxy
@@ -35,6 +37,7 @@ FIELDS = ",".join(
 )
 RESULTS = {
     "maxItems": 1,
+    "maxTotalChargeUsd": f"{RUN_CENTS / 100:.2f}",
     "timeout": APIFY_ACTOR_SECONDS,
     "restartOnError": "false",
     "forcePermissionLevel": "LIMITED_PERMISSIONS",
@@ -172,7 +175,8 @@ def billing(payload: bytes) -> bytes:
         and cost >= 0
     ):
         raise ValueError
-    remaining = int((max(Decimal(0), cap - cost) * 100).to_integral_value(rounding=ROUND_CEILING))
+    cap = min(cap, Decimal(FREE_CYCLE_CENTS) / 100)
+    remaining = int((max(Decimal(0), cap - cost) * 100).to_integral_value(rounding=ROUND_FLOOR))
     validate_cycle(start, end, remaining, time())
     return LIMITS.pack(start, end, remaining)
 

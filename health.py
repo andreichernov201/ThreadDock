@@ -1,6 +1,7 @@
 """Read-only readiness and local Prometheus textfile output. No public listener."""
 
 import argparse
+import json
 import math
 import sqlite3
 import time
@@ -20,6 +21,47 @@ STATES = {
 }
 
 
+def archive_pressure(directory: Path) -> list[str]:
+    """Expose the highest utilization only. No owner, record or content labels."""
+    path = directory / "private-vault/archive/sealed.sqlite3"
+    if not path.is_file():
+        return []
+    from archive.private_vault_retention import HiddenContextBudget
+
+    limits = HiddenContextBudget()
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as vault:
+            row = vault.execute("""
+                SELECT max(n),max(b),sum(n),sum(b) FROM (
+                    SELECT sum(objects) n,sum(size) b FROM (
+                        SELECT vault_id,objects,ciphertext_bytes AS size FROM private_vault_live_history WHERE retained=0
+                        UNION ALL SELECT vault_id,1,ciphertext_bytes FROM private_vault_hidden_cleanup
+                    ) GROUP BY vault_id
+                )
+            """).fetchone()
+    except sqlite3.Error:
+        return ["threaddock_context_probe_ok 0"]
+    capacities = (limits.per_vault_objects, limits.per_vault_bytes, limits.all_vaults_objects, limits.all_vaults_bytes)
+    pressure = max((value or 0) / limit for value, limit in zip(row, capacities, strict=True))
+    return ["threaddock_context_probe_ok 1", f"threaddock_context_percent {pressure * 100:.3f}"]
+
+
+def apify_metrics(db) -> list[str]:
+    row = db.execute("SELECT value FROM state WHERE key='apify-cycle-v2' AND length(value)<1048576").fetchone()
+    if not row:
+        return []
+    try:
+        data = json.loads(row[0])
+        balance, posts = data.get("available_cents", data["remaining_cents"]), data["posts"]
+        if not (data["start"] <= time.time() < data["end"]):
+            return []
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return []
+    if type(balance) is not int or not 0 <= balance < 10**19 or not isinstance(posts, dict):
+        return []
+    return [f"threaddock_apify_remaining_cents {balance}", f"threaddock_apify_reserved_posts {len(posts)}"]
+
+
 def inspect(path: Path, metrics: bool = False, *, cipher: SqlCipher | CoreKeys | None = None) -> tuple[bool, list[str]]:
     lines = []
     connection = (
@@ -34,6 +76,8 @@ def inspect(path: Path, metrics: bool = False, *, cipher: SqlCipher | CoreKeys |
         db.execute("SELECT id FROM jobs LIMIT 1")
         if metrics:
             lines.extend(resource_metrics(path.parent))
+            lines.extend(archive_pressure(path.parent))
+            lines.extend(apify_metrics(db))
             snapshot = db.execute("SELECT value FROM state WHERE key=? AND length(value)<4096", (KEY,)).fetchone()
             if ready and snapshot:
                 lines.extend(render(snapshot[0]))
