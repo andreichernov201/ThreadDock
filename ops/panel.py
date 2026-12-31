@@ -1,9 +1,11 @@
 """Private operator console. Read only the collector's numeric snapshot on stdin."""
 
+import argparse
+import subprocess
 import sys
 import time
 
-from ops.collect_metrics import CORE_SERIES, NUMBER, QUEUES
+from ops.collect_metrics import CORE_SERIES, NUMBER, QUEUES, WORKERS
 
 HOST = {
     "collected_timestamp_seconds",
@@ -14,6 +16,7 @@ HOST = {
     "backup_snapshot_timestamp_seconds",
     "restore_verified_timestamp_seconds",
 }
+HOST.update(f"{worker}_{field}" for worker in WORKERS for field in ("ready", "memory_bytes", "cpu_psi_percent"))
 ALLOWED = CORE_SERIES | {"threaddock_monitor_" + key for key in HOST}
 
 
@@ -52,6 +55,17 @@ def report(snapshot: str, now: int) -> str:
         f"Временный контекст {number('context_percent', '%')}    Проверка {flag('context_probe_ok')}",
         f"Apify    Лимит после резервов {number('apify_remaining_cents', ' USD', 100)}    "
         f"Зарезервировано публикаций {number('apify_reserved_posts')}",
+        f"Core   RAM {number('memory_current_bytes', ' МиБ', 2**20)}   "
+        f"Ожидание CPU {number('cpu_psi_percent', '%')}   OOM kill {number('oom_kill_total')}",
+    ]
+    for worker in WORKERS:
+        key = f"monitor_{worker}_"
+        if key + "ready" in values:
+            lines.append(
+                f"{worker:<8} {flag(key + 'ready')}   RAM {number(key + 'memory_bytes', ' МиБ', 2**20)}   "
+                f"Ожидание CPU {number(key + 'cpu_psi_percent', '%')}"
+            )
+    lines += [
         "",
         "Очереди         Ожидают   В работе   Отправка   Ошибки   Неясный исход",
     ]
@@ -68,11 +82,22 @@ def report(snapshot: str, now: int) -> str:
     for phase, label in (("prepare", "Подготовка"), ("deliver", "Доставка")):
         row = [number(f'phase_seconds{{phase="{phase}",quantile="{q}"}}', " с") for q in ("0.5", "0.95", "0.99")]
         lines.append(f"{label:<14} p50 / p95 / p99    " + " / ".join(row))
+    lines.append(
+        f"Подготовлено {number('prepared_total')}    Из кэша Telegram {number('telegram_hits_total')}    "
+        f"Повторы {number('retried_total')}"
+    )
     lines.append(f"Снимок {age('backup_snapshot')}    Проверка восстановления {age('restore_verified')}")
     return "\n".join(lines)
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    actions = {"pause": "stop", "resume": "start", "status": "is-active"}
+    parser.add_argument("--local-node", choices=tuple(actions))
+    args = parser.parse_args()
+    if args.local_node:
+        command = ["/usr/bin/systemctl", actions[args.local_node], "threaddock-render-node.service"]
+        raise SystemExit(subprocess.run(command, check=False).returncode)
     try:
         data = sys.stdin.buffer.read(16385)
         if len(data) > 16384:

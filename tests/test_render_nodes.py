@@ -1,5 +1,6 @@
 import asyncio
 import io
+import socket
 import tempfile
 import unittest
 from dataclasses import replace
@@ -27,13 +28,10 @@ class NodeTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.pool.close)
 
     async def connect(self):
-        server = await asyncio.start_unix_server(self.pool.accept, self.root / "node.sock")
-        self.addCleanup(server.close)
-        reader, writer = await asyncio.open_unix_connection(self.root / "node.sock")
+        local, peer = socket.socketpair()
+        self.pool.accept(*await asyncio.open_connection(sock=local))
+        reader, writer = await asyncio.open_connection(sock=peer)
         self.addCleanup(writer.close)
-        async with asyncio.timeout(2):
-            while not self.pool.idle:
-                await asyncio.sleep(0)
         return reader, writer
 
     async def test_unavailable_slow_or_compatible_never_offered(self):
@@ -53,24 +51,19 @@ class NodeTests(unittest.IsolatedAsyncioTestCase):
             tools = MediaTools(WorkerSettings())
             tools.render_nodes = nodes
             tools.ffmpeg = AsyncMock()
-            server = await asyncio.start_unix_server(nodes.accept, self.root / ("bridge" + str(len(result))))
-            async with server:
-                reader, writer = await asyncio.open_unix_connection(self.root / ("bridge" + str(len(result))))
-                async with asyncio.timeout(2):
-                    while not nodes.idle:
-                        await asyncio.sleep(0)
-                job = asyncio.create_task(
-                    tools._render_video(self.source, self.target, self.root, self.info, fit=True, fraction=0.9)
-                )
-                header = await asyncio.wait_for(reader.readexactly(HEADER.size), 2)
-                self.assertEqual(HEADER.unpack(header)[0], b"TDR1")
-                writer.write(b"+")
-                self.assertEqual(await reader.readexactly(self.source.stat().st_size), self.source.read_bytes())
-                writer.write(result)
-                writer.close()
-                self.assertEqual(await job, "libx264")
-                tools.ffmpeg.assert_awaited_once()
-                self.assertFalse(self.target.exists())
+            reader, writer = await self.connect()
+            job = asyncio.create_task(
+                tools._render_video(self.source, self.target, self.root, self.info, fit=True, fraction=0.9)
+            )
+            header = await asyncio.wait_for(reader.readexactly(HEADER.size), 2)
+            self.assertEqual(HEADER.unpack(header)[0], b"TDR1")
+            writer.write(b"+")
+            self.assertEqual(await reader.readexactly(self.source.stat().st_size), self.source.read_bytes())
+            writer.write(result)
+            writer.close()
+            self.assertEqual(await job, "libx264")
+            tools.ffmpeg.assert_awaited_once()
+            self.assertFalse(self.target.exists())
 
     def test_wire_rejects_bad_dimensions_or_busy_gpu_before_any_body(self):
         self.assertEqual(HEADER.format, render_node.HEADER.format)

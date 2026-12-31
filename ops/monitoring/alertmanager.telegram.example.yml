@@ -1,0 +1,20 @@
+# Dedicated instance. Mount the notification bot token and private chat ID separately.
+route:
+  receiver: discard
+  group_by: [alertname, severity]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - receiver: operator
+      matchers:
+        - 'alertname=~"ThreadDock(MetricsStale|CoreUnready|WorkerUnready|ArchiveCapacity|QueueWaiting|JobsFailed|HostMemoryLow|DataDiskLow|DeliveryUncertain|OffsiteBackupOld|RestoreDrillOld)"'
+receivers:
+  - name: discard
+  - name: operator
+    telegram_configs:
+      - bot_token_file: /etc/alertmanager/credentials/telegram
+        chat_id_file: /etc/alertmanager/credentials/chat
+        send_resolved: true
+        parse_mode: ""
+        message: '{{ if eq .Status "firing" }}Проблема{{ else }}Восстановлено{{ end }} · {{ .GroupLabels.alertname }}'

@@ -174,6 +174,20 @@ def host_memory() -> dict[str, int]:
     }
 
 
+def worker_load(ids: list[str], root: Path = Path("/sys/fs/cgroup")) -> dict[str, int | str]:
+    if len(ids) != 1 or not CONTAINER.fullmatch(ids[0]):
+        return {}
+    for directory in (root / "system.slice" / f"docker-{ids[0]}.scope", root / "docker" / ids[0]):
+        try:
+            memory = int((directory / "memory.current").read_text(encoding="ascii"))
+            pressure = (directory / "cpu.pressure").read_text(encoding="ascii")
+        except (OSError, ValueError):
+            continue
+        if match := re.match(r"some avg10=([0-9]+[.][0-9]+) ", pressure):
+            return {"memory_bytes": memory, "cpu_psi_percent": match[1]}
+    return {}
+
+
 def collect(project: str, workers: tuple[str, ...], receipts: Path | None, now: int) -> dict[str, str | int]:
     samples: dict[str, str | int] = {
         "threaddock_monitor_collected_timestamp_seconds": now,
@@ -191,7 +205,13 @@ def collect(project: str, workers: tuple[str, ...], receipts: Path | None, now: 
     except (OSError, ValueError, subprocess.SubprocessError):
         return samples
     if workers:
-        samples["threaddock_monitor_workers_ready"] = int(all(worker_healthy(services[name]) for name in workers))
+        healthy = {name: worker_healthy(services[name]) for name in workers}
+        samples["threaddock_monitor_workers_ready"] = int(all(healthy.values()))
+        for name, ready in healthy.items():
+            prefix = f"threaddock_monitor_{name}_"
+            samples[prefix + "ready"] = int(ready)
+            for key, value in worker_load(services[name]).items():
+                samples[prefix + key] = value
     if len(services["bot"]) == 1:
         try:
             samples.update(

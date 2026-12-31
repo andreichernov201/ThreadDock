@@ -155,3 +155,23 @@ threaddock_unknown private_marker
         self.assertNotIn("Core OK", report(snapshot, 281))
         with self.assertRaises(ValueError):
             report(snapshot + "threaddock_ready 0", 150)
+
+    def test_worker_load_and_control_have_fixed_targets(self):
+        from ops import panel
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ident = "a" * 64
+            group = root / "system.slice" / f"docker-{ident}.scope"
+            group.mkdir(parents=True)
+            (group / "memory.current").write_text("1048576")
+            (group / "cpu.pressure").write_text("some avg10=2.50 avg60=0.01 total=100")
+            self.assertEqual(monitor.worker_load([ident], root), {"memory_bytes": 1048576, "cpu_psi_percent": "2.50"})
+            self.assertEqual(monitor.worker_load([ident, ident], root), {})
+        with (
+            patch.object(sys, "argv", ["panel", "--local-node", "pause"]),
+            patch.object(panel.subprocess, "run") as run,
+        ):
+            with self.assertRaises(SystemExit):
+                panel.main()
+            run.assert_called_once_with(["/usr/bin/systemctl", "stop", "threaddock-render-node.service"], check=False)
