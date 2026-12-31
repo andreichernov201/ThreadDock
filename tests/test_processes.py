@@ -212,7 +212,9 @@ class ProcessTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             with (
                 self.subTest(pressure=pressure),
                 process_limits(network=1, compute=1),
-                patch("services.processes.asyncio.create_subprocess_exec", side_effect=OSError(pressure, "test")) as spawn,
+                patch(
+                    "services.processes.asyncio.create_subprocess_exec", side_effect=OSError(pressure, "test")
+                ) as spawn,
             ):
                 # Check errno mapping and permit release, not subsecond scheduling latency.
                 for attempt in range(1, 3):

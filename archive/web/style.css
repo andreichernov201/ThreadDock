@@ -44,6 +44,7 @@
   --space-5: 24px;
   font: 14px/1.5 Onest, system-ui, sans-serif;
   color-scheme: dark;
+  touch-action: pan-x pan-y;
 }
 * {
   box-sizing: border-box;
@@ -2245,6 +2246,7 @@ dialog[open] {
     var(--safe-top) - var(--safe-bottom));
   overflow: auto;
   overscroll-behavior: contain;
+  touch-action: pan-x pan-y;
   margin: auto;
 }
 .setting-footer,
@@ -3552,7 +3554,7 @@ html.archive-reconnecting .archive-reconnect {
 [data-account] .vault-archive-shell {
   user-select: none;
   -webkit-user-select: none;
-  touch-action: manipulation;
+  touch-action: pan-x pan-y;
 }
 [data-account] .vault-archive-shell :is(pre, input, textarea, .diff-row, .event-text, .attachment-title) {
   user-select: text;
@@ -3671,7 +3673,7 @@ html.archive-reconnecting .archive-reconnect {
   content-visibility: visible;
 }
 [data-account] .vault-archive-shell :is(.record-content,.archive-media-stage,#vault-media) img {
-  touch-action: pan-x pan-y pinch-zoom;
+  touch-action: pan-x pan-y;
 }
 [data-account] .vault-archive-shell :is(.record-header h2,.record-details dd,.version-text,.media-info strong) {
   user-select: text;

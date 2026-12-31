@@ -12,8 +12,8 @@ async function accountFixture() {
     ? { executablePath: process.env.VAULT_CHROMIUM }
     : { channel: "chromium" });
   const storage = new Map(), sent = [];
-  async function open(width, beforeLaunch) {
-    const page = await browser.newPage({ viewport: { width, height: 812 }, locale: "ru" });
+  async function open(width, beforeLaunch, extra = {}) {
+    const page = await browser.newPage({ viewport: { width, height: 812 }, locale: "ru", ...extra });
     page.setDefaultTimeout(7500);
     page.on("request", (req) => sent.push(req.postData() || ""));
     await page.exposeFunction("bridge", ({ method, params }) => {
@@ -1034,14 +1034,30 @@ test("gallery previews cover their tiles, sensitive media share a label and iden
     await first.close();
     await server.send({op:"visual-media",owner:41});
     await server.send({op:"prepared-thumbnail",owner:41});
-    const page = await open(320);
+    const page = await open(320, undefined, { isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+    const touch = await page.context().newCDPSession(page);
+    async function pinch(directions) {
+      for (const distances of directions) {
+        const points = distance => [{ x: 160 - distance, y: 260, id: 1 }, { x: 160 + distance, y: 260, id: 2 }];
+        await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: points(distances[0]) });
+        for (const distance of distances.slice(1)) {
+          await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: points(distance) });
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await new Promise(resolve => setTimeout(resolve, 150));
+        assert.equal(await page.evaluate(() => visualViewport.scale), 1);
+      }
+    }
+    const meta = await page.locator('meta[name=viewport]').getAttribute("content");
+    assert.match(meta, /minimum-scale=1, maximum-scale=1, user-scalable=no/);
     const feed = page.locator("#archive-vault-feed");
     await page.getByRole("button", {name:/Identical visible edit/}).click();
     const details = page.locator("#archive-vault-details");
     assert.equal(await details.locator(".version").count(), 0);
     await details.locator(".record-toolbar button").click();
     await page.locator('[data-mode="view_once"]').click();
-    assert.match(await page.locator('[data-mode="view_once"]').innerText(), /Защищённые и одноразовые/);
+    assert.match(await page.locator('[data-mode="view_once"]').innerText(), /View-once/);
     assert.equal(await feed.locator(".event-row").count(), 2);
     await tab(page,"gallery").click();
     const live = page.locator('.media-preview[aria-label="Live Photo"]');
@@ -1059,14 +1075,26 @@ test("gallery previews cover their tiles, sensitive media share a label and iden
     }
     for (const filename of ["protected.jpg","once.jpg"]) {
       const card = page.locator(".media-card").filter({has:page.locator(`.media-preview[aria-label="${filename}"]`)});
-      assert.deepEqual(await card.locator(".media-tag").allTextContents(),["Защищённые и одноразовые"]);
+      assert.deepEqual(await card.locator(".media-tag").allTextContents(),["View-once"]);
       assert.equal(await card.locator(".media-preview img").count(),0);
     }
+    await page.setViewportSize({width:320,height:450});
+    await page.evaluate(() => window.scrollTo(0, 0));
+    // A real one-finger scroll must remain available, unlike pinch zoom.
+    await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{x:160,y:300,id:1}] });
+    for (const y of [265, 225, 185, 140, 100]) {
+      await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{x:160,y,id:1}] });
+    }
+    await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await page.waitForFunction(() => window.scrollY > 0);
     await page.setViewportSize({width:320,height:812});
+    await pinch([[30,40,50,60,70,80,90,100], [100,90,80,70,60,50,40,30]]);
     await live.click();
     const video = page.locator("#vault-media video");
     await video.waitFor({state:"attached"});
     assert.match(await video.getAttribute("poster"), /^blob:/);
+    assert.ok(await video.evaluate(element => element.controls));
+    await pinch([[30,40,50,60,70,80,90,100], [100,90,80,70,60,50,40,30]]);
     await page.waitForFunction(()=>{
       const v=document.querySelector("#vault-media video");
       return v?.readyState>=2 && v.videoWidth===160 && getComputedStyle(v).visibility==="visible";
