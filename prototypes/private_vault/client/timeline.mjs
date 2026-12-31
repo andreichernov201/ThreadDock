@@ -248,7 +248,7 @@ export async function openPrivateTimeline(
         lock();
         return { status: "locked" };
       }
-      if (accountWindow && error instanceof TimelineRateLimited) return { status: "rate_limited" };
+      if (accountWindow && error instanceof TimelineRateLimited) return { status: "rate_limited", retryAfter: error.retryAfter };
       if (error instanceof TimelineWindowExpired) {
         clearWindow();
         return { status: "reset" };

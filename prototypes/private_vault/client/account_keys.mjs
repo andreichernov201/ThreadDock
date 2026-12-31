@@ -1,6 +1,6 @@
 import { decodePrivateKeyset, encodePrivateKeyset } from "./private_keyset.mjs";
 import { parseEnvelope, publicKeyFingerprint } from "./vault_wire.mjs";
-import { postVaultJSON } from "./vault_http.mjs";
+import { postVaultJSONAfterAdmission } from "./vault_http.mjs";
 
 const pending = new Map();
 
@@ -75,7 +75,7 @@ export function telegramAccount(session) {
     const binding = accountBinding(context, recipients);
     const key = "td1_" + await publicKeyFingerprint(binding);
     const data = { protocol: "threaddock.account.v1", init_data: session.init_data };
-    const reply = await postVaultJSON("/api/private-vault/v2/account", { session, data, signal });
+    const reply = await postVaultJSONAfterAdmission("/api/private-vault/v2/account", { session, data, signal });
     if (!/^[0-9a-f]{64}$/.test(reply.wrap) || reply.owner !== owner_id) throw new Error();
     const raw = Uint8Array.from(reply.wrap.match(/../g), (b) => parseInt(b, 16));
     const aes = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);

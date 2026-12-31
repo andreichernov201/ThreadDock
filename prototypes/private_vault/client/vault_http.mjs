@@ -69,7 +69,7 @@ export async function postVaultJSONAfterAdmission(path, options) {
   const { signal } = options;
   let remaining = 15;
   for (let attempt = 0; ; attempt++) {
-    signal.throwIfAborted();
+    signal?.throwIfAborted();
     try {
       return await postVaultJSON(path, options);
     } catch (error) {
@@ -77,16 +77,16 @@ export async function postVaultJSONAfterAdmission(path, options) {
           || error.retryAfter > remaining || attempt >= 3) throw error;
       remaining -= error.retryAfter;
       await new Promise((resolve, reject) => {
-        signal.throwIfAborted();
+        signal?.throwIfAborted();
         const abort = () => {
           clearTimeout(timer);
           reject(signal.reason);
         };
         const timer = setTimeout(() => {
-          signal.removeEventListener("abort", abort);
+          signal?.removeEventListener("abort", abort);
           resolve();
         }, error.retryAfter * 1000);
-        signal.addEventListener("abort", abort, { once: true });
+        signal?.addEventListener("abort", abort, { once: true });
       });
     }
   }

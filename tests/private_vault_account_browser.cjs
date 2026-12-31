@@ -713,13 +713,35 @@ test("standard mode requires confirmation, warms only ordinary rows and clears o
     // previous page's polling/refresh jobs after its assertions are complete.
     await page.close();
     const responses = [];
-    async function reopen() {
-      const view = await open(390, async p => p.route("**/timeline/page", async route => {
-        const response = await route.fetch();
-        responses.push(await response.json());
-        await route.fulfill({response});
-      }));
-      await view.getByRole("button", {name:/Synthetic candidate visible history/}).waitFor();
+    async function reopen(denyStartup = false) {
+      const paths = ["/api/auth", "/api/private-vault/v2/status", "/api/private-vault/v2/account", "/api/private-vault/v2/timeline/page"];
+      const denied = new Set(), accepted = new Set();
+      function denyFirst(route, path) {
+        if (!denyStartup || denied.has(path)) return false;
+        denied.add(path);
+        return route.fulfill({ status: 429, headers: { "Retry-After": "1" }, body: "" });
+      }
+      const view = await open(390, async p => {
+        p.on("response", response => {
+          const path = new URL(response.url()).pathname;
+          if (paths.includes(path) && response.status() === 200) accepted.add(path);
+        });
+        if (denyStartup) for (const path of paths.slice(0, -1)) {
+          await p.route("**" + path, route => denyFirst(route, path) || route.continue());
+        }
+        await p.route("**/timeline/page", async route => {
+          const rejection = denyFirst(route, paths.at(-1));
+          if (rejection) return rejection;
+          const response = await route.fetch();
+          if (response.status() === 200) responses.push(await response.json());
+          await route.fulfill({response});
+        });
+      });
+      await view.getByRole("button", {name:/Synthetic candidate visible history/}).waitFor({timeout:30000});
+      if (denyStartup) {
+        assert.deepEqual(denied, new Set(paths));
+        assert.deepEqual(accepted, new Set(paths));
+      }
       return view;
     }
     const warm = await reopen();
@@ -772,7 +794,7 @@ test("standard mode requires confirmation, warms only ordinary rows and clears o
     // the WebView; background refreshes may already be fetching another page.
     await warm.unrouteAll({ behavior: "wait" });
     await warm.close();
-    const reopened = await reopen();
+    const reopened = await reopen(true);
     await reopened.unrouteAll({ behavior: "wait" });
     assert.equal((await responses.at(-1)).ordinary, undefined);
     await reopened.close();

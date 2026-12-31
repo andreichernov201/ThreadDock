@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { postVaultJSON, postVaultJSONAfterAdmission, VaultHTTPError } from "./vault_http.mjs";
-import { deltaHttp } from "./timeline_http.mjs";
-import { readTimelinePage, TIMELINE_PAGE_FORMAT, TimelineWindowExpired, TimelineAccessLost } from "./timeline_page.mjs";
+import { deltaHttp, timelineHttp } from "./timeline_http.mjs";
+import { readTimelinePage, TIMELINE_PAGE_FORMAT, TimelineWindowExpired, TimelineAccessLost, TimelineRateLimited } from "./timeline_page.mjs";
 import { sameErasure, sameFreshness } from "./stats_cache.mjs";
+import { archiveLogin } from "./browser/candidate_launch.mjs";
+import { pairedHttp, PAIRED_PROTOCOL } from "./paired_http.mjs";
 
 const scope = { owner_id: 41, vault_id: "8f21c6ff32e447099cd605813a6852aa", key_epoch: 1 };
 const parent = "00000000000040008000000000000001";
@@ -110,5 +112,40 @@ test("account mode admission retry is abortable and refuses unknown or excessive
     globalThis.fetch = async () => { calls++; throw new TypeError("Network failed"); };
     await assert.rejects(postVaultJSONAfterAdmission(actionPath, actionOptions(new AbortController().signal)), TypeError);
     assert.equal(calls, 5);
+  } finally { globalThis.fetch = previous; }
+});
+
+
+test("cold login and paired status retry only explicitly denied admission", async () => {
+  const previous = globalThis.fetch;
+  const signal = new AbortController().signal;
+  const requests = [];
+  try {
+    globalThis.fetch = async (path, request) => {
+      requests.push(path);
+      if (requests.filter(item => item === path).length === 1) return denied(1);
+      if (path === "/api/auth") return Response.json({ user: { id: 41 }, token: "token".repeat(5), csrf: "csrf".repeat(5), locked: false, has_pin: false });
+      return Response.json({ protocol: PAIRED_PROTOCOL, vault: null });
+    };
+    const login = await archiveLogin("signed", signal);
+    assert.equal(login.ownerId, 41);
+    const api = pairedHttp(login.session);
+    assert.equal((await api.status(signal)).vault, null);
+    assert.deepEqual(requests, ["/api/auth", "/api/auth", "/api/private-vault/v2/status", "/api/private-vault/v2/status"]);
+    await assert.rejects(api.enroll({}, signal), error => error instanceof VaultHTTPError && error.status === 429);
+    assert.equal(requests.filter(path => path.endsWith("/enrollment/begin")).length, 1);
+  } finally { globalThis.fetch = previous; }
+});
+
+test("timeline page and delta preserve the server admission delay", async () => {
+  const previous = globalThis.fetch;
+  const signal = new AbortController().signal;
+  const session = { init_data: "signed", token: "token", csrf: "csrf" };
+  const request = { cursor: null, limit: 192 };
+  try {
+    globalThis.fetch = async () => denied(7);
+    for (const load of [timelineHttp({ context: scope, session }), deltaHttp({ context: scope, session })(base, target)]) {
+      await assert.rejects(load(request, signal), error => error instanceof TimelineRateLimited && error.retryAfter === 7);
+    }
   } finally { globalThis.fetch = previous; }
 });

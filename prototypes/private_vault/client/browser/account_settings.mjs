@@ -45,7 +45,8 @@ export function accountSettings({ login, locale, accessLost, confirmOrdinary, mo
 
   async function send(section, values, signal) {
     const session = login().session;
-    return postVaultJSON("/api/private-vault/v2/actions", {
+    const post = section === "load" ? postVaultJSONAfterAdmission : postVaultJSON;
+    return post("/api/private-vault/v2/actions", {
       session, signal, data: { protocol: "threaddock.account.actions.v1", init_data: session.init_data, section, values },
     });
   }

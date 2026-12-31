@@ -27,7 +27,7 @@ export function timelineHttp({ context, session }) {
     } catch (error) {
       if (error instanceof VaultHTTPError) {
         if ([401, 403, 423].includes(error.status)) throw new TimelineAccessLost();
-        if (error.status === 429) throw new TimelineRateLimited();
+        if (error.status === 429) throw new TimelineRateLimited(error.retryAfter);
         if (error.status === 400) throw new TimelineWindowExpired();
       }
       throw error;
@@ -53,7 +53,7 @@ export function deltaHttp({ context, session }) {
     } catch (error) {
       if (error instanceof VaultHTTPError) {
         if ([401, 403, 423].includes(error.status)) throw new TimelineAccessLost();
-        if (error.status === 429) throw new TimelineRateLimited();
+        if (error.status === 429) throw new TimelineRateLimited(error.retryAfter);
         if ([400, 404, 409].includes(error.status)) throw new TimelineWindowExpired();
       }
       throw error;

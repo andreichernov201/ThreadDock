@@ -13,7 +13,12 @@ export function timelineWindowFull(pages, bytes, accountWindow) {
   return pages >= (accountWindow ? ACCOUNT_TIMELINE_WINDOW_PAGES : 8) ||
     (accountWindow && bytes > accountWindowBytes - TIMELINE_CIPHERTEXT_BYTES);
 }
-export class TimelineRateLimited extends Error {}
+export class TimelineRateLimited extends Error {
+  constructor(retryAfter) {
+    super("Archive requests are temporarily limited");
+    this.retryAfter = retryAfter;
+  }
+}
 export class TimelineAccessLost extends Error {}
 export class TimelineWindowExpired extends Error {}
 

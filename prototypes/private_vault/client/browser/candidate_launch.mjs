@@ -1,4 +1,4 @@
-import { postVaultJSON } from "../vault_http.mjs";
+import { postVaultJSON, postVaultJSONAfterAdmission } from "../vault_http.mjs";
 
 const signedSeconds = 300;
 const maxInitData = 16_384;
@@ -16,7 +16,7 @@ export function telegramLaunch(fragment = globalThis.location.hash, now = Date.n
 }
 
 export async function archiveLogin(initData, signal) {
-  const value = await postVaultJSON("/api/auth", { data: { init_data: initData }, signal });
+  const value = await postVaultJSONAfterAdmission("/api/auth", { data: { init_data: initData }, signal });
   if (
     !Number.isSafeInteger(value?.user?.id) || value.user.id < 1 ||
     ![value.token, value.csrf].every((item) => typeof item === "string" && /^[\w-]{20,100}$/.test(item)) ||
