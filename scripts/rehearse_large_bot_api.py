@@ -10,6 +10,7 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -132,6 +133,7 @@ async def transfer(bot: Bot, directory: Path, megabytes: int, chat: int) -> dict
     upload_seconds = time.monotonic() - started
     if result.video is None or result.video.file_size != size:
         raise ValueError("Bot API returned a different video size")
+    print(f"Accepted {size} bytes; verifying the archive readback", file=sys.stderr, flush=True)
     started = time.monotonic()
     received = hashlib.sha256()
     received_bytes = largest_chunk = 0

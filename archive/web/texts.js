@@ -51,6 +51,9 @@ const RU = {
   "VAULT_RECONNECT": "Нет подключения. Проверяем доступ к архиву…",
   "NOTIFY_COMPARISON": "До и после правки",
   "VAULT_VIEW_ONCE": "Одноразовое",
+  "VAULT_SENSITIVE_MEDIA": "Защищённые и одноразовые",
+  "VAULT_NO_ATTACHMENTS": "Нет вложений",
+  "VAULT_EARLIER_MEDIA": "Ранее сохранённые вложения",
   "VAULT_ATTACHMENT_ERASE": "Удалить вложение",
   "VAULT_ATTACHMENT_ERASE_EMPTY":
     "Вложение и его пустая запись будут удалены из архива.",
@@ -586,6 +589,9 @@ const EN = {
   "VAULT_RECONNECT": "Connection unavailable. Checking archive access…",
   "NOTIFY_COMPARISON": "Before and after edits",
   "VAULT_VIEW_ONCE": "View once",
+  "VAULT_SENSITIVE_MEDIA": "Protected and view once",
+  "VAULT_NO_ATTACHMENTS": "No attachments",
+  "VAULT_EARLIER_MEDIA": "Previously saved attachments",
   "VAULT_ATTACHMENT_ERASE": "Delete attachment",
   "VAULT_ATTACHMENT_ERASE_EMPTY":
     "The attachment and its empty record will be deleted from the archive.",

@@ -3013,6 +3013,33 @@ dialog[open] {
   min-width: 0;
   width: 100%;
 }
+[data-account] .archive-media-stage > :is(img, video, audio) {
+  grid-area: 1 / 1;
+  min-width: 0;
+  max-width: 100%;
+}
+[data-account] .archive-media-stage.archive-media-waiting {
+  background: var(--surface);
+}
+[data-account] .archive-media-video.archive-media-waiting {
+  background: #101113;
+}
+[data-account] .archive-media-waiting > :not(.archive-media-loading-still) {
+  visibility: hidden;
+}
+[data-account] .archive-media-loading-still {
+  display: block;
+  width: 100%;
+  height: auto;
+  object-fit: contain;
+}
+[data-account] .archive-media-circle .archive-av {
+  aspect-ratio: 1;
+  object-fit: contain;
+}
+[data-account] .version-media {
+  margin-block-start: 8px;
+}
 .vault-options-grid:not([hidden]) {
   display: contents;
 }
@@ -3374,13 +3401,8 @@ dialog[open] {
   padding: 0 20px;
 }
 [data-account] #vault-media-status:empty,
-.vault-gallery .media-preview > span {
+.vault-gallery .media-preview > span:not(.media-preview-play) {
   display: none;
-}
-.vault-gallery .media-preview canvas {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
 }
 [data-account] .vault-settings .setting-footer {
   display: flex;
@@ -3439,10 +3461,7 @@ dialog[open] {
 .vault-gallery .gallery > .view-state {
   grid-column: 1 / -1;
 }
-.vault-gallery .media-preview canvas {
-  position: absolute;
-  inset: 0;
-}
+
 .vault-gallery .gallery {
   grid-template-columns: repeat(auto-fit,minmax(min(100%, 148px),1fr));
   padding: 4px 0 16px;
@@ -3454,10 +3473,28 @@ dialog[open] {
   overflow: hidden;
   container-type: inline-size;
 }
-.vault-gallery .media-preview .icon {
+.vault-gallery .media-preview > .icon {
   width: clamp(24px, 20cqw, 48px);
   height: auto;
   aspect-ratio: 1;
+}
+.vault-gallery .media-preview > img {
+  position: absolute;
+  inset: 0;
+  display: none;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.vault-gallery .media-preview.has-preview > img {
+  display: block;
+}
+.vault-gallery .media-preview.has-preview > .icon {
+  display: none;
+}
+.vault-gallery .media-preview[data-kind=video_note] > img {
+  object-fit: contain;
+  clip-path: circle(closest-side);
 }
 @media (max-width: 430px) {
   .vault-gallery .gallery {
@@ -3615,7 +3652,10 @@ html.archive-reconnecting .archive-reconnect {
   font-size: 11px;
   padding: 4px 8px;
 }
-.vault-gallery .media-preview:has(canvas) > .media-preview-play {
+.vault-gallery .media-preview:not(.has-preview) > .media-preview-play {
+  display: none;
+}
+.vault-gallery .media-preview.has-preview > .media-preview-play {
   display: grid;
   z-index: 1;
   inset-block-end: 8px;
@@ -3646,10 +3686,28 @@ html.archive-reconnecting .archive-reconnect {
   grid-column: 1 / -1;
   width: 100%;
 }
+.vault-gallery .media-card {
+  display: flex;
+  flex-direction: column;
+}
+.vault-gallery .media-info {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+.vault-gallery .media-info .badge {
+  align-self: flex-start;
+  margin-inline-end: 0;
+}
+.vault-gallery .gallery-media-actions {
+  margin-block-start: auto;
+  padding-block-start: 8px;
+}
 [data-account] .media-erase {
-  width: 100%;
+  width: auto;
   min-height: 44px;
-  margin-block-start: 8px;
+  max-width: 100%;
 }
 [data-account] .media-erase .icon {
   width: 16px;

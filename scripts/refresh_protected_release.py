@@ -72,7 +72,7 @@ ACCOUNT_STORAGE_FILES = (
 REVIEWED_ACCOUNT_STORAGE_UPGRADES = frozenset(
     {
         # Additive schema from 940eaf81, exact 0.5.3 inventory verified before/after.
-        "9a677ac874cf56662a59a210cb6580b8691279bda3444c9b3d0977e7a484c350",
+        "f0bcff72a71c4e25ddb263be40376759d59e76ce72be92f8f5061f6973cb5c58",
     }
 )
 

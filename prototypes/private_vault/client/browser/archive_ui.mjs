@@ -53,6 +53,16 @@ function labeledDate(label, lang, placeholder) {
   return { node, input, sync };
 }
 
+// Compare visible media, not per-capture encrypted IDs. A stable source
+// key disambiguates replacements with identical names when both sides have it.
+function sameVisibleMedia(before, after) {
+  return before.length === after.length && before.every((file, index) => {
+    const next = after[index];
+    if (file.source_media_key && next.source_media_key) return file.source_media_key === next.source_media_key;
+    return ["kind", "filename", "mime_type", "size"].every(key => file[key] === next[key]);
+  });
+}
+
 function initials(value) {
   return value.trim().split(/\s+/).slice(0, 2).map((word) => Array.from(word)[0] ?? "").join("").toUpperCase() || "?";
 }
@@ -186,7 +196,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     controls.setAttribute("role", "group");
     controls.setAttribute("aria-label", c.FILTERS);
     controls.replaceChildren(...["all", ...archiveCategories, "favorites"].map((key) => {
-      const control = button(key === "all" ? c.ALL_EVENTS : key === "favorites" ? c.FAVORITES : c.EVENT_NAMES[key], "filter");
+      const control = button(key === "all" ? c.ALL_EVENTS : key === "favorites" ? c.FAVORITES : (key === "view_once" ? c.VAULT_SENSITIVE_MEDIA : c.EVENT_NAMES[key]), "filter");
       // The old filter bar styles only the count as a muted span.
       control.replaceChildren(control.textContent);
       control.dataset.mode = key;
@@ -212,7 +222,8 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     const label = {
       unknown_deleted: c.MESSAGE_DELETED, profile: c.PROFILE_CHANGED,
     };
-    return Object.hasOwn(label, event.kind) ? label[event.kind] : c.EVENT_NAMES[event.category] ?? c.SERVICE_MESSAGE;
+    return Object.hasOwn(label, event.kind) ? label[event.kind] : event.category === "view_once" ?
+      c.VAULT_SENSITIVE_MEDIA : c.EVENT_NAMES[event.category] ?? c.SERVICE_MESSAGE;
   }
 
   function closeDetails() {
@@ -269,7 +280,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     const label = searching ? c.SEARCH_RESULTS : messageLabel(event);
     const glyph = element("span", "event-mark " + event.kind);
     glyph.title = label;
-    glyph.append(element("span", "sr-only", label), archiveIcon(event.kind === "reply_media" ? "file" : eventIcons[event.category]));
+    glyph.append(element("span", "sr-only", label), archiveIcon(eventIcons[event.category]));
     avatar.append(letters);
     if (event.category !== "new") avatar.append(glyph);
     const body = element("span", "event-main");
@@ -425,7 +436,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       (file.ephemeral ?? version.ephemeral) === false ? attachmentKey(version, index) : undefined;
     if (view?.canPlay(version.id, index)) media.open(
       signal => view.media(version.id, index, signal), filename, inline, previewKey,
-      previewKey ? (file, signal) => view.prepareThumbnail(version.id, index, file, signal) : undefined,
+      previewKey ? (file, signal) => view.prepareThumbnail(version.id, index, file, signal) : undefined, file.kind,
     );
   }
 
@@ -514,8 +525,8 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       const units = size >= 1e6 ? [size / 1e6, "megabyte"] : [Math.ceil(size / 1000), "kilobyte"];
       const measure = formatNumber(units[0], units[1]);
       info.append(element("strong", "", filename), element("small", "", (c.ATTACHMENT_TYPES[kind] ?? c.ATTACHMENT) + " · " + measure),
-        element("small", "", version.title),
-        element("span", "badge" + (saved ? " green" : ""), saved ? c.SAVED : c.MEDIA_UNAVAILABLE));
+        element("small", "", version.title));
+      if (!available) info.append(element("span", "badge", c.MEDIA_UNAVAILABLE));
       const protectedMedia = attachment.protected ?? version.protected;
       const ephemeral = attachment.ephemeral ?? version.ephemeral;
       if (available && protectedMedia === false && ephemeral === false && ["photo", "live_photo", "animation", "video", "video_note"].includes(kind)) {
@@ -529,13 +540,14 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
           persist: (file, signal) => view.prepareThumbnail(version.id, index, file, signal),
         } : undefined);
       }
-      if (protectedMedia) info.append(element("span", "badge media-tag", c.VAULT_PROTECTED));
-      if (ephemeral) info.append(element("span", "badge media-tag", version.temporary_kind === "view_once" ? c.VAULT_VIEW_ONCE : c.VAULT_DISAPPEARING));
+      if (protectedMedia || ephemeral) info.append(element("span", "badge media-tag", c.VAULT_SENSITIVE_MEDIA));
       if (eraseAttachment && (attachment.attachment_id ?? attachment.id)) {
         const remove = button(c.VAULT_ATTACHMENT_ERASE_APPROVE, "button subtle small media-erase", "trash");
         remove.setAttribute("aria-label", c.VAULT_ATTACHMENT_ERASE);
         remove.onclick = () => confirmRemoval(version, attachment);
-        info.append(remove);
+        const actions = element("div", "gallery-media-actions");
+        actions.append(remove);
+        info.append(actions);
       }
       card.append(preview, info);
       galleryCards.set(key, { node: card, preview, signature });
@@ -628,9 +640,10 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     details.append(content);
     const preview = element("div", "record-preview");
     const shown = new Set();
-    function attachments(parent, version, inline = -1) {
+    function attachments(parent, version, inline = -1, playableOnly = false) {
       version.media.forEach(({ filename, kind }, index) => {
         const file = version.media[index];
+        if (playableOnly && !model.canPlay(version.id, index)) return;
         const id = file.source_media_key ?? file.attachment_id ?? file.id;
         if (id && shown.has(id)) return;
         if (id && model.canPlay(version.id, index)) shown.add(id);
@@ -661,26 +674,51 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     }
     const versions = data.groups.get(event.group_id)?.versions ?? [];
     const edits = versions.filter(version => version.kind === "edit");
-    if (edits.length) {
-      details.append(element("h3", "section-label", c.EDIT_HISTORY + " · " + edits.length));
-      for (const [position, version] of edits.entries()) {
-        const prior = versions[versions.indexOf(version) + 1];
-        const previous = version.original_missing || (version.legacy_source &&
-          prior?.legacy_source?.position !== version.legacy_source.position + 1) ? null : prior;
+    const comparisons = edits.map(version => {
+      const prior = versions[versions.indexOf(version) + 1];
+      const previous = version.original_missing || (version.legacy_source &&
+        prior?.legacy_source?.position !== version.legacy_source.position + 1) ? null : prior;
+      return { version, previous };
+    });
+    const visibleEdits = comparisons.filter(({ version, previous }) => previous &&
+      (previous.body !== version.body || !sameVisibleMedia(previous.media, version.media)));
+    const selectedEdit = comparisons.find(({ version }) => version.id === current?.id);
+    if (selectedEdit && !selectedEdit.previous && (current.body || current.media.length)) {
+      const missing = current.original_missing ? c.ORIGINAL_NOT_SAVED :
+        archiveComplete ? c.PREVIOUS_UNAVAILABLE : c.PREVIOUS_NOT_LOADED;
+      content.append(element("p", "muted", missing));
+    }
+    if (visibleEdits.length) {
+      details.append(element("h3", "section-label", c.EDIT_HISTORY + " · " + visibleEdits.length));
+      for (const [position, { version, previous }] of visibleEdits.entries()) {
         const card = element("section", "version");
         const label = element("small", "", c.VERSION_PREFIX + (position + 1) + " · ");
         label.append(clock("", version.changed_at, stamp));
         card.append(label);
-        if (!previous) {
-          const missing = version.original_missing ? c.ORIGINAL_NOT_SAVED :
-            archiveComplete ? c.PREVIOUS_UNAVAILABLE : c.PREVIOUS_NOT_LOADED;
-          card.append(element("p", "muted", missing));
+        if (previous.body !== version.body) card.append(versionText(previous.body, version.body, c, element));
+        if (!sameVisibleMedia(previous.media, version.media)) {
+          function side(label, item) {
+            const section = element("div", "version-media");
+            section.append(element("small", "", label));
+            if (item.media.length) attachments(section, item);
+            else section.append(element("p", "muted", c.VAULT_NO_ATTACHMENTS));
+            // An attachment already shown in the current record need not
+            // appear twice, but its side of the comparison stays explicit.
+            if (item.media.length && section.childElementCount === 1) {
+              section.append(element("p", "muted", item.media.map(file => file.filename).join(", ")));
+            }
+            card.append(section);
+          }
+          side(c.BEFORE, previous);
+          side(c.AFTER, version);
         }
-        card.append(versionText(previous?.body, version.body, c, element));
-        if (version.id !== current?.id) attachments(card, version);
-        if (previous?.kind === "new" && previous.id !== current?.id) attachments(card, previous);
         details.append(card);
       }
+    }
+    const earlier = element("div", "record-content");
+    for (const version of versions) if (version.id !== current?.id) attachments(earlier, version, -1, true);
+    if (earlier.childElementCount) {
+      details.append(element("h3", "section-label", c.VAULT_EARLIER_MEDIA), earlier);
     }
     if (current?.sent_at) {
       const info = element("dl", "record-details");

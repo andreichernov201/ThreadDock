@@ -33,6 +33,7 @@ class LocalBotApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.api.wrap_local_file.to_server(self.local_file), self.remote_file)
         chunks = [block async for block in TelegramFiles(self.bot).stream("voice-fixture", size=7)]
         self.assertEqual(chunks, [b"fixture"])
+        self.bot.get_file.assert_awaited_once_with("voice-fixture", request_timeout=60)
         self.bot.session.stream_content.assert_not_called()
 
     async def test_wrong_size_and_missing_or_unmapped_path_fail_without_exposing_path(self):
@@ -62,6 +63,7 @@ class LocalBotApiTest(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(len(block), 64 * 1024)
                 received += len(block)
         self.assertEqual(received, size)
+        self.bot.get_file.assert_awaited_once_with("video-fixture", request_timeout=1800)
 
     def test_explicit_mapped_mode_not_inferred_without_api_endpoint(self):
         for overrides in (

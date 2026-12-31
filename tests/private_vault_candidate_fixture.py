@@ -107,6 +107,90 @@ async def operation(fixture: AttachmentReadFixture, body: dict) -> dict:
                 "INSERT INTO private_vault_media_thumbs VALUES(?,?,?)", (parent.vault_id, child.record_id, sealed)
             )
         return {"ok": True, "sealed_bytes": len(sealed), "original_bytes": len(original)}
+    elif action == "visual-media":
+        import struct
+        import subprocess
+
+        from archive.private_vault import PrivateVaultWriter
+        from prototypes.private_vault.timeline_rehearsal import capture
+
+        now = int(time.time())
+        while now <= fixture.vault.paired_status(owner).capture_after:
+            await asyncio.sleep(0.1)
+            now = int(time.time())
+        image = subprocess.check_output(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x240:r=1",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "mjpeg",
+                "-threads",
+                "1",
+                "-f",
+                "image2pipe",
+                "pipe:1",
+            ],
+            timeout=20,
+        )
+        film = subprocess.check_output(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x240:r=10",
+                "-t",
+                "1",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "frag_keyframe+empty_moov",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ],
+            timeout=20,
+        )
+        live = struct.pack(">4sI", b"TDL1", len(image)) + image + film
+        await fixture.add_attachment(
+            owner,
+            81,
+            born=now + 91,
+            edited=True,
+            sample=("live_photo", "Live Photo", "application/vnd.threaddock.live-photo", live),
+        )
+        for number, name, flags in [(82, "protected.jpg", (True, None)), (83, "once.jpg", (False, "view_once"))]:
+            await fixture.add_attachment(
+                owner,
+                number,
+                born=now + 92,
+                ordinary=False,
+                sample=("photo", name, "image/jpeg", image),
+                display_flags=flags,
+            )
+        recipient = fixture.vault.paired_recipients_for_capture(owner).record
+        writer = PrivateVaultWriter(fixture.sealer, fixture.vault.paired_writes())
+        for number, edited in [(84, False), (85, True)]:
+            value = capture(
+                owner, "Identical visible edit", number, message_id=84, fixture_time=now + 90, edited=edited
+            )
+            value["payload"]["media"] = []
+            ref = recipient.record_ref(record_id(number), now + fixture.vault.paired_status(owner).retention_seconds)
+            permit = fixture.vault.prepare_author(ref, owner, now)
+            writer.publish(writer.prepare(recipient, ref, value, now=now), now=now, author=permit)
     elif action == "inline-media":
         import subprocess
 

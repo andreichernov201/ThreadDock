@@ -866,7 +866,8 @@ test("gallery offers labeled attachment deletion and keeps the remaining archive
     await feed.locator(".event-row").nth(3).waitFor();
     await feed.locator(".event-mark.edited").click();
     const details = page.locator("#archive-vault-details");
-    assert.equal(await details.locator(".version .muted").innerText(), "Исходная версия не сохранена");
+    assert.equal(await details.locator(".record-content .muted").innerText(), "Исходная версия не сохранена");
+    assert.equal(await details.locator(".version").count(), 0);
     await details.locator(".record-toolbar button").click();
     await feed.locator(".event-mark.deleted").first().click();
     assert.equal(await details.locator(".version .muted").count(), 0);
@@ -883,7 +884,11 @@ test("gallery offers labeled attachment deletion and keeps the remaining archive
     });
     await erase(photo).waitFor();
     assert.equal(await erase(photo).innerText(), "Удалить");
-    assert.ok((await erase(photo).boundingBox()).height >= 44);
+    const removal = await erase(photo).boundingBox();
+    const cardBox = await photo.boundingBox();
+    assert.ok(removal.height >= 44 && cardBox.x + cardBox.width - removal.x - removal.width <= 16);
+    assert.ok(cardBox.y + cardBox.height - removal.y - removal.height <= 16);
+    assert.equal(await photo.getByText("Сохранено", {exact:true}).count(), 0);
     await screenshot(page, "gallery-delete-320");
     await erase(photo).click();
     assert.match(await dialog.innerText(), /Текст и остальные записи сохранятся/);
@@ -915,5 +920,61 @@ test("gallery offers labeled attachment deletion and keeps the remaining archive
     await reopened.locator('.media-preview[aria-label="sample.webm"]').waitFor();
     assert.equal(await reopened.locator('.media-preview[aria-label="prepared.png"], .media-preview[aria-label="sample.ogg"]').count(), 0);
     await screenshot(reopened, "gallery-after-deletion-320");
+  } finally { await browser.close(); await server.close(); }
+});
+
+test("gallery previews cover their tiles, sensitive media share a label and identical edits omit history", async () => {
+  const { server, browser, open, screenshot } = await accountFixture();
+  try {
+    const first = await open(375);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    await server.send({op:"visual-media",owner:41});
+    await server.send({op:"prepared-thumbnail",owner:41});
+    const page = await open(320);
+    const feed = page.locator("#archive-vault-feed");
+    await page.getByRole("button", {name:/Identical visible edit/}).click();
+    const details = page.locator("#archive-vault-details");
+    assert.equal(await details.locator(".version").count(), 0);
+    await details.locator(".record-toolbar button").click();
+    await page.locator('[data-mode="view_once"]').click();
+    assert.match(await page.locator('[data-mode="view_once"]').innerText(), /Защищённые и одноразовые/);
+    assert.equal(await feed.locator(".event-row").count(), 2);
+    await tab(page,"gallery").click();
+    const live = page.locator('.media-preview[aria-label="Live Photo"]');
+    const still = page.locator('.media-preview[aria-label="prepared.png"]');
+    await still.locator("img").waitFor();
+    await page.waitForFunction(()=>document.querySelector('.media-preview[aria-label="prepared.png"]').classList.contains("has-preview"));
+    for (const width of [320,375,430,1080]) {
+      await page.setViewportSize({width,height:812});
+      await still.scrollIntoViewIfNeeded();
+      const image = await still.locator("img").boundingBox(), tile = await still.boundingBox();
+      assert.ok(Math.abs(image.width-tile.width)<=1 && Math.abs(image.height-tile.height)<=1);
+      assert.equal(await still.locator(":scope > svg").isVisible(), false);
+      assert.equal(await still.locator("img").evaluate(el=>getComputedStyle(el).objectFit),"cover");
+      await screenshot(page,"preview-fit-"+width);
+    }
+    for (const filename of ["protected.jpg","once.jpg"]) {
+      const card = page.locator(".media-card").filter({has:page.locator(`.media-preview[aria-label="${filename}"]`)});
+      assert.deepEqual(await card.locator(".media-tag").allTextContents(),["Защищённые и одноразовые"]);
+      assert.equal(await card.locator(".media-preview img").count(),0);
+    }
+    await page.setViewportSize({width:320,height:812});
+    await live.click();
+    const video = page.locator("#vault-media video");
+    await video.waitFor({state:"attached"});
+    assert.match(await video.getAttribute("poster"), /^blob:/);
+    await page.waitForFunction(()=>{
+      const v=document.querySelector("#vault-media video");
+      return v?.readyState>=2 && v.videoWidth===160 && getComputedStyle(v).visibility==="visible";
+    });
+    assert.equal(await page.locator("#vault-media .archive-media-waiting").count(),0);
+    assert.equal(await page.locator("#vault-media .archive-media-loading-still").count(),0);
+    await screenshot(page,"live-photo-ready-320");
+    await page.locator("#vault-media button").click();
+    await live.locator("img").waitFor();
+    assert.equal(await live.locator(":scope > svg").isVisible(),false);
+    assert.ok(await live.locator(".media-preview-play").isVisible());
   } finally { await browser.close(); await server.close(); }
 });

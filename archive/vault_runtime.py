@@ -57,10 +57,15 @@ class TelegramFiles:
         return file.file_size if file.file_path else None
 
     async def stream(self, file_id, *, size):
-        file = await self.bot.get_file(file_id)
+        session = self.bot.session
+        # Local Bot API completes the Telegram download before returning the
+        # absolute file path. Its request timeout must cover a large transfer.
+        if session.api.is_local:
+            file = await self.bot.get_file(file_id, request_timeout=max(60, download_timeout(size)))
+        else:
+            file = await self.bot.get_file(file_id)
         if not file.file_path or file.file_size != size:
             raise ValueError("Attachment unavailable")
-        session = self.bot.session
         if session.api.is_local:
             # Local Bot API already owns this file. Never copy it to a scratch file.
             try:

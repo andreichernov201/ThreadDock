@@ -114,7 +114,9 @@ class AttachmentReadFixture(CiphertextReadFixture):
         self.erasure_checkpoint = receipt.checkpoint
         self.authority = self.vault.author_checkpoint()
 
-    async def add_attachment(self, owner_id, number=1, *, ordinary=True, born=None, sample=None, edited=False):
+    async def add_attachment(
+        self, owner_id, number=1, *, ordinary=True, born=None, sample=None, edited=False, display_flags=None
+    ):
         from prototypes.private_vault.timeline_rehearsal import capture
 
         now = self.now if born is None else born
@@ -130,7 +132,12 @@ class AttachmentReadFixture(CiphertextReadFixture):
         retention = self.vault.paired_status(owner_id).retention_seconds
         parent = peers.record.record_ref(record_id(number), int(item["sent_at"]) + retention)
         child = peers.attachment.record_ref(record_id(number + 100), parent.expires_at)
-        media = Attachment(owner_id, parent.record_id, filename, mime, len(data), protected=not ordinary)
+        protected, temporary = display_flags if display_flags is not None else (not ordinary, None)
+        if display_flags is not None:
+            item["payload"].update(protected=protected, ephemeral=temporary is not None, temporary_kind=temporary)
+        media = Attachment(
+            owner_id, parent.record_id, filename, mime, len(data), protected=protected, ephemeral=temporary is not None
+        )
         item["payload"]["media"] = [
             {
                 "attachment_id": child.record_id,

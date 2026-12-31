@@ -345,11 +345,18 @@ class NodeSystemdPolicy(unittest.TestCase):
             "ProtectSystem=strict",
             "ProtectHome=yes",
             "DevicePolicy=closed",
-            "ProtectKernelTunables=yes",
+            "ProtectKernelTunables=no",
+            "ProtectKernelModules=yes",
+            "ProtectKernelLogs=no",
             "ProtectControlGroups=yes",
+            "ReadOnlyPaths=/sys",
+            "SystemCallFilter=~syslog:EPERM",
             "TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=1280M,mode=1777",
         ):
             self.assertIn(constraint, lines)
+        self.assertTrue(any(line.startswith("InaccessiblePaths=") and "-/dev/kmsg" in line.split() for line in lines))
+        self.assertNotIn("ProtectKernelTunables=yes", lines)
+        self.assertNotIn("ProtectKernelLogs=yes", lines)
         self.assertEqual(
             {line for line in lines if line.startswith("DeviceAllow=")},
             {"DeviceAllow=/dev/nvidia0 rw", "DeviceAllow=/dev/nvidiactl rw", "DeviceAllow=/dev/nvidia-uvm rw"},

@@ -483,7 +483,7 @@ export function dashboard(root, index, data, filter, apply, c, lang, note) {
         const n = current.kinds.get(key) ?? 0;
         const li = node("li"), label = node("span");
         label.append(
-            node("strong", "", title),
+            node("strong", "", key === "view_once" ? c.VAULT_SENSITIVE_MEDIA : title),
             node("small", "", compare(n, prior.kinds.get(key) ?? 0)),
         );
         li.append(label, node("b", "", fmt(n)));

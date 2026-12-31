@@ -27,10 +27,16 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateIPC=yes
-ProtectKernelTunables=yes
+# Read-only/masked children of /proc prevent an unprivileged user namespace
+# from mounting its own procfs. Keep the outer proc mount unmasked; the jobs
+# get a fresh procfs inside a private PID namespace. The service is non-root
+# with an empty capability set. Preserve non-proc kernel protections here.
+ProtectKernelTunables=no
 ProtectKernelModules=yes
-ProtectKernelLogs=yes
+ProtectKernelLogs=no
 ProtectControlGroups=yes
+ReadOnlyPaths=/sys
+SystemCallFilter=~syslog:EPERM
 # systemd 263 blocks openat2 with this filter; bubblewrap 0.13 uses it
 # for safe bind source resolution. NoNewPrivileges, nosuid scratch and the
 # empty capability set still prevent privilege elevation.
@@ -43,7 +49,7 @@ DeviceAllow=/dev/nvidia-uvm rw
 LimitCORE=0
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-InaccessiblePaths=-/opt/threaddock -/var/backups -/run/credentials -/run/user -/run/docker.sock -/run/podman -/run/containerd -/var/lib/docker -/var/lib/containers
+InaccessiblePaths=-/opt/threaddock -/var/backups -/run/credentials -/run/user -/run/docker.sock -/run/podman -/run/containerd -/var/lib/docker -/var/lib/containers -/dev/kmsg
 TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=1280M,mode=1777
 
 [Install]

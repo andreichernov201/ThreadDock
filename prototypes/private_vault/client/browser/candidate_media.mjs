@@ -7,7 +7,7 @@ import { THUMBNAIL_JPEG_BYTES } from "../hpke_vault.mjs";
 export function candidateMedia(root, text, accessLost) {
   const body = root.querySelector("#vault-media-body");
   const status = root.querySelector("#vault-media-status");
-  let operation, url, poster, player;
+  let operation, url, poster, loadingURL, player;
   // Prepared previews come first. The legacy fallback is confined to one
   // small visible ordinary photo at a time; large media use explicit opens.
   const thumbnails = new Map(), previewURLs = new Map(), previewTargets = new Map();
@@ -126,6 +126,7 @@ export function candidateMedia(root, text, accessLost) {
     const item = previewURLs.get(node);
     if (!item) return;
     item.image.remove();
+    node.classList.remove("has-preview");
     URL.revokeObjectURL(item.url);
     previewURLs.delete(node);
   }
@@ -174,9 +175,15 @@ export function candidateMedia(root, text, accessLost) {
     const image = document.createElement("img");
     const url = URL.createObjectURL(file);
     image.alt = "";
+    previewURLs.set(node, { image, url, file, key });
+    image.addEventListener("load", () => {
+      if (previewURLs.get(node)?.image === image) node.classList.add("has-preview");
+    }, { once: true });
+    image.addEventListener("error", () => {
+      if (previewURLs.get(node)?.image === image) dropPreviewURL(node);
+    }, { once: true });
     image.src = url;
     node.append(image);
-    previewURLs.set(node, { image, url, file, key });
   }
 
   function cachePreview(key, file) {
@@ -225,7 +232,8 @@ export function candidateMedia(root, text, accessLost) {
     status.textContent = "";
     if (url) URL.revokeObjectURL(url);
     if (poster) URL.revokeObjectURL(poster);
-    poster = url = undefined;
+    if (loadingURL) URL.revokeObjectURL(loadingURL);
+    loadingURL = poster = url = undefined;
   }
 
   function close() {
@@ -239,7 +247,7 @@ export function candidateMedia(root, text, accessLost) {
   });
   root.addEventListener("cancel", close);
 
-  async function open(load, filename, inline, previewKey, persist) {
+  async function open(load, filename, inline, previewKey, persist, attachmentKind) {
     reset();
     if (inline && root.open) root.close();
     if (inline) inline.append(status, body);
@@ -255,6 +263,29 @@ export function candidateMedia(root, text, accessLost) {
     }
     stopPrefetch(promoted);
     status.textContent = text("MEDIA_OPENING");
+    // Only the already-authorized in-memory still is reused. An unopened
+    // original is not fetched merely to populate the player or gallery.
+    let loadingImage;
+    function loadingStill(source, rendered) {
+      loadingImage?.remove();
+      loadingImage = document.createElement("img");
+      loadingImage.className = "archive-media-loading-still";
+      loadingImage.alt = "";
+      if (rendered) loadingImage.addEventListener("load", rendered, { signal: pending.signal, once: true });
+      loadingImage.src = source;
+      body.prepend(loadingImage);
+      body.classList.add("archive-media-waiting");
+      return loadingImage;
+    }
+    const cached = previewKey && thumbnails.get(previewKey);
+    if (cached) {
+      loadingURL = URL.createObjectURL(cached);
+      loadingStill(loadingURL);
+    }
+    if (["video", "live_photo", "video_note", "animation"].includes(attachmentKind)) {
+      body.classList.add("archive-media-video");
+      if (attachmentKind === "video_note") body.classList.add("archive-media-circle");
+    }
     try {
       let file = await (promoted ? promoted.file : load(pending.signal));
       if (operation !== pending) return;
@@ -272,31 +303,54 @@ export function candidateMedia(root, text, accessLost) {
       if (element instanceof HTMLVideoElement) {
         element.playsInline = true;
         element.disablePictureInPicture = true;
+        // The entire verified blob is already local. Decode its first frame
+        // before showing native controls; metadata alone can paint a blank.
+        element.preload = "auto";
       }
       if (element instanceof HTMLImageElement) element.alt = filename;
       element.setAttribute("aria-label", filename || text("MEDIA"));
       element.addEventListener("error", () => {
         if (operation === pending) status.textContent = text("MEDIA_FAILED");
       }, { signal: pending.signal, once: true });
-      if (file.type === livePhotoType) {
+      const livePhoto = file.type === livePhotoType;
+      if (livePhoto) {
         const header = new DataView(await file.slice(0, 8).arrayBuffer());
         if (operation !== pending) return;
         const split = 8 + header.getUint32(4);
         if (header.getUint32(0) !== 0x54444c31 || split <= 8 || split >= file.size) throw new Error();
         poster = URL.createObjectURL(file.slice(8, split, "image/jpeg"));
         element.poster = poster;
+        loadingStill(poster, previewKey ? event => retain(previewKey, event.currentTarget, pending, persist) : undefined);
         file = file.slice(split, file.size, "video/mp4");
       }
-      if (previewKey && (kind === "image" || kind === "video")) {
+      if (previewKey && !livePhoto && (kind === "image" || kind === "video")) {
         element.addEventListener(kind === "image" ? "load" : "loadeddata", () => retain(previewKey, element, pending, persist),
           { signal: pending.signal, once: true });
       }
       url = URL.createObjectURL(file);
       player = element;
       body.classList.add("archive-media-" + kind);
+      if (kind === "image" || kind === "video") {
+        body.classList.add("archive-media-waiting");
+        const ready = () => {
+          if (operation !== pending) return;
+          body.classList.remove("archive-media-waiting");
+          loadingImage?.remove();
+          if (loadingURL) URL.revokeObjectURL(loadingURL);
+          loadingURL = undefined;
+          status.textContent = "";
+        };
+        element.addEventListener(kind === "image" ? "load" : "loadeddata", ready,
+          { signal: pending.signal, once: true });
+        if (kind === "video") element.addEventListener("canplay", ready,
+          { signal: pending.signal, once: true });
+      } else {
+        loadingImage?.remove();
+        body.classList.remove("archive-media-waiting");
+        status.textContent = "";
+      }
+      body.append(element);
       element.src = url;
-      body.replaceChildren(element);
-      status.textContent = "";
     } catch (error) {
       if (operation !== pending) return;
       if (error instanceof TimelineAccessLost) {
@@ -308,7 +362,7 @@ export function candidateMedia(root, text, accessLost) {
         retry.className = "button subtle";
         retry.type = "button";
         retry.textContent = text("MEDIA_RETRY");
-        retry.onclick = () => open(load, filename, inline, previewKey, persist);
+        retry.onclick = () => open(load, filename, inline, previewKey, persist, attachmentKind);
         status.append(" ", retry);
       }
     }
