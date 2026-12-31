@@ -265,7 +265,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             output = FakeWriter()
             connector = AsyncMock(return_value=(stream(payload), output))
             budget = DownloadBudget(1000)
-            with patch("services.apify_artifact_client.asyncio.open_unix_connection", connector):
+            with patch("services.apify_artifact_client.asyncio.open_unix_connection", connector, create=True):
                 if expected_ok:
                     await download_ticket(
                         ticket,

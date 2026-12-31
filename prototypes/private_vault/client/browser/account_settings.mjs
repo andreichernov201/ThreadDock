@@ -1,5 +1,5 @@
 import { catalogs } from "../archive_texts.js";
-import { postVaultJSON, VaultHTTPError } from "../vault_http.mjs";
+import { postVaultJSON, postVaultJSONAfterAdmission, VaultHTTPError } from "../vault_http.mjs";
 
 function node(tag, className = "", text = "") {
   const part = document.createElement(tag);
@@ -32,7 +32,7 @@ export function initialReadingMode(locale) {
 export async function saveReadingMode(session, enable, confirmOrdinary, signal) {
   const values = { mode: enable ? "ordinary" : "vault", confirmation: enable ? await confirmOrdinary() : null };
   signal.throwIfAborted();
-  const saved = await postVaultJSON("/api/private-vault/v2/actions", {
+  const saved = await postVaultJSONAfterAdmission("/api/private-vault/v2/actions", {
     session, signal, data: { protocol: "threaddock.account.actions.v1", init_data: session.init_data, section: "history-mode", values },
   });
   signal.throwIfAborted();

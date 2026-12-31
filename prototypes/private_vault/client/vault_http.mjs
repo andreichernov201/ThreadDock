@@ -62,3 +62,32 @@ export async function postVaultJSON(path, { session, data, signal, historyCache 
   }
   return bodyJSON(response, maxBytes);
 }
+
+// A 429 with Retry-After denies admission before the account action runs.
+// Never repeat an ambiguous transport failure, or wait past the UI's budget.
+export async function postVaultJSONAfterAdmission(path, options) {
+  const { signal } = options;
+  let remaining = 15;
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    try {
+      return await postVaultJSON(path, options);
+    } catch (error) {
+      if (!(error instanceof VaultHTTPError) || error.status !== 429 || !error.retryAfter
+          || error.retryAfter > remaining || attempt >= 3) throw error;
+      remaining -= error.retryAfter;
+      await new Promise((resolve, reject) => {
+        signal.throwIfAborted();
+        const abort = () => {
+          clearTimeout(timer);
+          reject(signal.reason);
+        };
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", abort);
+          resolve();
+        }, error.retryAfter * 1000);
+        signal.addEventListener("abort", abort, { once: true });
+      });
+    }
+  }
+}

@@ -735,24 +735,47 @@ test("standard mode requires confirmation, warms only ordinary rows and clears o
     }));
     await damaged.getByRole("button", {name:/Synthetic candidate visible history/}).waitFor();
     assert.equal(attempts,2);
+    await damaged.unrouteAll({ behavior: "wait" });
     await damaged.close();
     await warm.bringToFront();
     await tab(warm, "settings").click();
     const returnToVault = warm.getByRole("button", {name:"Вернуться в Vault", exact:true});
-    const changed = warm.waitForResponse(response => {
-      const request = response.request();
+    const isReturn = request => {
       if (new URL(request.url()).pathname !== "/api/private-vault/v2/actions") return false;
       const data = request.postDataJSON();
       return data.section === "history-mode" && data.values.mode === "vault";
+    };
+    let modeAttempts = 0, releaseRetry;
+    const retryReady = new Promise(resolve => { releaseRetry = resolve; });
+    await warm.route("**/api/private-vault/v2/actions", async route => {
+      if (isReturn(route.request())) {
+        if (++modeAttempts === 1) {
+          return route.fulfill({ status: 429, headers: { "Retry-After": "1" }, body: "" });
+        }
+        await retryReady;
+      }
+      return route.continue();
     });
+    const denied = warm.waitForResponse(response => isReturn(response.request()) && response.status() === 429);
+    const changed = warm.waitForResponse(response => isReturn(response.request()) && response.status() !== 429, { timeout: 20000 });
     await returnToVault.click();
+    await denied;
+    try {
+      assert.equal(await returnToVault.isDisabled(), true);
+    } finally { releaseRetry(); }
     const result = await changed;
+    assert.ok(modeAttempts >= 2);
     assert.equal(result.status(), 200, "the server must accept returning to Vault");
     assert.equal((await result.json()).ordinary, false);
     await warm.getByRole("button", {name:"Перейти в обычный режим", exact:true}).waitFor();
+    // Let intercepted requests finish before disposing their APIResponse with
+    // the WebView; background refreshes may already be fetching another page.
+    await warm.unrouteAll({ behavior: "wait" });
     await warm.close();
-    await reopen();
+    const reopened = await reopen();
+    await reopened.unrouteAll({ behavior: "wait" });
     assert.equal((await responses.at(-1)).ordinary, undefined);
+    await reopened.close();
   } finally {
     await browser.close();
     await server.close();

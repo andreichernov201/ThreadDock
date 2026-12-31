@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { postVaultJSON, VaultHTTPError } from "./vault_http.mjs";
+import { postVaultJSON, postVaultJSONAfterAdmission, VaultHTTPError } from "./vault_http.mjs";
 import { deltaHttp } from "./timeline_http.mjs";
 import { readTimelinePage, TIMELINE_PAGE_FORMAT, TimelineWindowExpired, TimelineAccessLost } from "./timeline_page.mjs";
 import { sameErasure, sameFreshness } from "./stats_cache.mjs";
@@ -65,5 +65,50 @@ test("account activity preserves the server Retry-After without treating the req
     }), (error) => error instanceof VaultHTTPError && error.status === 429 && error.retryAfter === 4);
     assert.equal(new VaultHTTPError(429, "0").retryAfter, 1);
     assert.equal(new VaultHTTPError(429, "invalid").retryAfter, undefined);
+  } finally { globalThis.fetch = previous; }
+});
+
+const actionOptions = (signal) => ({
+  session: { token: "token", csrf: "csrf" }, signal,
+  data: { protocol: "threaddock.account.actions.v1", init_data: "signed", section: "history-mode", values: { mode: "vault", confirmation: null } },
+});
+const actionPath = "/api/private-vault/v2/actions";
+const denied = (seconds) => new Response(null, { status: 429, headers: { "Retry-After": String(seconds) } });
+
+test("account mode action retries only explicit admission denial with the same body", async () => {
+  const previous = globalThis.fetch;
+  const bodies = [];
+  try {
+    globalThis.fetch = async (path, request) => {
+      assert.equal(path, actionPath);
+      bodies.push(request.body);
+      return bodies.length === 1 ? denied(1) : Response.json({ ordinary: false });
+    };
+    assert.deepEqual(await postVaultJSONAfterAdmission(actionPath, actionOptions(new AbortController().signal)), { ordinary: false });
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[0], bodies[1]);
+  } finally { globalThis.fetch = previous; }
+});
+
+test("account mode admission retry is abortable and refuses unknown or excessive delays", async () => {
+  const previous = globalThis.fetch;
+  const controller = new AbortController();
+  let calls = 0;
+  try {
+    globalThis.fetch = async () => {
+      calls++;
+      setTimeout(() => controller.abort(), 20);
+      return denied(5);
+    };
+    await assert.rejects(postVaultJSONAfterAdmission(actionPath, actionOptions(controller.signal)), { name: "AbortError" });
+    assert.equal(calls, 1);
+    for (const response of [denied(16), new Response(null, { status: 429 }), new Response(null, { status: 503 })]) {
+      globalThis.fetch = async () => { calls++; return response; };
+      await assert.rejects(postVaultJSONAfterAdmission(actionPath, actionOptions(new AbortController().signal)), VaultHTTPError);
+    }
+    assert.equal(calls, 4);
+    globalThis.fetch = async () => { calls++; throw new TypeError("Network failed"); };
+    await assert.rejects(postVaultJSONAfterAdmission(actionPath, actionOptions(new AbortController().signal)), TypeError);
+    assert.equal(calls, 5);
   } finally { globalThis.fetch = previous; }
 });
