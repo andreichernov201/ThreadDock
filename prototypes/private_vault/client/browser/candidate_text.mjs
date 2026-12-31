@@ -1,3 +1,4 @@
+import { catalogs } from "../archive_texts.js";
 const ru = {
   ERASE: "Очистить историю",
   ERASE_WARNING: "Все сообщения и вложения в архиве будут удалены безвозвратно. Сохранение остановится. Переписки Telegram и старый архив останутся без изменений.",
@@ -5,7 +6,6 @@ const ru = {
   APPROVE: "Удалить всё",
   ERASED: "Архив очищен. Сохранение приостановлено.",
   ERASE_FAILED: "Удаление не подтверждено. Откройте архив снова и проверьте состояние.",
-  ACCOUNT_SETUP: "После включения бот получит новые сообщения из разрешённых чатов и зашифрует их перед сохранением. Обычные сообщения хранятся до 72 часов в пределах выбранного срока. Архив доступен с вашего аккаунта Telegram.",
   START_CAPTURE: "Включить архив",
   ACCOUNT_RETRY: "Откройте архив снова, чтобы проверить подключение.",
   ACCOUNT_FAILED: "Не удалось открыть хранилище Telegram. Обновите Telegram и откройте архив снова. Ключи не заменены.",
@@ -82,7 +82,6 @@ const en = {
   APPROVE: "Delete all",
   ERASED: "Archive cleared. Capture paused.",
   ERASE_FAILED: "Deletion was not confirmed. Reopen the archive to check its state.",
-  ACCOUNT_SETUP: "Once enabled, the bot receives new messages from allowed chats and encrypts them before storage. Ordinary messages are kept for up to 72 hours within the selected period. Open the archive with this Telegram account.",
   START_CAPTURE: "Enable archive",
   ACCOUNT_RETRY: "Reopen your archive to check the connection.",
   ACCOUNT_FAILED: "Telegram storage unavailable. Update Telegram and reopen the archive. Your keys have not been replaced.",
@@ -153,5 +152,6 @@ const en = {
 };
 
 export function candidateText(locale, key) {
+  if (key === "ACCOUNT_SETUP") return catalogs[locale].VAULT_SETUP;
   return (locale === "en" ? en : ru)[key];
 }

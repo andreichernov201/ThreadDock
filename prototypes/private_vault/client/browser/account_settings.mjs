@@ -12,6 +12,33 @@ const timeValue = (minutes) => minutes < 0 ? "" : [Math.floor(minutes / 60), min
 const minutes = (input) => input.value ? input.valueAsNumber / 60000 : -1;
 const split = (field) => field.value.split(",").map(word => word.trim()).filter(Boolean);
 
+export function initialReadingMode(locale) {
+  const c = catalogs[locale];
+  const label = node("label", "", c.VAULT_READING_MODE);
+  const select = node("select");
+  label.htmlFor = select.id = "vault-initial-mode";
+  const note = node("p", "description");
+  note.id = "vault-mode-note";
+  select.setAttribute("aria-describedby", note.id);
+  select.add(new Option(c.VAULT_STANDARD, "ordinary"));
+  select.add(new Option("Private Vault", "vault"));
+  select.onchange = () => {
+    note.textContent = select.value === "ordinary" ? c.VAULT_STANDARD_NOTE : c.VAULT_PRIVATE_NOTE;
+  };
+  select.onchange();
+  return { label, select, note };
+}
+
+export async function saveReadingMode(session, enable, confirmOrdinary, signal) {
+  const values = { mode: enable ? "ordinary" : "vault", confirmation: enable ? await confirmOrdinary() : null };
+  signal.throwIfAborted();
+  const saved = await postVaultJSON("/api/private-vault/v2/actions", {
+    session, signal, data: { protocol: "threaddock.account.actions.v1", init_data: session.init_data, section: "history-mode", values },
+  });
+  signal.throwIfAborted();
+  if (saved.ordinary !== enable) throw new Error();
+}
+
 export function accountSettings({ login, locale, accessLost, confirmOrdinary, modeChanged }) {
   const fields = node("div", "vault-options-grid"), group = node("div", "vault-options-grid");
   let controller;
@@ -99,12 +126,7 @@ export function accountSettings({ login, locale, accessLost, confirmOrdinary, mo
       change.disabled = true;
       result.textContent = "";
       try {
-        const saved = await send("history-mode", {
-          mode: enable ? "ordinary" : "vault",
-          confirmation: enable ? await confirmOrdinary() : null,
-        }, signal);
-        if (signal.aborted) return;
-        if (saved.ordinary !== enable) throw new Error();
+        await saveReadingMode(login().session, enable, confirmOrdinary, signal);
         describe(enable);
         modeChanged();
       } catch (error) {

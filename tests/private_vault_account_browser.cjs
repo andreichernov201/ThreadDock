@@ -61,6 +61,20 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     const first = await open(375);
     await first.locator("#vault-create").waitFor();
     await screenshot(first, "create");
+    for (const width of [320, 375, 420, 1080]) {
+      await first.setViewportSize({width, height: 812});
+      await screenshot(first, "create-" + width);
+      const box = id => first.locator("#" + id).boundingBox();
+      const primary = await box("vault-create"), remove = await box("privacy-remove");
+      const card = await box("vault-access");
+      assert.equal(remove.y - card.y - card.height, 16);
+      for (const item of [remove, await box("vault-initial-mode"), await box("vault-retention")]) {
+        assert.equal(item.x, primary.x);
+        assert.equal(item.width, primary.width);
+        assert.equal(item.height, primary.height);
+      }
+    }
+    await first.setViewportSize({width: 375, height: 812});
     const statusBox = await first.locator("#vault-status").boundingBox();
     const headingBox = await first.locator(".topbar h1").first().boundingBox();
     const shield = await first.locator(".vault-symbol").boundingBox();
@@ -482,7 +496,7 @@ test("the old feed projects real encrypted legacy events, order, chat filters an
     await rows.nth(1).waitFor();
     assert.equal(await rows.count(), 2);
     await rows.first().getByText("Бот не получил содержимое сообщения.", { exact: true }).waitFor();
-    assert.ok((await rows.first().innerText()).includes("Бот не получил содержимое сообщения."));
+    assert.equal(await rows.first().locator(".event-text").innerText(), "Бот не получил содержимое сообщения.");
     assert.ok((await rows.first().innerText()).includes("After · @after"));
     await screenshot(page, "history-events");
     await page.setViewportSize({ width: 1080, height: 812 });
@@ -644,6 +658,8 @@ test("standard mode requires confirmation, warms only ordinary rows and clears o
   const { server, browser, sent, open, screenshot } = await accountFixture();
   try {
     const first = await open(375);
+    await first.locator("#vault-initial-mode").selectOption("vault");
+    assert.match(await first.locator("#vault-mode-note").innerText(), /на устройстве/);
     await first.locator("#vault-create").click();
     await tab(first, "feed").waitFor();
     await first.close();
@@ -700,6 +716,8 @@ test("ordinary mode keeps a thumbnail when scrolling back", async () => {
   const { server, browser, open } = await accountFixture();
   try {
     const first = await open(375);
+    assert.equal(await first.locator("#vault-initial-mode").inputValue(), "ordinary");
+    assert.match(await first.locator("#vault-mode-note").innerText(), /15 минут/);
     await first.locator("#vault-create").click();
     await tab(first, "feed").waitFor();
     await first.close();
@@ -707,8 +725,6 @@ test("ordinary mode keeps a thumbnail when scrolling back", async () => {
     const page = await open(390);
     await page.locator("#archive-vault-feed .event-row").nth(2).waitFor();
     await tab(page, "settings").click();
-    await page.locator("#history-mode .setting-footer button").click();
-    await page.locator(".history-confirm .primary").click();
     await page.getByText("Вернуться в Vault", {exact:true}).waitFor();
     const warm = await open(390);
     await warm.locator("#archive-vault-feed .event-row").nth(2).waitFor();

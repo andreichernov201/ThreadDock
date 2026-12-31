@@ -2,6 +2,12 @@
 // {{0}}, {{1}}, ... are already escaped values supplied by the rendering code.
 const RU = {
   "VAULT_DATES": "Свои даты",
+  "VAULT_SETUP":
+    "Бот шифрует новые сообщения из выбранных чатов. Обычные сообщения хранятся до 72 часов в пределах выбранного срока.",
+  "VAULT_READING_MODE": "Режим чтения",
+  "VAULT_STANDARD": "Обычный",
+  "VAULT_STANDARD_NOTE": "Текст виден серверу до 15 минут.",
+  "VAULT_PRIVATE_NOTE": "История расшифровывается на устройстве.",
   "VAULT_ACTIONS": {
     "read":
       "Бот отметит новые входящие сообщения как прочитанные, если у него есть право на чтение в Telegram Business.",
@@ -509,6 +515,12 @@ const RU = {
 
 const EN = {
   "VAULT_DATES": "Custom dates",
+  "VAULT_SETUP":
+    "The bot encrypts new messages from selected chats. Ordinary messages are kept for up to 72 hours within the selected period.",
+  "VAULT_READING_MODE": "Reading mode",
+  "VAULT_STANDARD": "Standard",
+  "VAULT_STANDARD_NOTE": "The server can read text for up to 15 minutes.",
+  "VAULT_PRIVATE_NOTE": "History is decrypted on this device.",
   "VAULT_ACTIONS": {
     "read":
       "Requires permission to read messages in Telegram Business. Applies only to new incoming messages.",

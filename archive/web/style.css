@@ -3258,6 +3258,86 @@ dialog[open] {
   text-align: center;
   margin: 6px auto 24px;
 }
+/* Keep the account setup in a single WebView column. */
+.main[data-account]:not(.vault-layout-open):has(#vault-initial-mode) {
+  max-width: 440px;
+  padding: calc(var(--safe-top) + clamp(16px, 6dvh, 60px)) 16px
+    calc(var(--safe-bottom, 0px) + 16px);
+}
+.main[data-account]:not(.vault-layout-open):has(#vault-initial-mode) > .topbar {
+  margin: 0 auto 8px;
+  gap: 8px;
+}
+.main[data-account]:has(#vault-initial-mode) > #vault-status {
+  margin: 0 auto 20px;
+  max-width: 36ch;
+  font-size: 14px;
+  line-height: 1.5;
+  text-wrap: balance;
+}
+[data-account] #vault-access:has(#vault-initial-mode) {
+  padding: 16px;
+  margin: 0;
+  border-radius: 18px;
+}
+[data-account] #vault-options:not(:empty) {
+  display: grid;
+  gap: 8px;
+}
+[data-account] #vault-options :is(label, select) {
+  margin: 0;
+  line-height: 20px;
+}
+[data-account] #vault-options label {
+  font-size: 14px;
+  color: var(--ink);
+  font-weight: 500;
+}
+[data-account] #vault-options select {
+  appearance: none;
+  padding-inline: 14px 36px;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: right 19px center, right 14px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+[data-account] #vault-options select + label {
+  margin-top: 10px;
+}
+[data-account] #vault-mode-note {
+  margin: 0 0 16px;
+  line-height: 1.45;
+  font-size: 13px;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+[data-account] #vault-options:not(:empty) + #vault-create {
+  min-height: 46px;
+  border-radius: 12px;
+  margin: 0;
+}
+[data-account]:has(#vault-initial-mode) #account-controls :is(.danger-card, .setting-footer) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+[data-account]:has(#vault-initial-mode) #account-controls .danger-card {
+  padding: 16px 17px;
+}
+[data-account]:has(#vault-initial-mode) #privacy-remove {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  min-height: 46px;
+  margin: 0;
+  border-radius: 12px;
+  background: var(--soft);
+  border: none;
+}
 [data-account] #vault-media[open] {
   display: flex;
   flex-direction: column;

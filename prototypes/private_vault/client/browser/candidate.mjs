@@ -1,3 +1,4 @@
+import { initialReadingMode, saveReadingMode } from "./account_settings.mjs";
 import { mountHistoryTransfer } from "./archive_transfer.mjs";
 import { accountArchive } from "./archive_ui.mjs";
 import { mountPrivacy } from "./privacy.mjs";
@@ -20,7 +21,7 @@ function mountCandidate(root) {
   const account = root.hasAttribute("data-account");
   let locale = (globalThis.navigator.language || "").startsWith("ru") ? "ru" : "en";
   let login, vault, operation, recoveryURL, expiry;
-  let confirmation, renderedScope;
+  let confirmation, renderedScope, initialMode;
   let pin = false, ended = false;
   const text = (key) => candidateText(locale, key);
   const media = candidateMedia(el("vault-media"), text, accessLost);
@@ -161,10 +162,14 @@ function mountCandidate(root) {
       const options = el("vault-options");
       const setup = phase === "empty" && !pin;
       if (setup && !options.children.length) {
-        options.append(el("vault-retention-label"), el("vault-retention"));
+        initialMode = initialReadingMode(locale);
+        options.append(el("vault-retention-label"), el("vault-retention"), initialMode.label, initialMode.select, initialMode.note);
       } else if (!setup && options.children.length) {
         privacy.retention.append(el("vault-retention-label"), el("vault-retention"));
+        options.replaceChildren();
+        initialMode = undefined;
       }
+      if (initialMode) initialMode.select.disabled = busy;
       el("vault-retention").disabled = busy;
       el("vault-capture").setAttribute("aria-checked", String(Boolean(state?.capture)));
       el("vault-settings").dataset.active = state?.capture ? "yes" : "no";
@@ -351,6 +356,7 @@ function mountCandidate(root) {
     "click",
     () => run(async (signal) => {
       const scope = approvedScope();
+      const ordinary = initialMode?.select.value === "ordinary";
       const result = await vault.enroll(scope);
       signal.throwIfAborted();
       if (!account) return enrollment(result, signal);
@@ -359,6 +365,8 @@ function mountCandidate(root) {
         return;
       }
       await vault.changeCapture(true, Number(el("vault-retention").value), scope);
+      signal.throwIfAborted();
+      await saveReadingMode(login.session, ordinary, () => vault.confirmOrdinary(), signal);
       signal.throwIfAborted();
       await showTimeline(signal);
       report("ready", "READY");
