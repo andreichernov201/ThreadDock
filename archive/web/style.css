@@ -3498,7 +3498,9 @@ html.archive-suspended body {
   visibility: hidden;
   pointer-events: none;
 }
-.archive-reconnect { display: none; }
+.archive-reconnect {
+  display: none;
+}
 html.archive-reconnecting .archive-reconnect {
   display: grid;
   visibility: visible;
@@ -3640,8 +3642,30 @@ html.archive-reconnecting .archive-reconnect {
   margin-block: 12px;
 }
 
-#vault-gallery-extend { grid-column: 1 / -1; width: 100%; }
-[data-account] .media-erase { margin-inline-start: auto; }
-[data-account] #vault-media-erase { width: min(92vw,400px); padding: 20px; }
-[data-account] #vault-media-erase .button { width: 100%; min-height: 44px; margin: 4px 0; }
-html.archive-suspended dialog, html.archive-suspended dialog::backdrop { visibility: hidden; }
+#vault-gallery-extend {
+  grid-column: 1 / -1;
+  width: 100%;
+}
+[data-account] .media-erase {
+  width: 100%;
+  min-height: 44px;
+  margin-block-start: 8px;
+}
+[data-account] .media-erase .icon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+}
+[data-account] #vault-media-erase {
+  width: min(92vw,400px);
+  padding: 20px;
+}
+[data-account] #vault-media-erase .button {
+  width: 100%;
+  min-height: 44px;
+  margin: 4px 0;
+}
+html.archive-suspended dialog,
+html.archive-suspended dialog::backdrop {
+  visibility: hidden;
+}

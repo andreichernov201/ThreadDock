@@ -851,3 +851,69 @@ test("statistics merge a late addition via delta and rescan after erasure", asyn
     assert.ok(pages > initialPages, "erasure requires a fresh authoritative scan");
   } finally { await browser.close(); await server.close(); }
 });
+
+test("gallery offers labeled attachment deletion and keeps the remaining archive intact", async () => {
+  const { server, browser, open, screenshot } = await accountFixture();
+  try {
+    const first = await open(375);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    await server.send({ op: "prepared-thumbnail", owner: 41 });
+    await server.send({ op: "inline-media", owner: 41 });
+    const page = await open(320);
+    const feed = page.locator("#archive-vault-feed");
+    await feed.locator(".event-row").nth(3).waitFor();
+    await feed.locator(".event-mark.edited").click();
+    const details = page.locator("#archive-vault-details");
+    assert.equal(await details.locator(".version .muted").innerText(), "Исходная версия не сохранена");
+    await details.locator(".record-toolbar button").click();
+    await feed.locator(".event-mark.deleted").first().click();
+    assert.equal(await details.locator(".version .muted").count(), 0);
+    await details.locator(".record-toolbar button").click();
+    await tab(page, "gallery").click();
+    const photo = page.locator(".media-card").filter({ has: page.locator('.media-preview[aria-label="prepared.png"]') });
+    const voice = page.locator(".media-card").filter({ has: page.locator('.media-preview[aria-label="sample.ogg"]') });
+    const other = page.locator('.media-preview[aria-label="sample.webm"]');
+    const erase = card => card.getByRole("button", { name: "Удалить вложение" });
+    const dialog = page.locator("#vault-media-erase");
+    const countRequests = [];
+    page.on("request", request => {
+      if (new URL(request.url()).pathname.includes("/erase-attachment/")) countRequests.push(request.url());
+    });
+    await erase(photo).waitFor();
+    assert.equal(await erase(photo).innerText(), "Удалить");
+    assert.ok((await erase(photo).boundingBox()).height >= 44);
+    await screenshot(page, "gallery-delete-320");
+    await erase(photo).click();
+    assert.match(await dialog.innerText(), /Текст и остальные записи сохранятся/);
+    await dialog.getByRole("button", { name: "Отмена", exact: true }).click();
+    assert.equal(countRequests.length, 0);
+    await erase(photo).waitFor();
+    async function remove(card, records) {
+      const prepare = page.waitForResponse(r => new URL(r.url()).pathname.endsWith("/erase-attachment/prepare"));
+      const confirm = page.waitForResponse(r => new URL(r.url()).pathname.endsWith("/erase-attachment/confirm"));
+      await erase(card).click();
+      await dialog.getByRole("button", { name: "Удалить", exact: true }).click();
+      const plan = await prepare;
+      assert.equal(plan.status(), 200);
+      assert.equal((await plan.json()).records, records);
+      assert.equal((await confirm).status(), 202);
+      await card.waitFor({state:"detached"});
+      await other.waitFor();
+      assert.ok(await dialog.isHidden());
+    }
+    await remove(photo, 0);
+    await remove(voice, 1);
+    await tab(page, "feed").click();
+    await feed.locator(".event-mark.edited").click();
+    assert.match(await details.locator(".record-content").innerText(), /Вид с набережной/);
+    await details.locator(".record-toolbar button").click();
+    const reopened = await open(320);
+    await reopened.locator("#archive-vault-feed .event-row").first().waitFor();
+    await tab(reopened, "gallery").click();
+    await reopened.locator('.media-preview[aria-label="sample.webm"]').waitFor();
+    assert.equal(await reopened.locator('.media-preview[aria-label="prepared.png"], .media-preview[aria-label="sample.ogg"]').count(), 0);
+    await screenshot(reopened, "gallery-after-deletion-320");
+  } finally { await browser.close(); await server.close(); }
+});

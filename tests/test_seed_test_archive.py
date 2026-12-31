@@ -19,16 +19,28 @@ from scripts.seed_test_archive import (
     populate,
     queue_fixtures,
     read_marker,
+    target_path,
     verify_core,
 )
 from storage.database import Database
 from tests.test_private_vault_saved_migration import SavedMigrationFixture
 
 
+class FixturePathTests(unittest.TestCase):
+    def test_separate_fixture_directory_required(self):
+        with TemporaryDirectory() as work:
+            base = Path(work).resolve()
+            root = base / "threaddock-test-fixture"
+            self.assertEqual(target_path(root), root)
+            with self.assertRaises(ValueError):
+                target_path(Path(base.anchor) / "threaddock-production-data")
+
+
+@unittest.skipUnless(os.name == "posix", "Native fixtures enforce POSIX private directory and marker modes")
 class FixtureGuardTests(unittest.TestCase):
     def test_requires_fresh_marked_directory_matching_owner_and_bot(self):
         with TemporaryDirectory() as work:
-            root = Path(work) / "threaddock-test-fixture"
+            root = Path(work).resolve() / "threaddock-test-fixture"
             initialize(root, 1)
             self.assertEqual(read_marker(root, 1), root)
             with self.assertRaises((ValueError, FileExistsError)):
@@ -52,7 +64,7 @@ class FixtureGuardTests(unittest.TestCase):
 
     def test_existing_nested_test_root_can_be_marked_without_replacing_identity(self):
         with TemporaryDirectory() as work:
-            home = Path(work)
+            home = Path(work).resolve()
             root = home / ".config" / "threaddock-test" / "rc2" / "data"
             root.mkdir(mode=0o700, parents=True)
             db = Database(root / "jobs.sqlite3", root)

@@ -31,7 +31,10 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
-RestrictSUIDSGID=yes
+# systemd 263 blocks openat2 with this filter; bubblewrap 0.13 uses it
+# for safe bind source resolution. NoNewPrivileges, nosuid scratch and the
+# empty capability set still prevent privilege elevation.
+RestrictSUIDSGID=no
 LockPersonality=yes
 DevicePolicy=closed
 DeviceAllow=/dev/nvidia0 rw

@@ -301,6 +301,7 @@ class AdmittedRenderPolicy(unittest.TestCase):
         raw = b"0000ftypfixture"
         return io.BytesIO(HEADER.pack(b"TDR1", len(raw), 1024**2, 500000, 640, 360, 24) + raw)
 
+    @unittest.skipUnless(hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"), "Requires POSIX descriptor guards")
     def test_second_check_preserves_in_progress_load_budget(self):
         output = io.BytesIO()
 
@@ -330,3 +331,26 @@ class AdmittedRenderPolicy(unittest.TestCase):
                 self.assertEqual(available.call_args_list, [call(), call(encoding=True)])
                 self.assertEqual(render.called, during_render)
                 self.assertEqual(output.getvalue(), b"P" + SIZE.pack(1) + b"-")
+
+
+class NodeSystemdPolicy(unittest.TestCase):
+    def test_openat2_compatible_unit_preserves_other_boundaries(self):
+        unit = (Path(__file__).resolve().parents[1] / "ops/systemd/threaddock-render-node.service").read_text()
+        lines = set(unit.splitlines())
+        self.assertIn("RestrictSUIDSGID=no", lines)
+        self.assertNotIn("RestrictSUIDSGID=yes", lines)
+        for constraint in (
+            "NoNewPrivileges=yes",
+            "CapabilityBoundingSet=",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "DevicePolicy=closed",
+            "ProtectKernelTunables=yes",
+            "ProtectControlGroups=yes",
+            "TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=1280M,mode=1777",
+        ):
+            self.assertIn(constraint, lines)
+        self.assertEqual(
+            {line for line in lines if line.startswith("DeviceAllow=")},
+            {"DeviceAllow=/dev/nvidia0 rw", "DeviceAllow=/dev/nvidiactl rw", "DeviceAllow=/dev/nvidia-uvm rw"},
+        )

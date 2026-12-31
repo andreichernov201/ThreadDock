@@ -532,8 +532,8 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       if (protectedMedia) info.append(element("span", "badge media-tag", c.VAULT_PROTECTED));
       if (ephemeral) info.append(element("span", "badge media-tag", version.temporary_kind === "view_once" ? c.VAULT_VIEW_ONCE : c.VAULT_DISAPPEARING));
       if (eraseAttachment && (attachment.attachment_id ?? attachment.id)) {
-        const remove = button(c.VAULT_ATTACHMENT_ERASE, "icon-button round", "trash");
-        remove.classList.add("media-erase");
+        const remove = button(c.VAULT_ATTACHMENT_ERASE_APPROVE, "button subtle small media-erase", "trash");
+        remove.setAttribute("aria-label", c.VAULT_ATTACHMENT_ERASE);
         remove.onclick = () => confirmRemoval(version, attachment);
         info.append(remove);
       }
@@ -671,7 +671,11 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
         const label = element("small", "", c.VERSION_PREFIX + (position + 1) + " · ");
         label.append(clock("", version.changed_at, stamp));
         card.append(label);
-        if (!previous) card.append(element("p", "muted", c.PREVIOUS_UNAVAILABLE));
+        if (!previous) {
+          const missing = version.original_missing ? c.ORIGINAL_NOT_SAVED :
+            archiveComplete ? c.PREVIOUS_UNAVAILABLE : c.PREVIOUS_NOT_LOADED;
+          card.append(element("p", "muted", missing));
+        }
         card.append(versionText(previous?.body, version.body, c, element));
         if (version.id !== current?.id) attachments(card, version);
         if (previous?.kind === "new" && previous.id !== current?.id) attachments(card, previous);

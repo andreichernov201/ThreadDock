@@ -10,7 +10,8 @@ const RU = {
   "VAULT_STANDARD": "Обычный",
   "VAULT_ACCOUNT_NOTE":
     "Для всего аккаунта. Сервер видит текст и данные сообщений до 15 минут. Вложения и ключи остаются в Vault.",
-  "VAULT_STANDARD_NOTE": "Сервер видит текст и данные сообщений до 15 минут. Настройка действует на всех устройствах.",
+  "VAULT_STANDARD_NOTE":
+    "Сервер видит текст и данные сообщений до 15 минут. Настройка действует на всех устройствах.",
   "VAULT_PRIVATE_NOTE": "История расшифровывается на устройстве.",
   "VAULT_ACTIONS": {
     "read":
@@ -45,15 +46,19 @@ const RU = {
   "VAULT_ARCHIVE_SEARCH_ALL": "Искать по всему архиву",
   "VAULT_ARCHIVE_SCANNING": "Загрузка записей…",
   "VAULT_SCAN_PROGRESS": "Обработано записей: {{0}}",
-  "VAULT_ARCHIVE_ORDER_PART": "Для части старых записей порядок уточняется при загрузке.",
+  "VAULT_ARCHIVE_ORDER_PART":
+    "Для части старых записей порядок уточняется при загрузке.",
   "VAULT_RECONNECT": "Нет подключения. Проверяем доступ к архиву…",
   "NOTIFY_COMPARISON": "До и после правки",
   "VAULT_VIEW_ONCE": "Одноразовое",
   "VAULT_ATTACHMENT_ERASE": "Удалить вложение",
-  "VAULT_ATTACHMENT_ERASE_EMPTY": "Вложение и его пустая запись будут удалены из архива.",
-  "VAULT_ATTACHMENT_ERASE_HELP": "Вложение будет удалено из архива. Текст и остальные записи сохранятся.",
+  "VAULT_ATTACHMENT_ERASE_EMPTY":
+    "Вложение и его пустая запись будут удалены из архива.",
+  "VAULT_ATTACHMENT_ERASE_HELP":
+    "Вложение будет удалено из архива. Текст и остальные записи сохранятся.",
   "VAULT_ATTACHMENT_ERASE_APPROVE": "Удалить",
-  "VAULT_ATTACHMENT_ERASE_FAILED": "Не удалось подтвердить удаление. Обновите архив и проверьте результат.",
+  "VAULT_ATTACHMENT_ERASE_FAILED":
+    "Не удалось подтвердить удаление. Обновите архив и проверьте результат.",
   "VAULT_DISAPPEARING": "Исчезающее",
   "VAULT_PROTECTED": "Защищённое",
   "VAULT_ARCHIVE_NO_MATCHES_PART": "В этой части совпадений нет.",
@@ -270,7 +275,9 @@ const RU = {
     "Удаление записи не затрагивает исходное сообщение у собеседника.",
   "PROTECTED_ATTACHMENTS": "Защищённые",
   "PROTECTED_ATTACHMENT": "Защищённое вложение",
-  "PREVIOUS_UNAVAILABLE": "Исходная версия недоступна",
+  "PREVIOUS_UNAVAILABLE": "Предыдущая версия не найдена в архиве",
+  "PREVIOUS_NOT_LOADED": "Предыдущая версия ещё не загружена",
+  "ORIGINAL_NOT_SAVED": "Исходная версия не сохранена",
   "VAULT_DELETION_STATUS":
     "Копий в очереди на удаление: {{0}}. Нужно удалить вручную: {{1}}.",
   "OPERATOR_QUEUE": "Очередь",
@@ -540,7 +547,8 @@ const EN = {
   "VAULT_STANDARD": "Standard",
   "VAULT_ACCOUNT_NOTE":
     "Applies to all devices. The server can read text and metadata for up to 15 minutes. Attachments and keys stay in Vault.",
-  "VAULT_STANDARD_NOTE": "The server can read text and metadata for up to 15 minutes. Applies to all devices.",
+  "VAULT_STANDARD_NOTE":
+    "The server can read text and metadata for up to 15 minutes. Applies to all devices.",
   "VAULT_PRIVATE_NOTE": "History is decrypted on this device.",
   "VAULT_ACTIONS": {
     "read":
@@ -579,10 +587,13 @@ const EN = {
   "NOTIFY_COMPARISON": "Before and after edits",
   "VAULT_VIEW_ONCE": "View once",
   "VAULT_ATTACHMENT_ERASE": "Delete attachment",
-  "VAULT_ATTACHMENT_ERASE_EMPTY": "The attachment and its empty record will be deleted from the archive.",
-  "VAULT_ATTACHMENT_ERASE_HELP": "The attachment will be deleted from the archive. Text and other entries will remain.",
+  "VAULT_ATTACHMENT_ERASE_EMPTY":
+    "The attachment and its empty record will be deleted from the archive.",
+  "VAULT_ATTACHMENT_ERASE_HELP":
+    "The attachment will be deleted from the archive. Text and other entries will remain.",
   "VAULT_ATTACHMENT_ERASE_APPROVE": "Delete",
-  "VAULT_ATTACHMENT_ERASE_FAILED": "Deletion was not confirmed. Refresh the archive to check the result.",
+  "VAULT_ATTACHMENT_ERASE_FAILED":
+    "Deletion was not confirmed. Refresh the archive to check the result.",
   "VAULT_DISAPPEARING": "Disappearing",
   "VAULT_PROTECTED": "Protected",
   "VAULT_ARCHIVE_NO_MATCHES_PART": "No matches in this part.",
@@ -801,7 +812,9 @@ const EN = {
     "Deleting the archive record leaves the original Telegram message in place.",
   "PROTECTED_ATTACHMENTS": "Protected",
   "PROTECTED_ATTACHMENT": "Protected attachment",
-  "PREVIOUS_UNAVAILABLE": "Previous version unavailable",
+  "PREVIOUS_UNAVAILABLE": "Previous version not found in the archive",
+  "PREVIOUS_NOT_LOADED": "Previous version not loaded yet",
+  "ORIGINAL_NOT_SAVED": "Original version not saved",
   "VAULT_DELETION_STATUS":
     "Telegram copies awaiting deletion: {{0}}. Copies to remove manually: {{1}}.",
   "OPERATOR_QUEUE": "Queue",

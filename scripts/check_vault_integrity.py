@@ -11,7 +11,7 @@ from pathlib import Path
 
 from archive.private_vault import OPAQUE_ID
 from archive.private_vault_media import CHUNK_BYTES
-from prototypes.private_vault.attachment_store import OBJECT_NAME, PART_NAME, _file_stamp
+from prototypes.private_vault.attachment_store import OBJECT_NAME, PART_NAME, _file_stamp, _path_stamp
 from prototypes.private_vault.backup import DATABASE
 
 COUNTS = {
@@ -30,21 +30,26 @@ def _check_file(path: Path, size: int, expected_sha: str, *, hashes: bool) -> st
             return "invalid"
         if not hashes:
             return "ok"
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        # On Windows, path metadata and handle metadata can legitimately
+        # differ. Use the same guarded identity check as attachment streaming.
+        expected = _path_stamp(path)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         with os.fdopen(os.open(path, flags), "rb") as stream:
             opened = os.fstat(stream.fileno())
-            if not stat.S_ISREG(opened.st_mode) or opened.st_size != size or not os.path.samestat(info, opened):
+            if not stat.S_ISREG(opened.st_mode) or opened.st_size != size:
                 return "invalid"
+            if _file_stamp(opened) != expected:
+                return "changed"
             digest = hashlib.sha256()
             while block := stream.read(CHUNK_BYTES):
                 digest.update(block)
-            if _file_stamp(os.fstat(stream.fileno())) != _file_stamp(opened) or _file_stamp(
-                path.lstat()
-            ) != _file_stamp(opened):
+            if _file_stamp(os.fstat(stream.fileno())) != expected or _path_stamp(path) != expected:
                 return "changed"
             return "ok" if digest.hexdigest() == expected_sha else "invalid"
     except FileNotFoundError:
         return "missing"
+    except ValueError:
+        return "changed"
     except OSError:
         return "unreadable"
 
