@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from core.apify_artifact import APIFY_FILE_CHUNK, APIFY_FILE_DONE, APIFY_VIDEO_ACTOR_ID, file_timeout
+from core.apify_artifact import APIFY_FILE_CHUNK, APIFY_FILE_DONE, CLOCKWORKS_TIKTOK_ACTOR, file_timeout
 from core.errors import MediaError
 from core.instagram_apify import APIFY_REPLY
 from services.apify_artifact import ArtifactRelay, ArtifactTickets, RunReceipt, artifact_body
@@ -32,7 +32,7 @@ def run_data(**changes):
         {
             "data": {
                 "id": RUN,
-                "actId": APIFY_VIDEO_ACTOR_ID,
+                "actId": CLOCKWORKS_TIKTOK_ACTOR,
                 "defaultKeyValueStoreId": STORE,
                 "defaultDatasetId": DATASET,
                 "status": "SUCCEEDED",

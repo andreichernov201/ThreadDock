@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from core.errors import MediaError
-from services.apify import Apify
+from services.apify import Apify, PublicItem
 from services.http import HttpResult, PublicHttp
 from services.instagram_share import metadata_permalink, public_permalink, resolve_instagram_share
 from services.links import normalize_url
@@ -97,7 +97,7 @@ class ShareResolutionTests(unittest.IsolatedAsyncioTestCase):
         self.http.get_browser.return_value = HttpResult(b"", redirect, "")
         with patch(
             "services.apify.Apify.verify_public",
-            new=AsyncMock(return_value=(CANONICAL, (("FixtureCode", "Video"),))),
+            new=AsyncMock(return_value=(CANONICAL, (PublicItem("FixtureCode", "Video"),))),
         ) as verify:
             self.assertEqual(await resolve_instagram_share(self.http, self.settings, SHARE), CANONICAL)
             verify.assert_awaited_once_with(CANONICAL)
@@ -134,7 +134,7 @@ class ShareResolutionTests(unittest.IsolatedAsyncioTestCase):
             patch("curl_cffi.requests.AsyncSession", return_value=context),
             patch(
                 "services.apify.Apify.verify_public",
-                new=AsyncMock(return_value=(CANONICAL, (("FixtureCode", "Video"),))),
+                new=AsyncMock(return_value=(CANONICAL, (PublicItem("FixtureCode", "Video"),))),
             ) as verify,
         ):
             self.assertEqual(await resolve_instagram_share(client, self.settings, SHARE), CANONICAL)
@@ -162,7 +162,8 @@ class ShareResolutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_terminal_metadata_requires_anonymous_public_embed_proof(self):
         self.http.get_browser.return_value = HttpResult(head(CANONICAL.url, ALIAS), SHARE.url, "text/html")
         with patch(
-            "services.apify.Apify.verify_public", new=AsyncMock(return_value=(CANONICAL, (("FixtureCode", "Video"),)))
+            "services.apify.Apify.verify_public",
+            new=AsyncMock(return_value=(CANONICAL, (PublicItem("FixtureCode", "Video"),))),
         ) as verify:
             self.assertEqual(await resolve_instagram_share(self.http, self.settings, SHARE), CANONICAL)
             verify.assert_awaited_once_with(CANONICAL)

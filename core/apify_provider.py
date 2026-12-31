@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from core.apify_artifact import APIFY_VIDEO_ACTOR_ID
+from core.apify_artifact import CLOCKWORKS_TIKTOK_ACTOR
 from core.apify_tiktok import tiktok_publication
 
 VIDEO_ACTOR_SECONDS = 120
@@ -32,7 +32,7 @@ _RECORDED = {
     "rutube": ActorSpec("m1BCrWyXz03wr7bVs", "truefetch~rutube-video-downloader", 180_000, "kvs", 140_000, 1024),
     "twitch": ActorSpec("rvDjqbn8PL97q85eU", "agentx~twitch-vod-downloader", 360_000, "kvs", 310_000, 1024),
 }
-_TIKTOK = ActorSpec(APIFY_VIDEO_ACTOR_ID, "clockworks~tiktok-video-scraper", 10_000, "kvs")
+_TIKTOK = ActorSpec(CLOCKWORKS_TIKTOK_ACTOR, "clockworks~tiktok-video-scraper", 10_000, "kvs")
 
 
 def actor_spec(provider: str) -> ActorSpec | None:

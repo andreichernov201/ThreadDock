@@ -129,8 +129,9 @@ class ProviderGatewayTests(unittest.IsolatedAsyncioTestCase):
                 )
 
     async def test_vk_hash_and_direct_social_results(self):
+        record_name = social._KEY
         _, value = await self.route(
-            "vk", social._VK, social._payload([social._vk()]), social._STORE, key=social._KEY, size=1234567
+            "vk", social._VK, social._payload([social._vk()]), social._STORE, key=record_name, size=1234567
         )
         self.assertEqual(value["sha256"], social._DIGEST)
         _, value = await self.route(

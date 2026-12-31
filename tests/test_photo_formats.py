@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 from core.errors import MediaError
 from core.models import Asset, MediaBundle, RenderOptions
 from services import media_wire
-from services.apify import parse_entries
+from services.apify import PublicItem, parse_entries
 from services.comments import media_caption
 from services.gallery import GalleryAdapter, parse_gallery
 from services.instagram import InstagramGalleryError, parse_embed
@@ -52,7 +52,9 @@ class MetadataTests(unittest.TestCase):
         cdn = "https://cdn.cdninstagram.com/photo.jpg"
         children = [{"shortCode": code, "type": "Image", "displayUrl": cdn} for code in ("one", "two")]
         post = [{"shortCode": "fixture", "url": url, "type": "Sidecar", "childPosts": children}]
-        entries = parse_entries(json.dumps(post).encode(), normalize_url(url), (("one", "Image"), ("two", "Image")))
+        entries = parse_entries(
+            json.dumps(post).encode(), normalize_url(url), (PublicItem("one", "Image"), PublicItem("two", "Image"))
+        )
         self.assertEqual([(source, meta["shortcode"]) for source, meta in entries], [(cdn, "one"), (cdn, "two")])
 
     def test_rendition_fit_beats_unknown_or_known_oversize_at_equal_quality(self):
