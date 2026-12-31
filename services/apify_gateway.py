@@ -24,6 +24,7 @@ from core.instagram_apify import (
     FREE_CYCLE_CENTS,
     LIMITS,
     RUN_CENTS,
+    USAGE,
     validate_cycle,
 )
 from services.network import SafeProxy
@@ -153,7 +154,7 @@ async def actor_response(reader) -> tuple[int, int, bytes]:
     return 200, 0, await actor_body(reader, headers)
 
 
-def billing(payload: bytes) -> bytes:
+def billing(payload: bytes, *, with_usage=False) -> bytes:
     data = json.loads(payload, parse_float=Decimal, parse_int=Decimal)["data"]
     cycle = data["monthlyUsageCycle"]
 
@@ -177,8 +178,14 @@ def billing(payload: bytes) -> bytes:
         raise ValueError
     cap = min(cap, Decimal(FREE_CYCLE_CENTS) / 100)
     remaining = int((max(Decimal(0), cap - cost) * 100).to_integral_value(rounding=ROUND_FLOOR))
-    validate_cycle(start, end, remaining, time())
-    return LIMITS.pack(start, end, remaining)
+    observed_at = int(time())
+    validate_cycle(start, end, remaining, observed_at)
+    balance = LIMITS.pack(start, end, remaining)
+    if not with_usage:
+        return balance
+    if cost >= Decimal(2**64) / 1_000_000:
+        raise ValueError
+    return balance + USAGE.pack(int(cost * 1_000_000), observed_at)
 
 
 class ApifyGateway:
@@ -200,7 +207,7 @@ class ApifyGateway:
         ).encode("ascii")
         return await self._http(f"POST {ACTOR}?{urlencode(RESULTS)}", body)
 
-    async def _limits(self):
+    async def _limits(self, *, with_usage=False):
         try:
             if self._file:
                 self._token = read_token(self._file)
@@ -208,10 +215,11 @@ class ApifyGateway:
                 status, delay, payload = await self._http("GET /v2/users/me/limits", b"")
             if status != 200:
                 return status, delay, b""
-            observed = billing(payload)
-            if not LIMITS.unpack(observed)[2]:
-                return 402, 0, b""
-            self._checked = (monotonic(), observed)
+            observed = billing(payload, with_usage=with_usage)
+            if not LIMITS.unpack_from(observed)[2]:
+                self._checked = None  # The zero balance may be reported; no POST is authorized.
+                return (200, 0, observed) if with_usage else (402, 0, b"")
+            self._checked = (monotonic(), observed[: LIMITS.size])
             return 200, 0, observed
         except (ValueError, KeyError, TypeError, DecimalException, OverflowError, TimeoutError, RecursionError):
             return 503, 0, b""
@@ -259,7 +267,7 @@ class ApifyGateway:
                     return
                 url = line[:-1].decode("ascii")
                 match = APIFY_PUBLIC_POST.fullmatch(url)
-                if not match and url != "LIMITS":
+                if not match and url not in {"LIMITS", "LIMITS2"}:
                     return
             now = monotonic()
             if now < self._retry_at:
@@ -269,7 +277,7 @@ class ApifyGateway:
             else:
                 if not match:
                     self._checked = None
-                    self._active = asyncio.create_task(self._limits())
+                    self._active = asyncio.create_task(self._limits(with_usage=url == "LIMITS2"))
                 else:
                     checked, self._checked = self._checked, None
                     if not checked or now - checked[0] > 8:

@@ -203,6 +203,38 @@ class ApifyPolicyTests(DatabaseFixture, unittest.TestCase):
         self.assertEqual(LIMITS.unpack(billing(limits(0, 60)))[2], 500)
         self.assertEqual(LIMITS.unpack(billing(limits(4.999, 5)))[2], 0)
 
+    def test_observed_account_usage_updates_even_if_the_actor_is_not_run(self):
+        from core.instagram_apify import LIMITS, USAGE
+
+        payload = billing(limits(4.999, 5), with_usage=True)
+        cycle = LIMITS.unpack_from(payload)
+        usage = USAGE.unpack_from(payload, LIMITS.size)
+        self.assertEqual(usage[0], 4_999_000)
+        self.assertEqual(cycle[2], 0)
+        self.assertFalse(self.database.reserve_apify_run(billing=cycle, code=CODE, measurement=usage))
+        ledger = json.loads(
+            self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0]
+        )
+        self.assertEqual(ledger["account_usage_microusd"], 4_999_000)
+        self.assertEqual(ledger["observed_at"], usage[1])
+        self.assertEqual(ledger["posts"], {})
+        self.assertFalse(self.database.reserve_apify_run(billing=(*cycle[:2], 20), code=CODE))
+        with self.assertRaises(ValueError):
+            self.database.reserve_apify_run(billing=cycle, code=CODE, measurement=(1, int(time.time()) + 600))
+
+    def test_persisted_manifest_rejects_reordered_children_of_the_same_kind(self):
+        from core.instagram_apify import child_fingerprint
+        from services.publication_manifest import PublicationManifest
+
+        expected = ("photo", "photo")
+        wanted = child_fingerprint(("first", "second"))
+        manifest = PublicationManifest(expected, identity=wanted)
+        for ids, accepted in [(("first", "second"), True), (("second", "first"), False)]:
+            result = SimpleNamespace(publication_kinds=expected, publication_ids=ids)
+            self.assertEqual(manifest.matches(result), accepted)
+        with self.assertRaises(MediaError):
+            manifest.observe(expected, child_fingerprint(("second", "first")))
+
     def test_disabled_default_and_recheck_scopes(self):
         settings = replace(
             self.settings,
@@ -570,6 +602,21 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
 
         with patch("worker.server.LocalMedia.prepare", new=partial):
             await self.app.queue._process(job)
+        row = self.database.get_job(job.id)
+        from core.instagram_apify import child_fingerprint
+
+        self.assertEqual(row["source_manifest"], "photo,video")
+        self.assertEqual(row["source_identity"], child_fingerprint(("First", "Second")))
+        self.assertEqual(row["status"], "queued")
+        # A retry cannot charge the actor, but it must still enforce the source
+        # evidence, even when preparation switches to the ordinary worker.
+        with self.database.connection as db:
+            db.execute("UPDATE jobs SET available_at=0 WHERE id=?", (job.id,))
+        retry = self.database.claim()
+        with patch("worker.server.LocalMedia.prepare", new=partial):
+            await self.app.queue._process(retry)
+        self.send_video.assert_not_awaited()
+        self.assertEqual(self.database.get_job(job.id)["progress"], 0)
         self.limits.assert_awaited_once()
         self.assertNotEqual(self.database.get_job(job.id)["status"], "done")
         self.assertIsNone(self.database.get_cache(job.cache_key))

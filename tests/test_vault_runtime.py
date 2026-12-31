@@ -37,7 +37,7 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
 
         from archive import account_actions
         from archive.account_privacy import exclusions
-        from archive.intake import VaultCaptureResult
+        from archive.intake import ArchiveCaptureInterrupted, VaultCaptureResult
         from archive.service import ArchiveService
         from config import Settings
         from prototypes.private_vault.rehearsal import fixture
@@ -116,7 +116,8 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         self.assertTrue(app.database.connection_info("second")["enabled"])
         switch("third", True)
         bot.get_business_connection.side_effect = TimeoutError()
-        self.assertEqual(await message("third", 11), VaultCaptureResult.DENIED)
+        with self.assertRaises(ArchiveCaptureInterrupted):
+            await message("third", 11)
         self.assertTrue(app.database.connection_info("second")["enabled"])
         switch("third", True)
 
@@ -130,6 +131,16 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
             await asyncio.gather(message("third", 12), message("third", 13)), [VaultCaptureResult.STORED] * 2
         )
         self.assertEqual(bot.get_business_connection.await_count, 2)
+        # A temporary network error defers the update; it is not acknowledged
+        # and silently lost to the old thirty second conflict cache.
+        switch("stale-connection", True)
+        bot.get_business_connection.side_effect = [
+            TimeoutError(),
+            connection("stale-connection", False),
+            connection("third", True),
+        ]
+        self.assertEqual(await message("third", 113), VaultCaptureResult.STORED)
+        self.assertFalse(app.database.connection_info("stale-connection")["enabled"])
         self.assertFalse(app.database.connection_info("second")["enabled"])
         self.assertIsNone(await message("second", 9))
         account_actions._put(app.database.connection, account_actions.SETTINGS + "1", dict(ordinary=False))
@@ -205,7 +216,7 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
                 self.assertEqual(await service.capture(message, update_id=seq), VaultCaptureResult.STORED, mime)
                 self.assertEqual(await service.capture(message, update_id=seq), VaultCaptureResult.REPEATED)
             short = Message.model_validate(original | {"message_id": 25, "live_photo": dict(live, file_size=5)})
-            self.assertEqual(await service.capture(short, update_id=25), VaultCaptureResult.FAILED)
+            self.assertEqual(await service.capture(short, update_id=25), VaultCaptureResult.PENDING)
         self.assertFalse(list(runtime.files.root.glob("*.part")))
         restored = [self.read_media(path) for path in runtime.files.root.glob("*.age")]
         self.assertCountEqual([row[0]["media"]["mime_type"] for row in restored], [case[2] for case in cases])
@@ -222,6 +233,278 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         self.assertEqual(head, runtime.head())
         self.assertEqual(list(runtime.files.root.glob("*.age")), [])
         self.assertFalse(runtime.db.execute("SELECT 1 FROM private_vault_records_v2").fetchone())
+
+    async def test_incomplete_event_or_deletion_batch_replays_without_duplicates(self):
+        import sqlite3
+        import time
+        from dataclasses import replace
+        from unittest.mock import AsyncMock
+
+        from aiogram.types import BusinessMessagesDeleted
+
+        from archive.intake import ArchiveCaptureInterrupted
+        from archive.intake import VaultCaptureResult as R
+        from archive.service import ArchiveService
+        from config import Settings
+        from main import intake_must_retry
+        from prototypes.private_vault.rehearsal import fixture
+        from prototypes.private_vault.sqlite_store import PairedVaultWrites
+        from storage.database import Database
+
+        db = Database(self.root / "replay.sqlite3", self.root)
+        self.addCleanup(db.close)
+        db.save_connection("fixture-routing-1", 1, True, True)
+        service = ArchiveService(
+            Settings(token="test", data_dir=self.root, business_enabled=True), db, SimpleNamespace(id=11)
+        )
+        service.repository.ensure_owner(1)
+        runtime = self.runtime(service)
+        service.use_vault(runtime)
+        self.store, self.enrollment = runtime.store, runtime.stack.pairing.enrollment
+        self.identities[1] = self.root / "polling.age-key"
+        self.enroll(1)
+        fixture_msg = fixture(1, sent_at=int(time.time()) - 1)
+
+        def message(i):
+            return fixture_msg.model_copy(
+                update={"document": None, "caption": None, "text": "fixture body", "message_id": i}
+            )
+
+        def saved(kind):
+            return runtime.db.execute(
+                "SELECT COUNT(*) FROM private_vault_live_history WHERE kind=?", (kind,)
+            ).fetchone()[0]
+
+        def retried(error):
+            return intake_must_retry(
+                SimpleNamespace(exception=error, update=SimpleNamespace(business_message=fixture_msg)), db.error_types
+            )
+
+        for result in (TimeoutError(), RuntimeError("private diagnostic payload"), R.TIMEOUT, R.FAILED):
+            stub = AsyncMock(side_effect=result) if isinstance(result, Exception) else AsyncMock(return_value=result)
+            with patch.object(service, "_ingress", replace(service._ingress, write_vault=stub)):
+                with self.assertRaises(ArchiveCaptureInterrupted) as blocked:
+                    await service.capture(message(301), update_id=410)
+                self.assertTrue(retried(blocked.exception))
+                self.assertNotIn("private diagnostic", str(blocked.exception))
+        self.assertEqual(saved("initial"), 0)
+        for terminal in (R.DENIED, R.UNSUPPORTED, R.EXCLUDED):
+            with patch.object(
+                service, "_ingress", replace(service._ingress, write_vault=AsyncMock(return_value=terminal))
+            ):
+                self.assertEqual(await service.capture(message(301), update_id=410), terminal)
+        self.assertFalse(retried(ValueError("unrelated-handler-error")))
+        with patch.object(
+            PairedVaultWrites,
+            "append_history",
+            side_effect=sqlite3.OperationalError("database temporarily unavailable"),
+        ):
+            with self.assertRaises(ArchiveCaptureInterrupted):
+                await service.capture(message(301), update_id=410)
+        self.assertEqual(saved("initial"), 0)
+        with patch("archive.account_actions.deliver", side_effect=TimeoutError) as notice:
+            for i in (301, 302):
+                self.assertEqual(await service.capture(message(i), update_id=i + 109), R.STORED)
+                self.assertEqual(await service.capture(message(i), update_id=i + 109), R.REPEATED)
+            self.assertEqual(notice.await_count, 2)
+        self.assertEqual(saved("initial"), 2)
+
+        event = BusinessMessagesDeleted(
+            business_connection_id=fixture_msg.business_connection_id, chat=fixture_msg.chat, message_ids=[301, 302]
+        )
+        append = PairedVaultWrites.append_history
+
+        def fail_second(writes, record, change, **kwargs):
+            if change.kind == "deleted" and saved("deleted") == 1:
+                raise sqlite3.OperationalError("second append interrupted")
+            return append(writes, record, change, **kwargs)
+
+        with patch.object(PairedVaultWrites, "append_history", fail_second):
+            with self.assertRaises(ArchiveCaptureInterrupted) as blocked:
+                await service.deleted(event, update_id=414)
+            self.assertTrue(retried(blocked.exception))
+        self.assertEqual(saved("deleted"), 1)
+        self.assertEqual(await service.deleted(event, update_id=414), R.STORED)
+        self.assertEqual(await service.deleted(event, update_id=414), R.REPEATED)
+        self.assertEqual(saved("deleted"), 2)
+        with patch.object(
+            service, "_ingress", replace(service._ingress, delete_vault=AsyncMock(return_value=R.DENIED))
+        ):
+            self.assertEqual(await service.deleted(event, update_id=414), R.DENIED)
+
+    async def test_event_survives_file_failure_and_retry_restart_once(self):
+        import time
+
+        from archive.intake import VaultCaptureResult as R
+        from archive.service import ArchiveService
+        from config import Settings
+        from prototypes.private_vault.rehearsal import fixture
+        from storage.database import Database
+
+        db = Database(self.root / "pending.sqlite3", self.root)
+        self.addCleanup(db.close)
+        db.save_connection("fixture-routing-1", 1, True, True)
+        service = ArchiveService(
+            Settings(token="test", data_dir=self.root, business_enabled=True), db, SimpleNamespace(id=11)
+        )
+        service.repository.ensure_owner(1)
+        runtime = self.runtime(service)
+        service.use_vault(runtime)
+        self.store, self.enrollment = runtime.store, runtime.stack.pairing.enrollment
+        self.identities[1] = self.root / "another.age-key"
+        self.enroll(1)
+        message = fixture(1, sent_at=int(time.time()) - 1)
+        marker = "ordinary-retry-file-id"
+        payload = b"voice fixture"
+
+        def item(number, **attrs):
+            return message.model_copy(
+                update={
+                    "message_id": number,
+                    "caption": "caption only in encrypted event",
+                    "document": message.document.model_copy(
+                        update={"file_id": marker, "file_size": len(payload), **attrs}
+                    ),
+                }
+            )
+
+        def counts():
+            return [
+                runtime.db.execute(sql).fetchone()[0]
+                for sql in (
+                    "SELECT COUNT(*) FROM private_vault_records_v2",
+                    "SELECT COUNT(*) FROM private_vault_attachments",
+                    "SELECT COUNT(*) FROM private_vault_media_retries WHERE descriptor IS NOT NULL",
+                    "SELECT COUNT(*) FROM private_vault_media_retries WHERE descriptor IS NULL",
+                )
+            ]
+
+        async def broken(_, file, *, size):
+            yield b"v"
+            raise ConnectionResetError
+
+        async def recovered(_, file, *, size):
+            self.assertEqual((file, size), (marker, len(payload)))
+            yield payload
+
+        with patch("archive.vault_runtime.TelegramFiles.stream", broken):
+            self.assertEqual(await service.capture(item(10), update_id=10), R.PENDING)
+            self.assertEqual(await service.capture(item(10), update_id=10), R.PENDING)
+        self.assertEqual(counts(), [1, 0, 1, 0])
+        descriptor, due, attempts = runtime.db.execute(
+            "SELECT descriptor,due_at,attempts FROM private_vault_media_retries"
+        ).fetchone()
+        self.assertNotIn(marker.encode(), descriptor)
+        self.assertNotIn(b"caption only", descriptor)
+        self.assertGreaterEqual(due, int(time.time()))
+        self.assertEqual(attempts, 1)
+        self.assertFalse(list(runtime.files.root.glob("*.part")))
+        # New process state, same encrypted directory, witness, and authenticated connection.
+        runtime.db.close()
+        runtime = self.runtime(service)
+        service.use_vault(runtime)
+        with runtime.db:
+            runtime.db.execute("UPDATE private_vault_media_retries SET due_at=0")
+        with patch("archive.vault_runtime.TelegramFiles.stream", recovered):
+            self.assertEqual(await runtime.stack.resume_media(service._vault_authorization), R.STORED)
+            self.assertIsNone(await runtime.stack.resume_media(service._vault_authorization))
+            self.assertEqual(await service.capture(item(10), update_id=10), R.REPEATED)
+        self.assertEqual(counts(), [1, 1, 0, 0])
+        self.assertEqual(self.read_media(next(runtime.files.root.glob("*.age")))[1], len(payload))
+        # Unavailable size: metadata is retained, no source lookup or retry locator.
+        with patch("archive.vault_runtime.TelegramFiles.stream", side_effect=AssertionError):
+            self.assertEqual(await service.capture(item(11, file_size=0), update_id=11), R.METADATA_ONLY)
+        self.assertEqual(counts(), [2, 1, 0, 1])
+        # Another failure then an operator pauses the owner. Never re-fetch it.
+        with patch("archive.vault_runtime.TelegramFiles.stream", broken):
+            self.assertEqual(await service.capture(item(12), update_id=12), R.PENDING)
+        runtime.pause(1)
+        self.assertEqual(counts(), [3, 1, 0, 2])
+        with patch("archive.vault_runtime.TelegramFiles.stream", side_effect=AssertionError):
+            self.assertIsNone(await runtime.stack.resume_media(service._vault_authorization))
+
+    async def test_ordinary_photo_uses_only_small_preview_and_erases_it_with_child(self):
+        import asyncio
+        import base64
+        import time
+
+        from aiogram.types import Message
+
+        from archive import private_thumbnail as thumb
+        from archive.intake import VaultCaptureResult
+        from archive.service import ArchiveService
+        from config import Settings
+        from prototypes.private_vault.rehearsal import fixture
+        from prototypes.private_vault.timeline_index import consistent
+        from storage.database import Database
+
+        # A generated 16×16 solid-color MJPEG frame. No external media or service.
+        jpeg = base64.b64decode(
+            "/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYxLjE5LjEwMQD/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYHBwcICAgHBwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABLAAEBAAAAAAAAAAAAAAAAAAAABAEBAAAAAAAAAAAAAAAAAAAABhABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIABAAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AJQCMdf/2Q=="
+        )
+        db = Database(self.root / "thumb.sqlite3", self.root)
+        self.addCleanup(db.close)
+        db.save_connection("fixture-routing-1", 1, True, True)
+        service = ArchiveService(
+            Settings(token="test", data_dir=self.root, business_enabled=True), db, SimpleNamespace(id=11)
+        )
+        service.repository.ensure_owner(1)
+        runtime = self.runtime(service)
+        service.use_vault(runtime)
+        self.store, self.enrollment = runtime.store, runtime.stack.pairing.enrollment
+        self.identities[1] = self.root / "thumb.age-key"
+        self.enroll(1)
+        msg = fixture(1, sent_at=int(time.time()) - 1).model_dump(exclude_none=True, by_alias=True)
+        msg.pop("document")
+        media = b"test-original"
+        opened = []
+
+        async def streams(_source, file_id, *, size):
+            opened.append(file_id)
+            if file_id == "small_fixture":
+                yield jpeg
+            elif file_id == "original_fixture":
+                await asyncio.sleep(0.2)
+                yield media
+            else:
+                self.fail("Unexpected file lookup")
+
+        msg["photo"] = [
+            {"file_id": "small_fixture", "file_unique_id": "testS", "file_size": len(jpeg), "width": 16, "height": 16},
+            {
+                "file_id": "original_fixture",
+                "file_unique_id": "testL",
+                "file_size": len(media),
+                "width": 1024,
+                "height": 1024,
+            },
+        ]
+        with patch("archive.vault_runtime.TelegramFiles.stream", streams):
+            self.assertEqual(
+                await service.capture(Message.model_validate(msg), update_id=30), VaultCaptureResult.STORED
+            )
+        self.assertCountEqual(opened, ["small_fixture", "original_fixture"])
+        vault, child, cipher = runtime.db.execute(
+            "SELECT vault_id,child_id,ciphertext FROM private_vault_media_thumbs"
+        ).fetchone()
+        parent = runtime.db.execute(
+            "SELECT parent_id FROM private_vault_attachments WHERE record_id=?", (child,)
+        ).fetchone()[0]
+        record = self.store.get(1, parent, now=int(time.time()))
+        sealed = self.decrypt(1, cipher, thumb.info(1, record.ref, child))
+        self.assertEqual(base64.b64decode(sealed["data"]), thumb.small_jpeg(jpeg))
+        self.assertNotIn(b"Lavc", base64.b64decode(sealed["data"]))
+        with self.assertRaises(self.invalid_tag):
+            self.decrypt(1, cipher, thumb.info(2, record.ref, child))
+        capture = self.decrypt(1, record.ciphertext, record.ref.seal_info(1))
+        self.assertNotIn("small_fixture", str(capture))
+        self.assertNotIn("original_fixture", str(capture))
+        self.assertTrue(consistent(runtime.db))
+        with runtime.db:
+            runtime.db.execute("DELETE FROM private_vault_attachments WHERE vault_id=? AND record_id=?", (vault, child))
+        self.assertIsNone(runtime.db.execute("SELECT 1 FROM private_vault_media_thumbs").fetchone())
+        self.assertEqual(self.store.media_bytes(vault), 0)
+        self.assertTrue(consistent(runtime.db))
 
     async def test_source_remains_read_only_and_one_account_restores(self):
         from archive.vault_migrate import migrate
@@ -534,6 +817,32 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
             self.assertEqual(bot.send_message.await_count, 3)
         self.assertFalse(repo.db.execute("SELECT 1 FROM archive_messages").fetchone())
         self.assertFalse(repo.db.execute("SELECT 1 FROM state WHERE value LIKE '%private change%'").fetchone())
+
+        from archive.ordinary_history import OrdinaryHistory
+
+        service.history_cache = OrdinaryHistory(repo)
+        self.addCleanup(service.history_cache.clear_all)
+        repo.update_owner(1, {"notify_enabled": True, "hide_content": False})
+        key = actions.SETTINGS + "1"
+        actions._put(repo.db, key, {"ordinary": "fixture", "notices": True})
+        self.assertTrue(actions.settings(service, 1)["notify_comparison"])
+        original = original.model_copy(update={"message_id": 60, "text": "old <value>"})
+        edited = edited.model_copy(update={"message_id": 60, "text": "new & value"})
+        self.assertEqual(await service.capture(original, update_id=61), VaultCaptureResult.STORED)
+        self.assertEqual(await service.capture(edited, edited=True, update_id=62), VaultCaptureResult.STORED)
+        notice = bot.send_message.await_args.args[1]
+        self.assertIn("old &lt;value&gt;", notice)
+        self.assertIn("new &amp; value", notice)
+        self.assertFalse(repo.db.execute("SELECT 1 FROM state WHERE value LIKE '%old <value>%'").fetchone())
+        actions._put(repo.db, key, {"notices": True})
+        service.history_cache.clear(1)
+        self.assertFalse(service.history_cache.previews)
+        only_new = edited.model_copy(update={"text": "changed privately"})
+        self.assertEqual(await service.capture(only_new, edited=True, update_id=63), VaultCaptureResult.STORED)
+        notice = bot.send_message.await_args.args[1]
+        self.assertNotIn("new &amp; value", notice)
+        self.assertIn("changed privately", notice)
+        self.assertFalse(service.history_cache.previews)
 
     async def test_real_service_vault_only_and_restart(self):
         import time

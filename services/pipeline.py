@@ -25,6 +25,8 @@ from services.media_ipc import RemoteMedia
 from services.media_stages import media_stage
 from services.ports import MediaCache, MediaExecutor
 from services.processes import directory_size, remove_directory
+from services.publication_manifest import PublicationManifest
+from services.scratch_capacity import ScratchCapacity
 
 if TYPE_CHECKING:
     from services.http import PublicHttp
@@ -66,13 +68,15 @@ class MediaPipeline:
     ):
         self.settings, self.database = settings, database
         self._operational_errors = (sqlite3.OperationalError,)
+        pinned_root = settings.media_disk_spool or settings.storage_media_scratch
+        if pinned_root is not None and media_root != pinned_root:
+            raise ValueError("Missing configured media work directory")
         if settings.storage_mode == "sqlcipher":
             import sqlcipher3
 
-            if media_root is None or media_root != settings.storage_media_scratch:
-                raise ValueError("Missing protected media scratch")
             self._operational_errors += (sqlcipher3.OperationalError,)
         self.admission: asyncio.BoundedSemaphore | None = None
+        self.scratch = ScratchCapacity(settings.effective_media_min_free_bytes, self.maintain)
         self.local = None
         self.executor: MediaExecutor | None = executor
         if settings.media_mode == "isolated":
@@ -81,7 +85,7 @@ class MediaPipeline:
             self.admission = (
                 asyncio.BoundedSemaphore(settings.media_shared_slots) if settings.media_shared_slots else None
             )
-            self.executor = RemoteMedia(settings, admission=self.admission)
+            self.executor = RemoteMedia(settings, admission=self.admission, scratch=self.scratch)
         else:
             # Core does not load extractors when all media work is sent over IPC.
             from services.local_media import LocalMedia
@@ -173,9 +177,12 @@ class MediaPipeline:
         audio: bool = False,
         allow_apify_source: bool = False,
         requester: int = 0,
+        source_manifest: PublicationManifest | None = None,
     ) -> MediaBundle:
         cookie_path(self.settings, scope)
         link = normalize_url(url)
+        if link.platform != "TikTok" and not render.slideshow:
+            render = replace(render, slideshow=True)
         if force or not self.settings.apify_enabled or scope.cookie_profile or not apify_link(url):
             requester = 0
         if scope.apify and (
@@ -189,7 +196,7 @@ class MediaPipeline:
             raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="permission_revoked")
         if link.is_live:
             raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
-        cache_key = scope.key(render.cache_key(link.cache_key))
+        cache_key = scope.key(render.cache_key(link.cache_key, platform=link.platform))
         prefer_tiktok_page = link.is_short_tiktok or bool(link.comment_id)
         try:
             async with AsyncExitStack() as locks:
@@ -199,7 +206,7 @@ class MediaPipeline:
                     if alias:
                         cache_key, canonical_url = alias
                         link = normalize_url(canonical_url)
-                    elif force or not self._usable_cache(self.database.get_cache(cache_key), audio):
+                    elif force or not self._usable_cache(self.database.get_cache(cache_key), audio, render):
                         with media_stage("resolve_share", link.platform):
                             async with self._source_request(link, confirm_probe=False):
                                 resolver = self.local if self.local is not None else self._remote(scope)
@@ -218,7 +225,7 @@ class MediaPipeline:
                                     link = await resolver.resolve(link)
                         if link.is_live:
                             raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
-                        resolved_key = scope.key(render.cache_key(link.cache_key))
+                        resolved_key = scope.key(render.cache_key(link.cache_key, platform=link.platform))
                         if resolved_key != cache_key and not link.is_short:
                             self.database.remember_cache_alias(cache_key, resolved_key, link.url, scope=scope)
                             if alias := self.database.get_cache_alias(cache_key):
@@ -235,6 +242,7 @@ class MediaPipeline:
                     audio=audio,
                     allow_apify_source=allow_apify_source,
                     requester=requester,
+                    source_manifest=source_manifest or PublicationManifest(),
                 )
                 cookie_path(self.settings, scope)
                 return result
@@ -248,8 +256,8 @@ class MediaPipeline:
             raise
 
     @staticmethod
-    def _usable_cache(cached: MediaBundle | None, audio: bool) -> bool:
-        if not cached or (cached.motion_pending and not audio):
+    def _usable_cache(cached: MediaBundle | None, audio: bool, render: RenderOptions = RenderOptions()) -> bool:
+        if not cached or (not audio and (cached.motion_pending or render.slideshow and cached.slideshow_pending)):
             return False
         # A file ID may survive local eviction, but deriving audio needs disk.
         available = cached.audio or cached.audio_source
@@ -264,18 +272,18 @@ class MediaPipeline:
         if not isinstance(self.executor, RemoteMedia) or self.local is not None:
             raise RuntimeError("Isolated media transport is not configured")
         if scope.cookie_profile:
-            return RemoteMedia(self.settings, scope.cookie_profile, admission=self.admission)
+            return RemoteMedia(self.settings, scope.cookie_profile, admission=self.admission, scratch=self.scratch)
         return self.executor
 
-    async def _instagram(self, executor, link, directory, render, diagnostic):
+    async def _instagram(self, executor, link, directory, render, diagnostic, manifest):
         candidate = apify_link(link.url)
         if not candidate:
             raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="permission_revoked")
 
-        manifest = []
-
-        def reserve(code, start, end, remaining_cents):
-            if not self.database.reserve_apify_run(billing=(start, end, remaining_cents), code=code):
+        def reserve(code, start, end, remaining_cents, *measurement):
+            if not self.database.reserve_apify_run(
+                billing=(start, end, remaining_cents), code=code, measurement=measurement
+            ):
                 raise MediaError(T.text("HANDLERS_APIFY_BUDGET"), code="apify_budget")
 
         try:
@@ -289,38 +297,45 @@ class MediaPipeline:
             for path in directory.iterdir():
                 path.unlink()
             fallback = await executor.prepare(link, directory, render=render, prefer_tiktok_page=False)
-            if manifest and [item.kind for item in fallback.items("album")] != manifest:
-                raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="incomplete_album", retryable=True)
+            manifest.check(fallback)
             return fallback
 
-    async def _public_prepare(self, key, directory, prepare):
+    async def _copy_assets(self, bundle, destination, *, cancelled=None):
+        files = [(asset, asset.path(bundle.directory)) for asset in bundle.assets]
+        with self.scratch.claim(destination, sum(path.stat().st_size for _, path in files)) as received:
+            for asset, path in files:
+                with path.open("rb") as src, asset.path(destination).open("xb") as dst:
+                    while chunk := src.read(256 * 1024):
+                        if cancelled is not None and cancelled():
+                            return
+                        dst.write(chunk)
+                        received(len(chunk))
+                        await asyncio.sleep(0)
+
+    async def _public_prepare(self, key, directory, prepare, manifest):
         # Only live, unauthenticated public requests with identical render options
         # can join. Publish separate names and manifests for each audience.
         if key in self._public_posts:
             waiter = asyncio.get_running_loop().create_future()
-            self._public_posts[key].append((directory, waiter))
+            shared, waiters = self._public_posts[key]
+            shared.share_with(manifest)
+            waiters.append((directory, waiter))
             return await waiter
-        waiters = self._public_posts[key] = []
+        shared, waiters = self._public_posts[key] = PublicationManifest(), []
+        shared.share_with(manifest)
 
         try:
-            result = await prepare()
+            result = await prepare(shared)
+            shared.check(result)
             for target, future in waiters:
                 if future.done():
                     continue
                 try:
-                    for name in {asset.filename for asset in result.assets}:
-                        if future.done():
-                            break
-                        with (directory / name).open("rb") as src, (target / name).open("xb") as dst:
-                            while chunk := src.read(256 * 1024):
-                                dst.write(chunk)
-                                await asyncio.sleep(0)
-                                if future.done():
-                                    break
+                    await self._copy_assets(result, target, cancelled=future.done)
                     if future.done():
                         continue
                     future.set_result(replace(result, directory=target))
-                except OSError as error:
+                except (OSError, MediaError) as error:
                     if not future.done():
                         future.set_exception(error)
             return result
@@ -342,13 +357,15 @@ class MediaPipeline:
         audio: bool,
         allow_apify_source: bool,
         requester: int,
+        source_manifest: PublicationManifest,
     ) -> MediaBundle:
         isolated = self.local is None
         executor = self._remote(scope) if isolated else (None if scope.cookie_profile else self.executor)
+        cached = None
         if not force:
             with media_stage("cache_lookup", link.platform):
                 cached = self.database.get_cache(cache_key)
-            if self._usable_cache(cached, audio):
+            if self._usable_cache(cached, audio, render) and source_manifest.matches(cached):
                 logger.info("media_cache hit=disk platform=%s", link.platform)
                 return await self._audio(cached, cache_key, executor) if audio else cached
         if scope.apify and (force or not allow_apify_source):
@@ -357,7 +374,14 @@ class MediaPipeline:
         if comment_link:
             link = link.without_comment
         logger.info("media_fetch platform=%s force=%s", link.platform, force)
-        needed_free = self.settings.effective_media_min_free_bytes + self.settings.max_download_bytes * 2
+        # The isolated worker declares the exact output sizes before any file is
+        # written. A tiny result need not reserve two maximum-sized source files.
+        stage_bytes = (
+            min(1024**2, self.settings.max_download_bytes)
+            if isinstance(executor, RemoteMedia)
+            else self.settings.max_download_bytes * 2
+        )
+        needed_free = self.settings.effective_media_min_free_bytes + self.scratch.pending + stage_bytes
         if shutil.disk_usage(self.media_root).free < needed_free:
             self.maintain(needed_free=needed_free)
             if shutil.disk_usage(self.media_root).free < needed_free:
@@ -369,7 +393,7 @@ class MediaPipeline:
             async with asyncio.timeout(self.settings.download_timeout + self.settings.process_timeout * 2):
                 async with self._source_request(link, confirm_probe=not scope.apify):
 
-                    async def prepare():
+                    async def prepare(manifest):
                         if scope.apify or requester:
                             if not isinstance(executor, RemoteMedia):
                                 raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="permission_revoked")
@@ -379,6 +403,7 @@ class MediaPipeline:
                                 directory,
                                 render,
                                 scope.apify,
+                                manifest,
                             )
                         if executor is None:
                             return await self._local().prepare(link, directory, render, prefer_tiktok_page, scope)
@@ -393,10 +418,30 @@ class MediaPipeline:
                         and not scope.apify
                         and (requester or (link.platform == "TikTok" and link.publication_id and not link.comment_id))
                     )
-                    if shareable:
-                        bundle = await self._public_prepare((link.cache_key, render), directory, prepare)
+                    variant = None
+                    if (
+                        not force
+                        and link.platform == "TikTok"
+                        and not scope.cookie_profile
+                        and not link.comment_id
+                        and not comment_link
+                    ):
+                        alternate_key = scope.key(
+                            replace(render, slideshow=not render.slideshow).cache_key(link.cache_key)
+                        )
+                        prior = cached or self.database.get_cache(alternate_key)
+                        if prior and not prior.motion_pending and prior.originals:
+                            variant = await self._album_variant(prior, directory, render, executor)
+                    if variant is not None:
+                        # Reusing a prior generation stays within this authenticated audience.
+                        bundle = variant
+                    elif shareable and not source_manifest.kinds:
+                        bundle = await self._public_prepare(
+                            (link.cache_key, render), directory, prepare, source_manifest
+                        )
                     else:
-                        bundle = await prepare()
+                        bundle = await prepare(source_manifest)
+                    source_manifest.check(bundle)
                 if comment_task:
                     bundle = replace(bundle, source_url=comment_link.url, comment=await comment_task)
                 cookie_path(self.settings, scope)
@@ -430,6 +475,36 @@ class MediaPipeline:
                 await asyncio.gather(comment_task, return_exceptions=True)
             if directory.exists():
                 remove_directory(directory, local_path(self.media_root, "work"))
+
+    async def _album_variant(self, prior, directory, render, executor):
+        # The cache-key lock is audience-specific; the other variant's files
+        # stay leased until its new local generation has been published.
+        originals = replace(prior, video=None, media=())
+        with self.using(prior):
+            source_files = [(a, a.path(prior.directory)) for a in originals.assets]
+            if any(not path.is_file() for _, path in source_files):
+                return None
+            if sum(path.stat().st_size for _, path in source_files) > 2 * self.settings.max_download_bytes:
+                return None
+            video, has_audio = None, originals.has_audio
+            pending = bool(prior.video or prior.slideshow_pending)
+            if render.slideshow and pending and not prior.story:
+                if originals.audio is None and not any(a.kind in {"video", "live_photo"} for a in originals.originals):
+                    # An evicted or previously unavailable soundtrack needs a source fetch.
+                    return None
+                adapter = self._local().tools if executor is None else executor
+                with tempfile.TemporaryDirectory(prefix="slides-", dir=self.work) as tmp:
+                    try:
+                        with media_stage("cached_slideshow", "TikTok"):
+                            output, has_audio = await adapter.slideshow_from_originals(originals, Path(tmp), render)
+                        video = replace(output, filename=f"slideshow-{uuid.uuid4().hex}.mp4")
+                        output.path(Path(tmp)).replace(video.path(directory))
+                        pending = False
+                    except (MediaError, TimeoutError) as error:
+                        # Keep usable originals. The failed derived rendition is not a cache hit.
+                        logger.info("optional_slideshow code=%s", getattr(error, "code", "timeout"))
+            await self._copy_assets(originals, directory)
+            return replace(originals, directory=directory, video=video, has_audio=has_audio, slideshow_pending=pending)
 
     async def _audio(self, bundle: MediaBundle, cache_key: str, executor: MediaExecutor | None) -> MediaBundle:
         if bundle.audio and bundle.audio.path(bundle.directory).is_file():

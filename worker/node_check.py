@@ -3,6 +3,7 @@
 import os
 import socket
 import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -28,4 +29,33 @@ def check():
         subprocess.run(
             [name, "-version" if name == "ffprobe" else "--version"], stdout=subprocess.DEVNULL, check=True, timeout=5
         )
-    print("Node sandbox OK")
+    # Exercise the actual encoder and decode its output, not just ffmpeg -encoders.
+    with tempfile.TemporaryDirectory() as work:
+        clip = str(Path(work) / "smoke.mp4")
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x96:r=12",
+                "-frames:v",
+                "4",
+                "-an",
+                "-c:v",
+                "h264_nvenc",
+                clip,
+            ],
+            check=True,
+            timeout=15,
+        )
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", clip, "-f", "null", "-"],
+            stdout=subprocess.DEVNULL,
+            check=True,
+            timeout=10,
+        )
+    print("Node sandbox and NVENC smoke OK")

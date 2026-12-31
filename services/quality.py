@@ -23,6 +23,7 @@ class MediaInfo:
     transfer: str = ""
     music_tags: tuple[tuple[str, str], ...] = ()
     cover_stream: int | None = None
+    frame_count: int = 0
 
     @property
     def hdr(self) -> bool:
@@ -78,15 +79,24 @@ def plan_quality(info: MediaInfo, upload_bytes: int, fraction: float, fit: bool,
     elif info.audio_codec:
         preferred = 128_000 if info.audio_channels == 1 else 192_000
         audio = min(preferred, max(64_000, budget // 4))
-    video = min(12_000_000, budget - audio)
-    if video < 250_000:
-        bounds = 640, 360, 24
-    elif video < 600_000:
-        bounds = 854, 480, 24
-    elif video < 1_500_000:
-        bounds = 1280, 720, 30
+    available = budget - audio
+    short_edge, long_edge = min(info.width, info.height), max(info.width, info.height)
+    if available >= 18_000_000 and (short_edge > 1440 or long_edge > 2560):
+        # The real transport has sufficient room for a high-resolution encode.
+        # The scale filter still caps at source dimensions and never upscales.
+        bounds, video = (3840, 2160, 60), min(50_000_000, available)
+    elif available >= 8_000_000 and (short_edge > 1080 or long_edge > 1920):
+        bounds, video = (2560, 1440, 60), min(25_000_000, available)
     else:
-        bounds = 1920, 1080, 60
+        video = min(12_000_000, available)
+        if video < 250_000:
+            bounds = 640, 360, 24
+        elif video < 600_000:
+            bounds = 854, 480, 24
+        elif video < 1_500_000:
+            bounds = 1280, 720, 30
+        else:
+            bounds = 1920, 1080, 60
 
     preset, crf = {
         Strategy.ORIGINAL: ("veryfast", 20),

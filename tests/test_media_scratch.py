@@ -3,15 +3,40 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from config import Settings
+from core.errors import MediaError
 from core.models import Asset, MediaBundle
 from services.media_scratch import require_media_scratch, verify_mount
 from services.pipeline import MediaPipeline
+from services.scratch_capacity import ScratchCapacity
 from storage.database import Database
 
 
 class MediaScratchTests(unittest.TestCase):
+    def test_exact_concurrent_reservations_release_written_and_cancelled_bytes(self):
+        reclaim = Mock()
+        scratch = ScratchCapacity(10, reclaim)
+        directory = Path("/fixture")
+        with patch("services.scratch_capacity.shutil.disk_usage", return_value=SimpleNamespace(free=100)):
+            with scratch.claim(directory, 75) as received:
+                with self.assertRaises(MediaError) as full:
+                    with scratch.claim(directory, 16):
+                        self.fail("overlapping reservations exceed the free budget")
+                self.assertEqual(full.exception.code, "disk_full")
+                self.assertTrue(full.exception.retryable)
+                reclaim.assert_called_once_with(needed_free=101)
+                received(50)
+                self.assertEqual(scratch.pending, 25)
+                with self.assertRaises(TimeoutError), scratch.claim(directory, 60):
+                    raise TimeoutError
+                self.assertEqual(scratch.pending, 25)
+            self.assertEqual(scratch.pending, 0)
+            with scratch.claim(directory, 90):
+                self.assertEqual(scratch.pending, 90)
+
     @unittest.skipUnless(sys.platform == "linux", "mountinfo describes Linux mounts")
     def test_requires_exact_mount_with_no_swap_or_executable_files(self):
         root = Path("/run/media scratch")

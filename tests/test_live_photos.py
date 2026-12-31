@@ -242,6 +242,7 @@ class MotionBundleTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         stills = tuple(f"https://p.tiktokcdn.com/still-{index}~original.jpeg" for index in range(3))
         motion_urls = ("https://v.tiktokcdn.com/player.mp4", "https://v.tiktokcdn.com/inline.mp4")
         images = [{"imageURL": {"urlList": [url]}} for url in stills]
+        images[0]["isLivePhoto"] = False
         images[2]["live_photo_video"] = {"play_addr": {"url_list": [motion_urls[1]]}}
         state = (
             b'<script id="SIGI_STATE">'
@@ -264,7 +265,7 @@ class MotionBundleTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             destination.write_bytes(b"synthetic-photo" if url in stills else url.encode())
             return SimpleNamespace(content_type="image/jpeg" if url in stills else "video/mp4")
 
-        async def compatible(source, directory):
+        async def compatible(source, directory, **kwargs):
             (directory / "video.mp4").write_bytes(source.read_bytes())
             return Asset("video.mp4", "video", 3, 320, 240), False
 
@@ -286,7 +287,7 @@ class MotionBundleTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             get_browser=AsyncMock(return_value=SimpleNamespace(body=payload)),
         )
         media = SimpleNamespace(
-            probe=AsyncMock(return_value=SimpleNamespace(video_codec="mjpeg", width=320, height=240)),
+            probe=AsyncMock(return_value=SimpleNamespace(video_codec="h264", width=320, height=240, duration=3)),
             photo=AsyncMock(side_effect=lambda path, root, **kwargs: Asset(path.name, "photo")),
             compatible_video=AsyncMock(side_effect=compatible),
             slideshow=AsyncMock(side_effect=slideshow),
@@ -316,7 +317,7 @@ class MotionBundleTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             target.write_bytes(b"fixture")
             return "image/jpeg"
 
-        async def compatible(source, directory):
+        async def compatible(source, directory, **kwargs):
             (directory / "video.mp4").write_bytes(b"clip")
             return Asset("video.mp4", "video", 3.4, 320, 240), True
 
@@ -325,7 +326,7 @@ class MotionBundleTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             return Asset("slideshow.mp4", "video", 6), True
 
         media = SimpleNamespace(
-            probe=AsyncMock(return_value=SimpleNamespace(video_codec="mjpeg", width=320, height=240)),
+            probe=AsyncMock(return_value=SimpleNamespace(video_codec="h264", width=320, height=240, duration=3)),
             photo=AsyncMock(side_effect=lambda path, root, **kwargs: Asset(path.name, "photo")),
             compatible_video=AsyncMock(side_effect=compatible),
             extract_audio=AsyncMock(return_value=Asset("audio.m4a", "audio", 16)),
@@ -337,7 +338,7 @@ class MotionBundleTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             "Post",
             (("https://cdn.example/1",), ("https://cdn.example/2",)),
             ("https://cdn.example/music",),
-            (SlideMotion(), SlideMotion(("https://v.tiktokcdn.com/motion",), True)),
+            (SlideMotion(static=True), SlideMotion(("https://v.tiktokcdn.com/motion",), True)),
         )
         from services.links import normalize_url
 

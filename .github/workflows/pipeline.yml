@@ -263,6 +263,19 @@ jobs:
         run: >-
           docker compose -f compose.yaml -f ops/compose/compose.chat-tools.yaml
           -f ops/compose/compose.chat-tools-test.yaml config --quiet
+      - name: Validate the separate Local Bot API test configuration
+        env:
+          TEST_LOCAL_BOT_ENV: ./.env
+          TEST_LOCAL_BOT_USERNAME: FixtureLocalApiBot
+          TEST_LOCAL_BOT_API_URL: http://telegram-api:8081
+          TEST_LOCAL_BOT_API_NETWORK: threaddock-large-media-ci
+          TEST_LOCAL_BOT_API_SERVER_FILES_DIR: /var/lib/telegram-bot-api
+          TEST_LOCAL_BOT_API_FILES_DIR: /tmp/threaddock-ci-api
+          TEST_CORE_MEDIA_SPOOL: /tmp/threaddock-ci-core-spool
+          TEST_WORKER_MEDIA_SPOOL: /tmp/threaddock-ci-worker-spool
+        run: >-
+          docker compose -f compose.yaml -f ops/compose/compose.isolated.yaml
+          -f ops/compose/compose.large-media.yaml config --quiet
       - run: bash scripts/check-isolation.sh
       - run: ARCHIVE_DOMAIN=archive.example.org docker compose -f compose.yaml -f ops/compose/compose.vps.yaml config --quiet
       - run: THREDDOCK_IMAGE=threaddock:ci docker compose -f compose.production.yaml config --quiet

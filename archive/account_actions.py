@@ -48,9 +48,9 @@ def observe_commit():
         _RECEIPTS.reset(token)
 
 
-def committed(ref, sender):
+def committed(ref, sender, previous=None):
     if (records := _RECEIPTS.get()) is not None:
-        records.append((ref, sender))
+        records.append((ref, sender, previous))
 
 
 def _get(db, key):
@@ -78,6 +78,7 @@ def settings(service, owner):
     if not options.get("notices"):
         result["hide_content"] = True
     result.update(
+        notify_comparison=options.get("notify_comparison", True),
         ordinary=bool(options.get("ordinary")),
         read_mode=source["read_mode"] if options.get("read") else "none",
         selected=options.get("selected", []),
@@ -187,7 +188,12 @@ def routes(access, service):
                     raise web.HTTPBadRequest()
                 changes = {"read_mode": values["read_mode"]}
                 options.update(read=True, selected=sorted(set(selected)))
-            elif section == "notices" and values.keys() == _NOTICES:
+            elif section == "notices" and values.keys() in (_NOTICES, _NOTICES | {"notify_comparison"}):
+                if "notify_comparison" in values:
+                    comparison = values.pop("notify_comparison")
+                    if type(comparison) is not bool:
+                        raise web.HTTPBadRequest()
+                    options["notify_comparison"] = comparison
                 if not isinstance(values["timezone_name"], str) or len(values["timezone_name"]) > 128:
                     raise web.HTTPBadRequest()
                 changes = values
@@ -215,6 +221,8 @@ def routes(access, service):
                 except ValueError:
                     raise web.HTTPBadRequest() from None
             _put(repo.db, SETTINGS + str(owner), options)
+            if section == "notices" and access.ordinary is not None:
+                access.ordinary.clear_previews(owner)
             return web.json_response(settings(service, owner))
 
     return [web.post(PREFIX, preferences)]
@@ -304,7 +312,8 @@ async def _deliver(service, receipt, item, authorize):
     from archive.intake import CapturedDeletion
     from archive.service import quiet_delay
 
-    ref, sender = receipt
+    ref, sender, *prior = receipt
+    previous = prior[0] if prior else None
     deletion = isinstance(item, CapturedDeletion)
     owner, chat, connection = (
         (item.owner_id, item.source_chat_id, item.connection_id)
@@ -357,6 +366,13 @@ async def _deliver(service, receipt, item, authorize):
             "ARCHIVE_SERVICE_EPHEMERAL" if payload.get("ephemeral") else "ARCHIVE_SERVICE_PROTECTED_ATTACHMENT"
         )
 
+    before = None
+    if options["ordinary"] and options["notify_enabled"] and options["notify_edits"] and options["notify_comparison"]:
+        cache = getattr(service, "history_cache", None)
+        if cache is not None and not options["hide_content"] and not deletion:
+            check()
+            before = cache.observe_edit(owner, ref, previous, payload["body"], int(time.time()))
+
     async def perform(action):
         try:
             async with asyncio.timeout(12):
@@ -375,7 +391,14 @@ async def _deliver(service, receipt, item, authorize):
             title=html.escape(labels), chat=html.escape(title)
         )
         if not options["hide_content"] and not deletion:
-            text += "\n\n" + html.escape(payload["body"][:500])
+            current = html.escape(payload["body"][:500])
+            if item["edited_update"] and options["notify_comparison"]:
+                missing = T.text("ARCHIVE_SERVICE_PREVIOUS_MISSING", profile["language"])
+                current = T.text("ARCHIVE_SERVICE_EDIT_COMPARISON", profile["language"]).format(
+                    before=html.escape(before) if before is not None else html.escape(missing),
+                    after=current or T.text("ARCHIVE_SERVICE_EMPTY_PREVIEW", profile["language"]),
+                )
+            text += "\n\n" + current
         sent = await service.bot.send_message(
             owner,
             text,

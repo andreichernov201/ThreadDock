@@ -27,3 +27,5 @@
 [Модель угроз](modernization/threat-model.md) и [границы архива](modernization/archive-boundary.md) описывают доступ сервисов к данным.
 Для настройки нужны [профили ресурсов](modernization/deployment-profiles.md) и [изоляция медиапроцессов](worker.md).
 Порядок выпуска описан в документах о [сборке образов](modernization/isolated-release.md) и [проверке подписанного комплекта](modernization/isolated-handoff.md).
+
+- [Стенд для больших файлов и Local Bot API](large-files.md)

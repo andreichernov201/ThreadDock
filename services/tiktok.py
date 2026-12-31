@@ -98,8 +98,11 @@ def _rendition_rank(variant, limit=49_000_000):
     fps = positive(variant.get("FPS"))
     size = positive(address.get("DataSize")) if isinstance(address, dict) else 0
     size = size or positive(variant.get("DataSize"))
-    compatible = variant.get("CodecType") in {"h264", "avc1"}
-    return (pixels, fps, bool(pixels and fps and compatible), size <= limit, positive(variant.get("Bitrate")))
+    bitrate = positive(variant.get("Bitrate"))
+    codec = variant.get("CodecType")
+    compatible = isinstance(codec, str) and codec.lower() in {"h264", "avc1"}
+    # Unknown size is neither confirmed to fit nor confirmed to exceed the limit.
+    return (pixels, fps, bool(pixels and fps and compatible), 2 if 0 < size <= limit else 1 if not size else 0, bitrate)
 
 
 def _publication(html, expected_id, limit=49_000_000):
@@ -195,8 +198,9 @@ async def _sources(http, identifier, urls):
 
 
 class TikTokPhotos:
-    def __init__(self, settings: Settings, http: PublicHttp, media: MediaTools):
+    def __init__(self, settings: Settings, http: PublicHttp, media: MediaTools, *, slideshow: bool = True):
         self.settings, self.http, self.media = settings, http, media
+        self.slideshow = slideshow
 
     async def _download_candidates(self, urls: tuple[str, ...], target: Path, limit: int) -> str:
         last_error = None
@@ -212,6 +216,77 @@ class TikTokPhotos:
                     raise
                 last_error = error
         raise last_error or MediaError(T.SERVICES_TIKTOK_MEDIA_URL_MISSING, code="photo_metadata")
+
+    async def _verified_candidates(self, urls, target, limit, validate):
+        """One bounded window for a position's CDN alternatives, not each encoding."""
+        last_error = None
+        try:
+            async with asyncio.timeout(self.settings.download_timeout):
+                for url in urls[:5]:
+                    try:
+                        content_type = await self._download_candidates((url,), target, limit)
+                        return await validate(target, content_type)
+                    except MediaError as error:
+                        if error.retry_after is not None or error.code == "source_rate_limited":
+                            raise
+                        if error.code not in {
+                            "invalid_media",
+                            "invalid_image",
+                            "file_too_large",
+                            "no_video",
+                            "network",
+                            "empty_response",
+                            "source_http",
+                            "source_temporary",
+                            "unavailable",
+                        }:
+                            # A local encoder failure or exhausted disk is not a CDN miss.
+                            raise
+                        last_error = error
+                        logger.info("tiktok_media_candidate_failed code=%s", error.code)
+                    finally:
+                        target.unlink(missing_ok=True)
+        except TimeoutError as error:
+            raise MediaError(T.SERVICES_HTTP_SOURCE_UNAVAILABLE, code="source_temporary", retryable=True) from error
+        raise last_error or MediaError(T.SERVICES_TIKTOK_MEDIA_URL_MISSING, code="photo_metadata")
+
+    async def _photo_candidate(self, target: Path, content_type: str, directory: Path) -> Asset:
+        extension = {
+            "image/jpeg": ".jpg",
+            "image/png": ".png",
+            "image/webp": ".webp",
+            "image/avif": ".avif",
+            "image/heic": ".heic",
+            "image/heif": ".heif",
+            "image/gif": ".gif",
+        }.get(content_type, ".img")
+        source = target.with_suffix(extension)
+        if source != target:
+            target.replace(source)
+        try:
+            asset = await self.media.photo(source, directory)
+        except BaseException:
+            source.unlink(missing_ok=True)
+            raise
+        if source.name != asset.filename:
+            source.unlink(missing_ok=True)
+        # The candidate helper removes the download name; a valid image with an
+        # unknown MIME type must be normalized or renamed to a real extension.
+        if asset.filename == target.name:
+            canonical = directory / (target.stem + "-original.jpg")
+            target.replace(canonical)
+            asset = replace(asset, filename=canonical.name)
+        return asset
+
+    async def _motion_candidate(self, source: Path, content_type: str, directory: Path, index: int):
+        info = await self.media.probe(source)
+        if not info.video_codec or info.video_codec in {"mjpeg", "png", "webp", "gif", "apng"} or info.duration <= 0:
+            raise MediaError(T.SERVICES_MEDIA_INVALID_FILE, code="invalid_media")
+        motion, sound = await self.media.compatible_video(source, directory, info=info)
+        digest = await asyncio.to_thread(_content_digest, motion.path(directory))
+        target = directory / f"motion-{index:03}-{digest}.mp4"
+        motion.path(directory).replace(target)
+        return replace(motion, filename=target.name), sound
 
     async def download(self, link: VideoLink, directory: Path) -> MediaBundle | None:
         response = await self.http.get(link.url, 8 * 1024**2)
@@ -302,7 +377,13 @@ class TikTokPhotos:
                 extra = await public_live_photos(self.http, post.identifier, post.images)
                 if extra is not None:
                     motion = tuple(slide.merge(fallback) for slide, fallback in zip(motion, extra, strict=True))
-                post = replace(post, motion=motion, motion_pending=extra is None or post.motion_pending)
+            # A partially described carousel cannot establish the remaining
+            # positions as static, even when a secondary lookup is disabled.
+            # Posts without any evidence of motion do not get a warning.
+            pending = any(slide.declared or slide.urls for slide in motion) and any(
+                not slide.declared and not slide.urls and not slide.static for slide in motion
+            )
+            post = replace(post, motion=motion, motion_pending=pending or post.motion_pending)
             return await self._render_post(link, directory, post)
         except MediaError as error:
             raise PhotoModeError(
@@ -313,19 +394,24 @@ class TikTokPhotos:
         if len(post.images) > self.settings.max_photos:
             raise MediaError(T.SERVICES_TIKTOK_TOO_MANY_PHOTOS, code="photo_count")
         images: list[Path] = []
+        still_assets = []
+        rendered = {}
         for index, urls in enumerate(post.images):
+            if urls in rendered:
+                photo = rendered[urls]
+                still_assets.append(photo)
+                images.append(photo.path(directory))
+                continue
             original = directory / f"original-{index + 1:03}.img"
-            content_type = await self._download_candidates(
-                urls, original, min(30 * 1024**2, self.settings.max_upload_bytes)
+
+            async def validate(target, content_type):
+                return await self._photo_candidate(target, content_type, directory)
+
+            photo = await self._verified_candidates(
+                urls, original, min(30 * 1024**2, self.settings.max_upload_bytes), validate
             )
-            extension = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/avif": ".avif"}.get(
-                content_type, ".img"
-            )
-            original = original.rename(original.with_suffix(extension))
-            info = await self.media.probe(original)
-            if not info.video_codec or info.width * info.height > 80_000_000:
-                raise MediaError(T.SERVICES_TIKTOK_INVALID_IMAGE, code="invalid_image")
-            photo = await self.media.photo(original, directory, info=info)
+            rendered[urls] = photo
+            still_assets.append(photo)
             images.append(photo.path(directory))
             if directory_size(directory) > self.settings.max_download_bytes:
                 raise MediaError(T.SERVICES_TIKTOK_PHOTO_POST_TOO_LARGE, code="file_too_large")
@@ -348,49 +434,57 @@ class TikTokPhotos:
         originals = []
         motion_paths = {}
         incomplete = False
-        for index, image in enumerate(images):
+        original_audio = False
+        motion_throttled = False
+        for index, (image, asset) in enumerate(zip(images, still_assets, strict=True)):
             slide = post.motion[index] if index < len(post.motion) else SlideMotion()
-            asset = Asset(image.name, "photo")
-            if slide.urls:
+            if asset.kind == "video":
+                motion_paths[index] = image
+            if slide.urls and not motion_throttled:
                 source = directory / f"live-{index:03}.mp4"
                 try:
                     remaining = self.settings.max_download_bytes - directory_size(directory)
                     if remaining <= 0:
                         raise MediaError(T.SERVICES_TIKTOK_PHOTO_POST_TOO_LARGE, code="file_too_large")
-                    async with asyncio.timeout(self.settings.download_timeout):
-                        await self._download_candidates(slide.urls, source, remaining)
-                    motion, _ = await self.media.compatible_video(source, directory)
-                    digest = await asyncio.to_thread(_content_digest, motion.path(directory))
-                    target = directory / f"motion-{index:03}-{digest}.mp4"
-                    motion.path(directory).replace(target)
-                    native = motion.duration <= 10 and target.stat().st_size <= 10_000_000
-                    asset = Asset(
-                        target.name,
-                        "live_photo" if native else "video",
-                        motion.duration,
-                        motion.width,
-                        motion.height,
-                        photo_filename=image.name if native else "",
+
+                    async def validate(target, content_type):
+                        return await self._motion_candidate(target, content_type, directory, index)
+
+                    motion, sound = await self._verified_candidates(slide.urls, source, remaining, validate)
+                    target = motion.path(directory)
+                    native = asset.kind == "photo" and motion.duration <= 10 and target.stat().st_size <= 10_000_000
+                    asset = replace(
+                        motion,
+                        kind="live_photo" if native else "video",
+                        photo_filename=image.name if asset.kind == "photo" else "",
                     )
                     motion_paths[index] = target
+                    original_audio = original_audio or sound
                 except (MediaError, TimeoutError) as error:
                     incomplete = True
+                    if isinstance(error, MediaError) and (
+                        error.retry_after is not None or error.code == "source_rate_limited"
+                    ):
+                        motion_throttled = True
                     logger.info("optional_tiktok_motion code=%s", getattr(error, "code", "timeout"))
                 finally:
                     source.unlink(missing_ok=True)
-            elif slide.declared:
+            elif slide.declared or slide.urls:
                 incomplete = True
             originals.append(asset)
-        video, has_audio = None, False
+        video, has_audio = None, original_audio
         if incomplete:
             logger.info("tiktok_photo_motion incomplete=true playable=%s slides=%s", len(motion_paths), len(images))
-        slideshow = music or (motion_paths and len(images) > 1)
+        slideshow = bool(post.music or (motion_paths and len(images) > 1))
+        story = post.story or bool(re.search(r"/stor(?:y|ies)(?:/|$)", link.url))
+        slideshow_pending = slideshow and not story
         if (
-            slideshow
+            slideshow_pending
+            and self.slideshow
             and not post.motion_pending
             and not incomplete
-            and not post.story
-            and not re.search(r"/stor(?:y|ies)(?:/|$)", link.url)
+            and (music or motion_paths)
+            and all(asset.kind != "document" for asset in still_assets)
         ):
             try:
                 if motion_paths:
@@ -403,6 +497,7 @@ class TikTokPhotos:
                 target = directory / f"slideshow-{digest}.mp4"
                 video.path(directory).replace(target)
                 video = replace(video, filename=target.name)
+                slideshow_pending = False
             except (MediaError, TimeoutError) as error:
                 logger.info("optional_slideshow code=%s", getattr(error, "code", "timeout"))
         return MediaBundle(
@@ -415,5 +510,6 @@ class TikTokPhotos:
             audio_asset,
             has_audio,
             motion_pending=post.motion_pending or incomplete,
-            story=post.story,
+            story=story,
+            slideshow_pending=slideshow_pending,
         )

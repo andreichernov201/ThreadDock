@@ -63,7 +63,28 @@ def preferred_format(
     def full(fmt):
         return fmt.replace(HD, "[width>=?1080][height>=1080][width<=?1920][height<=1920]")
 
-    return f"{full(preferred)}/{preferred}/{generic}"
+    higher = []
+    for resolution in (2160, 1440):
+        dimensions = f"[width>=?{resolution}][height>={resolution}]"
+        high_compatible = preferred.replace(HD, dimensions)
+        if transport > 49_000_000:
+            higher.append(high_compatible)
+            # Local Bot API gives a larger output budget even for an original
+            # that needs transcoding. The renderer still chooses its actual
+            # resolution and bitrate using duration and the available bytes.
+            high_direct = f"b{SAFE_PROTOCOL}{dimensions}{fit}"
+            high_pair = (
+                f"bv{SAFE_PROTOCOL}{dimensions}{size_limit(split_transport * 9 // 10)}"
+                f"+ba{SAFE_PROTOCOL}{size_limit(split_transport // 10)}"
+            )
+            higher.extend((high_pair, high_direct) if link.platform == "YouTube" else (high_direct, high_pair))
+        else:
+            # Prefer a fitting higher-resolution COPY when the source reports
+            # its size. Unknown or oversized variants fall through to the
+            # existing HD tiers instead of forcing an expensive downscale.
+            for field in ("filesize", "filesize_approx"):
+                higher.append(high_compatible.replace(f"[{field}<=?", f"[{field}<="))
+    return "/".join((*higher, full(preferred), preferred, generic))
 
 
 def build_command(
@@ -141,7 +162,10 @@ def build_command(
     ]
     if link.platform == "Instagram":
         # Prefer Full HD to avoid an expensive VP9 conversion; retain a fallback above it.
-        command += ["--format-sort", "res:1080"]
+        command += [
+            "--format-sort",
+            "res" if min(settings.max_upload_bytes, settings.max_download_bytes) > 49_000_000 else "res:1080",
+        ]
     if original := cookie_path(settings, scope):
         # yt-dlp writes back its cookie jar: never modify the operator's original.
         cookies = directory / "cookies.txt"

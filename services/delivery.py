@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import logging
 import time
+from itertools import groupby
 from pathlib import Path
 
 from aiogram import Bot
@@ -12,6 +13,7 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaAudio,
     InputMediaDocument,
     InputMediaPhoto,
     InputMediaVideo,
@@ -46,6 +48,15 @@ def is_file_id_error(error: TelegramBadRequest) -> bool:
     return any(part in text for part in ("wrong file", "file reference", "file_id", "failed to get http url content"))
 
 
+def album_pieces(items: tuple[Asset, ...]) -> list[tuple[Asset, ...]]:
+    """Telegram accepts mixed photos/videos, but documents and audio need separate albums."""
+    pieces = []
+    for _, run in groupby(items, key=lambda asset: "visual" if asset.kind in {"photo", "video"} else asset.kind):
+        group = tuple(run)
+        pieces.extend(group[i : i + 10] for i in range(0, len(group), 10))
+    return pieces
+
+
 async def send_group(bot, assets, inputs, options, caption_options=None):
     media = []
     for index, (asset, value) in enumerate(zip(assets, inputs, strict=True)):
@@ -61,6 +72,8 @@ async def send_group(bot, assets, inputs, options, caption_options=None):
                 supports_streaming=True,
                 **item_options,
             )
+        elif asset.kind == "audio":
+            item = InputMediaAudio(media=value, duration=int(asset.duration), **item_options)
         else:
             item = InputMediaDocument(media=value, **item_options)
         media.append(item)
@@ -136,7 +149,13 @@ class TelegramDelivery:
         return remaining
 
     def _input(self, job: Job, bundle: MediaBundle, asset: Asset, *, use_cache: bool = True):
-        cached = self.database.file_id(self.bot.id, job.cache_key, asset.filename, asset.kind) if use_cache else None
+        cached = (
+            self.database.file_id(
+                self.bot.id, job.cache_key, asset.filename, asset.kind, generation=bundle.directory.name
+            )
+            if use_cache
+            else None
+        )
         if cached:
             return cached
         path = asset.path(bundle.directory)
@@ -191,13 +210,12 @@ class TelegramDelivery:
         items = bundle.items(job.mode)
         if not items:
             raise MediaError(T.text("SERVICES_DELIVERY_REQUESTED_MEDIA_MISSING"), code="no_asset")
-        pieces = [items[index : index + 10] for index in range(0, len(items), 10)]
-        if len(items) > 1 or job.progress:
-            # Cache generations are immutable. Include boundaries, order and all part names.
-            manifest = (bundle.directory.name, job.mode, pieces)
-            digest = hashlib.sha256(repr(manifest).encode()).hexdigest()
-            if not self.database.bind_album(job.id, digest):
-                raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="album_changed")
+        pieces = album_pieces(items)
+        # Keep the existing hash format so an unchanged in-flight generation can resume.
+        manifest = (bundle.directory.name, job.mode, pieces)
+        digest = hashlib.sha256(repr(manifest).encode()).hexdigest()
+        if not self.database.bind_album(job.id, digest, len(pieces)):
+            raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="album_changed")
         # Preflight before the first API request; a stale disk cache can be refetched safely.
         for piece in pieces[job.progress :]:
             for asset in piece:
@@ -222,7 +240,9 @@ class TelegramDelivery:
                     self.database.status(job.id, "running")
                     for asset in piece:
                         for part in asset.parts:
-                            self.database.forget_file_id(self.bot.id, job.cache_key, part.filename, part.kind)
+                            self.database.forget_file_id(
+                                self.bot.id, job.cache_key, part.filename, part.kind, generation=bundle.directory.name
+                            )
                     if not self.permitted(job.destination) or not await sender_permitted(
                         self.bot, self.database, job.destination
                     ):
@@ -244,7 +264,14 @@ class TelegramDelivery:
                 )
             for asset, message in zip(piece, messages, strict=True):
                 if file_id := sent_file_id(message, asset):
-                    self.database.save_file_id(self.bot.id, job.cache_key, asset.filename, asset.kind, file_id)
+                    self.database.save_file_id(
+                        self.bot.id,
+                        job.cache_key,
+                        asset.filename,
+                        asset.kind,
+                        file_id,
+                        generation=bundle.directory.name,
+                    )
             self.database.remember_delivery(job.cache_key, bundle)
             if (
                 len(piece) > 1

@@ -14,10 +14,10 @@ from contextlib import AbstractContextManager, aclosing, closing
 from dataclasses import asdict, astuple, dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import UUID
 
 from archive.blobs import LocalBlobStore, sync_directory
 from archive.config import ArchiveSettings
+from archive.import_order import source_identity, source_key
 from archive.import_staging import MAX_OBJECTS, import_stage
 from archive.private_vault import AGE_MAGIC, PrivateVaultWriter, RecordRef, VaultRecipient, key_fingerprint
 from archive.private_vault_default import author_erasure_pending
@@ -73,7 +73,7 @@ class ImportReceipt:
         self, runtime, state, fingerprint, *, preserve_legacy_retention=False, include_historical_events=False
     ):
         self.vault = state.vault_id
-        self.key = hmac.digest(runtime.author_key, b"ThreadDock/import/v2/" + self.vault.encode(), "sha256")
+        self.key = source_key(runtime.author_key, self.vault)
         self.source = hmac.new(self.key, b"source", "sha256")
         self.archive = hmac.new(self.key, b"archive", "sha256")
         _update(
@@ -85,7 +85,7 @@ class ImportReceipt:
             _update(self.source, "include-historical-events-v1")
 
     def identity(self, kind, source_id):
-        return UUID(bytes=hmac.digest(self.key, f"{kind}/{source_id}".encode(), "sha256")[:16], version=4).hex
+        return source_identity(self.key, kind, source_id)
 
     async def stream(self, blobs, ref, live=None):
         size = 0
@@ -128,6 +128,21 @@ def _context(source, owner, imported):
             imported[f"{subject}_aliases"] = [alias[0] for alias in aliases]
 
 
+def _sort_keys(capture):
+    historical = capture.get("historical_event")
+    if historical:
+        return -int(historical["occurred_at"]), -int(historical["source_event_id"])
+    imported = capture["payload"]["legacy_import"]
+    events = imported.get("version_events", [])
+    # A linked deletion without its own version lives on the latest version.
+    if imported["position_from_latest"] == 0:
+        events = [*events, *(e for e in imported.get("events", []) if e["version_id"] is None)]
+    return min(
+        [(-int(capture["changed_at"]), -int(imported["version"]))]
+        + [(-int(e["occurred_at"]), -int(e["id"])) for e in events]
+    )
+
+
 def _publish(runtime, state, pending, staged_files, receipt, clock, expected_head):
     db = runtime.db
     installed = []
@@ -149,6 +164,10 @@ def _publish(runtime, state, pending, staged_files, receipt, clock, expected_hea
                 raise MigrationRefused("Attachment quota changed")
             db.executemany(
                 "INSERT INTO private_vault_records_v2 VALUES(?,?,?,?,?,?,?,?)", pending.execute("SELECT * FROM records")
+            )
+            db.executemany(
+                "UPDATE private_vault_page_order SET event_key=?,sequence_key=? WHERE vault_id=? AND record_id=?",
+                pending.execute("SELECT event_key,sequence_key,v,r FROM clocks"),
             )
             for vault, record, parent, key, consent, fingerprint, expiry, size, digest in pending.execute(
                 "SELECT * FROM objects"
@@ -294,7 +313,8 @@ async def migrate(
     ):
         staged_files = CiphertextFiles(Path(staging) / "objects") if publish else None
         pending.executescript("""CREATE TABLE records(v,r,k,c,f,e,b,a);
-                           CREATE TABLE objects(v,r,p,k,c,f,e,s,h);""")
+                           CREATE TABLE objects(v,r,p,k,c,f,e,s,h);
+                           CREATE TABLE clocks(v,r,event_key,sequence_key);""")
 
         sealed_bytes = object_count = 0
 
@@ -316,6 +336,9 @@ async def migrate(
                 if publish:
                     row = (*astuple(ref), sealed.ciphertext, tag)
                     pending.execute("INSERT INTO records VALUES(?,?,?,?,?,?,?,?)", row)
+                    pending.execute(
+                        "INSERT INTO clocks VALUES(?,?,?,?)", (ref.vault_id, ref.record_id, *_sort_keys(capture))
+                    )
                     receipt.record(row)
 
         for index, version in versions:

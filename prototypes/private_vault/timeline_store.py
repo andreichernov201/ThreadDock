@@ -169,6 +169,15 @@ class SQLiteCiphertextHistory:
         with self._snapshot():
             return self._managed_scope(owner_id, erasure)
 
+    def thumbnail(self, selection: AttachmentSelection) -> bytes | None:
+        row = self._db.execute(
+            """SELECT t.ciphertext FROM private_vault_media_thumbs t
+            JOIN private_vault_attachments a ON (a.vault_id,a.record_id)=(t.vault_id,t.child_id)
+            WHERE t.vault_id=? AND t.child_id=? AND a.parent_id=?""",
+            (selection.parent.vault_id, selection.attachment.record_id, selection.parent.record_id),
+        ).fetchone()
+        return row[0] if row is not None else None
+
     def attachment(
         self, owner_id: int, selection: AttachmentSelection, *, now: int, erasure_scope: ReadErasureScope
     ) -> AttachmentReadPermit:
@@ -256,51 +265,37 @@ class SQLiteCiphertextHistory:
         maximum = ACCOUNT_PAGE_RECORDS if erasure_scope is not None else PAGE_RECORDS
         if (after and not OPAQUE_ID.fullmatch(after)) or not 1 <= limit <= maximum:
             raise VaultAccessDenied("Invalid private timeline selection")
-        # Only the managed reader has authenticated live history. Older imports
-        # without an event clock remain stable in the opaque-ID tail.
-        cursor_time, cursor_position = 0, 0
-        managed = erasure_scope is not None
-        if after and managed:
-            anchor = self._db.execute(
-                """SELECT coalesce(h.changed_at,0),coalesce(h.position,0)
-                FROM private_vault_records_v2 r LEFT JOIN private_vault_live_history h
-                ON (h.vault_id,h.record_id)=(r.vault_id,r.record_id)
-                WHERE r.vault_id=? AND r.record_id=? AND r.key_epoch=?""",
-                (scope.vault_id, after, scope.key_epoch),
-            ).fetchone()
-            if anchor is None:
-                raise VaultAccessDenied("Timeline cursor no longer available")
-            cursor_time, cursor_position = anchor
+        # Seek the covering time index first. Joining the whole ciphertext table
+        # and sorting all retained history would make every page cost O(history).
+        if erasure_scope is not None:
+            stream = """private_vault_page_order o INDEXED BY private_vault_page_seek
+                CROSS JOIN private_vault_records_v2 r ON (r.vault_id,r.record_id)=(o.vault_id,o.record_id)"""
+            order = "o.event_key,o.sequence_key,o.record_id"
+            where, parameters = "o.vault_id=? AND o.visible=1", [scope.vault_id]
+            if after:
+                anchor = self._db.execute(
+                    """SELECT event_key,sequence_key FROM private_vault_page_order
+                    WHERE vault_id=? AND record_id=? AND visible=1""",
+                    (scope.vault_id, after),
+                ).fetchone()
+                if anchor is None:
+                    raise VaultAccessDenied("Timeline cursor no longer available")
+                where += " AND (o.event_key,o.sequence_key,o.record_id)>(?,?,?)"
+                parameters.extend((*anchor, after))
+        else:
+            stream, order = "private_vault_records_v2 r", "r.record_id"
+            where, parameters = (
+                "r.vault_id=? AND r.record_id>? AND (h.retained IS NULL OR h.retained=1)",
+                [scope.vault_id, after],
+            )
         rows = self._db.execute(
-            """SELECT r.record_id,r.consent_epoch,r.expires_at,r.author_tag,h.route_id,
-                      CASE WHEN length(r.ciphertext)<=? THEN r.ciphertext END AS ciphertext
-               FROM private_vault_records_v2 r JOIN private_vaults v ON v.vault_id=r.vault_id
-               LEFT JOIN private_vault_live_history h ON (h.vault_id,h.record_id)=(r.vault_id,r.record_id)
-               WHERE v.owner_id=? AND r.vault_id=? AND v.key_epoch=r.key_epoch AND r.key_epoch=?
-               AND r.recipient_fingerprint=? AND r.author_tag IS NOT NULL
-               AND (?='' OR (CASE WHEN ? THEN -coalesce(h.changed_at,0) ELSE 0 END,
-                             CASE WHEN ? THEN -coalesce(h.position,0) ELSE 0 END,r.record_id) > (?,?,?))
-               AND (r.expires_at IS NULL OR r.expires_at>?)
-               AND (h.retained IS NULL OR h.retained=1)
-               ORDER BY CASE WHEN ? THEN -coalesce(h.changed_at,0) ELSE 0 END,
-                        CASE WHEN ? THEN -coalesce(h.position,0) ELSE 0 END,r.record_id LIMIT ?""",
-            (
-                MAX_RECORD_BYTES + HPKE_OVERHEAD,
-                scope.owner_id,
-                scope.vault_id,
-                scope.key_epoch,
-                scope.fingerprint,
-                after,
-                managed,
-                managed,
-                -cursor_time,
-                -cursor_position,
-                after,
-                now,
-                managed,
-                managed,
-                limit + 1,
-            ),
+            f"""SELECT r.record_id,r.consent_epoch,r.expires_at,r.author_tag,h.route_id,
+                       CASE WHEN length(r.ciphertext)<=? THEN r.ciphertext END AS ciphertext
+                FROM {stream} LEFT JOIN private_vault_live_history h
+                ON (h.vault_id,h.record_id)=(r.vault_id,r.record_id)
+                WHERE {where} AND (h.retained IS NULL OR h.retained=1) AND r.key_epoch=? AND r.recipient_fingerprint=? AND r.author_tag IS NOT NULL
+                AND (r.expires_at IS NULL OR r.expires_at>?) ORDER BY {order} LIMIT ?""",
+            (MAX_RECORD_BYTES + HPKE_OVERHEAD, *parameters, scope.key_epoch, scope.fingerprint, now, limit + 1),
         )
         records = []
         encoded_size = 0

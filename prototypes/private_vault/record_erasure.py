@@ -48,15 +48,36 @@ class OwnerRecordErasure:
         if (
             type(self.scope) is not OwnerVaultReset
             or not _ids(self.requested, MAX_SELECTED_RECORDS, required=True)
-            or not _ids(self.records, MAX_ERASURE_IDENTITIES, required=True)
+            or not _ids(self.records, MAX_ERASURE_IDENTITIES, required=not self.attachment_selection)
             or not _ids(self.routes, MAX_ERASURE_IDENTITIES)
-            or not set(self.requested) <= set(self.records)
+            or (not self.attachment_selection and not set(self.requested) <= set(self.records))
             or type(self.attachments) is not tuple
             or len(self.records) + len(self.routes) + len(self.attachments) > MAX_ERASURE_IDENTITIES
             or not all(type(item) is ErasedAttachment for item in self.attachments)
             or not _ids(tuple(item.record_id for item in self.attachments), MAX_ERASURE_IDENTITIES)
         ):
             raise VaultAccessDenied("Invalid private erasure scope")
+
+    @property
+    def attachment_selection(self) -> bool:
+        # Preserve the witness's existing wire format. A distinct attachment ID is
+        # never a parent record ID. A media selection can optionally erase one parent.
+        return (
+            type(self.attachments) is tuple
+            and all(type(item) is ErasedAttachment for item in self.attachments)
+            and len(self.attachments) == 1
+            and len(self.requested) == 2
+            and self.attachments[0].record_id in self.requested
+            and not self.routes
+            and len(self.records) <= 1
+            and set(self.records) <= set(self.requested) - {self.attachments[0].record_id}
+        )
+
+    @property
+    def attachment_parent(self) -> str | None:
+        if not self.attachment_selection:
+            return None
+        return next(value for value in self.requested if value != self.attachments[0].record_id)
 
     @classmethod
     def from_wire(cls, value: dict) -> "OwnerRecordErasure":
@@ -136,14 +157,83 @@ def resolve_records(db: sqlite3.Connection, scope: OwnerVaultReset, requested: t
     return OwnerRecordErasure(scope, requested, records, routes, attachments)
 
 
+def resolve_attachment(
+    db: sqlite3.Connection, scope: OwnerVaultReset, attachment_id: str, *, remove_empty_record: bool
+) -> OwnerRecordErasure:
+    if not _opaque(attachment_id) or type(remove_empty_record) is not bool:
+        raise VaultAccessDenied("Invalid private attachment selection")
+    row = db.execute(
+        """SELECT a.parent_id,a.ciphertext_size,a.ciphertext_sha256
+           FROM private_vault_attachments a
+           JOIN private_vault_records_v2 r ON (a.vault_id,a.parent_id)=(r.vault_id,r.record_id)
+           LEFT JOIN private_vault_live_history h ON (h.vault_id,h.record_id)=(r.vault_id,r.record_id)
+           WHERE a.vault_id=? AND a.record_id=? AND a.key_epoch=? AND a.consent_epoch<=?
+             AND a.recipient_fingerprint=? AND r.key_epoch=a.key_epoch AND r.consent_epoch=a.consent_epoch
+             AND r.recipient_fingerprint=? AND r.author_tag IS NOT NULL AND (h.retained IS NULL OR h.retained=1)""",
+        (
+            scope.vault_id,
+            attachment_id,
+            scope.key_epoch,
+            scope.consent_epoch,
+            scope.attachment_fingerprint,
+            scope.record_fingerprint,
+        ),
+    ).fetchone()
+    if row is None:
+        raise VaultAccessDenied("The selected private attachment is unavailable")
+    parent, size, digest = row
+    if parent == attachment_id:
+        raise VaultAccessDenied("Invalid private attachment parent")
+    if (
+        remove_empty_record
+        and db.execute(
+            "SELECT count(*) FROM private_vault_attachments WHERE vault_id=? AND parent_id=?", (scope.vault_id, parent)
+        ).fetchone()[0]
+        != 1
+    ):
+        raise VaultAccessDenied("Other attachments belong to the selected record")
+    return OwnerRecordErasure(
+        scope,
+        tuple(sorted((parent, attachment_id))),
+        (parent,) if remove_empty_record else (),
+        (),
+        (ErasedAttachment(attachment_id, CiphertextFile(size, digest)),),
+    )
+
+
+def resolve_selection(db: sqlite3.Connection, selected: OwnerRecordErasure) -> OwnerRecordErasure:
+    if selected.attachment_selection:
+        return resolve_attachment(
+            db, selected.scope, selected.attachments[0].record_id, remove_empty_record=bool(selected.records)
+        )
+    return resolve_records(db, selected.scope, selected.requested)
+
+
 def apply_record_erasure(db: sqlite3.Connection, erasure: OwnerRecordErasure, *, author_key: bytes) -> None:
     owner = db.execute("SELECT owner_id FROM private_vaults WHERE vault_id=?", (erasure.vault_id,)).fetchone()
     if (
         owner is None
         or owner_reset_selection(db, owner[0], author_key) != erasure.scope
-        or resolve_records(db, erasure.scope, erasure.requested) != erasure
+        or resolve_selection(db, erasure) != erasure
     ):
         raise VaultAccessDenied("The confirmed private erasure selection has changed")
+    if erasure.attachment_selection and not erasure.records:
+        # Keep the encrypted message body, detach only the selected object and correct
+        # the physical archive counters. The witnessed exclusion prevents restoration.
+        item = erasure.attachments[0]
+        parent = db.execute(
+            "SELECT parent_id FROM private_vault_attachments WHERE vault_id=? AND record_id=?",
+            (erasure.vault_id, item.record_id),
+        ).fetchone()[0]
+        db.execute(
+            "DELETE FROM private_vault_attachments WHERE vault_id=? AND record_id=?",
+            (erasure.vault_id, item.record_id),
+        )
+        db.execute(
+            """UPDATE private_vault_live_history SET objects=objects-1,ciphertext_bytes=ciphertext_bytes-?
+               WHERE vault_id=? AND record_id=?""",
+            (item.receipt.size, erasure.vault_id, parent),
+        )
     db.executemany(
         "DELETE FROM private_vault_records_v2 WHERE vault_id=? AND record_id=?",
         ((erasure.vault_id, record_id) for record_id in erasure.records),
@@ -154,8 +244,17 @@ def apply_record_erasure(db: sqlite3.Connection, erasure: OwnerRecordErasure, *,
     )
 
 
-def require_record_erasures(db: sqlite3.Connection, erasures: tuple[OwnerRecordErasure, ...]) -> None:
-    expected = {(item.vault_id, kind, value) for item in erasures for kind, value in item.exclusions()}
+def require_record_erasures(
+    db: sqlite3.Connection, erasures: tuple[OwnerRecordErasure, ...], *, retired: frozenset[str] = frozenset()
+) -> None:
+    # A fully retired account has no vault row or exclusion table entries. Its
+    # independent reset receipt, checked before this call, still rejects old backups.
+    expected = {
+        (item.vault_id, kind, value)
+        for item in erasures
+        if item.vault_id not in retired
+        for kind, value in item.exclusions()
+    }
     actual = {
         tuple(row)
         for row in db.execute(

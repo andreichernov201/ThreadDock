@@ -30,6 +30,7 @@ class NodeTests(unittest.IsolatedAsyncioTestCase):
         self.target = self.root / "output.mp4"
         self.info = MediaInfo(120, 1280, 720, "hevc", "", frame_rate=30)
         self.plan = plan_quality(self.info, 49_000_000, 0.9, True, Strategy.BALANCED)
+        self.enterContext(patch("services.render_nodes.verify_assets", new=AsyncMock()))
         self.pool = RenderNodes(100)
         self.addCleanup(self.pool.close)
 
@@ -115,10 +116,10 @@ class NodeTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(source.readexactly(HEADER.size), 2)
             target.write(b"+")
             self.assertEqual(await asyncio.wait_for(source.readexactly(len(raw)), 2), raw)
-            target.write(SIZE.pack(3) + (b"x" if target is first else b"new"))
+            target.write(SIZE.pack(12) + (b"x" if target is first else b"0000ftypnew!"))
             target.close()
         self.assertTrue(await job)
-        self.assertEqual(self.target.read_bytes(), b"new")
+        self.assertEqual(self.target.read_bytes(), b"0000ftypnew!")
 
     async def test_unavailable_slow_or_compatible_never_offered(self):
         self.assertIsNone(MediaTools(WorkerSettings()).render_nodes)
@@ -139,9 +140,9 @@ class NodeTests(unittest.IsolatedAsyncioTestCase):
             if busy:
                 unavailable.write(b"-")
             await asyncio.wait_for(second.readexactly(HEADER.size), 1)
-            available.write(b"+" + SIZE.pack(3) + b"new")
+            available.write(b"+" + SIZE.pack(12) + b"0000ftypnew!")
             self.assertTrue(await job)
-            self.assertEqual(self.target.read_bytes(), b"new")
+            self.assertEqual(self.target.read_bytes(), b"0000ftypnew!")
             available.close()
             unavailable.close()
 
@@ -167,7 +168,7 @@ class NodeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.target.exists())
 
     def test_unknown_operation_and_invalid_mp4_do_not_start_a_decoder(self):
-        for magic, expected in [(b"NONE", b"-"), (b"TDF1", b"-"), (b"TDR1", b"+")]:
+        for magic, expected in [(b"NONE", b"-"), (b"TDF1", b"-"), (b"TDR1", b"P")]:
             raw = b"not an mp4"
             stream = io.BytesIO(HEADER.pack(magic, len(raw), 1000, 1_000_000, 1280, 720, 30) + raw)
             output = io.BytesIO()

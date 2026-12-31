@@ -2180,6 +2180,11 @@ a:focus-visible {
 }
 .stats-date-field input {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+.stats-date-field {
+  min-width: 0;
 }
 .stats-date-field input:not(:focus) {
   color: transparent;
@@ -2891,8 +2896,10 @@ dialog[open] {
 [data-account] #vault-approve {
   background: var(--red-soft);
 }
-[data-account] :is(#vault-media,#vault-confirm) {
+[data-account] #vault-media {
   width: min(94vw,640px);
+}
+[data-account] :is(#vault-media,#vault-confirm) {
   max-height: 90dvh;
   background: var(--surface);
   color: var(--ink);
@@ -3491,6 +3498,18 @@ html.archive-suspended body {
   visibility: hidden;
   pointer-events: none;
 }
+.archive-reconnect { display: none; }
+html.archive-reconnecting .archive-reconnect {
+  display: grid;
+  visibility: visible;
+  place-items: center;
+  position: fixed;
+  inset: 0;
+  padding: 24px;
+  color: var(--ink);
+  background: var(--bg);
+  text-align: center;
+}
 [data-account] .vault-archive-shell {
   user-select: none;
   -webkit-user-select: none;
@@ -3602,10 +3621,27 @@ html.archive-suspended body {
   block-size: 32px;
 }
 
+[data-account] .vault-archive-shell .event-entry {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 80px;
+}
 [data-account] .vault-archive-shell .feed-day {
   content-visibility: visible;
+}
+[data-account] .vault-archive-shell :is(.record-content,.archive-media-stage,#vault-media) img {
+  touch-action: pan-x pan-y pinch-zoom;
+}
+[data-account] .vault-archive-shell :is(.record-header h2,.record-details dd,.version-text,.media-info strong) {
+  user-select: text;
+  -webkit-user-select: text;
 }
 #vault-feed-extend {
   width: 100%;
   margin-block: 12px;
 }
+
+#vault-gallery-extend { grid-column: 1 / -1; width: 100%; }
+[data-account] .media-erase { margin-inline-start: auto; }
+[data-account] #vault-media-erase { width: min(92vw,400px); padding: 20px; }
+[data-account] #vault-media-erase .button { width: 100%; min-height: 44px; margin: 4px 0; }
+html.archive-suspended dialog, html.archive-suspended dialog::backdrop { visibility: hidden; }

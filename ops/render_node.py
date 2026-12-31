@@ -4,6 +4,7 @@ import os
 import select
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -13,8 +14,9 @@ from pathlib import Path
 
 HEADER = struct.Struct("!4sIIIIII")
 SIZE = struct.Struct("!I")
-BOUNDS = {(640, 360, 24), (854, 480, 24), (1280, 720, 30), (1920, 1080, 60)}
-ROOT = "/usr/local/lib/threaddock-public"
+BOUNDS = {(640, 360, 24), (854, 480, 24), (1280, 720, 30), (1920, 1080, 60), (2560, 1440, 60), (3840, 2160, 60)}
+MAX_RENDER_RATE = 50_000_000
+ROOT = "/usr/local/lib/threaddock-node/current/public"
 GPU = ("nvidia0", "nvidiactl", "nvidia-uvm")
 
 
@@ -36,7 +38,33 @@ def available(*, encoding=False):
     return load < (70 if encoding else 35) and memory < 8192 and (encoding or encoder < 10)
 
 
-def render(directory, bitrate, bounds, limit):
+def readable_output(directory):
+    # The sandbox can write names under /work. Never follow one into the host.
+    directory_fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open("output.mp4", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory_fd)
+    finally:
+        os.close(directory_fd)
+    output = os.fdopen(fd, "rb")
+    current = os.fstat(fd)
+    if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
+        output.close()
+        raise ValueError("Invalid render output")
+    return output
+
+
+def progress_mark(writer):
+    writer.write(SIZE.pack(0))
+    writer.flush()
+
+
+def monitor_peer(peer):
+    monitor = select.poll()
+    monitor.register(peer.fileno(), select.POLLERR | select.POLLHUP)
+    return lambda: bool(monitor.poll(0))
+
+
+def render(directory, bitrate, bounds, limit, *, cancelled, progress):
     width, height, fps = bounds
     scale = (
         f"scale=w='min(iw,if(gte(iw,ih),{width},{height}))':"
@@ -71,6 +99,8 @@ def render(directory, bitrate, bounds, limit):
         "/proc",
         "--dev",
         "/dev",
+        "--size",
+        str(16 * 1024**2),
         "--tmpfs",
         "/tmp",
     ]
@@ -144,12 +174,20 @@ def render(directory, bitrate, bounds, limit):
         try:
             deadline = time.monotonic() + 55 + limit / 1_000_000
             sample = time.monotonic() + 3
+            previous = 0
             while job.poll() is None:
-                if time.monotonic() > deadline:
+                if cancelled() or time.monotonic() > deadline:
                     return False
                 if time.monotonic() >= sample:
                     if not available(encoding=True):
                         return False
+                    try:
+                        info = (directory / "output.mp4").lstat()
+                    except FileNotFoundError:
+                        info = None
+                    if info and stat.S_ISREG(info.st_mode) and info.st_size > previous:
+                        progress()
+                        previous = info.st_size
                     sample = time.monotonic() + 3
                 time.sleep(0.25)
             return job.returncode == 0
@@ -165,7 +203,7 @@ def fetch(reader, writer, size):
         writer.write(b"-")
         writer.flush()
         return
-    writer.write(b"+")
+    writer.write(b"P")  # Progress-capable TDF1 receiver.
     writer.flush()
     payload = reader.read(size)
     if len(payload) != size:
@@ -202,7 +240,7 @@ def with_gateway(action):
                 relay.kill()
 
 
-def public_command(gateway):
+def public_command(gateway, scratch=None):
     root = ROOT
     args = [
         "/usr/bin/bwrap",
@@ -233,7 +271,9 @@ def public_command(gateway):
         "/proc",
         "--dev",
         "/dev",
-        "--tmpfs",
+        # Bind the job directory on the service's size-limited tmpfs.
+        "--bind",
+        str(scratch or gateway.parent / "job"),
         "/tmp",
         "--ro-bind",
         root,
@@ -269,13 +309,15 @@ def public_command(gateway):
             "-I",
             "-B",
             "-c",
-            "import sys; sys.path.insert(0,'/usr/local/lib/threaddock-public'); from worker.public_node import main; main()",
+            "import sys; sys.path.insert(0,'/usr/local/lib/threaddock-node/current/public'); from worker.public_node import main; main()",
         ]
     )
     return args
 
 
 def run_public(payload, writer, gateway):
+    directory = gateway.parent / "job"
+    directory.mkdir(mode=0o700)
     with subprocess.Popen(
         public_command(gateway), stdin=subprocess.PIPE, stdout=writer, stderr=subprocess.DEVNULL
     ) as job:
@@ -298,8 +340,9 @@ def run_public(payload, writer, gateway):
                 job.kill()
 
 
-def serve(reader, writer):
-    header = reader.read(HEADER.size)
+def serve(reader, writer, *, header=None):
+    if header is None:
+        header = reader.read(HEADER.size)
     if len(header) != HEADER.size:
         return
     magic, size, limit, rate, w, h, fps = HEADER.unpack(header)
@@ -311,7 +354,7 @@ def serve(reader, writer):
         magic != b"TDR1"
         or not 0 < size <= 2_000_000_000
         or not 0 < limit <= 2_000_000_000
-        or not 80000 <= rate <= 12_000_000
+        or not 80000 <= rate <= MAX_RENDER_RATE
         or (w, h, fps) not in BOUNDS
         or not available()
     ):
@@ -321,8 +364,10 @@ def serve(reader, writer):
     with tempfile.TemporaryDirectory() as work:
         directory = Path(work)
         if shutil.disk_usage(work).free < size + limit + 64 * 1024**2:
+            writer.write(b"-")
+            writer.flush()
             return
-        writer.write(b"+")
+        writer.write(b"P")
         writer.flush()
         with (directory / "input.mp4").open("xb") as source:
             while size:
@@ -334,24 +379,82 @@ def serve(reader, writer):
         with (directory / "input.mp4").open("rb") as media:
             if media.read(8)[4:] != b"ftyp":
                 return
-        if not available() or not render(directory, rate, (w, h, fps), limit):
+        if not available() or not render(
+            directory, rate, (w, h, fps), limit, cancelled=monitor_peer(writer), progress=lambda: progress_mark(writer)
+        ):
             return
-        with (directory / "output.mp4").open("rb") as result:
+        with readable_output(directory) as result:
             length = os.fstat(result.fileno()).st_size
-            if 0 < length <= limit:
+            if 0 < length <= limit and result.read(8)[4:] == b"ftyp":
+                result.seek(0)
                 writer.write(SIZE.pack(length))
-                shutil.copyfileobj(result, writer, 65536)
+                while length:
+                    data = result.read(min(length, 65536))
+                    if not data:
+                        return
+                    writer.write(data)
+                    length -= len(data)
                 writer.flush()
 
 
 def check_sandbox(gateway):
+    (gateway.parent / "job").mkdir(mode=0o700)
     command = public_command(gateway)
     command[-1] = """import sys
-sys.path.insert(0,"/usr/local/lib/threaddock-public")
+sys.path.insert(0,"/usr/local/lib/threaddock-node/current/public")
 from worker.node_check import check
 check()
 """
     subprocess.run(command, stdin=subprocess.DEVNULL, check=True, timeout=30)
+
+
+class TimedReader:
+    """A bridge may wait idle indefinitely; each accepted job must keep sending bytes."""
+
+    def __init__(self, stream, idle=8):
+        self.fd = stream.fileno()
+        self.idle = idle
+        self.monitor = select.poll()
+        self.monitor.register(self.fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+
+    def read(self, size):
+        result = bytearray()
+        while len(result) < size:
+            if not self.monitor.poll(round(self.idle * 1000)):
+                raise TimeoutError("Input stopped")
+            part = os.read(self.fd, size - len(result))
+            if not part:
+                break
+            result.extend(part)
+        return bytes(result)
+
+
+def connect_once(command):
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as ssh:
+        try:
+            first = ssh.stdout.read(1)
+            if not first:
+                return False
+            reader = TimedReader(ssh.stdout)
+            header = first + reader.read(HEADER.size - 1)
+            if len(header) != HEADER.size:
+                return False
+            # A buffered writer may short-write to the pipe; use its write-all interface.
+            import io
+
+            writer = io.BufferedWriter(ssh.stdin)
+            try:
+                serve(reader, writer, header=header)
+            finally:
+                writer.close()
+            return True
+        finally:
+            signal.alarm(0)
+            ssh.stdin.close()
+            try:
+                ssh.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                ssh.kill()
 
 
 if __name__ == "__main__":
@@ -389,13 +492,15 @@ if __name__ == "__main__":
         "ServerAliveCountMax=2",
         "render",
     ]
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as ssh:
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    delay = 1
+    while True:
         try:
-            signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-            serve(ssh.stdout, ssh.stdin)
-        finally:
-            ssh.stdin.close()
-            try:
-                ssh.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                ssh.kill()
+            handled = connect_once(command)
+        except (BrokenPipeError, OSError, EOFError, ValueError):
+            handled = False
+        if handled:
+            delay = 1
+        else:
+            time.sleep(delay)
+            delay = min(30, 2 * delay)

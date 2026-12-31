@@ -19,6 +19,10 @@ def validate_runtime(settings: Settings, *, require_token: bool = True) -> "Runt
     from services.secure_storage import RuntimeStorage
 
     ArchiveSettings.from_environment()
+    if settings.api_files_directory is not None:
+        from services.local_bot_api import LocalBotApiFiles
+
+        LocalBotApiFiles(settings.api_files_directory, settings.api_server_files_directory).check_mount()
     if require_token:
         from aiogram.utils.token import TokenValidationError, validate_token
 

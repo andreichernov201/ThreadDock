@@ -5,7 +5,7 @@ import logging
 import secrets
 import time
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import (
@@ -62,8 +62,11 @@ class InlineContext:
     render: RenderOptions
     preferred: DeliveryMode = "video"
 
-    def cache_key(self, base: str) -> str:
-        return self.scope.key(self.render.cache_key(base))
+    def render_for(self, mode: DeliveryMode) -> RenderOptions:
+        return replace(self.render, slideshow=False) if mode in {"photos", "album"} else self.render
+
+    def cache_key(self, base: str, mode: DeliveryMode = "video", *, platform: str = "") -> str:
+        return self.scope.key(self.render_for(mode).cache_key(base, platform=platform))
 
 
 def _send_failure(error: TelegramAPIError | TimeoutError) -> ReplyOutcome:
@@ -104,20 +107,28 @@ class InlineVideos:
     def result(
         self, link: VideoLink, context: InlineContext, mode: DeliveryMode = "video", *, video_only: bool = False
     ) -> InlineResult | None:
-        key = context.cache_key(link.cache_key)
-        bundle = self.database.get_delivery_cache(self.bot.id, key, mode)
-        if not bundle:
-            return None
-        assets = bundle.items(mode)
-        if not self._supported(assets, video_only):
-            return None
-        files = []
-        for asset in assets:
-            file_id = self.database.file_id(self.bot.id, key, asset.filename, asset.kind)
-            if not file_id:
-                return None
-            files.append((asset, file_id))
-        return inline_result(key, bundle, mode, files)
+        keys = [context.cache_key(link.cache_key, mode, platform=link.platform)]
+        if mode in {"album", "photos"}:
+            keys.append(context.cache_key(link.cache_key, "video", platform=link.platform))
+        for key in dict.fromkeys(keys):
+            bundle = self.database.get_delivery_cache(self.bot.id, key, mode)
+            if not bundle:
+                continue
+            assets = bundle.items(mode)
+            if not self._supported(assets, video_only):
+                continue
+            files = [
+                (
+                    asset,
+                    self.database.file_id(
+                        self.bot.id, key, asset.filename, asset.kind, generation=bundle.directory.name
+                    ),
+                )
+                for asset in assets
+            ]
+            if all(file_id for _, file_id in files):
+                return inline_result(key, bundle, mode, files)
+        return None
 
     def start(self) -> None:
         """Restore pending preparation once, after the application binds this volume to its bot."""
@@ -322,7 +333,7 @@ class InlineVideos:
         deadline: float | None = None,
         reply_id: int | None = None,
     ) -> InlineResult | None:
-        key = (context.cache_key(link.cache_key), mode, video_only)
+        key = (context.cache_key(link.cache_key, mode, platform=link.platform), mode, video_only)
         result = self.result(link, context, mode, video_only=video_only)
         while result is None and self.task is not None and not self.task.done():
             active_key = self.last_attempt[0]
@@ -402,7 +413,7 @@ class InlineVideos:
     ) -> bool:
         if not self.settings.inline_cache_chat_id:
             return False
-        key = context.cache_key(link.cache_key)
+        key = context.cache_key(link.cache_key, mode, platform=link.platform)
         identity = (key, mode, video_only)
         if self.task and not self.task.done():
             return self.last_attempt[0] == identity
@@ -443,7 +454,7 @@ class InlineVideos:
                 bundle = await self.pipeline.fetch(
                     link.url,
                     scope=context.scope,
-                    render=context.render,
+                    render=context.render_for(mode),
                     audio=mode == "audio",
                     **(
                         {"requester": context.scope.subject}
@@ -457,7 +468,11 @@ class InlineVideos:
                 files = self._file_ids(key, bundle, assets)
                 if any(not file_id and not asset.path(bundle.directory).is_file() for asset, file_id in files):
                     bundle = await self.pipeline.fetch(
-                        link.url, scope=context.scope, render=context.render, audio=mode == "audio", force=True
+                        link.url,
+                        scope=context.scope,
+                        render=context.render_for(mode),
+                        audio=mode == "audio",
+                        force=True,
                     )
                     assets = bundle.items(mode)
                     if not self._supported(assets, video_only):
@@ -482,9 +497,11 @@ class InlineVideos:
                     ready = [(asset, file_id or uploaded.get(asset)) for asset, file_id in files]
                     if not all(file_id for _, file_id in ready):
                         return None
-                    if not bundle.motion_pending:
+                    if not bundle.motion_pending and not (bundle.slideshow_pending and mode == "video"):
                         for asset, file_id in uploaded.items():
-                            self.database.save_file_id(self.bot.id, key, asset.filename, asset.kind, file_id)
+                            self.database.save_file_id(
+                                self.bot.id, key, asset.filename, asset.kind, file_id, generation=bundle.directory.name
+                            )
                         self.database.remember_delivery(key, bundle)
                     return inline_result(key, bundle, mode, ready)
         except Exception as error:
@@ -495,7 +512,11 @@ class InlineVideos:
         return [
             (
                 asset,
-                None if bundle.motion_pending else self.database.file_id(self.bot.id, key, asset.filename, asset.kind),
+                None
+                if bundle.motion_pending
+                else self.database.file_id(
+                    self.bot.id, key, asset.filename, asset.kind, generation=bundle.directory.name
+                ),
             )
             for asset in assets
         ]

@@ -16,7 +16,7 @@ from prototypes.private_vault.owner_erasure import (
     owner_reset_selection,
     require_hidden_cleanup_drained,
 )
-from prototypes.private_vault.record_erasure import OwnerRecordErasure, resolve_records
+from prototypes.private_vault.record_erasure import OwnerRecordErasure, resolve_attachment, resolve_records
 
 CONFIRM_SECONDS = 90
 MAX_CONFIRMATIONS = 64
@@ -61,6 +61,23 @@ class StoppedOwnerErasureRequests:
             raise VaultAccessDenied("Missing record erasure confirmation")
         return RecordErasureConfirmation(token, plan.expires_at, len(selection.records), len(selection.attachments))
 
+    def prepare_attachment(
+        self,
+        actor: VerifiedVaultSession,
+        context: ClearVaultContext,
+        attachment: str,
+        *,
+        remove_empty_record: bool,
+        now: int,
+    ) -> RecordErasureConfirmation:
+        token, plan = self._prepare(
+            actor, context, requested=None, attachment=attachment, remove_empty_record=remove_empty_record, now=now
+        )
+        selection = plan.selection
+        if not isinstance(selection, OwnerRecordErasure) or not selection.attachment_selection:
+            raise VaultAccessDenied("Missing attachment erasure confirmation")
+        return RecordErasureConfirmation(token, plan.expires_at, len(selection.records), len(selection.attachments))
+
     def _prepare(
         self,
         actor: VerifiedVaultSession,
@@ -68,6 +85,8 @@ class StoppedOwnerErasureRequests:
         *,
         requested: tuple[str, ...] | None,
         now: int,
+        attachment: str | None = None,
+        remove_empty_record: bool = False,
     ) -> tuple[str, _Plan]:
         actor.require_current(now)
         self._plans = {token: plan for token, plan in self._plans.items() if plan.expires_at > now}
@@ -84,7 +103,12 @@ class StoppedOwnerErasureRequests:
                     context.consent_epoch,
                 ):
                     raise VaultAccessDenied("The selected owner vault has changed")
-                selection = target if requested is None else resolve_records(self._source, target, requested)
+                if attachment is not None:
+                    selection = resolve_attachment(
+                        self._source, target, attachment, remove_empty_record=remove_empty_record
+                    )
+                else:
+                    selection = target if requested is None else resolve_records(self._source, target, requested)
         except (OSError, ValueError, sqlite3.Error):
             raise VaultAccessDenied("Owner erasure confirmation is unavailable") from None
         token = uuid4().hex
@@ -98,6 +122,9 @@ class StoppedOwnerErasureRequests:
     def confirm_records(self, actor: VerifiedVaultSession, confirmation: str, *, now: int) -> str:
         return self._confirm(actor, confirmation, OwnerRecordErasure, now=now)
 
+    def confirm_attachment(self, actor: VerifiedVaultSession, confirmation: str, *, now: int) -> str:
+        return self._confirm(actor, confirmation, OwnerRecordErasure, now=now, attachment_selection=True)
+
     def _confirm(
         self,
         actor: VerifiedVaultSession,
@@ -105,6 +132,7 @@ class StoppedOwnerErasureRequests:
         selection_type: type[OwnerVaultReset] | type[OwnerRecordErasure],
         *,
         now: int,
+        attachment_selection: bool = False,
     ) -> str:
         actor.require_current(now)
         plan = self._plans.get(confirmation)
@@ -112,6 +140,10 @@ class StoppedOwnerErasureRequests:
             plan is None
             or plan.expires_at <= now
             or type(plan.selection) is not selection_type
+            or (
+                isinstance(plan.selection, OwnerRecordErasure)
+                and plan.selection.attachment_selection != attachment_selection
+            )
             or plan.actor.owner_id != actor.owner_id
             or plan.actor.session_hash != actor.session_hash
         ):

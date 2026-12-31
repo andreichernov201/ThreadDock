@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from config import Settings
 from core.paths import local_path
+from services.disk_spool import require_disk_spool
 from services.media_scratch import require_media_scratch
 from storage.database import Database
 from storage.keys import CoreKeys, FileKeyProvider, KeyID
@@ -50,7 +51,9 @@ def protected_scratch(settings: Settings) -> Path:
         child = local_path(scratch, name)
         if child.exists() and (not child.is_dir() or child.stat().st_dev != scratch.stat().st_dev):
             raise ValueError("Unexpected scratch filesystem")
-    if shutil.disk_usage(scratch).free < settings.effective_media_min_free_bytes + 2 * settings.max_download_bytes:
+    downloader_bytes = 0 if settings.media_disk_spool else 2 * settings.max_download_bytes
+    reserve = settings.media_scratch_min_free_bytes or settings.min_free_bytes
+    if shutil.disk_usage(scratch).free < reserve + downloader_bytes:
         raise ValueError("Insufficient protected scratch capacity")
     return scratch
 
@@ -67,7 +70,7 @@ class RuntimeStorage:
             with closing(sqlite3.connect(":memory:")) as probe:
                 probe.execute("CREATE VIRTUAL TABLE archive_probe USING fts5(body)")
             settings.data_dir.mkdir(parents=True, exist_ok=True)
-            return cls(None, None, settings.data_dir)
+            return cls(None, None, cls._media_root(settings, settings.data_dir))
 
         # Never create a directory, initialize a plaintext DB or select a
         # LocalBlobStore after a failure in this branch.
@@ -84,7 +87,26 @@ class RuntimeStorage:
                 blobs.verify_existing(db)
         except Exception:
             raise RuntimeError("Encrypted storage preflight failed") from None
-        return cls(keys, blobs, scratch)
+        return cls(keys, blobs, cls._media_root(settings, scratch))
+
+    @staticmethod
+    def _media_root(settings: Settings, default: Path) -> Path:
+        if settings.media_disk_spool is None:
+            return default
+        return require_disk_spool(
+            settings.media_disk_spool,
+            needed=settings.min_free_bytes + 2 * settings.max_download_bytes,
+            separate_from=tuple(
+                path
+                for path in (
+                    settings.data_dir,
+                    settings.storage_media_scratch,
+                    settings.storage_key_directory,
+                    settings.api_files_directory,
+                )
+                if path is not None
+            ),
+        )
 
     def open_database(self, settings: Settings) -> Database:
         encrypted = settings.storage_mode == "sqlcipher"

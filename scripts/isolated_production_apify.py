@@ -246,4 +246,9 @@ def validate_roundtrip(release: Path, model: dict, docker) -> None:
         # Older Compose omits this false option on a long-syntax bind.
         if mount.get("target") == SECRET_MOUNT and mount.get("bind") == {}:
             mount["bind"] = {"create_host_path": False}
+    from scripts.isolated_production_render import TARGET
+
+    for mount in observed.get("services", {}).get("media", {}).get("volumes", []):
+        if mount.get("target") == TARGET and mount.get("bind") == {}:
+            mount["bind"] = {"create_host_path": False}
     check_authorized_roundtrip(observed, model)

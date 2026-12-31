@@ -8,8 +8,9 @@ from dataclasses import fields
 
 from aiohttp import web
 
+from archive import private_thumbnail
 from archive.auth import AuthenticationError
-from archive.private_vault import AGE_MAGIC, RecordRef
+from archive.private_vault import AGE_MAGIC, HPKE_MAGIC, HPKE_OVERHEAD, RecordRef
 from archive.private_vault_attachment_read import (
     ATTACHMENT_STREAM_FORMAT,
     ATTACHMENT_STREAM_PATH,
@@ -23,6 +24,7 @@ from archive.private_vault_http_access import PrivateVaultHTTPAccess, vault_oper
 from archive.private_vault_media import CHUNK_BYTES
 from archive.protected import finish_io
 from archive.sessions import ArchiveLocked
+from archive.transfer_budget import transfer_seconds
 
 _REF_FIELDS = frozenset(field.name for field in fields(RecordRef))
 _PARTIAL_HEADERS = {"Range", "If-Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"}
@@ -86,7 +88,7 @@ def private_vault_attachment_routes(
         )
         with vault_operation():
             try:
-                async with admission, asyncio.timeout(_TRANSFER_SECONDS):
+                async with admission, asyncio.timeout(_TRANSFER_SECONDS) as deadline:
                     with reader.prepare(actor.owner_id, selection, now=now) as transfer:
                         permit = transfer.permit
                         if (
@@ -95,6 +97,9 @@ def private_vault_attachment_routes(
                             or permit.selection != selection
                         ):
                             raise VaultAccessDenied("Private attachment permit is outside the request scope")
+                        # The full integrity read and the actual transfer share a size-based budget.
+                        # A progressing multi-MiB original must not be cut off after a fixed 30s.
+                        deadline.reschedule(asyncio.get_running_loop().time() + transfer_seconds(permit.receipt.size))
                         response.content_length = permit.receipt.size
 
                         def recheck() -> None:
@@ -114,7 +119,8 @@ def private_vault_attachment_routes(
                             async for block in _verified_blocks(
                                 source, permit.receipt.size, permit.receipt.sha256, recheck
                             ):
-                                await response.write(block)
+                                async with asyncio.timeout(_TRANSFER_SECONDS):
+                                    await response.write(block)
                             await response.write_eof()
             except asyncio.CancelledError:
                 if response.prepared:
@@ -129,4 +135,29 @@ def private_vault_attachment_routes(
                     raise VaultAccessDenied("Private attachment is not available") from None
         return response
 
-    return [web.post(ATTACHMENT_STREAM_PATH, download)]
+    async def thumbnail(request):
+        actor, now, body = await access.authorize(
+            request, protocol=private_thumbnail.FORMAT, fields={"parent_ref", "attachment_ref"}
+        )
+        try:
+            selection = AttachmentSelection(_reference(body["parent_ref"]), _reference(body["attachment_ref"]))
+        except (ValueError, TypeError):
+            raise web.HTTPBadRequest() from None
+        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        with vault_operation():
+            with reader.prepare(actor.owner_id, selection, now=now) as transfer:
+                permit = transfer.permit
+                if (
+                    type(permit) is not AttachmentReadPermit
+                    or permit.scope.owner_id != actor.owner_id
+                    or permit.selection != selection
+                ):
+                    raise VaultAccessDenied("Private attachment permit is outside the request scope")
+                value = transfer.thumbnail(now=access.recheck(request, actor))
+                if value is None:
+                    return web.Response(status=204, headers=headers)
+                if not (HPKE_OVERHEAD < len(value) <= private_thumbnail.MAX_SEALED and value.startswith(HPKE_MAGIC)):
+                    raise VaultAccessDenied("Invalid private thumbnail")
+                return web.Response(body=value, content_type="application/octet-stream", headers=headers)
+
+    return [web.post(ATTACHMENT_STREAM_PATH, download), web.post(private_thumbnail.PATH, thumbnail)]

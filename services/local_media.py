@@ -6,12 +6,13 @@ from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from core import texts as T
 from core.errors import MediaError
 from core.models import Asset, CacheScope, MediaBundle, RenderOptions
 from services.comments import TikTokComments
 from services.gallery import GalleryAdapter
 from services.http import PublicHttp
-from services.instagram import InstagramEmbed, InstagramGalleryError, video_post_id
+from services.instagram import InstagramEmbed, InstagramGalleryError, publication_post_id, video_post_id
 from services.links import LinkError, VideoLink
 from services.media import MediaTools
 from services.media_stages import media_stage
@@ -75,7 +76,7 @@ class LocalMedia:
                 self.settings, slideshow_seconds=render.photo_seconds, live_photo_limit=render.live_limit
             )
             tools = MediaTools(settings)
-            photos = TikTokPhotos(settings, self.photos.http, tools)
+            photos = TikTokPhotos(settings, self.photos.http, tools, slideshow=render.slideshow)
         if (
             not scope.cookie_profile
             and getattr(settings, "profile", None) == ""
@@ -84,9 +85,9 @@ class LocalMedia:
             tools = MediaTools(settings)
             tools.public_original = True
             tools.render_nodes = getattr(settings, "render_nodes", None)
-            photos = TikTokPhotos(settings, self.photos.http, tools)
+            photos = TikTokPhotos(settings, self.photos.http, tools, slideshow=render.slideshow)
         if tools is not self.tools or scope.cookie_profile:
-            gallery = GalleryAdapter(settings, self.http, tools, scope=scope)
+            gallery = GalleryAdapter(settings, self.http, tools, scope=scope, slideshow=render.slideshow)
         # Never mutate shared adapters. Concurrent public jobs keep a public context.
         video_adapter, instagram = self.video, self.instagram
         if scope.cookie_profile:
@@ -99,19 +100,28 @@ class LocalMedia:
         bundle = None
         photo_error = None
         instagram_gallery = False
+        expected_count = None
+        expected_kinds = expected_ids = ()
         if link.youtube_post_id:
             with media_stage("youtube_post", link.platform):
                 entries = await self.youtube_posts.entries(link)
                 return await gallery.render_entries(link, directory, entries)
-        if instagram_video:
+        if link.platform == "Instagram" and publication_post_id(link.url) is not None:
             try:
                 with media_stage("instagram_metadata", link.platform):
                     entries = await instagram.entries(link)
                 instagram_gallery = len(entries) > 1 or any(info.get("type") == "image" for _, info in entries)
+                expected_count = len(entries)
+                expected_kinds = tuple("photo" if info.get("type") == "image" else "video" for _, info in entries)
+                if all(info.get("shortcode") for _, info in entries):
+                    expected_ids = tuple(info["shortcode"] for _, info in entries)
                 bundle = await gallery.render_entries(link, directory, entries)
             except MediaError as error:
                 preserve_limits(error)
                 instagram_gallery = instagram_gallery or isinstance(error, InstagramGalleryError)
+                if isinstance(error, InstagramGalleryError) and error.count is not None:
+                    expected_count = error.count
+                    expected_kinds, expected_ids = error.kinds, error.identities
                 logger.info("instagram_embed_failed code=%s", error.code)
         if link.platform == "TikTok" and (
             prefer_tiktok_page
@@ -144,7 +154,11 @@ class LocalMedia:
                 gallery_attempted = True
                 try:
                     with media_stage("gallery", link.platform):
-                        bundle = await gallery.download(link, directory)
+                        bundle = await gallery.download(
+                            link,
+                            directory,
+                            **({"expected_count": expected_count} if expected_count is not None else {}),
+                        )
                 except MediaError as error:
                     preserve_limits(error)
                     logger.info("gallery_probe_failed platform=%s code=%s", link.platform, error.code)
@@ -194,4 +208,12 @@ class LocalMedia:
                     else:
                         video, has_audio = await tools.compatible_video(source, directory)
                         bundle = MediaBundle(directory, link.url, link.platform, title, video, has_audio=has_audio)
+        if expected_count is not None:
+            kinds = bundle.publication_kinds or tuple(item.kind for item in bundle.items("album"))
+            if (
+                len(kinds) != expected_count
+                or (expected_kinds and kinds != expected_kinds)
+                or (expected_ids and bundle.publication_ids != expected_ids)
+            ):
+                raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="incomplete_album", retryable=True)
         return bundle

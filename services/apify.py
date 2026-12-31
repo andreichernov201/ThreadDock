@@ -19,11 +19,13 @@ from core.instagram_apify import (
     APIFY_SOCKET,
     APIFY_VISIBILITY,
     LIMITS,
+    USAGE,
 )
 from core.models import MediaBundle, RenderOptions
 from services.apify_requests import apify_link, post_code
 from services.gallery import GalleryAdapter
 from services.http import REDIRECT_STATUS, DownloadBudget, PublicHttp, check_https_url, response_error
+from services.image_formats import image_format
 from services.instagram import embed_post
 from services.links import VideoLink
 from services.media import MediaTools
@@ -136,8 +138,13 @@ def parse_entries(
                 raise ValueError
             video = kind == "Video"
             url = media_url(node.get("videoUrl") if video else node.get("displayUrl"))
-            entries.append((url, {"type": "video" if video else "image", "extension": "mp4" if video else "jpg"}))
-        if not entries or len({url for url, _ in entries}) != len(entries):
+            entries.append(
+                (
+                    url,
+                    {"type": "video" if video else "image", "extension": "mp4" if video else "jpg", "shortcode": code},
+                )
+            )
+        if not entries:
             raise ValueError
         return entries
     except (ValueError, KeyError, TypeError, RecursionError):
@@ -265,7 +272,19 @@ class Apify:
             ) as response:
                 reject_source_throttle(response)
                 video = destination.suffix == ".mp4"
-                types = {"video/mp4", "application/mp4"} if video else {"image/jpeg", "image/png", "image/webp"}
+                types = (
+                    {"video/mp4", "application/mp4"}
+                    if video
+                    else {
+                        "image/jpeg",
+                        "image/png",
+                        "image/webp",
+                        "image/avif",
+                        "image/heif",
+                        "image/heic",
+                        "image/gif",
+                    }
+                )
                 if (
                     response.status != 200
                     or response.content_type not in types | {"application/octet-stream"}
@@ -280,9 +299,7 @@ class Apify:
             if video:
                 valid = len(header) >= 12 and header[4:8] == b"ftyp"
             else:
-                valid = header.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")) or (
-                    header.startswith(b"RIFF") and header[8:12] == b"WEBP"
-                )
+                valid = image_format(destination) is not None
             if not valid:
                 raise failure("apify_invalid_response")
         except (aiohttp.ClientError, TimeoutError):
@@ -290,7 +307,15 @@ class Apify:
 
     async def limits(self):
         async with asyncio.timeout(5):
-            payload = await self.exchange("LIMITS")
+            try:
+                payload = await self.exchange("LIMITS2")
+            except MediaError as exc:
+                if exc.code != "apify_unavailable":
+                    raise
+                # A pre-upgrade relay closes unknown commands without an Actor call.
+                payload = await self.exchange("LIMITS")
+        if len(payload) == LIMITS.size + USAGE.size:
+            return (*LIMITS.unpack_from(payload), *USAGE.unpack_from(payload, LIMITS.size))
         if len(payload) != LIMITS.size:
             raise failure()
         return LIMITS.unpack(payload)
@@ -308,5 +333,5 @@ class Apify:
             tools = MediaTools(settings)
             tools.public_original = True
             tools.render_nodes = getattr(settings, "render_nodes", None)
-            gallery = GalleryAdapter(settings, self.http, tools)
+            gallery = GalleryAdapter(settings, self.http, tools, slideshow=render.slideshow)
             return await gallery.render_entries(link, directory, entries, fetch=self.download)

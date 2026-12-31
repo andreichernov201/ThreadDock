@@ -98,3 +98,28 @@ class DeliveryCacheTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.database.close)
         self.database.delete_cache(job.cache_key)
         self.assertIsNotNone(self.database.get_delivery_cache(123, job.cache_key, "video"))
+
+    async def test_old_file_id_is_not_reused_for_replaced_bytes_with_same_filename(self):
+        from dataclasses import replace
+
+        from aiogram.types import FSInputFile
+
+        old_job, old = self.job(), self.bundle()
+        self.database.put_cache(old_job.cache_key, old, 60)
+        await self.delivery.deliver(old_job, old)
+        self.database.complete_job(old_job.id)
+        new_dir = old.directory.with_name("new-generation")
+        new_dir.mkdir()
+        (new_dir / "video.mp4").write_bytes(b"new")
+        new = replace(old, directory=new_dir)
+        self.database.put_cache(old_job.cache_key, new, 60)
+        new_job = self.job(message_id=2)
+        self.assertIsNone(self.delivery.cached(new_job))
+        self.database.remember_delivery(new_job.cache_key, old)
+        self.assertIsNone(self.delivery.cached(new_job))
+        await self.delivery.deliver(new_job, new)
+        self.assertIsInstance(self.bot.send_video.await_args.kwargs["video"], FSInputFile)
+        self.assertIsNone(
+            self.database.file_id(123, new_job.cache_key, "video.mp4", "video", generation=old.directory.name)
+        )
+        self.assertEqual(self.delivery.cached(new_job).directory, new_dir)

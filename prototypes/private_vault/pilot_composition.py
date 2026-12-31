@@ -117,7 +117,7 @@ class _PilotAdmission:
                     self._verified = head.checkpoint
             yield guard
 
-    def guard_write(self, operation, scope=None):
+    def guard_write(self, operation, scope=None, *, account=False):
         async def write(item, authorize):
             try:
                 with self.open() as guard:
@@ -130,8 +130,12 @@ class _PilotAdmission:
                             head.require_marker(self.db)
 
                     return await operation(item, current)
-            except (VaultAccessDenied, VaultBackupError, sqlite3.Error):
+            except (VaultBackupError, sqlite3.Error):
+                if account:
+                    raise
                 raise VaultCaptureDenied("The pilot erasure state is unavailable") from None
+            except VaultAccessDenied:
+                raise VaultCaptureDenied("Private archive access changed") from None
 
         return write
 
@@ -206,6 +210,11 @@ class PairedVaultPilot:
 
         intake.permits = permits
 
+        async def resume(authorization):
+            return await intake.resume_media(admission, authorization)
+
+        self.resume_media = resume
+
         def mode_for(owner_id: int) -> ArchiveWriteMode | None:
             mode = cohort.mode_for(owner_id)
             if mode is ArchiveWriteMode.LEGACY and store.paired_status(owner_id) is not None:
@@ -219,9 +228,9 @@ class PairedVaultPilot:
 
         self.ingress = ArchiveIngressRouting(
             mode_for,
-            admission.guard_write(intake, scope),
-            write_vault_media=admission.guard_write(intake.capture_media, scope),
-            delete_vault=admission.guard_write(intake.delete, scope),
+            admission.guard_write(intake, scope, account=permits is not None),
+            write_vault_media=admission.guard_write(intake.capture_media, scope, account=permits is not None),
+            delete_vault=admission.guard_write(intake.delete, scope, account=permits is not None),
             invalidate_vault_author=intake.author_policy_changed,
             invalidate_vault_connection=connection_changed,
         )

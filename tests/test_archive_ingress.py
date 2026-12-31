@@ -459,3 +459,37 @@ class ArchiveIngressTests(ArchiveIngressFixture):
         self.assertEqual([tuple(job) for job in jobs], [("conn-reconnected", SAFE_URL)])
         self.assert_no_legacy_vault_writes()
         self.assert_no_plaintext(DENIED_TEXT)
+
+
+class ConnectionDiscoveryTests(ArchiveIngressFixture):
+    async def test_stale_first_lookup_cannot_replace_disconnect_in_archive_or_downloader(self):
+        from aiogram.types import BusinessConnection, Message
+
+        for action in ("archive", "downloader"):
+            identifier = f"new-{action}"
+            saved = BusinessConnection.model_validate(
+                {
+                    "id": identifier,
+                    "user": {"id": 20, "first_name": "owner", "is_bot": False},
+                    "user_chat_id": 20,
+                    "date": NOW,
+                    "is_enabled": True,
+                    "rights": {"can_reply": True},
+                }
+            )
+
+            async def stale(key):
+                self.assertEqual(key, identifier)
+                await self.connect(20, identifier=identifier, enabled=False)
+                return saved
+
+            with patch.object(self.bot, "get_business_connection", side_effect=stale):
+                if action == "archive":
+                    result = await self.app.archive.ensure_connection(identifier)
+                else:
+                    item = Message.model_validate(
+                        self.message(20, VAULT_TEXT, connection=identifier), context={"bot": self.bot}
+                    )
+                    result = await self.app.destination(item)
+            self.assertIsNone(result)
+            self.assertFalse(self.database.connection_info(identifier)["enabled"])

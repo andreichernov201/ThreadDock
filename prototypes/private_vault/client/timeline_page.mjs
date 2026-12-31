@@ -32,12 +32,16 @@ function validCursor(value) {
 }
 
 export function readTimelinePage(page, scope, fingerprint, cursor, seen, now, limit = TIMELINE_PAGE_SIZE) {
+  const extended = Object.hasOwn(page ?? {}, "erased_attachments");
+  const fields = extended ? [...pageFields, "erased_attachments"] : pageFields;
   if (
-    !hasFields(page, pageFields) || page.format !== TIMELINE_PAGE_FORMAT ||
+    !hasFields(page, fields) || page.format !== TIMELINE_PAGE_FORMAT ||
     page.owner_id !== scope.owner_id || page.vault_id !== scope.vault_id || page.key_epoch !== scope.key_epoch ||
     page.cursor !== cursor || !validCursor(page.next_cursor) ||
     (page.next_cursor !== null && seen.has(page.next_cursor)) ||
-    !Array.isArray(page.records) || page.records.length > limit
+    !Array.isArray(page.records) || page.records.length > limit ||
+    (extended && (!Array.isArray(page.erased_attachments) || page.erased_attachments.length > limit * 128 ||
+      !page.erased_attachments.every(isOpaqueId)))
   ) {
     throw new Error("Invalid private timeline page");
   }
@@ -59,5 +63,6 @@ export function readTimelinePage(page, scope, fingerprint, cursor, seen, now, li
       records.push({ ref, ciphertext: row.ciphertext });
     }
   }
-  return { records, next: page.next_cursor, omitted: page.records.length - records.length };
+  return { records, next: page.next_cursor, omitted: page.records.length - records.length,
+    ...(extended && { erased: new Set(page.erased_attachments) }) };
 }

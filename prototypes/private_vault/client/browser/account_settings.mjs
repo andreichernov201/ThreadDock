@@ -164,9 +164,9 @@ export function accountSettings({ login, locale, accessLost, confirmOrdinary, mo
       ...Object.fromEntries(toggles.map(([key, box]) => [key, box.checked])),
       quiet_start: minutes(start), quiet_end: minutes(end), timezone_name: (start.value || end.value) ? Intl.DateTimeFormat().resolvedOptions().timeZone || state.timezone_name : state.timezone_name,
     }));
-    const toggles = [["notify_enabled", c.NOTIFICATIONS], ["notify_edits", c.NOTIFY_EDITS],
+    const toggles = [["notify_enabled", c.NOTIFICATIONS], ["notify_edits", c.NOTIFY_EDITS], ["notify_comparison", c.NOTIFY_COMPARISON],
       ["notify_deletes", c.NOTIFY_DELETIONS], ["notify_keywords", c.NOTIFY_KEYWORDS],
-      ["hide_content", c.HIDE_MESSAGE_TEXT_IN_NOTIFICATIONS]].map(([key, label]) => [key, field(notices, label, "checkbox", state[key])]);
+      ["hide_content", c.HIDE_MESSAGE_TEXT_IN_NOTIFICATIONS]].map(([key, label]) => [key, field(notices, label, "checkbox", key === "notify_comparison" ? state[key] !== false : state[key])]);
     const hours = node("div", "two-fields");
     notices.footer.before(hours);
     const start = field(hours, t.start, "time", timeValue(state.quiet_start));

@@ -16,6 +16,9 @@ from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID, uuid4
 
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
+from aiohttp import ClientConnectionError, ClientPayloadError
+
 from archive.account_actions import committed
 from archive.intake import VAULT_MEDIA_TYPES, CapturedDeletion, CapturedMessage, VaultCaptureDenied, VaultCaptureResult
 from archive.private_vault import (
@@ -29,10 +32,12 @@ from archive.private_vault import (
     positive_integer,
 )
 from archive.private_vault_enrollment import VaultAccessDenied, VaultState
-from archive.private_vault_media import Attachment, AttachmentSealer
+from archive.private_vault_media import MIME_TYPE, Attachment, AttachmentSealer
 from archive.private_vault_retention import CaptureHistoryChange, HiddenContextFull
 from archive.protected import finish_io
+from archive.transfer_budget import transfer_seconds
 from prototypes.private_vault.attachment_store import CiphertextFiles, attachment_stage_limit
+from prototypes.private_vault.deferred_media import RETRY_TTL, RetryQueue
 from prototypes.private_vault.intake_history import IntakeHistory
 from prototypes.private_vault.sqlite_store import RecordConflict, SQLiteVaultStore
 
@@ -66,6 +71,10 @@ def _at_capacity(error: Exception) -> bool:
         or isinstance(error, sqlite3.Error)
         and getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
     )
+
+
+class SourceInterrupted(Exception):
+    """Read failed before publication. Partial ciphertext is discarded before retry."""
 
 
 class VaultAttachmentSource(Protocol):
@@ -167,6 +176,9 @@ class VaultTextIntake:
         return _CapturePlan(recipient, attachment, ref, author, now)
 
     async def _prepare(self, plan: _CapturePlan, item: CapturedMessage) -> SealedRecord:
+        if "_thumbnail_source" in item:
+            item = item.copy()
+            del item["_thumbnail_source"]
         return await finish_io(self._writer.prepare, plan.recipient, plan.ref, item, now=plan.now)
 
     async def __call__(self, item: CapturedMessage, authorize: Callable[[], None]) -> VaultCaptureResult:
@@ -228,9 +240,11 @@ class PairedVaultIntake(VaultTextIntake):
             scope_guard=scope_guard,
         )
         self._source, self._files, self._attachment_sealer = source, files, attachment_sealer
+        self._record_sealer = record_sealer
         self._max_bytes, self._quota_bytes, self._timeout = max_bytes, quota_bytes, timeout
         self._admission = asyncio.BoundedSemaphore(1)
         self._history = IntakeHistory(self._paired, routing_key)
+        self._retries = RetryQueue(store, routing_key)
 
     def _active(self, owner_id: int) -> tuple[VaultState | None, VaultRecipient | None, VaultRecipient | None]:
         state = self._store.paired_status(owner_id)
@@ -249,6 +263,31 @@ class PairedVaultIntake(VaultTextIntake):
     def connection_changed(self, owner_id: int) -> None:
         self._history.forget_connection(owner_id)
 
+    async def _prepare_event(self, plan, item, capture, authorize):
+        # Do not hold a route lock across sealing: a newer unchanged edit or a
+        # revocation must still be able to supersede the pending write.
+        for _ in range(3):
+            authorize()
+            now = self._clock()
+            if self._store.get(item["owner_id"], plan.ref.record_id, now=now) is not None:
+                return VaultCaptureResult.REPEATED
+            observed = self._history.observe(item, plan.recipient, plan.ref, now=now)
+            if isinstance(observed, VaultCaptureResult):
+                return observed
+            record = await self._prepare(plan, self._event_capture(capture, observed.change))
+            authorize()
+            now = self._clock()
+            if self._store.get(item["owner_id"], plan.ref.record_id, now=now) is not None:
+                return VaultCaptureResult.REPEATED
+            current = self._paired.history_head(plan.ref, observed.change.route_id, now=now)
+            if current != observed.change.previous:
+                if current is None or not item["edited_update"]:
+                    raise VaultCaptureDenied("Private capture evidence changed")
+                continue  # Validate author and update order against the new head.
+            self._history.require_current(observed, now=now)
+            return observed, record, now
+        return VaultCaptureResult.FAILED
+
     async def __call__(self, item: CapturedMessage, authorize: Callable[[], None]) -> VaultCaptureResult:
         payload = item["payload"]
         if payload["media"] or payload["ephemeral"] or payload["protected"]:
@@ -257,21 +296,17 @@ class PairedVaultIntake(VaultTextIntake):
             plan = self._plan(item, authorize)
             if isinstance(plan, VaultCaptureResult):
                 return plan
-            if self._store.get(item["owner_id"], plan.ref.record_id, now=plan.now) is not None:
-                return VaultCaptureResult.REPEATED
-            observed = self._history.observe(item, plan.recipient, plan.ref, now=plan.now)
-            if isinstance(observed, VaultCaptureResult):
-                return observed
-            sealed = await self._prepare(plan, self._event_capture(item, observed.change))
-            authorize()
-            now = self._clock()
-            self._history.require_current(observed, now=now)
+            prepared = await self._prepare_event(plan, item, item, authorize)
+            if isinstance(prepared, VaultCaptureResult):
+                return prepared
+            observed, sealed, now = prepared
             if self._paired.append_history(sealed, observed.change, now=now, author=plan.author):
-                self._history.remember(observed, plan.ref, item["owner_id"])
-                committed(plan.ref, item["sender_id"])
+                committed(
+                    plan.ref, item["sender_id"], observed.change.previous.ref if observed.change.previous else None
+                )
                 return VaultCaptureResult.STORED
         except (HiddenContextFull, OSError, sqlite3.Error) as error:
-            if _at_capacity(error):
+            if _at_capacity(error) and (self.permits is None or isinstance(error, HiddenContextFull)):
                 return VaultCaptureResult.QUOTA
             raise
         except (MissingVaultRecipient, VaultAccessDenied):
@@ -322,7 +357,6 @@ class PairedVaultIntake(VaultTextIntake):
             now = self._clock()
             self._history.require_current(observed, now=now)
             if self._paired.append_history(sealed, change, now=now, author=author):
-                self._history.remember(observed, ref, item.owner_id)
                 committed(ref, sender_id)
                 return VaultCaptureResult.STORED
             return VaultCaptureResult.REPEATED
@@ -330,6 +364,21 @@ class PairedVaultIntake(VaultTextIntake):
             raise VaultCaptureDenied("Private vault authorization changed") from None
 
     async def capture_media(self, item: CapturedMessage, authorize: Callable[[], None]) -> VaultCaptureResult:
+        ordinary = self.permits is not None and not any(item["payload"][key] for key in ("protected", "ephemeral"))
+        if ordinary:
+            return await self._capture_media_once(item, authorize, deferred=True)
+        for attempt in range(2):
+            try:
+                return await self._capture_media_once(item, authorize)
+            except SourceInterrupted:
+                if attempt:
+                    return VaultCaptureResult.TIMEOUT
+                authorize()
+        raise AssertionError("unreachable")
+
+    async def _capture_media_once(
+        self, item: CapturedMessage, authorize: Callable[[], None], *, deferred=False
+    ) -> VaultCaptureResult:
         payload = item["payload"]
         parts = payload["media"]
         paired_photo = self.permits is not None and [part["kind"] for part in parts] == ["photo", "live_photo"]
@@ -347,27 +396,30 @@ class PairedVaultIntake(VaultTextIntake):
             )
         ):
             return VaultCaptureResult.UNSUPPORTED
-        if any(
-            part["kind"] not in VAULT_MEDIA_TYPES
-            or not isinstance(part["file_id"], str)
-            or not TELEGRAM_FILE_ID.fullmatch(part["file_id"])
-            or not positive_integer(part["size"])
+        valid_parts = all(
+            part["kind"] in VAULT_MEDIA_TYPES
+            and isinstance(part.get("file_id"), str)
+            and TELEGRAM_FILE_ID.fullmatch(part["file_id"])
+            and (
+                positive_integer(part.get("size"))
+                or (deferred and part.get("size") in (None, 0) and callable(getattr(self._source, "file_size", None)))
+            )
             for part in parts
-        ):
-            return VaultCaptureResult.UNSUPPORTED
+        )
         metadata = parts[-1]
         kind, filename, mime = metadata["kind"], metadata["filename"], metadata["mime_type"]
-        size = sum(part["size"] for part in parts)
+        size = sum(part["size"] for part in parts if positive_integer(part.get("size")))
+        if deferred and (not isinstance(mime, str) or not MIME_TYPE.fullmatch(mime)):
+            mime = "application/octet-stream"
         prefix = b""
         if paired_photo:
-            # One authenticated stream and one atomic publication for both originals.
-            # Inside age only: TDL1, uint32 big-endian JPEG length, JPEG, MP4.
-            if parts[0]["size"] >= 2**32 or mime != "video/mp4":
-                return VaultCaptureResult.UNSUPPORTED
-            prefix = struct.pack(">4sI", b"TDL1", parts[0]["size"])
+            valid_parts = valid_parts and (parts[0].get("size") or 0) < 2**32 and mime == "video/mp4"
+            if valid_parts:
+                prefix = struct.pack(">4sI", b"TDL1", parts[0].get("size") or 0)
             filename, mime = "Live Photo", "application/vnd.threaddock.live-photo"
             size += len(prefix)
-        if size > min(self._max_bytes, self._quota_bytes):
+        fetchable = bool(valid_parts and size <= min(self._max_bytes, self._quota_bytes))
+        if not fetchable and not deferred:
             return VaultCaptureResult.UNSUPPORTED
         try:
             plan = self._plan(item, authorize)
@@ -388,11 +440,25 @@ class PairedVaultIntake(VaultTextIntake):
                 payload["protected"],
                 payload["ephemeral"],
             )
+            source = {}
+            if all(isinstance(part.get("unique_id"), str) and part["unique_id"] for part in parts):
+                binding = [
+                    self._history.route_id(
+                        plan.recipient, item["connection_id"], item["source_chat_id"], item["telegram_id"]
+                    ),
+                    [(part["kind"], part["unique_id"]) for part in parts],
+                ]
+                source["source_media_key"] = hmac.digest(
+                    self._routing_key,
+                    b"ThreadDock/media-version/v1\0" + json.dumps(binding, separators=(",", ":")).encode(),
+                    "sha256",
+                ).hex()
             capture = item | {
                 "payload": payload
                 | {
                     "media": [
                         {
+                            **source,
                             "attachment_id": ref.record_id,
                             "kind": kind,
                             "filename": media.filename,
@@ -402,6 +468,8 @@ class PairedVaultIntake(VaultTextIntake):
                     ]
                 }
             }
+            if deferred:
+                return await self._queue_media(plan, ref, media, capture, item, parts, prefix, authorize, fetchable)
             async with self._admission:
                 if await self._verified_repeat(plan, authorize):
                     return VaultCaptureResult.REPEATED
@@ -428,7 +496,7 @@ class PairedVaultIntake(VaultTextIntake):
                     self._attachment_sealer,
                     now=plan.now,
                     max_bytes=self._max_bytes,
-                    timeout=self._timeout,
+                    timeout=transfer_seconds(size, self._timeout),
                 ) as staged:
                     authorize()
                     now = self._clock()
@@ -447,15 +515,183 @@ class PairedVaultIntake(VaultTextIntake):
                         if await self._verified_repeat(plan, authorize):
                             return VaultCaptureResult.REPEATED
                         raise
-                    self._history.remember(observed, plan.ref, item["owner_id"])
-                    committed(plan.ref, item["sender_id"])
+                    committed(
+                        plan.ref, item["sender_id"], observed.change.previous.ref if observed.change.previous else None
+                    )
         except (HiddenContextFull, OSError, sqlite3.Error) as error:
-            if _at_capacity(error):
+            if _at_capacity(error) and (self.permits is None or isinstance(error, HiddenContextFull)):
                 return VaultCaptureResult.QUOTA
             raise
         except (MissingVaultRecipient, VaultAccessDenied):
             raise VaultCaptureDenied("Private vault authorization changed") from None
         return VaultCaptureResult.STORED
+
+    async def _queue_media(self, plan, ref, media, capture, item, parts, prefix, authorize, fetchable):
+        outcome = await self._reserve_media(plan, ref, media, capture, item, parts, prefix, authorize, fetchable)
+        if isinstance(outcome, VaultCaptureResult):
+            return outcome
+        job, source = outcome
+        if not job.descriptor:
+            return VaultCaptureResult.METADATA_ONLY
+        if self._admission.locked():
+            return VaultCaptureResult.PENDING
+        return await self._fetch_job(job, source, authorize)
+
+    async def _reserve_media(self, plan, ref, media, capture, item, parts, prefix, authorize, fetchable):
+        queue = self._retries
+        old = queue.lookup(plan.ref)
+        if old is not None:
+            return VaultCaptureResult.PENDING if old.descriptor else VaultCaptureResult.METADATA_ONLY
+        if await self._verified_repeat(plan, authorize):
+            return VaultCaptureResult.REPEATED
+        prepared = await self._prepare_event(plan, item, capture, authorize)
+        if isinstance(prepared, VaultCaptureResult):
+            if prepared is VaultCaptureResult.REPEATED and (old := queue.lookup(plan.ref)) is not None:
+                return VaultCaptureResult.PENDING if old.descriptor else VaultCaptureResult.METADATA_ONLY
+            return prepared
+        observed, record, now = prepared
+        # Ordinary file locators only, never raw message bodies, thumbnails, explicit user
+        # names or file bytes. All metadata and scope are authenticated behind a local key.
+        source = None
+        if fetchable:
+            source = dict(
+                owner=item["owner_id"],
+                connection=item["connection_id"],
+                chat=item["source_chat_id"],
+                sender=item["sender_id"],
+                sent=int(item["sent_at"]),
+                filename=media.filename,
+                mime=media.mime_type,
+                size=media.size,
+                thumb=item.get("_thumbnail_source"),
+                parts=[{"file_id": part["file_id"], "size": part["size"]} for part in parts],
+            )
+        job = queue.job(plan.ref, ref.record_id, min(observed.change.context_until, now + RETRY_TTL), source)
+        if not self._paired.append_history(record, observed.change, author=plan.author, now=now, job=job):
+            return VaultCaptureResult.REPEATED
+        committed(plan.ref, item["sender_id"], observed.change.previous.ref if observed.change.previous else None)
+        return job, source
+
+    async def _fetch_job(self, job, source, authorize):
+        queue = self._retries
+        try:
+            async with self._admission:
+
+                def check():
+                    authorize()
+                    if self._clock() >= job.valid_until:
+                        raise VaultCaptureDenied("Attachment retry expired")
+                    if not self.permits(source["owner"], source["connection"], source["chat"]):
+                        raise VaultCaptureDenied("Attachment source is no longer authorized")
+
+                check()
+                _, recipient, target = self._authorized_scope(source["owner"], source["connection"], source["chat"])
+                parent = recipient.record_ref(job.parent.record_id, job.parent.expires_at)
+                if parent != job.parent or target is None:
+                    raise VaultCaptureDenied("Attachment retry no longer authorized")
+                child = target.record_ref(job.child, parent.expires_at)
+                author = self._store.prepare_author(parent, source["sender"], source["sent"])
+                queue.check(job, source["owner"], author, child, self._clock())
+                parts = [dict(p) for p in source["parts"]]
+                for part in parts:
+                    if not positive_integer(part.get("size")):
+                        async with asyncio.timeout(self._timeout):
+                            part["size"] = await self._source.file_size(part["file_id"])
+                        check()
+                        if not positive_integer(part["size"]):
+                            queue.defer(job, self._clock(), terminal=True)
+                            return VaultCaptureResult.METADATA_ONLY
+                prefix = (
+                    struct.pack(">4sI", b"TDL1", parts[0]["size"])
+                    if len(parts) == 2 and parts[0]["size"] < 2**32
+                    else b""
+                )
+                size = sum(p["size"] for p in parts) + len(prefix)
+                if (len(parts) == 2 and not prefix) or size > min(self._max_bytes, self._quota_bytes):
+                    queue.defer(job, self._clock(), terminal=True)
+                    return VaultCaptureResult.METADATA_ONLY
+                media = Attachment(source["owner"], parent.record_id, source["filename"], source["mime"], size)
+                from archive.private_thumbnail import seal_preview
+
+                thumb = (
+                    asyncio.create_task(
+                        seal_preview(
+                            self._source,
+                            source["thumb"],
+                            check,
+                            self._record_sealer,
+                            source["owner"],
+                            parent,
+                            job.child,
+                            recipient.public_key,
+                        )
+                    )
+                    if source.get("thumb")
+                    else None
+                )
+                try:
+                    async with self._files.stage(
+                        target,
+                        child,
+                        media,
+                        self._media_chunks(parts, prefix, check),
+                        self._attachment_sealer,
+                        now=self._clock(),
+                        max_bytes=self._max_bytes,
+                        timeout=transfer_seconds(media.size, self._timeout),
+                    ) as staged:
+                        check()
+                        preview = (
+                            thumb.result() if thumb is not None and thumb.done() and not thumb.cancelled() else None
+                        )
+                        queue.complete(
+                            job, source["owner"], author, staged, self._files, self._quota_bytes, self._clock(), preview
+                        )
+                finally:
+                    if thumb is not None:
+                        thumb.cancel()
+                        await asyncio.gather(thumb, return_exceptions=True)
+                return VaultCaptureResult.STORED
+        except TelegramRetryAfter as delay:
+            retry = queue.defer(job, self._clock(), retry_after=delay.retry_after)
+            return VaultCaptureResult.PENDING if retry else VaultCaptureResult.METADATA_ONLY
+        except (
+            VaultCaptureDenied,
+            MissingVaultRecipient,
+            VaultAccessDenied,
+            TelegramBadRequest,
+            TelegramForbiddenError,
+        ):
+            # A revoked recipient/route or rejected transfer cannot resume under a different grant.
+            queue.defer(job, self._clock(), terminal=True)
+            return VaultCaptureResult.METADATA_ONLY
+        except Exception:
+            # Try a fresh source/stage later. The event and its child ID are already durable.
+            retry = queue.defer(job, self._clock())
+            return VaultCaptureResult.PENDING if retry else VaultCaptureResult.METADATA_ONLY
+
+    async def resume_media(self, admission, authorization):
+        if self.permits is None or self._admission.locked():
+            return None
+        now = self._clock()
+        job = self._retries.next(now)
+        if job is None:
+            return None
+        try:
+            source = self._retries.decode(job)
+            with admission.open() as guard, authorization(source["owner"], source["connection"]) as allowed:
+                from prototypes.private_vault.timeline_store import current_erasure
+
+                def authorize():
+                    allowed(source["sender"])
+                    with current_erasure(guard, admission.expected) as head:
+                        head.require_marker(admission.db)
+
+                return await self._fetch_job(job, source, authorize)
+        except Exception:
+            # No source read when the descriptor or independently pinned witness cannot be verified.
+            retry = self._retries.defer(job, now)
+            return VaultCaptureResult.PENDING if retry else VaultCaptureResult.METADATA_ONLY
 
     async def _verified_repeat(self, plan: _CapturePlan, authorize: Callable[[], None]) -> bool:
         authorize()
@@ -488,6 +724,13 @@ class PairedVaultIntake(VaultTextIntake):
     async def _chunks(self, file_id: str, size: int, authorize: Callable[[], None]) -> AsyncGenerator[bytes, None]:
         authorize()
         async with aclosing(self._source.stream(file_id, size=size)) as chunks:
-            async for chunk in chunks:
+            while True:
+                try:
+                    async with asyncio.timeout(self._timeout):
+                        chunk = await anext(chunks)
+                except StopAsyncIteration:
+                    break
+                except (TimeoutError, ConnectionError, TelegramNetworkError, ClientConnectionError, ClientPayloadError):
+                    raise SourceInterrupted from None
                 authorize()
                 yield chunk

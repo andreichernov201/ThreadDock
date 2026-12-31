@@ -6,10 +6,10 @@ from pathlib import Path
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.client.telegram import TelegramAPIServer
 from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter, TelegramServerError
 from aiogram.types import ErrorEvent
 
+from archive.intake import ArchiveCaptureInterrupted
 from archive.web import start_web_server
 from config import load_settings
 from core import texts as T
@@ -17,6 +17,7 @@ from core.logging import configure_logging
 from handlers import archive, business, callbacks, chat_tools, commands, inline_video, links, preferences, start
 from services.application import Application
 from services.http import PublicHttp
+from services.local_bot_api import local_api
 from services.processes import process_limits
 from services.runtime import check_configuration, validate_runtime
 from services.telegram_setup import configure_telegram, localize_update, verify_bot_username
@@ -25,17 +26,35 @@ from storage.lock import InstanceLock
 logger = logging.getLogger(__name__)
 
 
+def intake_must_retry(event, database_errors) -> bool:
+    if isinstance(event.exception, (ArchiveCaptureInterrupted, *database_errors)):
+        return True
+    update = event.update
+    return bool(
+        (
+            update.business_message
+            or update.edited_business_message
+            or update.deleted_business_messages
+            or update.business_connection
+        )
+        and isinstance(event.exception, (TelegramNetworkError, TelegramServerError, TelegramRetryAfter))
+    )
+
+
 async def main() -> None:
     settings = load_settings()
     storage = validate_runtime(settings)
     configure_logging(settings.data_dir / "logs")
     with (
         InstanceLock(settings.data_dir / "app.lock"),
+        InstanceLock(settings.media_disk_spool / ".core.lock") if settings.media_disk_spool else nullcontext(),
         process_limits(network=settings.network_processes, compute=settings.compute_processes),
     ):
         database = storage.open_database(settings)
         session = (
-            AiohttpSession(api=TelegramAPIServer.from_base(settings.api_base, is_local=True))
+            AiohttpSession(
+                api=local_api(settings.api_base, settings.api_files_directory, settings.api_server_files_directory)
+            )
             if settings.api_base
             else AiohttpSession()
         )
@@ -86,23 +105,13 @@ async def main() -> None:
 
                 @dispatcher.errors()
                 async def safe_error(event: ErrorEvent) -> bool:
-                    logger.error(
-                        "update_failed type=%s",
-                        type(event.exception).__name__,
-                        exc_info=(type(event.exception), event.exception, event.exception.__traceback__),
-                    )
-                    if isinstance(event.exception, database.error_types) or (
-                        (
-                            event.update.business_message
-                            or event.update.edited_business_message
-                            or event.update.deleted_business_messages
-                            or event.update.business_connection
-                        )
-                        and isinstance(event.exception, (TelegramNetworkError, TelegramServerError, TelegramRetryAfter))
-                    ):
-                        # Keep polling suspended on this update until shutdown cancels the receiver.
-                        ingestion_failed.set_result(None)
+                    if intake_must_retry(event, database.error_types):
+                        # No update content, bound parameters, file locators or exception attributes.
+                        logger.error("ingress_paused error=%s", type(event.exception).__name__)
+                        if not ingestion_failed.done():
+                            ingestion_failed.set_result(None)
                         await asyncio.Future()
+                    logger.error("update_failed type=%s", type(event.exception).__name__)
                     return True
 
                 await configure_telegram(bot, app.archive.config)

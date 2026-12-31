@@ -152,6 +152,7 @@ const en = {
 };
 
 export function candidateText(locale, key) {
+  if (key === "RECONNECT") return catalogs[locale].VAULT_RECONNECT;
   if (key === "MODE_UNCONFIRMED") return catalogs[locale].VAULT_MODE_UNCONFIRMED;
   if (key === "MEDIA_RETRY") return catalogs[locale].RETRY;
   if (key === "ACCOUNT_SETUP") return catalogs[locale].VAULT_SETUP;

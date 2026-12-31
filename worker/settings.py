@@ -41,6 +41,7 @@ class WorkerSettings:
     public_prepare_source_bytes: int = 0
     apify_enabled: bool = False
     render_nodes: RenderNodes | None = None
+    disk_spool: Path | None = None
 
 
 def load_worker(authorized: bool) -> WorkerSettings:
@@ -95,4 +96,5 @@ def load_worker(authorized: bool) -> WorkerSettings:
         cookies_file=Path(path) if path else None,
         profile=remote_profile(epoch),
         apify_enabled=bool(apify),
+        disk_spool=Path(spool) if (spool := os.getenv("MEDIA_WORKER_DISK_SPOOL")) else None,
     )

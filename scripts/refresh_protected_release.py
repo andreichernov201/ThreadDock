@@ -16,6 +16,7 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 from scripts import isolated_production_apify as apify
+from scripts import isolated_production_render as render_node
 from scripts import maintenance_snapshot
 from scripts.activate_protected_production import COMMIT_LABEL, MODEL_LABEL, _paths, compose_sha256
 from scripts.begin_protected_release import BASE, COMMIT, HEX, _directory, _file, _sync, _unique
@@ -25,15 +26,18 @@ from scripts.prepare_protected_production import PROJECT, HostPins, prepare_mode
 from scripts.protected_cutover_fence import WRITES_ALLOWED, locked_cutover
 from scripts.release_images import compose_environment
 from scripts.resume_protected_release import _authorization
+from scripts.vault_candidate_inputs import ACCOUNT_RUNTIME
 from scripts.verify_maintenance_receipt import (
     ACCOUNT_VAULT_PREDECESSORS,
+    LEGACY_COBALT_ACCOUNT_PREDECESSORS,
     RefreshPins,
     valid_refresh_checkpoint_pin,
     verify_refresh_receipt,
 )
 
 # Exact reviewed predecessors. A future storage format requires its own admission.
-REVIEWED_PREDECESSORS = frozenset({"2f99f4fa79a8b1c7b449608da7549879d8faf217", *ACCOUNT_VAULT_PREDECESSORS})
+LEGACY_COBALT_PREDECESSORS = LEGACY_COBALT_ACCOUNT_PREDECESSORS | {"2f99f4fa79a8b1c7b449608da7549879d8faf217"}
+REVIEWED_PREDECESSORS = LEGACY_COBALT_PREDECESSORS | ACCOUNT_VAULT_PREDECESSORS
 # Separately reviewed persistence-compatible Account Vault runtime files.
 # A matching operational/UI hotfix may extend lifecycle hooks, never silently
 # admit an unreviewed runtime edit or a different sealed schema.
@@ -43,6 +47,45 @@ REVIEWED_ACCOUNT_RUNTIME_SHA256S = frozenset(
         "5d1ca17c6dd99e78342213f3c278bedaa696afbd126f217de15d3fccf10bfec2",
     }
 )
+
+# Every already reviewed Account Vault predecessor uses this exact store.
+# This source family is eligible only for the checked additive timeline,
+# deferred-media and sealed-thumbnail upgrade. No downgrade is admitted.
+LEGACY_ACCOUNT_STORE_SHA256 = "3ca5e06ac09c7d3b5e36d8f6f0ed01313e4c32adef5feaf03a74b3aa9fd0c67d"
+ACCOUNT_STORAGE_FILES = (
+    "archive/account_privacy.py",
+    "archive/import_order.py",
+    "archive/import_staging.py",
+    "archive/private_thumbnail.py",
+    "archive/private_vault.py",
+    "archive/private_vault_default.py",
+    "archive/private_vault_enrollment.py",
+    "archive/private_vault_pairs.py",
+    "archive/private_vault_retention.py",
+    "archive/vault_migrate.py",
+    "archive/vault_runtime.py",
+    "scripts/backup.py",
+    "scripts/protected_backup.py",
+    "scripts/vault_candidate_inputs.py",
+    *(f"prototypes/private_vault/{module}.py" for module in sorted(ACCOUNT_RUNTIME)),
+)
+REVIEWED_ACCOUNT_STORAGE_UPGRADES = frozenset(
+    {
+        # Additive schema from 940eaf81, exact 0.5.3 inventory verified before/after.
+        "baacc487842c49219dc2f9e554dda58f291a29ac53744143b1e6b7cd808c6d70",
+    }
+)
+
+
+def account_storage_digest(release):
+    # Include the dependency names as well as their bytes. Keep the approved
+    # storage implementation inseparable from its offline verifier.
+    fingerprint = hashlib.sha256()
+    for name in sorted(ACCOUNT_STORAGE_FILES):
+        fingerprint.update(name.encode("ascii") + b"\0")
+        fingerprint.update(hashlib.sha256(_file(release / name, 1024**2, private=False)).digest())
+    return fingerprint.hexdigest()
+
 
 WORKERS = ("egress", "media", "preview")
 RUNTIME = (*WORKERS, "bot")
@@ -112,12 +155,14 @@ def topology(model, release):
     return comparable
 
 
-def predecessor_mounts(model):
+def predecessor_mounts(model, previous):
     """Reconstruct only the old Compose digest and pre-write rollback inputs.
 
     Release 0.5.x included two optional socket mounts. Never apply this
     descriptor to the new model or start a companion service.
     """
+    if previous not in LEGACY_COBALT_PREDECESSORS:
+        return model
     result = deepcopy(model)
     options = "size=1m,nr_inodes=32,uid=10003,gid=10001,mode=0750,nosuid,nodev,noexec"
     for role, name, target, env, value in (
@@ -193,6 +238,7 @@ def running(release, model, images, volume, restart_policy="unless-stopped"):
                 "Core is not using the active protected data volume",
             )
         apify.verify_live_mounts(model, service, mounts)
+        render_node.live_mount(model, service, mounts)
         ids.append(container)
     return ids
 
@@ -272,6 +318,14 @@ def wait_for_public_app(origin, release):
 DORMANT_FLAGS = ("ENABLE_CHAT_TOOLS", "ENABLE_PRIVATE_VAULT")
 DORMANT_IDS = ("CHAT_TOOLS_OWNER_IDS", "CHAT_TOOLS_TEST_OWNER_IDS", "APIFY_ALLOWED_USER_IDS")
 DORMANT_VAULT = ("PRIVATE_VAULT_PROFILE", "PRIVATE_VAULT_PROFILE_SHA256")
+# This controller preserves the running Telegram transport. The independently
+# tested large-media profile has its own provisioning/cutover contract.
+DORMANT_LOCAL_API = (
+    "BOT_API_BASE_URL",
+    "BOT_API_FILES_DIRECTORY",
+    "BOT_API_SERVER_FILES_DIRECTORY",
+    "MEDIA_DISK_SPOOL",
+)
 DORMANT_PROBE = """
 import re
 from dotenv import dotenv_values
@@ -279,11 +333,12 @@ values = dotenv_values('/app/.env', interpolate=False)
 flags = ('ENABLE_CHAT_TOOLS', 'ENABLE_PRIVATE_VAULT')
 ids = ('CHAT_TOOLS_OWNER_IDS', 'CHAT_TOOLS_TEST_OWNER_IDS')
 vault = ('PRIVATE_VAULT_PROFILE', 'PRIVATE_VAULT_PROFILE_SHA256')
+local_api = ('BOT_API_BASE_URL', 'BOT_API_FILES_DIRECTORY', 'BOT_API_SERVER_FILES_DIRECTORY', 'MEDIA_DISK_SPOOL')
 if any(values.get(key) is not None and values[key].strip().lower() not in ('0', 'false', 'no') for key in flags):
     raise SystemExit(1)
 if any((values.get(key) or '').strip() for key in ids):
     raise SystemExit(1)
-if any(values.get(key) not in (None, '') for key in vault):
+if any(values.get(key) not in (None, '') for key in vault + local_api):
     raise SystemExit(1)
 if any((values.get(key) or '').strip() for key in ('APIFY_API_TOKEN', 'APIFY_API_TOKEN_FILE', 'MEDIA_APIFY_SOCKET')):
     raise SystemExit(1)
@@ -310,7 +365,7 @@ def require_dormant(model):
     env = model["services"]["bot"].get("environment", {})
     require(
         not any(env.get(key) not in (None, "0", "false", "no") for key in DORMANT_FLAGS)
-        and not any(env.get(key) not in (None, "") for key in DORMANT_IDS + DORMANT_VAULT),
+        and not any(env.get(key) not in (None, "") for key in DORMANT_IDS + DORMANT_VAULT + DORMANT_LOCAL_API),
         "Optional profile activation requires separate verified rollout",
     )
 
@@ -588,15 +643,33 @@ def require_vault_checkpoint_pin(previous, checkpoint_sha256):
 def require_account_vault_compatibility(previous, candidate):
     path = Path("archive/vault_runtime.py")
     old, new = (_file(release / path, 1024**2, private=False) for release in (previous, candidate))
+    store_path = Path("prototypes/private_vault/sqlite_store.py")
+    old_store, new_store = (_file(release / store_path, 1024**2, private=False) for release in (previous, candidate))
+    if old_store != new_store:
+        require(
+            previous.name in ACCOUNT_VAULT_PREDECESSORS
+            and hashlib.sha256(old_store).hexdigest() == LEGACY_ACCOUNT_STORE_SHA256
+            and account_storage_digest(candidate) in REVIEWED_ACCOUNT_STORAGE_UPGRADES,
+            "Account Vault storage schema differs; review compatibility first",
+        )
+        return
+
     require(
         old == new or hashlib.sha256(new).hexdigest() in REVIEWED_ACCOUNT_RUNTIME_SHA256S,
         "Account Vault runtime differs from the reviewed implementations; review compatibility first",
     )
-    path = Path("prototypes/private_vault/sqlite_store.py")
-    require(
-        _file(previous / path, 1024**2, private=False) == _file(candidate / path, 1024**2, private=False),
-        "Account Vault storage schema differs; review compatibility first",
-    )
+    # Once the additive tables move into separate modules, an unchanged store
+    # file alone cannot prove storage compatibility. A later exact predecessor
+    # also needs an unchanged or specifically reviewed dependency closure.
+    if (
+        previous.name in ACCOUNT_VAULT_PREDECESSORS
+        and hashlib.sha256(old_store).hexdigest() != LEGACY_ACCOUNT_STORE_SHA256
+    ):
+        pinned = account_storage_digest(candidate)
+        require(
+            pinned in REVIEWED_ACCOUNT_STORAGE_UPGRADES or pinned == account_storage_digest(previous),
+            "Account Vault storage dependencies changed; review compatibility first",
+        )
 
 
 def refresh(
@@ -661,11 +734,23 @@ def refresh(
         )
         require(compatible_topology(old, previous, new_base, candidate), "Runtime topology differs")
         require_dormant(new_base)
-        if before in REVIEWED_PREDECESSORS:
-            old = predecessor_mounts(old)
+        old = predecessor_mounts(old, before)
         old = apify.runtime_model(old, apify.profile_directory(previous, protected))
         apify_directory = None if abort_before_write else apify.profile_directory(candidate, protected)
         new = apify.runtime_model(new_base, apify_directory)
+        # Match the live predecessor first; opt-in may be enabled or disabled for
+        # this refresh. Existing image/model labels still authenticate the old model.
+        old_speed = 0
+        if (previous / "scripts/isolated_production_render.py").is_file():
+            runtime_command = json.loads(
+                docker("container", "inspect", "--format", "{{json .Config.Cmd}}", f"{PROJECT}-media-1")
+            )
+            old_speed = render_node.from_running(runtime_command)
+        new_speed = 0 if abort_before_write else render_node.configured(protected)
+        if old_speed or new_speed:
+            render_node.check_directory()
+            old = render_node.runtime_model(old, old_speed)
+            new = render_node.runtime_model(new, new_speed)
         caddy = inspect("caddy")
         caddy_ref = old["services"]["caddy"]["image"]
         images = image_ids({*old_packet["images"].values(), *new_packet["images"].values(), caddy_ref})
@@ -701,8 +786,9 @@ def refresh(
         require(holders == [bot], "Unexpected live holder of the protected volume")
         public_check(origin, previous)
         runtime_config = apify.RuntimeConfig()
-        if apify_directory is not None:
+        if apify_directory is not None or new_speed:
             apify.validate_roundtrip(candidate, new, docker)
+        if apify_directory is not None:
             runtime_config = verify_runtime_config(new_base, host.core_env, apify_directory)
         print("protected-refresh-preflight-ok", flush=True)
         if not apply:

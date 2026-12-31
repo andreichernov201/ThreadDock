@@ -21,10 +21,13 @@ class SlideMotion:
 
     urls: tuple[str, ...] = ()
     declared: bool = False
+    static: bool = False
 
     def merge(self, fallback: "SlideMotion") -> "SlideMotion":
         return SlideMotion(
-            tuple(dict.fromkeys(self.urls + fallback.urls))[:MAX_MOTION_URLS], self.declared or fallback.declared
+            tuple(dict.fromkeys(self.urls + fallback.urls))[:MAX_MOTION_URLS],
+            self.declared or fallback.declared,
+            (self.static or fallback.static) and not (self.declared or fallback.declared),
         )
 
 
@@ -51,7 +54,10 @@ def slide_motion(image) -> SlideMotion:
                 continue
             if len(candidates) == MAX_MOTION_URLS:
                 return SlideMotion(tuple(candidates), True)
-    return SlideMotion(tuple(candidates), bool(fields))
+    # An explicit false motion flag is evidence of a still; an omitted field is not.
+    static = any(image.get(key) is False for key in (*MOTION_FIELDS, "isLivePhoto", "is_live_photo"))
+    declared = bool(fields) or any(image.get(key) is True for key in ("isLivePhoto", "is_live_photo"))
+    return SlideMotion(tuple(candidates), declared, static and not declared)
 
 
 def image_identity(url: str) -> str:
@@ -158,7 +164,7 @@ def _player_motion(item: dict | None, images: tuple[tuple[str, ...], ...]) -> tu
         seen.update(expected_ids | actual_ids)
         result.append(slide_motion(actual))
     # Lack of a motion field is not proof that the mobile post is static.
-    return tuple(result) if any(slide.declared for slide in result) else None
+    return tuple(result) if any(slide.declared or slide.static for slide in result) else None
 
 
 def parse_live_photos(payload: bytes, identifier: str, images: tuple[tuple[str, ...], ...]):

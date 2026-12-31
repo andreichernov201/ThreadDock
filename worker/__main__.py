@@ -12,16 +12,19 @@ from dataclasses import replace
 from pathlib import Path
 
 from core.logging import SafeFormatter
+from services.disk_spool import require_disk_spool, worker_spool_lock
 from services.media_ipc import connect
 from services.media_wire import OFFLINE, OFFLINE_CHAT
 from services.processes import process_limits
 from services.runtime import validate_tools
+from services.worker_metrics import WorkerMetrics
 from worker.settings import load_worker
 
 
-def enable_media_diagnostics() -> None:
+def enable_media_diagnostics() -> WorkerMetrics:
     # Report only the media stages we own; never turn on third-party debug logs.
     handler = logging.StreamHandler()
+    metrics = WorkerMetrics()
     handler.setFormatter(SafeFormatter("%(asctime)s | %(message)s"))
     handler.addFilter(lambda record: record.getMessage().startswith("media_stage "))
     for name in (
@@ -30,11 +33,27 @@ def enable_media_diagnostics() -> None:
         "services.media",
         "services.http",
         "services.processes",
+        "services.render_nodes",
     ):
         logger = logging.getLogger(name)
-        logger.handlers[:] = [handler]
+        logger.handlers[:] = [handler, metrics]
         logger.setLevel(logging.INFO)
         logger.propagate = False
+    return metrics
+
+
+NODE_SOCKET = Path("/run/render-node/render.sock")
+BRIDGE_GROUP = 35062
+
+
+def check_node_socket(path: Path):
+    # The SSH account can traverse this setgid directory, not the public IPC volume.
+    # No extra group membership in Core/public-worker groups is needed.
+    if path != NODE_SOCKET or path.parent.resolve(strict=True) != path.parent:
+        raise ValueError("Invalid render bridge path")
+    directory = path.parent.stat()
+    if (directory.st_uid, directory.st_gid, directory.st_mode & 0o7777) != (os.geteuid(), BRIDGE_GROUP, 0o2750):
+        raise ValueError("Invalid render bridge permissions")
 
 
 def bind(path: Path):
@@ -77,8 +96,9 @@ async def main(args, *, diagnostics=False):
         return
     from worker.server import Server
 
-    if diagnostics and not args.offline and not args.authorized:
-        enable_media_diagnostics()
+    if settings.disk_spool is not None and (args.offline or args.authorized):
+        raise ValueError("The disk spool is only for the public worker")
+    metrics = enable_media_diagnostics() if diagnostics and not args.offline and not args.authorized else None
     if not args.offline:
         validate_tools(settings)
     else:
@@ -97,8 +117,11 @@ async def main(args, *, diagnostics=False):
                 raise ValueError("Nodes require the isolated public source profile")
             from services.render_nodes import RenderNodes
 
-            nodes = RenderNodes(speed)
-            bridge = stack.enter_context(bind(args.socket.with_name("render.sock")))
+            nodes = RenderNodes(speed, max_fetches=max(1, settings.slots - 1))
+            check_node_socket(NODE_SOCKET)
+            bridge = stack.enter_context(bind(NODE_SOCKET))
+            if NODE_SOCKET.stat().st_gid != BRIDGE_GROUP:
+                raise ValueError("Render socket did not inherit its bridge group")
             await stack.enter_async_context(await asyncio.start_unix_server(nodes.accept, sock=bridge))
             stack.callback(nodes.close)
             settings = replace(settings, render_nodes=nodes)
@@ -109,16 +132,26 @@ async def main(args, *, diagnostics=False):
                 compute=settings.compute_processes,
                 overlap=settings.slots == 2
                 and settings.compute_processes == 1
-                and settings.public_prepare_source_bytes > settings.max_download_bytes
+                and (
+                    settings.disk_spool is not None
+                    or settings.public_prepare_source_bytes > settings.max_download_bytes
+                )
                 and not settings.profile,
             )
         )
         sock = stack.enter_context(bind(args.socket))
+        if settings.disk_spool is not None:
+            spool = require_disk_spool(settings.disk_spool, needed=0)
+            stack.enter_context(worker_spool_lock(spool))
         server = await asyncio.start_unix_server(worker.handle, sock=sock)
+        telemetry = asyncio.create_task(metrics.publish(settings.render_nodes)) if metrics is not None else None
         try:
             await stop.wait()
         finally:
             server.close()
+            if telemetry is not None:
+                telemetry.cancel()
+                await asyncio.gather(telemetry, return_exceptions=True)
             await worker.shutdown()
             await server.wait_closed()
 

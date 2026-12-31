@@ -44,6 +44,15 @@ class QueueFairnessTests(DatabaseFixture, unittest.TestCase):
             self.assertEqual(next_job.media_key, media)
             self.database.complete_job(next_job.id)
 
+    def test_due_follower_behind_cooldown_does_not_wake_protected_worker(self):
+        self.submit(10, "a1", "a2", chat=10)
+        head = self.database.claim()
+        self.database.status(head.id, "queued", delay=120)
+        self.assertIsNone(self.database.claim())
+        self.assertEqual(self.database.retry_poll_interval(), 1)
+        self.submit(20, "b1", chat=20)
+        self.assertEqual(self.database.claim().media_key, "b1")
+
     def test_new_sender_gets_next_turn_and_cooldown_does_not_stall_others(self):
         self.submit(10, "a1", "a2")
         first = self.database.claim(parallel=True)

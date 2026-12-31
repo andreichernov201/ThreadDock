@@ -27,6 +27,17 @@ class _TimelineView:
         with current_erasure(self.guard, self.expected) as head:
             return self.history.managed_scope(owner_id, head)
 
+    def erased_attachments(self, parent_ids: list[str]) -> list[str]:
+        selected = set(parent_ids)
+        with current_erasure(self.guard, self.expected) as head:
+            return sorted(
+                {
+                    item.attachments[0].record_id
+                    for item in head.erasures_for(self.erasure.vault_id)
+                    if item.attachment_selection and item.attachment_parent in selected
+                }
+            )
+
     async def read(self, scope: PairedHpkeReadScope, *, after: str, limit: int, now: int) -> tuple[SealedRecord, ...]:
         if self.owner_id != scope.owner_id:
             raise VaultAccessDenied("Private timeline view belongs to another account")

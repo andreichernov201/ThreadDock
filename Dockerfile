@@ -157,7 +157,7 @@ RUN --network=none python -c "import sqlcipher3; from cryptography.hazmat.primit
 COPY --from=account-inputs /vault/ /opt/vault/
 COPY --from=account-client /vault/client/ /opt/vault/client/
 COPY --from=account-inputs /runtime/ prototypes/private_vault/
-COPY scripts/vault_candidate_inputs.py scripts/
+COPY scripts/vault_candidate_inputs.py scripts/check_vault_integrity.py scripts/
 COPY main.py config.py health.py ./
 COPY archive/ archive/
 COPY core/ core/
@@ -209,16 +209,16 @@ COPY pyproject.toml uv.lock ./
 RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
     uv lock --check --offline --no-python-downloads \
     && uv sync --frozen --only-group crypto-lab --no-install-project --no-build --no-python-downloads
-COPY scripts/backup.py scripts/restore.py scripts/protected_backup.py scripts/protected_migrate.py scripts/verify_maintenance_receipt.py scripts/
+COPY scripts/backup.py scripts/restore.py scripts/protected_backup.py scripts/protected_migrate.py scripts/verify_maintenance_receipt.py scripts/check_vault_integrity.py scripts/
 COPY core/paths.py core/
 COPY archive/blobs.py archive/categories.py archive/encrypted_blobs.py archive/
 COPY archive/private_vault.py archive/private_vault_enrollment.py archive/private_vault_media.py \
     archive/private_vault_pairs.py archive/private_vault_retention.py archive/
 COPY prototypes/private_vault/attachment_store.py prototypes/private_vault/author_policy.py \
-    prototypes/private_vault/backup.py prototypes/private_vault/durable_sqlite.py \
+    prototypes/private_vault/backup.py prototypes/private_vault/deferred_media.py prototypes/private_vault/durable_sqlite.py \
     prototypes/private_vault/erasure_authority.py prototypes/private_vault/erasure_types.py \
     prototypes/private_vault/owner_erasure.py prototypes/private_vault/record_erasure.py \
-    prototypes/private_vault/sqlite_store.py prototypes/private_vault/
+    prototypes/private_vault/sqlite_store.py prototypes/private_vault/timeline_index.py prototypes/private_vault/
 COPY storage/keys.py storage/cipher.py storage/v2_schema.py storage/
 ENV HOME=/tmp PYTHONDONTWRITEBYTECODE=1
 USER 10001:10001
@@ -228,6 +228,7 @@ RUN --network=none age --version \
     && python -B -m scripts.restore --help >/dev/null \
     && python -B -m scripts.protected_backup --help >/dev/null \
     && python -B -m scripts.protected_migrate --help >/dev/null \
+    && python -B -m scripts.check_vault_integrity --help >/dev/null \
     && python -B -c "from prototypes.private_vault.erasure_authority import SQLiteErasureWitness; from prototypes.private_vault.backup import ErasureCheckpoint" \
     && python -B -c "import sqlcipher3; from storage.keys import CoreKeys, FileKeyProvider, KeyID; from archive.encrypted_blobs import EncryptedBlobs; assert sqlcipher3.connect(':memory:').execute('PRAGMA cipher_version').fetchone()[0]" \
     && python -B -c "import shutil; from importlib.util import find_spec; assert not any(map(shutil.which, ('ffmpeg', 'ffprobe', 'yt-dlp', 'gallery-dl', 'deno', 'uv'))); assert not any(map(find_spec, ('aiogram', 'yt_dlp', 'gallery_dl', 'worker', 'storage.database', 'archive.service', 'main')))"

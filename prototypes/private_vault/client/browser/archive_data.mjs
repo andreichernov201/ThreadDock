@@ -71,17 +71,19 @@ export function archiveData(model) {
       keywords.push({ id: event.id, occurred_at: event.occurred_at, category: "keyword", chat });
       return [];
     }
+    // Sort by the actual event, independently of the revision displayed.
+    const order = reportingKey(event.version)?.order ?? 0;
     // A live deletion is a marker, not a blank revision. Only show its
     // preceding still-authorized version from this same message.
     if (event.kind === "deleted" && event.version?.kind === "deleted") {
       const index = group.versions.findIndex(v => v.id === event.version.id);
       const prior = index >= 0 && group.versions[index + 1];
-      if (prior && prior.kind !== "deleted") return [{ ...event, version: prior, chat, category }];
+      if (prior && prior.kind !== "deleted") return [{ ...event, version: prior, chat, category, order }];
     }
-    return [{ ...event, chat, category }];
+    return [{ ...event, chat, category, order }];
   }).sort((a, b) => b.occurred_at - a.occurred_at ||
     (b.source_event_id ?? 0) - (a.source_event_id ?? 0) ||
-    (reportingKey(b.version)?.order ?? 0) - (reportingKey(a.version)?.order ?? 0));
+    b.order - a.order || a.id.localeCompare(b.id));
   gallery.sort((a, b) => b.version.changed_at - a.version.changed_at ||
     (reportingKey(b.version)?.order ?? 0) - (reportingKey(a.version)?.order ?? 0));
   return { groups, events, chats, gallery, keywords };

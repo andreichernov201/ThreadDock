@@ -1,5 +1,6 @@
 """Small shared contract for the public Instagram route."""
 
+import hashlib
 import re
 import struct
 from pathlib import Path
@@ -34,6 +35,12 @@ APIFY_RESTRICTIONS = (
 APIFY_VISIBILITY = ("isEmbeddable", "is_embeddable", "isPublic", "is_public")
 
 LIMITS = struct.Struct("!QQQ")
+USAGE = struct.Struct("!QQ")  # Account-wide microdollars, observation time (UTC seconds).
+
+
+def child_fingerprint(ids: tuple[str, ...]) -> str:
+    """Encode only order and identity. The durable job does not need child shortcodes."""
+    return hashlib.sha256("\0".join(ids).encode("ascii")).hexdigest() if ids else ""
 
 
 def validate_cycle(start: int, end: int, remaining: int, now: float) -> None:

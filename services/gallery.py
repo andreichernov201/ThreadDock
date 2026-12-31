@@ -20,6 +20,7 @@ from core.errors import MediaError
 from core.models import Asset, CacheScope, MediaBundle
 from services.cookies import cookie_path
 from services.http import DownloadBudget, PublicHttp
+from services.image_formats import image_format
 from services.links import VideoLink, normalize_url
 from services.media import MediaTools
 from services.network import SafeProxy
@@ -43,13 +44,23 @@ def gallery_target(link: VideoLink) -> tuple[str, str]:
     return link.url, ""
 
 
-def parse_gallery(payload: bytes, maximum: int, story_id: str = "") -> list[tuple[str, dict]]:
+def _is_audio(metadata: dict) -> bool:
+    return (
+        metadata.get("type") == "audio"
+        or bool(metadata.get("audio_url"))
+        or str(metadata.get("extension", "")).lower() in {"mp3", "m4a", "aac", "ogg", "opus", "wav"}
+    )
+
+
+def parse_gallery(
+    payload: bytes, maximum: int, story_id: str = "", *, expected_count: int | None = None
+) -> list[tuple[str, dict]]:
     try:
         messages = json.loads(payload)
         if not isinstance(messages, list):
             raise ValueError
         items = []
-        seen = set()
+        visual_count = audio_count = 0
         for message in messages:
             if not isinstance(message, list) or not message:
                 raise ValueError
@@ -63,12 +74,39 @@ def parse_gallery(payload: bytes, maximum: int, story_id: str = "") -> list[tupl
                 raise ValueError
             if story_id and str(metadata.get("id")) != story_id:
                 continue
-            if url not in seen:
-                seen.add(url)
-                items.append((url, metadata))
-            if len(items) > maximum:
+            # Every download message is a position, not a unique URL.
+            items.append((url, metadata))
+            if _is_audio(metadata):
+                audio_count += 1
+            else:
+                visual_count += 1
+            if visual_count > maximum or audio_count > maximum:
                 raise MediaError(T.SERVICES_TIKTOK_TOO_MANY_PHOTOS, code="photo_count")
-        if not items:
+        # gallery-dl provides num/count for Instagram carousels. Never accept
+        # a partial or out-of-order result when those fields are present.
+        groups = {}
+        for _, meta in items:
+            count, number = meta.get("count"), meta.get("num")
+            identity = meta.get("post_shortcode") or meta.get("post_id") or meta.get("shortcode") or meta.get("id")
+            if meta.get("category") == "instagram" and type(count) is int and count > 1:
+                if not isinstance(identity, (str, int)) or type(number) is not int:
+                    raise ValueError
+                expected, positions, total = groups.setdefault(identity, (count, [], 0))
+                if expected != count:
+                    raise ValueError
+                if not _is_audio(meta):
+                    positions.append(number)
+                groups[identity] = expected, positions, total + 1
+        for count, positions, total in groups.values():
+            # gallery-dl's count includes optional soundtrack entries. They
+            # are metadata only for Instagram, not extra visual positions.
+            if positions != list(range(1, len(positions) + 1)):
+                raise ValueError
+            if expected_count is not None and len(positions) != expected_count:
+                raise ValueError
+            if expected_count is None and total != count:
+                raise ValueError
+        if not visual_count:
             raise MediaError(T.SERVICES_YTDLP_UNAVAILABLE, code="unavailable")
         return items
     except (ValueError, TypeError, KeyError) as error:
@@ -76,11 +114,20 @@ def parse_gallery(payload: bytes, maximum: int, story_id: str = "") -> list[tupl
 
 
 class GalleryAdapter:
-    def __init__(self, settings: Settings, http: PublicHttp, tools: MediaTools, *, scope: CacheScope | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        http: PublicHttp,
+        tools: MediaTools,
+        *,
+        scope: CacheScope | None = None,
+        slideshow: bool = True,
+    ):
         self.scope = scope
+        self.slideshow = slideshow
         self.settings, self.http, self.tools = settings, http, tools
 
-    async def download(self, link: VideoLink, directory: Path) -> MediaBundle:
+    async def download(self, link: VideoLink, directory: Path, *, expected_count: int | None = None) -> MediaBundle:
         if link.platform == "TikTok" and urlsplit(link.url).hostname in {"vm.tiktok.com", "vt.tiktok.com"}:
             response = await self.http.get(link.url, 8 * 1024**2)
             link = normalize_url(response.url)
@@ -104,7 +151,7 @@ class GalleryAdapter:
                 "--http-timeout",
                 "8",
                 "--range",
-                f"1-{self.settings.max_photos + 1}",
+                f"1-{2 * self.settings.max_photos + 1}",
                 "-o",
                 "cache.file=null",
                 "-o",
@@ -114,6 +161,12 @@ class GalleryAdapter:
                 "-o",
                 "extractor.tiktok.audio=true",
             ]
+            if link.platform == "Instagram":
+                # Ask for the soundtrack entry metadata so the extractor's
+                # count is meaningful, and request direct video URLs rather
+                # than unresolved ytdl: DASH markers. No soundtrack bytes are
+                # fetched by the ordinary Instagram album path below.
+                command += ["-o", "extractor.instagram.audio=merged", "-o", "extractor.instagram.videos=merged"]
             if original := cookie_path(self.settings, self.scope):
                 cookies = directory / "gallery-cookies.txt"
                 shutil.copyfile(original, cookies)
@@ -127,14 +180,14 @@ class GalleryAdapter:
             )
         if result.returncode:
             raise source_error(result.stderr)
-        entries = parse_gallery(result.stdout, self.settings.max_photos, story_id)
+        entries = parse_gallery(result.stdout, self.settings.max_photos, story_id, expected_count=expected_count)
         return await self.render_entries(link, directory, entries)
 
     async def _download_entry(
         self, url: str, directory: Path, index: int, metadata: dict, budget: DownloadBudget, fetch: FetchEntry | None
     ):
         extension = str(metadata.get("extension", "")).lower()
-        is_music = metadata.get("type") == "audio" or extension in {"mp3", "m4a", "aac", "ogg", "opus", "wav"}
+        is_music = _is_audio(metadata)
         suffix = extension if extension.isalnum() and len(extension) < 8 else "bin"
         source = directory / f"gallery-{index:03}.{suffix}"
         if fetch is None and url.startswith("http://"):
@@ -151,6 +204,8 @@ class GalleryAdapter:
     async def render_entries(
         self, link: VideoLink, directory: Path, entries: list[tuple[str, dict]], *, fetch: FetchEntry | None = None
     ) -> MediaBundle:
+        if link.platform == "Instagram":
+            entries = [(url, metadata) for url, metadata in entries if not metadata.get("audio_url")]
         # The same motion discovery/rendering must run when the independent
         # extractor succeeds after the direct page failed.
         image_entries = [(url, metadata) for url, metadata in entries if metadata.get("type") == "image"]
@@ -171,42 +226,80 @@ class GalleryAdapter:
                 next(iter(ids)),
                 not any(metadata.get(key) for key in NONPUBLIC_FIELDS),
             )
-            return await TikTokPhotos(self.settings, self.http, self.tools).render_post(link, directory, post)
+            return await TikTokPhotos(self.settings, self.http, self.tools, slideshow=self.slideshow).render_post(
+                link, directory, post
+            )
         assets: list[Asset] = []
+        kinds = []
+        identities = []
+        rendered = {}
         audio = None
         has_audio = False
         title = link.platform
         budget = DownloadBudget(self.settings.max_download_bytes * 3)
         for offset in range(0, len(entries), 3):
-            downloads = [
-                asyncio.create_task(self._download_entry(url, directory, offset + index, metadata, budget, fetch))
-                for index, (url, metadata) in enumerate(entries[offset : offset + 3])
-            ]
+            downloads = {}
+            for index, (url, metadata) in enumerate(entries[offset : offset + 3], offset):
+                key = (url, str(metadata.get("type")), str(metadata.get("extension")), bool(metadata.get("video_url")))
+                if key not in rendered and key not in downloads:
+                    downloads[key] = asyncio.create_task(
+                        self._download_entry(url, directory, index, metadata, budget, fetch)
+                    )
             try:
-                for index, download in enumerate(downloads, offset):
-                    entry = await download
+                for index, (url, metadata) in enumerate(entries[offset : offset + 3], offset):
+                    key = (
+                        url,
+                        str(metadata.get("type")),
+                        str(metadata.get("extension")),
+                        bool(metadata.get("video_url")),
+                    )
+                    identifier = metadata.get("shortcode")
+                    identity = (
+                        identifier
+                        if isinstance(identifier, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", identifier)
+                        else ""
+                    )
+                    if key in rendered:
+                        asset, kind, sound = rendered[key]
+                        if asset is not None:
+                            assets.append(asset)
+                            kinds.append(kind)
+                            identities.append(identity)
+                            has_audio = has_audio or sound
+                        continue
+                    entry = await downloads[key]
                     if entry is None:
+                        rendered[key] = None, "", False
                         continue
                     source, extension, is_music, metadata = entry
                     try:
-                        info = await self.tools.probe(source)
+                        sound = False
                         if is_music:
                             audio = await self.tools.extract_audio(source, directory)
-                        elif (fetch is not None and metadata["type"] == "video") or (
-                            fetch is None
-                            and info.duration > 0
-                            and (
-                                info.video_codec in {"h264", "hevc", "vp8", "vp9", "gif"}
-                                or extension not in {"jpg", "jpeg", "png", "webp", "avif", "heic"}
-                            )
-                        ):
+                            rendered[key] = None, "", False
+                            continue
+                        image = image_format(source)
+                        declared_video = metadata.get("type") == "video" or bool(metadata.get("video_url"))
+                        declared_image = metadata.get("type") == "image"
+                        if declared_video and image:
+                            raise MediaError(T.SERVICES_MEDIA_INVALID_FILE, code="invalid_media")
+                        if image or declared_image:
+                            asset = await self.tools.photo(source, directory)
+                            kind = "photo"
+                        else:
+                            info = await self.tools.probe(source)
+                            if not info.video_codec or info.duration <= 0:
+                                raise MediaError(T.SERVICES_MEDIA_INVALID_FILE, code="invalid_media")
                             asset, sound = await self.tools.compatible_video(source, directory, info=info)
-                            has_audio = has_audio or sound
                             output = directory / f"media-{index:03}.mp4"
                             asset.path(directory).replace(output)
-                            assets.append(Asset(output.name, "video", asset.duration, asset.width, asset.height))
-                        else:
-                            assets.append(await self.tools.photo(source, directory, info=info))
+                            asset = Asset(output.name, "video", asset.duration, asset.width, asset.height)
+                            kind = "video"
+                        has_audio = has_audio or sound
+                        assets.append(asset)
+                        kinds.append(kind)
+                        identities.append(identity)
+                        rendered[key] = asset, kind, sound
                         title = str(metadata.get("title") or metadata.get("description") or title)[:500]
                     except (MediaError, TimeoutError) as error:
                         if not is_music:
@@ -215,24 +308,57 @@ class GalleryAdapter:
                     if directory_size(directory) > self.settings.max_download_bytes * 3:
                         raise MediaError(T.SERVICES_PROCESSES_DOWNLOAD_TOO_LARGE, code="file_too_large")
             finally:
-                for download in downloads:
+                for download in downloads.values():
                     download.cancel()
-                await asyncio.gather(*downloads, return_exceptions=True)
+                await asyncio.gather(*downloads.values(), return_exceptions=True)
         if not assets:
             raise MediaError(T.SERVICES_YTDLP_UNAVAILABLE, code="unavailable")
-        photos = tuple(asset for asset in assets if asset.kind == "photo")
+        story = any(metadata.get("story") or metadata.get("is_story") for _, metadata in entries)
+        photos = tuple(asset for asset, kind in zip(assets, kinds, strict=True) if kind == "photo")
+        publication_kinds = tuple(kinds)
+        publication_ids = tuple(identities) if link.platform == "Instagram" and all(identities) else ()
+        if publication_ids and len(set(publication_ids)) != len(publication_ids):
+            raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="incomplete_album", retryable=True)
         if len(photos) == len(assets):
             video, has_audio = None, False
-            # Story photos stay photos, including those with music stickers.
-            story = any(metadata.get("story") or metadata.get("is_story") for _, metadata in entries)
-            if audio and not story and not re.search(r"/stor(?:y|ies)(?:/|$)", link.url):
+            # Only TikTok Photo Mode requests soundtrack-based slideshows. Other
+            # source albums stay in order as originals, including animations.
+            pending = bool(
+                link.platform == "TikTok" and audio and not story and not re.search(r"/stor(?:y|ies)(?:/|$)", link.url)
+            )
+            if pending and self.slideshow and all(asset.kind == "photo" for asset in photos):
                 try:
                     video, has_audio = await self.tools.slideshow(
                         [asset.path(directory) for asset in photos], audio.path(directory), directory
                     )
+                    pending = False
                 except (MediaError, TimeoutError) as error:
                     logger.info("optional_gallery_slideshow code=%s", getattr(error, "code", "timeout"))
-            return MediaBundle(directory, link.url, link.platform, title, video, photos, audio, has_audio)
+            return MediaBundle(
+                directory,
+                link.url,
+                link.platform,
+                title,
+                video,
+                photos,
+                audio,
+                has_audio,
+                story=story,
+                slideshow_pending=pending,
+                publication_kinds=publication_kinds,
+                publication_ids=publication_ids,
+            )
         return MediaBundle(
-            directory, link.url, link.platform, title, None, photos, audio, has_audio, media=tuple(assets)
+            directory,
+            link.url,
+            link.platform,
+            title,
+            None,
+            photos,
+            audio,
+            has_audio,
+            media=tuple(assets),
+            story=story,
+            publication_kinds=publication_kinds,
+            publication_ids=publication_ids,
         )

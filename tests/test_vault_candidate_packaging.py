@@ -82,6 +82,17 @@ class VaultCandidatePackaging(unittest.TestCase):
             self.assertFalse((target / "migration_rehearsal.py").exists())
             self.assertEqual(inputs.runtime_inputs(reference), inputs.runtime_inputs(target))
 
+    def test_offline_backup_has_additive_vault_schema_and_inventory(self):
+        dockerfile = (ROOT / "Dockerfile").read_text()
+        backup = dockerfile.split("FROM runtime AS backup", 1)[1].split("FROM media-base AS bot", 1)[0]
+        core = dockerfile.split("FROM runtime AS core-isolated", 1)[1].split("FROM core-isolated AS", 1)[0]
+        for module in ("timeline_index", "deferred_media"):
+            self.assertIn(module, inputs.ACCOUNT_RUNTIME)
+            self.assertIn(f"prototypes/private_vault/{module}.py", backup)
+        for stage in (core, backup):
+            self.assertIn("scripts/check_vault_integrity.py", stage)
+        self.assertNotIn("COPY prototypes/ ", backup)
+
     def test_archive_bad_digest_does_not_create_directory(self):
         with tempfile.TemporaryDirectory() as work:
             archive, output = (Path(work) / name for name in ("bad.tar.gz", "age"))

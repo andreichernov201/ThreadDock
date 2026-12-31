@@ -130,6 +130,55 @@ class RetainedVaultDispatcherTests(RetainedVaultFixture):
             all(marker not in self.private_path.read_bytes() for marker in (INITIAL.encode(), EDITED.encode()))
         )
 
+    async def test_retained_edit_keeps_author_evidence_without_extending_hidden_original(self):
+        day = 86400
+        # The enrolled owner chose ten-day retention before these updates arrived.
+        with self.private:
+            self.private.execute("UPDATE private_vaults SET retention_seconds=? WHERE owner_id=20", (10 * day,))
+        await self.connect(20)
+        await self.feed(1001, "business_message", self.message(20, INITIAL))
+        await self.feed(1002, "business_message", self.message(20, "Unchanged hidden original", message_id=22))
+        self.clock = NOW + 1
+        await self.feed(1003, "edited_business_message", self.message(20, EDITED, edit_date=self.clock))
+        deadlines = dict(
+            self.private.execute(
+                """SELECT h.kind,o.proof_until FROM private_vault_page_order o JOIN private_vault_live_history h USING(vault_id,record_id) WHERE proof IS NOT NULL"""
+            )
+        )
+        self.assertEqual(deadlines, {"edit": NOW + 10 * day, "initial": NOW + 3 * day})
+        self.clock = NOW + 4 * day
+        self.adapter = self.build_adapter()
+        with self.assertLogs("archive.service", level="WARNING") as outside:
+            await self.feed(1004, "deleted_business_messages", self.delete_event(20, 22))
+        self.assertIn("result=unresolved", "\n".join(outside.output))
+        # A late change with verified original author is retained, even after restart.
+        await self.feed(1005, "edited_business_message", self.message(20, "Fourth day", edit_date=self.clock))
+        self.clock = NOW + 5 * day
+        await self.feed(1006, "deleted_business_messages", self.delete_event(20, 21))
+        actual = sorted(await self.opened(), key=lambda row: row["update_id"])
+        self.assertEqual([row["update_id"] for row in actual], [1001, 1003, 1005, 1006])
+        self.assertTrue(actual[-1]["deleted_update"])
+        self.assertTrue(all(row["sender_id"] == 120 for row in actual))
+        self.clock = NOW + 10 * day
+        self.assertEqual(await self.opened(), [])
+
+    async def test_later_dated_edit_can_follow_weekly_telegram_sequence_reset(self):
+        with self.private:
+            self.private.execute("UPDATE private_vaults SET retention_seconds=NULL WHERE owner_id=20")
+        await self.connect(20)
+        await self.feed(1001, "business_message", self.message(20, INITIAL))
+        self.clock = NOW + 2
+        await self.feed(1002, "edited_business_message", self.message(20, EDITED, edit_date=self.clock))
+        self.clock = NOW + 8 * 86400
+        # Deletes do not include an authenticated event timestamp. Never infer one
+        # from a later receipt; a lower update ID alone is insufficient evidence.
+        with self.assertLogs("archive.service", level="WARNING") as unknown:
+            await self.feed(1, "deleted_business_messages", self.delete_event(20, 21))
+        self.assertIn("result=unresolved", "\n".join(unknown.output))
+        await self.feed(2, "edited_business_message", self.message(20, "Week two", edit_date=self.clock))
+        await self.feed(3, "deleted_business_messages", self.delete_event(20, 21))
+        self.assertEqual(sorted(row["update_id"] for row in await self.opened()), [2, 3, 1001, 1002])
+
     async def test_same_second_edits_follow_verified_update_ids_not_receipt_ids(self):
         await self.connect(20)
         await self.feed(1001, "business_message", self.message(20, INITIAL))
@@ -168,10 +217,8 @@ class RetainedVaultDispatcherTests(RetainedVaultFixture):
         self.assert_no_plaintext(INITIAL, EDITED, "Synthetic second edit", "Stale edit")
 
         self.adapter = self.build_adapter()
-        with self.assertLogs("archive.service", level="WARNING") as restarted:
-            await self.feed(1008, "edited_business_message", self.message(20, "New edit", edit_date=self.clock))
-        self.assertIn("result=unresolved", "\n".join(restarted.output))
-        self.assert_counts(3, 0)
+        await self.feed(1008, "edited_business_message", self.message(20, "New edit", edit_date=self.clock))
+        self.assert_counts(4, 0)
 
     async def test_unchanged_newer_edit_invalidates_pending_older_same_second(self):
         await self.connect(20)
@@ -242,15 +289,14 @@ class RetainedVaultDispatcherTests(RetainedVaultFixture):
         self.assertTrue(record["original_missing"])
         self.assert_no_plaintext(EDITED)
 
-    async def test_restart_reconnect_and_legacy_optout_cannot_promote_unproven_context(self):
+    async def test_restart_recovers_proof_but_reconnect_or_author_optout_revokes_it(self):
         await self.connect(20)
         await self.feed(1, "business_message", self.message(20, INITIAL))
         self.adapter = self.build_adapter()
         self.clock = NOW + 1
-        with self.assertLogs("archive.service", level="WARNING") as after_restart:
-            await self.feed(2, "edited_business_message", self.message(20, EDITED, edit_date=self.clock))
-            await self.feed(3, "deleted_business_messages", self.delete_event(20, 21))
-        self.assertEqual("\n".join(after_restart.output).count("result=unresolved"), 2)
+        await self.feed(2, "edited_business_message", self.message(20, EDITED, edit_date=self.clock))
+        await self.feed(3, "deleted_business_messages", self.delete_event(20, 21))
+        self.assertEqual(len(await self.opened()), 3)
         await self.feed(4, "business_message", self.message(20, INITIAL, message_id=22))
         await self.connect(20, enabled=False)
         await self.connect(20, enabled=True)
@@ -265,8 +311,8 @@ class RetainedVaultDispatcherTests(RetainedVaultFixture):
             with self.assertLogs("archive.service", level="WARNING") as after_policy:
                 await self.feed(7, "deleted_business_messages", self.delete_event(20, 23))
             self.assertIn("result=unresolved", "\n".join(after_policy.output))
-        self.assertEqual(await self.opened(), [])
-        self.assert_counts(3, 0)
+        self.assertEqual(len(await self.opened()), 3)
+        self.assert_counts(5, 0)
         self.assert_no_legacy_vault_writes()
         self.assert_no_plaintext(INITIAL, EDITED)
 

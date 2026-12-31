@@ -77,6 +77,11 @@ CREATE INDEX IF NOT EXISTS guest_replies_expiry ON guest_replies(expires_at);
 """
 
 
+# Shared by claiming and timed wakes so a blocked follower is not treated as ready.
+CONVERSATION_HEAD = """NOT EXISTS (SELECT 1 FROM jobs p WHERE p.chat_id=j.chat_id
+    AND p.business_id=j.business_id AND p.status IN ('queued','running','ready','sending') AND p.id<j.id)"""
+
+
 def _request_digest(key: str) -> str:
     # Preserve routing flags without repeating Telegram IDs in a unique index.
     prefix = next(
@@ -156,6 +161,9 @@ class Database(BusinessDedup, ReplyStore):
                 self.connection.execute("UPDATE jobs SET requested_at=created_at")
         for name, definition in (
             ("delivery_manifest", "TEXT NOT NULL DEFAULT ''"),
+            ("delivery_pieces", "INTEGER NOT NULL DEFAULT 0"),
+            ("source_manifest", "TEXT NOT NULL DEFAULT ''"),
+            ("source_identity", "TEXT NOT NULL DEFAULT ''"),
             ("active_elapsed", "REAL NOT NULL DEFAULT 0"),
             ("active_since", "REAL NOT NULL DEFAULT 0"),
             ("render_options", "TEXT NOT NULL DEFAULT '{}'"),
@@ -175,6 +183,16 @@ class Database(BusinessDedup, ReplyStore):
                 SELECT c.key,c.bundle,c.accessed_at FROM cache c
                 WHERE EXISTS (SELECT 1 FROM telegram_files f WHERE f.cache_key=c.key)"""
             )
+        files = {row[1] for row in self.connection.execute("PRAGMA table_info(telegram_files)")}
+        if "generation" not in files:
+            # Keep known, scoped Telegram IDs from older releases. A file ID without
+            # an associated manifest cannot identify which bytes were accepted.
+            with self.connection as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("ALTER TABLE telegram_files ADD COLUMN generation TEXT NOT NULL DEFAULT ''")
+                db.execute("""UPDATE telegram_files SET generation=coalesce((
+                    SELECT CASE WHEN json_valid(t.bundle) THEN json_extract(t.bundle,'$.directory') END
+                    FROM telegram_cache t WHERE t.key=telegram_files.cache_key), '')""")
         if "publication_digest" not in columns:
             self._minimize_legacy_downloads()
         if version == 0:
@@ -228,12 +246,22 @@ class Database(BusinessDedup, ReplyStore):
         with self.connection:
             self.connection.execute("INSERT OR REPLACE INTO state VALUES (?, ?)", (key, value))
 
-    def reserve_apify_run(self, *, billing, code: str) -> bool:
-        """Claim a post before the paid request, including uncertain outcomes."""
+    def reserve_apify_run(self, *, billing, code: str, measurement=()) -> bool:
+        """Reserve before sending. Account usage is observed, not an invoice for this run."""
         start, end, remaining = billing
-        validate_cycle(start, end, remaining, time.time())
-        if not code or not remaining:
+        now = time.time()
+        validate_cycle(start, end, remaining, now)
+        if not code:
             return False
+        if measurement:
+            usage, observed = measurement
+            if (
+                type(usage) is not int
+                or not 0 <= usage < 2**64
+                or type(observed) is not int
+                or not max(start, int(now) - 60) <= observed <= min(end, int(now) + 5)
+            ):
+                raise ValueError("Invalid billing observation")
         post = hashlib.sha256(f"{start}:post:{code}".encode()).hexdigest()
         with self.connection as db:
             db.execute("BEGIN IMMEDIATE")
@@ -243,21 +271,23 @@ class Database(BusinessDedup, ReplyStore):
                 return False
             if not ledger or start != ledger["start"]:
                 ledger = {"start": start, "end": end, "posts": {}}
-            if ledger["end"] != end or post in ledger["posts"]:
+            if ledger["end"] != end:
                 return False
-            # Provider observations may lag or overlap. Never release a reservation
-            # on a timeout, restart or later increase of the account spending limit.
+            if measurement and observed >= ledger.get("observed_at", 0):
+                ledger.update(account_usage_microusd=usage, observed_at=observed)
+            # A balance read can lag a POST. Neither an unbilled result nor
+            # an uncertain timeout releases its reservation.
             ceiling = FREE_CYCLE_CENTS - len(ledger["posts"]) * RUN_CENTS
             available = min(remaining, ceiling, ledger.get("available_cents", ceiling))
-            if available < RUN_CENTS:
-                return False
-            ledger["available_cents"] = available - RUN_CENTS
-            ledger["posts"][post] = 1
-            ledger["remaining_cents"] = remaining
+            granted = post not in ledger["posts"] and available >= RUN_CENTS
+            if granted:
+                available -= RUN_CENTS
+                ledger["posts"][post] = 1
+            ledger.update(available_cents=available, remaining_cents=remaining)
             db.execute(
                 "INSERT OR REPLACE INTO state VALUES ('apify-cycle-v2',?)", (json.dumps(ledger, separators=(",", ":")),)
             )
-        return True
+        return granted
 
     def recover(self) -> int:
         with self.connection:
@@ -514,9 +544,8 @@ class Database(BusinessDedup, ReplyStore):
             now = time.time()
             heads = dict(
                 self.connection.execute(
-                    """SELECT j.requester_id, min(j.id) FROM jobs j WHERE j.status='queued' AND j.available_at<=?
-                AND (? OR NOT EXISTS (SELECT 1 FROM jobs p WHERE p.chat_id=j.chat_id
-                  AND p.business_id=j.business_id AND p.status IN ('queued','running','ready','sending') AND p.id<j.id))
+                    f"""SELECT j.requester_id, min(j.id) FROM jobs j WHERE j.status='queued' AND j.available_at<=?
+                AND (? OR {CONVERSATION_HEAD})
                 GROUP BY j.requester_id ORDER BY min(j.id)""",
                     (now, int(parallel)),
                 )
@@ -552,10 +581,16 @@ class Database(BusinessDedup, ReplyStore):
             )
             return self._job(self.get_job(job_id))
 
-    def retry_poll_interval(self) -> float:
+    def retry_poll_interval(self, *, parallel: bool = False) -> float:
+        # An overdue row can be blocked behind its conversation head. Only a
+        # future deadline needs a timed wake. New work and freed heads signal the queue.
         now = time.time()
-        due = self.connection.execute("SELECT min(available_at) FROM jobs WHERE status='queued'").fetchone()[0]
-        return min(1.0, max(0.001, due - now)) if due is not None else 1.0
+        due = self.connection.execute(
+            f"""SELECT min(j.available_at) FROM jobs j WHERE j.status='queued'
+            AND j.available_at>? AND (? OR {CONVERSATION_HEAD})""",
+            (now, int(parallel)),
+        ).fetchone()[0]
+        return min(1.0, max(0.025, due - now)) if due is not None else 1.0
 
     def claim_ready(self) -> Job | None:
         with self.connection:
@@ -642,17 +677,44 @@ class Database(BusinessDedup, ReplyStore):
                 self._business_transition(identifier, "cancelled")
         return ids
 
-    def bind_album(self, job_id: int, digest: str) -> bool:
-        # Bind before the first send. Never silently resume against a new generation.
+    def bind_source_manifest(self, job_id: int, kinds: tuple[str, ...], identity: str = "") -> bool:
+        # Store source kinds and an ordered digest, not raw URLs or child IDs.
+        value = ",".join(kinds)
         with self.connection as db:
             return (
                 db.execute(
-                    """UPDATE jobs SET delivery_manifest=? WHERE id=? AND
-                (delivery_manifest=? OR (delivery_manifest='' AND progress=0))""",
-                    (digest, job_id, digest),
+                    """UPDATE jobs SET source_manifest=?,source_identity=CASE WHEN ?='' THEN source_identity ELSE ? END
+                    WHERE id=? AND source_manifest IN ('',?) AND (?='' OR source_identity IN ('',?))""",
+                    (value, identity, identity, job_id, value, identity, identity),
                 ).rowcount
                 == 1
             )
+
+    def bind_album(self, job_id: int, digest: str, pieces: int) -> bool:
+        # Across process restarts 'sending' becomes 'uncertain', never 'running'.
+        # Before the first receipt, running means preflight or a confirmed rejection.
+        with self.connection as db:
+            return (
+                db.execute(
+                    """UPDATE jobs SET delivery_manifest=?,delivery_pieces=? WHERE id=? AND status='running' AND (
+                (delivery_manifest=? AND delivery_pieces IN (0,?)) OR
+                (progress=0 AND NOT EXISTS(SELECT 1 FROM deliveries WHERE job_id=jobs.id)))""",
+                    (digest, pieces, job_id, digest, pieces),
+                ).rowcount
+                == 1
+            )
+
+    def delivery_confirmed(self, job_id: int) -> bool:
+        # An alternative preparation or a shortened cache is not delivery evidence.
+        return (
+            self.connection.execute(
+                """SELECT 1 FROM jobs WHERE id=? AND delivery_pieces>0 AND progress=delivery_pieces
+            AND delivery_pieces=(SELECT count(*) FROM deliveries
+                WHERE job_id=jobs.id AND piece>=0 AND piece<jobs.delivery_pieces)""",
+                (job_id,),
+            ).fetchone()
+            is not None
+        )
 
     def delivered_piece(self, job_id: int, piece: int, message_ids: list[int]) -> None:
         with self.connection:
@@ -754,7 +816,9 @@ class Database(BusinessDedup, ReplyStore):
         return {
             row[0]: row[1]
             for row in self.connection.execute(
-                "SELECT status,count(*) FROM jobs WHERE requester_id=? AND chat_id=? GROUP BY status",
+                """SELECT CASE WHEN status='failed' AND progress>0 AND progress<delivery_pieces
+                THEN 'partial' ELSE status END AS display_status, count(*) FROM jobs
+                WHERE requester_id=? AND chat_id=? GROUP BY display_status""",
                 (requester_id, chat_id),
             )
         }
@@ -831,8 +895,20 @@ class Database(BusinessDedup, ReplyStore):
                 (bundle.serialize(self.data_root), time.time(), key),
             )
 
+    def _active_generation(self, key: str) -> str:
+        row = self.connection.execute(
+            """SELECT CASE WHEN json_valid(bundle) THEN json_extract(bundle,'$.directory') END
+            FROM cache WHERE key=? AND expires_at>?""",
+            (key, time.time()),
+        ).fetchone()
+        return row[0] if row and isinstance(row[0], str) else ""
+
     def remember_delivery(self, key: str, bundle: MediaBundle) -> None:
         key = self.canonical_cache_key(key)
+        current = self._active_generation(key)
+        if current and current != f"cache/{bundle.directory.name}":
+            # A slower upload finished after the replacement generation was published.
+            return
         with self.connection:
             self.connection.execute(
                 "INSERT OR REPLACE INTO telegram_cache VALUES (?,?,?)",
@@ -848,10 +924,15 @@ class Database(BusinessDedup, ReplyStore):
             bundle = MediaBundle.deserialize(row[0], self.data_root, cache_key=key)
         except (ValueError, KeyError, TypeError):
             return None
-        if bundle.motion_pending and mode != "audio":
+        current = self._active_generation(key)
+        if current and current != f"cache/{bundle.directory.name}":
+            return None
+        if (bundle.motion_pending and mode != "audio") or (bundle.slideshow_pending and mode == "video"):
             return None
         items = tuple(part for asset in bundle.items(mode) for part in asset.parts)
-        if not items or not all(self.file_id(bot_id, key, asset.filename, asset.kind) for asset in items):
+        if not items or not all(
+            self.file_id(bot_id, key, asset.filename, asset.kind, generation=bundle.directory.name) for asset in items
+        ):
             return None
         with self.connection:
             self.connection.execute("UPDATE telegram_cache SET accessed_at=? WHERE key=?", (time.time(), key))
@@ -876,27 +957,49 @@ class Database(BusinessDedup, ReplyStore):
                 continue
         return paths
 
-    def file_id(self, bot_id: int, key: str, filename: str, kind: str) -> str | None:
+    def file_id(self, bot_id: int, key: str, filename: str, kind: str, *, generation: str | None = None) -> str | None:
         key = self.canonical_cache_key(key)
         row = self.connection.execute(
-            "SELECT file_id FROM telegram_files WHERE bot_id=? AND cache_key=? AND filename=? AND kind=?",
-            (bot_id, key, filename, kind),
+            """SELECT file_id FROM telegram_files WHERE bot_id=? AND cache_key=? AND filename=? AND kind=?
+            AND (? IS NULL OR generation=?)""",
+            (bot_id, key, filename, kind, generation, f"cache/{generation}"),
         ).fetchone()
         return row[0] if row else None
 
-    def save_file_id(self, bot_id: int, key: str, filename: str, kind: str, file_id: str) -> None:
+    def save_file_id(
+        self, bot_id: int, key: str, filename: str, kind: str, file_id: str, *, generation: str | None = None
+    ) -> None:
         key = self.canonical_cache_key(key)
+        active_generation = self._active_generation(key)
+        if generation is not None:
+            current = f"cache/{generation}"
+            if active_generation and active_generation != current:
+                return
+        else:
+            current = active_generation
+            if not current:
+                row = self.connection.execute(
+                    """SELECT CASE WHEN json_valid(bundle) THEN json_extract(bundle,'$.directory') END
+                    FROM telegram_cache WHERE key=? UNION ALL
+                    SELECT CASE WHEN json_valid(bundle) THEN json_extract(bundle,'$.directory') END
+                    FROM cache WHERE key=? LIMIT 1""",
+                    (key, key),
+                ).fetchone()
+                current = row[0] if row and isinstance(row[0], str) else ""
         with self.connection:
             self.connection.execute(
-                "INSERT OR REPLACE INTO telegram_files VALUES (?,?,?,?,?)", (bot_id, key, filename, kind, file_id)
+                """INSERT OR REPLACE INTO telegram_files(bot_id,cache_key,filename,kind,file_id,generation)
+                VALUES (?,?,?,?,?,?)""",
+                (bot_id, key, filename, kind, file_id, current),
             )
 
-    def forget_file_id(self, bot_id: int, key: str, filename: str, kind: str) -> None:
+    def forget_file_id(self, bot_id: int, key: str, filename: str, kind: str, *, generation: str | None = None) -> None:
         key = self.canonical_cache_key(key)
         with self.connection:
             self.connection.execute(
-                "DELETE FROM telegram_files WHERE bot_id=? AND cache_key=? AND filename=? AND kind=?",
-                (bot_id, key, filename, kind),
+                """DELETE FROM telegram_files WHERE bot_id=? AND cache_key=? AND filename=? AND kind=?
+                AND (? IS NULL OR generation=?)""",
+                (bot_id, key, filename, kind, generation, f"cache/{generation}"),
             )
 
     def preferences(self, scope: str, subject: int) -> dict:
@@ -1000,6 +1103,15 @@ class Database(BusinessDedup, ReplyStore):
             self.connection.execute(
                 "INSERT OR REPLACE INTO connections VALUES (?,?,?,?)", (identifier, owner_id, enabled, can_reply)
             )
+
+    def discover_connection(self, identifier: str, owner: int, enabled: bool, can_reply: bool):
+        """An API lookup fills an unknown ID; Telegram updates always take precedence."""
+        with self.connection:
+            result = self.connection.execute(
+                "INSERT INTO connections VALUES (?,?,?,?) ON CONFLICT(id) DO NOTHING",
+                (identifier, owner, enabled, can_reply),
+            )
+            return self.connection_info(identifier), bool(result.rowcount)
 
     def other_enabled_connections(self, owner_id: int, identifier: str) -> tuple[str, ...]:
         return tuple(

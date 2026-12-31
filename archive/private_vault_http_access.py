@@ -130,6 +130,9 @@ class PrivateVaultHTTPAccess:
         self._recheck = recheck
         self._all_requests = RequestLimits(capacity=30, per_minute=90, max_keys=1)
         self._owner_requests = RequestLimits(capacity=OWNER_BURST, per_minute=12)
+        # Preview misses must not consume the feed, playback or unlock budget.
+        self._preview_global = RequestLimits(capacity=24, per_minute=120, max_keys=1)
+        self._preview_owner = RequestLimits(capacity=8, per_minute=60)
         self._view_requests = RequestLimits(capacity=16, per_minute=30) if account_mode else None
         self._account_requests = RequestLimits(capacity=6, per_minute=12)
         self._settings_requests = RequestLimits(capacity=8, per_minute=12) if account_mode else None
@@ -191,7 +194,10 @@ class PrivateVaultHTTPAccess:
             and not fields
         ):
             limits = self._history_status_requests
-        delay = self._all_requests.retry_after(0) or limits.retry_after(owner_id)
+        if protocol == "threaddock.private-thumbnail.v1":
+            delay = self._preview_global.retry_after(0) or self._preview_owner.retry_after(owner_id)
+        else:
+            delay = self._all_requests.retry_after(0) or limits.retry_after(owner_id)
         if delay:
             raise web.HTTPTooManyRequests(headers={"Retry-After": str(delay)})
         body = await _read_body(request, protocol=protocol, fields=fields)

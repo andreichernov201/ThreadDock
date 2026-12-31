@@ -40,6 +40,7 @@ async def status_command(message: Message, app: Application) -> None:
         "ready": T.text("HANDLERS_COMMANDS_STATUS_PENDING"),
         "sending": T.text("HANDLERS_COMMANDS_STATUS_SENDING"),
         "done": T.text("HANDLERS_COMMANDS_STATUS_DONE"),
+        "partial": T.text("HANDLERS_COMMANDS_STATUS_PARTIAL"),
         "failed": T.text("HANDLERS_COMMANDS_STATUS_FAILED"),
         "uncertain": T.text("HANDLERS_COMMANDS_STATUS_UNCERTAIN"),
     }

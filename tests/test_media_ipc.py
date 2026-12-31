@@ -2,9 +2,11 @@
 
 import asyncio
 import hashlib
+import json
 import os
 import random
 import shutil
+import socket
 import struct
 import sys
 import unittest
@@ -197,6 +199,180 @@ class SharedAdmissionTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 for connection in connections:
                     await self.reply(connection)
                 self.assertEqual(await asyncio.gather(*requests), [self.link] * 3)
+
+
+class CachedAlbumTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.settings = replace(self.settings, media_mode="isolated", media_socket=str(self.root / "public.sock"))
+        self.worker = Server(WorkerSettings())
+        self.pipeline = MediaPipeline(self.settings, self.database, None)
+        self.server_tasks = []
+        self.addAsyncCleanup(self.close_peers)
+        self.enterContext(
+            patch.object(asyncio.get_running_loop(), "create_unix_connection", side_effect=self.socket_pair)
+        )
+        self.enterContext(patch("services.resources.sample", return_value=Pressure(free=256 * 1024**2)))
+
+    async def close_peers(self):
+        await self.worker.shutdown()
+        await asyncio.gather(*self.server_tasks, return_exceptions=True)
+
+    async def socket_pair(self, factory, path, *args, **kwargs):
+        self.assertEqual(path, self.settings.media_socket)
+        client, peer = socket.socketpair()
+        reader, writer = await asyncio.open_connection(sock=peer)
+        self.server_tasks.append(asyncio.create_task(self.worker.handle(reader, writer)))
+        return await asyncio.get_running_loop().create_connection(factory, sock=client)
+
+    async def test_cached_album_renders_later_on_the_isolated_worker_without_source_fetch(self):
+        link = "https://www.tiktok.com/@fixture/photo/1234567890"
+
+        async def album(link, directory, render, prefer, scope):
+            self.assertFalse(render.slideshow)
+            for name in ("left.jpg", "right.jpg", "track.m4a"):
+                (directory / name).write_bytes((JPEG if name.endswith(".jpg") else MP4) + name.encode())
+            return MediaBundle(
+                directory,
+                link.url,
+                "TikTok",
+                "",
+                None,
+                (Asset("left.jpg", "photo"), Asset("right.jpg", "photo")),
+                Asset("track.m4a", "audio"),
+                slideshow_pending=True,
+            )
+
+        async def render_cached(bundle, directory, render):
+            self.assertTrue(render.slideshow)
+            self.assertEqual(
+                [a.path(bundle.directory).read_bytes() for a in bundle.originals],
+                [JPEG + b"left.jpg", JPEG + b"right.jpg"],
+            )
+            self.assertEqual(bundle.audio.path(bundle.directory).read_bytes(), MP4 + b"track.m4a")
+            (directory / "rendered.mp4").write_bytes(MP4 + b"rendered")
+            return Asset("rendered.mp4", "video", 3, 32, 32), True
+
+        with (
+            patch("worker.server.LocalMedia.prepare", side_effect=album) as prepare,
+            patch("worker.server.MediaTools.slideshow_from_originals", side_effect=render_cached) as render,
+        ):
+            albums = await self.pipeline.fetch(link, render=RenderOptions(slideshow=False))
+            self.assertIsNone(albums.video)
+            self.assertEqual(len(albums.items("album")), 2)
+            render.assert_not_awaited()
+            video = await self.pipeline.fetch(link)
+            self.assertIsNotNone(video.video)
+            self.assertEqual(video.video.path(video.directory).read_bytes(), MP4 + b"rendered")
+            self.assertEqual(len(video.items("album")), 2)
+            self.assertFalse(video.slideshow_pending)
+            self.assertEqual((await self.pipeline.fetch(link)).video, video.video)
+            self.assertNotEqual(albums.directory, video.directory)
+            self.assertEqual(albums.originals[0].path(albums.directory).read_bytes(), JPEG + b"left.jpg")
+        prepare.assert_awaited_once()
+        render.assert_awaited_once()
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/ffprobe are not installed")
+    async def test_cached_jpegs_become_a_playable_video_in_source_order(self):
+        async def run(*cmd):
+            process = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            stdout, stderr = await process.communicate()
+            self.assertEqual(process.returncode, 0, stderr[-500:])
+            return stdout
+
+        async def original(link, directory, render, prefer, scope):
+            self.assertFalse(render.slideshow)
+            for name, color in (("red.jpg", "red"), ("blue.jpg", "blue")):
+                await run(
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"color=c={color}:s=36x64",
+                    "-frames:v",
+                    "1",
+                    "-threads",
+                    "1",
+                    str(directory / name),
+                )
+            # Deliberately silent source audio. No external media or service.
+            await run(
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=16000:cl=mono",
+                "-t",
+                "0.5",
+                "-c:a",
+                "aac",
+                str(directory / "track.m4a"),
+            )
+            return MediaBundle(
+                directory,
+                link.url,
+                "TikTok",
+                "",
+                None,
+                (Asset("red.jpg", "photo"), Asset("blue.jpg", "photo")),
+                Asset("track.m4a", "audio"),
+                slideshow_pending=True,
+            )
+
+        url = "https://www.tiktok.com/@fixture/photo/9876543210"
+        with patch("worker.server.LocalMedia.prepare", side_effect=original) as source:
+            await self.pipeline.fetch(url, render=RenderOptions(2, 0, slideshow=False))
+            rendered = await self.pipeline.fetch(url, render=RenderOptions(2, 0))
+            source.assert_awaited_once()
+        self.assertIsNotNone(rendered.video)
+        path = str(rendered.video.path(rendered.directory))
+        info = json.loads(
+            await run(
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,codec_type:format=duration",
+                "-of",
+                "json",
+                path,
+            )
+        )
+        self.assertEqual({s["codec_type"]: s["codec_name"] for s in info["streams"]}, {"video": "h264", "audio": "aac"})
+        self.assertAlmostEqual(float(info["format"]["duration"]), 4, delta=0.25)
+
+        async def pixel(t):
+            row = await run(
+                "ffmpeg",
+                "-v",
+                "error",
+                "-ss",
+                t,
+                "-i",
+                path,
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=1:1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-threads",
+                "1",
+                "pipe:1",
+            )
+            self.assertEqual(len(row), 3)
+            return tuple(row)
+
+        first, second = await pixel("0.3"), await pixel("2.7")
+        self.assertGreater(first[0], first[2] + 100)
+        self.assertGreater(second[2], second[0] + 100)
 
 
 @unittest.skipUnless(hasattr(asyncio, "start_unix_server"), "Requires Unix sockets")

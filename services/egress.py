@@ -43,7 +43,8 @@ def authorized_host(host: str) -> bool:
 
 
 class Gateway:
-    def __init__(self, *, restricted: bool = False):
+    def __init__(self, *, restricted: bool = False, connector=None):
+        self.connector = connector
         self.allow_host = authorized_host if restricted else None
         self.active = 0
 
@@ -62,7 +63,7 @@ class Gateway:
                 host = line[:-1].decode("ascii")
                 if self.allow_host and not self.allow_host(host):
                     return
-                remote, upstream = await SafeProxy.connect_public(host, 443)
+                remote, upstream = await (self.connector or SafeProxy.connect_public)(host, 443)
                 writer.write(b"+")
                 await writer.drain()
             async with asyncio.timeout(300):

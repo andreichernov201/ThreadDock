@@ -953,6 +953,9 @@ def create_web_app(
         from archive.private_vault_owner_erasure_http import private_vault_clear_routes
 
         app.add_routes(private_vault_clear_routes(vault_access, runtime.clear))
+        from archive.private_vault_record_erasure_http import private_vault_attachment_erasure_routes
+
+        app.add_routes(private_vault_attachment_erasure_routes(vault_access, runtime.clear))
         from archive.account_actions import routes as action_routes
         from archive.account_privacy import privacy_routes
 
@@ -1003,7 +1006,13 @@ def create_web_app(
                     "UPDATE archive_sessions SET unlocked_until=?,expires_at=? WHERE token_hash=? AND owner_id=?",
                     (min(deadline, now + owner["auto_lock"]), deadline, session["token_hash"], actor.owner_id),
                 )
-            return web.json_response({"expires": int(deadline)})
+            from archive import account_actions
+            from prototypes.private_vault.timeline_index import account_revision
+
+            options = account_actions._get(repository.db, account_actions.SETTINGS + str(actor.owner_id)) or {}
+            return web.json_response(
+                {"expires": int(deadline), **account_revision(runtime.db, actor.owner_id, options.get("ordinary"), now)}
+            )
 
         @routes.post("/api/private-vault/v2/account")
         async def account(request):

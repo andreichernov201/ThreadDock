@@ -129,3 +129,57 @@ test("equal-second feed uses Telegram update order across the combined display c
     assert.deepEqual(matchingEvents(data.events, { mode: "view_once" }).map(e => e.id), ["1", "0", "2"]);
     assert.equal(data.events[0].kind, "reply_media");
 });
+
+test("full statistics do not stop at the old 32768 limit", () => {
+    const expectedSizes = new Set([32767, 32768, 32769, 50000, 100000]);
+    const stats = metricIndex();
+    let rows = [], events = [], gallery = [];
+    function flush() {
+        const groups = new Map(rows.map(v => [v.id, { versions: [v] }]));
+        assert.equal(stats.collect({ groups, events, gallery }, t + 300), true);
+        rows = []; events = []; gallery = [];
+    }
+    let outgoing = 0, edits = 0, photos = 0;
+    for (let i = 1; i <= 100000; i++) {
+        const v = version(i, t, i % 2 === 0, "synthetic", 1 + Number(i % 3 === 0));
+        rows.push(v);
+        outgoing += Number(v.outgoing);
+        if (i % 3 === 0) {
+            edits++;
+            events.push({ id: "edit:" + i, group_id: v.id, category: "edited", kind: "edited", chat: 17, occurred_at: t });
+        }
+        if (i % 2 === 0) {
+            photos++;
+            gallery.push({ version: v, attachment: { attachment_id: "photo:" + i, kind: "photo" }, available: true });
+        }
+        if (rows.length >= 1000 || expectedSizes.has(i)) flush();
+        if (expectedSizes.has(i)) {
+            const index = stats.result(true);
+            const report = metrics(index, filter, new Map(), now);
+            assert.equal(index.messages.size, i);
+            assert.equal(report.current.total, i);
+            assert.equal(report.current.outgoing, outgoing);
+            assert.equal(report.current.incoming, i - outgoing);
+            assert.equal(report.current.events, edits);
+            assert.equal(report.content.media.get("photo"), photos);
+        }
+    }
+});
+
+test("deletion keeps its update order while displaying a prior revision", () => {
+    const original = version(1, t, false, "before", 1);
+    function revision(id, update, deleted) {
+        return timelineVersion({ vault_id: "8f21c6ff32e447099cd605813a6852aa", record_id: String(update), expires_at: null }, {
+            connection_id: "example", source_chat_id: 17, telegram_id: id, sent_at: t,
+            changed_at: t + 10, title: "Synthetic chat", outgoing: false,
+            edited_update: !deleted, deleted_update: deleted, captured_from_reply: false, update_id: update,
+            payload: { body: "", media: [], protected: false, ephemeral: false, temporary_kind: null },
+        }).view;
+    }
+    const deletion = revision(1, 100, true), edit = revision(2, 99, false);
+    const data = archiveData({ snapshot: () => [{ id: "a", versions: [deletion, original] }, { id: "b", versions: [edit] }],
+        events: () => [{ id: "delete", group_id: "a", occurred_at: t + 10, kind: "deleted", version: deletion },
+            { id: "edit", group_id: "b", occurred_at: t + 10, kind: "edited", version: edit }] });
+    assert.deepEqual(data.events.map(row => row.id), ["delete", "edit"]);
+    assert.equal(data.events[0].version, original);
+});

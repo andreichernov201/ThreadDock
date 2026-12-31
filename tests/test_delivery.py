@@ -94,7 +94,7 @@ class DeliveryTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def test_cached_video_does_not_require_local_file(self):
         job, bundle = self.job(), self.bundle()
         (bundle.directory / "video.mp4").unlink()
-        self.database.save_file_id(123, job.cache_key, "video.mp4", "video", "cached")
+        self.database.save_file_id(123, job.cache_key, "video.mp4", "video", "cached", generation=bundle.directory.name)
         await self.delivery.deliver(job, bundle)
         self.assertEqual(self.bot.send_video.call_args.kwargs["video"], "cached")
         self.assertEqual(self.bot.send_video.call_args.kwargs["request_timeout"], 60)
@@ -104,14 +104,16 @@ class DeliveryTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         for asset in bundle.originals:
             with asset.path(bundle.directory).open("wb") as stream:
                 stream.truncate(8 * 1024**2)
-        self.database.save_file_id(123, job.cache_key, bundle.originals[0].filename, "document", "cached")
+        self.database.save_file_id(
+            123, job.cache_key, bundle.originals[0].filename, "document", "cached", generation=bundle.directory.name
+        )
         self.bot.send_media_group.return_value = [sent(i + 1, "document") for i in range(3)]
         await self.delivery.deliver(job, bundle)
         self.assertEqual(self.bot.send_media_group.await_args.kwargs["request_timeout"], 84)
 
     async def test_stale_file_retry_recomputes_remaining_time(self):
         job, bundle = self.job(), self.bundle()
-        self.database.save_file_id(123, job.cache_key, "video.mp4", "video", "stale")
+        self.database.save_file_id(123, job.cache_key, "video.mp4", "video", "stale", generation=bundle.directory.name)
         with bundle.video.path(bundle.directory).open("wb") as stream:
             stream.truncate(32 * 1024**2)
 
@@ -133,7 +135,9 @@ class DeliveryTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_file_id_retries_from_disk(self):
         job, bundle = self.job(), self.bundle()
-        self.database.save_file_id(123, job.cache_key, "video.mp4", "video", "expired")
+        self.database.save_file_id(
+            123, job.cache_key, "video.mp4", "video", "expired", generation=bundle.directory.name
+        )
         self.bot.send_video.side_effect = [
             TelegramBadRequest(method=SendVideo(chat_id=10, video="expired"), message="wrong file identifier"),
             sent(),
@@ -144,7 +148,9 @@ class DeliveryTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def test_permission_revoked_during_cached_send_prevents_fallback_upload(self):
         self.database.set_group(-123, True)
         job, bundle = self.job(chat_id=-123), self.bundle()
-        self.database.save_file_id(123, job.cache_key, "video.mp4", "video", "expired")
+        self.database.save_file_id(
+            123, job.cache_key, "video.mp4", "video", "expired", generation=bundle.directory.name
+        )
 
         async def reject(**options):
             self.database.set_group(-123, False)
@@ -279,3 +285,50 @@ class DeliveryTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.bot.send_media_group.return_value = [sent(11, "document"), sent(12, "document")]
         await self.delivery.deliver(job, replace(self.bundle(photos=2), has_audio=False))
         self.bot.send_message.assert_not_awaited()
+
+    async def test_first_explicit_rejection_rebinds_after_eviction(self):
+        job, old = self.job(mode="photos"), self.bundle(photos=2)
+        for part in old.originals:
+            self.database.save_file_id(
+                123, job.cache_key, part.filename, part.kind, "stale", generation=old.directory.name
+            )
+            part.path(old.directory).unlink()
+        self.bot.send_media_group.side_effect = TelegramBadRequest(method=None, message="wrong file identifier")
+        with self.assertRaises(MissingAsset):
+            await self.delivery.deliver(job, old)
+        row = self.database.get_job(job.id)
+        self.assertEqual((row["status"], row["progress"]), ("running", 0))
+        binding = row["delivery_manifest"]
+        new_dir = old.directory.parent / "fresh"
+        new_dir.mkdir()
+        fresh = replace(old, directory=new_dir)
+        for part in fresh.originals:
+            part.path(new_dir).write_bytes(b"fixture")
+        self.bot.send_media_group.side_effect = None
+        self.bot.send_media_group.return_value = [sent(1, "document"), sent(2, "document")]
+        await self.delivery.deliver(job, fresh)
+        row = self.database.get_job(job.id)
+        self.assertNotEqual(row["delivery_manifest"], binding)
+        self.assertTrue(self.database.delivery_confirmed(job.id))
+        self.assertEqual(self.bot.send_media_group.await_count, 2)
+
+    async def test_uncertain_first_send_cannot_rebind(self):
+        job = self.job(mode="photos")
+        self.assertTrue(self.database.bind_album(job.id, "old", 2))
+        self.database.status(job.id, "sending")
+        self.database.recover()
+        self.assertFalse(self.database.bind_album(job.id, "new", 1))
+        self.assertIsNone(self.database.claim())
+
+    async def test_mixed_album_splits_documents_and_keeps_source_order(self):
+        from services.delivery import album_pieces
+
+        assets = tuple(
+            Asset(f"item-{i}", kind)
+            for i, kind in enumerate(("photo", "video", "document", "document", "photo", "audio", "audio", "document"))
+        )
+        self.assertEqual(
+            [tuple(a.kind for a in piece) for piece in album_pieces(assets)],
+            [("photo", "video"), ("document", "document"), ("photo",), ("audio", "audio"), ("document",)],
+        )
+        self.assertEqual(tuple(a for group in album_pieces(assets) for a in group), assets)

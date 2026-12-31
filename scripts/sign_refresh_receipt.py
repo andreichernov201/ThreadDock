@@ -1,12 +1,12 @@
-"""Sign an operator-verified raw protected refresh report locally on the Mac."""
+"""Sign an operator-verified raw protected refresh report on the independent operator computer."""
 
 import argparse
 import json
 import subprocess
-import sys
 import time
 from pathlib import Path
 
+from scripts.operator_storage import require_encrypted_home
 from scripts.sign_maintenance_receipt import _file, _private, _publish_receipt
 from scripts.verify_maintenance_receipt import RefreshPins, _unique, refresh_record
 
@@ -29,26 +29,11 @@ def main():
     )
     args = parser.parse_args()
     try:
-        home = Path.home().resolve(strict=True)
         _private(args.report.parent)
         _private(args.destination.parent)
-        if (
-            sys.platform != "darwin"
-            or args.report == args.signer
-            or not all(
-                path.is_relative_to(home) and path.stat().st_dev == home.stat().st_dev
-                for path in (args.report, args.signer, args.destination.parent)
-            )
-            or home.stat().st_dev != Path("/System/Volumes/Data").stat().st_dev
-            or not subprocess.run(
-                ["/usr/bin/fdesetup", "status"],
-                capture_output=True,
-                check=True,
-                timeout=15,
-                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
-            ).stdout.startswith(b"FileVault is On.")
-        ):
-            raise ValueError("FileVault-protected Mac local inputs required")
+        if args.report == args.signer:
+            raise ValueError("Use a separate operator signing key")
+        require_encrypted_home(args.report, args.signer, args.destination.parent)
         with _file(args.signer):
             pass
         with _file(args.report) as report:

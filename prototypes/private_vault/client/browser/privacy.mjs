@@ -24,7 +24,7 @@ const words = {
   },
 };
 
-export function mountPrivacy(el, { run, accessLost, login, state, locale, end, report, openSettings, confirmOrdinary, modeChanged, preference }) {
+export function mountPrivacy(el, { run, accessLost, login, state, locale, end, report, openSettings, confirmOrdinary, modeChanged, preference, purgeStats }) {
   const button = (id) => {
     const node = document.createElement("button");
     node.id = "privacy-" + id;
@@ -77,6 +77,7 @@ export function mountPrivacy(el, { run, accessLost, login, state, locale, end, r
   el("account-controls").append(actions.fields, actions.group, preferences, management);
   el("account-controls").after(dialog);
   let token;
+  let previous;
   const t = () => words[locale()];
   function request(action, fields, signal) {
     const session = login().session;
@@ -103,21 +104,34 @@ export function mountPrivacy(el, { run, accessLost, login, state, locale, end, r
     });
   }
   chats.onclick = () => list.childElementCount ? list.replaceChildren() : update();
-  remove.onclick = () => run(async (signal) => {
-    const plan = await request("prepare", {}, signal);
-    signal.throwIfAborted();
-    token = plan.confirmation;
-    dialog.showModal();
-  }, "ERASE_FAILED");
+  remove.onclick = () => {
+    const status = el("vault-status");
+    previous = { result: status.dataset.result, text: status.textContent };
+    return run(async (signal) => {
+      const plan = await request("prepare", {}, signal);
+      signal.throwIfAborted();
+      token = plan.confirmation;
+      dialog.showModal();
+    }, "ERASE_FAILED");
+  };
   cancel.onclick = () => dialog.close();
-  dialog.onclose = () => { token = undefined; };
+  dialog.onclose = () => {
+    token = undefined;
+    if (!previous) return;
+    const status = el("vault-status");
+    status.dataset.result = previous.result;
+    status.textContent = previous.text;
+    previous = undefined;
+  };
   approve.onclick = () => run(async (signal) => {
     const confirmation = token, current = state();
+    previous = undefined;
     dialog.close();
     if (!confirmation) throw new Error();
     const result = await request("confirm", { confirmation, action: "delete-account" }, signal);
     signal.throwIfAborted();
     if (!result.deleted) throw new Error();
+    await purgeStats?.();
     end();
     const status = el("vault-status");
     status.dataset.result = "deleted";
@@ -143,7 +157,7 @@ export function mountPrivacy(el, { run, accessLost, login, state, locale, end, r
     clear() {
       actions.clear();
       list.replaceChildren();
-      token = undefined;
+      token = previous = undefined;
       dialog.close();
     },
     render(phase, busy) {

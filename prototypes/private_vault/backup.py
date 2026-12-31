@@ -33,7 +33,7 @@ from prototypes.private_vault.attachment_store import CiphertextFiles, StoredAtt
 from prototypes.private_vault.author_policy import AuthorCheckpoint, AuthorExclusion, AuthorLedger
 from prototypes.private_vault.owner_erasure import AppliedVaultReset, has_owner_reset_reservation, require_vault_floor
 from prototypes.private_vault.record_erasure import OwnerRecordErasure, require_record_erasures
-from prototypes.private_vault.sqlite_store import EXPERIMENT_SCHEMA
+from prototypes.private_vault.sqlite_store import EXPERIMENT_SCHEMA, LEGACY_SCHEMA
 
 FORMAT = "threaddock.private-vault.snapshot.v1"
 MANIFEST = "inventory.json"
@@ -135,14 +135,14 @@ def _schema(db: sqlite3.Connection) -> tuple[tuple, ...]:
 
 
 @cache
-def _prototype_schema() -> tuple[tuple, ...]:
+def _prototype_schema(*, legacy: bool = False) -> tuple[tuple, ...]:
     with closing(sqlite3.connect(":memory:")) as db:
-        db.executescript(EXPERIMENT_SCHEMA)
+        db.executescript(LEGACY_SCHEMA if legacy else EXPERIMENT_SCHEMA)
         return _schema(db)
 
 
 def _require_prototype(db: sqlite3.Connection) -> None:
-    if _schema(db) != _prototype_schema():
+    if _schema(db) not in (_prototype_schema(), _prototype_schema(legacy=True)):
         raise VaultBackupError("Only the experimental private-vault SQLite schema can be copied")
 
 
@@ -163,6 +163,11 @@ def _inventory(db: sqlite3.Connection) -> VaultInventory:
     ).fetchone():
         raise VaultBackupError("Private vault SQLite checks failed")
 
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='private_vault_page_order'").fetchone():
+        from prototypes.private_vault.timeline_index import consistent
+
+        if not consistent(db):
+            raise VaultBackupError("Private vault timeline index differs from its records")
     if db.execute("SELECT 1 FROM private_vault_hidden_cleanup LIMIT 1").fetchone():
         raise VaultBackupError("Private vault has an unfinished hidden attachment expiry")
 
@@ -378,15 +383,21 @@ def _verify_author_history(db: sqlite3.Connection, evidence: ErasureEvidence, au
         raise VaultBackupError("Private author history requires its verified checkpoint and routing key")
     if witness:
         evidence.require_marker(db)
-        try:
-            require_record_erasures(db, evidence.record_erasures)
-        except ValueError:
-            raise VaultBackupError("Private record erasure differs from the independent witness") from None
+        retired = set()
         try:
             for reset in evidence.vault_resets:
                 require_vault_floor(db, reset, author_key=author_key, verify_rows=True)
+                if (
+                    db.execute("SELECT 1 FROM private_vaults WHERE vault_id=?", (reset.selection.vault_id,)).fetchone()
+                    is None
+                ):
+                    retired.add(reset.selection.vault_id)
         except ValueError:
             raise VaultBackupError("A cleared vault generation differs from the independent witness") from None
+        try:
+            require_record_erasures(db, evidence.record_erasures, retired=frozenset(retired))
+        except ValueError:
+            raise VaultBackupError("Private record erasure differs from the independent witness") from None
     elif db.execute("SELECT 1 FROM private_vault_erasure_applied LIMIT 1").fetchone():
         raise VaultBackupError("A managed archive cannot use an older erasure protocol")
 

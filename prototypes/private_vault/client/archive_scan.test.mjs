@@ -59,3 +59,14 @@ test("owner scan reserves a full page within its 6 MiB bound and paired view rem
   assert.equal(timelineWindowFull(ACCOUNT_TIMELINE_WINDOW_PAGES, 0, true), true);
   assert.equal(timelineWindowFull(8, 0, false), true);
 });
+
+test("more than 768 pages are counted to genuine end of history", async () => {
+  let index = 0, windows = 0, count = 0;
+  const view = { next: async () => ({ status: "loaded", more: ++index < 1000, windowFull: index % 8 === 0 }),
+    nextWindow: () => { windows++; return true; } };
+  const result = await scanArchive(view, { pace, signal: new AbortController().signal,
+    mode: "stats", step: () => { count++; } });
+  assert.equal(result.incomplete, false);
+  assert.equal(count, 1000);
+  assert.equal(windows, 124);
+});

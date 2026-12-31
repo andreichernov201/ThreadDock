@@ -489,3 +489,48 @@ class NativePairedMediaIngressTests(PairedMediaFixture):
         self.assertEqual(raw[4 + size :], self.source.data)
         self.assert_no_trace()
         self.assert_no_plaintext("Paired text remains capturable")
+
+
+class TransferBudgetTests(PairedMediaFixture):
+    async def test_stalled_read_restarts_before_publish_and_never_joins_partial_bytes(self):
+        self.adapter._timeout = 0.1
+        await self.connect(20)
+
+        async def stall_once():
+            self.source.after_first = None
+            await asyncio.Event().wait()
+
+        self.source.after_first = stall_once
+        await self.feed(1, "business_message", self.video())
+        await self.feed(1, "business_message", self.video())
+        self.assert_counts(1, 1)
+        self.assertEqual(self.source.closed, 2)
+        self.assert_no_trace()
+
+    async def test_live_voice_exceeding_old_fixed_deadline(self):
+        self.max_bytes = self.quota_bytes = 4 << 20
+        self.adapter = self.build_adapter()
+        self.adapter._timeout = 0.15
+        await self.connect(20)
+        size = 3 * 1024 * 1024
+
+        async def progress(file_id, *, size):
+            self.assertEqual(file_id, FILE_ID)
+            for _ in range(size // CHUNK_BYTES):
+                await asyncio.sleep(0.01)
+                yield bytes(CHUNK_BYTES)
+
+        item = self.video(message_id=3, file_size=size)
+        del item["video"]
+        item["voice"] = {
+            "duration": 780,
+            "file_id": FILE_ID,
+            "file_unique_id": FILE_UNIQUE_ID,
+            "file_size": size,
+            "mime_type": "audio/ogg",
+        }
+        with patch.object(self.source, "stream", progress):
+            await self.feed(1, "business_message", item)
+            await self.feed(1, "business_message", item)
+        self.assert_counts(1, 1)
+        self.assert_no_trace()

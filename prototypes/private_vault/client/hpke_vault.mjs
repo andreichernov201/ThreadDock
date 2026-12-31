@@ -1,7 +1,7 @@
 import { Aes128Gcm, CipherSuite, DhkemX25519HkdfSha256, HkdfSha256 } from "@hpke/core";
 import { PAIRED_PROOF_BYTES, pairedProofAnswer, pairedProofInfo } from "./paired_proof_wire.mjs";
-import { challengeAnswer, challengeRef, challengeSealInfo, recordCapture, recordSealInfo } from "./vault_format.mjs";
-import { ciphertextBytes, parseEnvelope, publicKeyFingerprint } from "./vault_wire.mjs";
+import { challengeAnswer, challengeRef, challengeSealInfo, recordCapture, recordSealInfo, validRecordRef } from "./vault_format.mjs";
+import { ciphertextBytes, parseEnvelope, publicKeyFingerprint, sealInfo, hasFields } from "./vault_wire.mjs";
 
 const suite = new CipherSuite({ kem: new DhkemX25519HkdfSha256(), kdf: new HkdfSha256(), aead: new Aes128Gcm() });
 const magic = new TextEncoder().encode("TDHPKE\x01");
@@ -89,4 +89,21 @@ export async function readHpkeMessage({ keyPair, ciphertext, expected, ownerId }
   } catch {
     throw new Error("Cannot open private vault record");
   }
+}
+
+export const THUMBNAIL_FORMAT = "threaddock.private-thumbnail.v1";
+export const THUMBNAIL_BYTES = 16 * 1024;
+export async function readHpkeThumbnail({ keyPair, ciphertext, parentRef, attachmentRef, ownerId }) {
+  const fingerprint = await publicKeyFingerprint(await publicRecordKey(keyPair.publicKey));
+  if (!Number.isSafeInteger(ownerId) || ownerId < 1 || !validRecordRef(parentRef) || !validRecordRef(attachmentRef) ||
+    parentRef.recipient_fingerprint !== fingerprint || parentRef.record_id === attachmentRef.record_id ||
+    ["vault_id", "key_epoch", "consent_epoch", "expires_at"].some(name => parentRef[name] !== attachmentRef[name])) throw new Error();
+  const info = sealInfo(THUMBNAIL_FORMAT, [ownerId, parentRef.vault_id, parentRef.record_id,
+    attachmentRef.record_id, parentRef.key_epoch, parentRef.consent_epoch, fingerprint, parentRef.expires_at]);
+  const value = await openEnvelope(keyPair.privateKey, ciphertext, THUMBNAIL_BYTES, info);
+  if (!hasFields(value, ["format", "mime", "data"]) || value.format !== THUMBNAIL_FORMAT || value.mime !== "image/jpeg" ||
+    typeof value.data !== "string" || value.data.length > THUMBNAIL_BYTES || !/^[A-Za-z0-9+/]+={0,2}$/.test(value.data)) throw new Error();
+  const bytes = Uint8Array.from(atob(value.data), c => c.charCodeAt(0));
+  if (bytes.length < 4 || bytes[0] !== 255 || bytes[1] !== 216 || bytes.at(-2) !== 255 || bytes.at(-1) !== 217) throw new Error();
+  return new Blob([bytes], { type: "image/jpeg" });
 }

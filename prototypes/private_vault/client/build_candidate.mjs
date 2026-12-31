@@ -57,6 +57,7 @@ const MODULES = [
     "envelope.mjs",
     "hpke_vault.mjs",
     "ordinary_history.mjs",
+    "stats_cache.mjs",
     "paired_http.mjs",
     "paired_proof.mjs",
     "paired_proof_wire.mjs",

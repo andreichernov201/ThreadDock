@@ -34,7 +34,7 @@ sudo cat /var/lib/threaddock-monitor/threaddock.prom
 Проверка опирается на Docker healthcheck, не пытается запускать
 или перезапускать контейнеры.
 
-Пример drop-in для изолированного стенда и существующего читателя
+Пример drop-in для защищённого профиля и существующего читателя
 текстовых метрик (пользователь читателя входит в отдельную группу
 `threaddock-metrics`):
 
@@ -42,7 +42,7 @@ sudo cat /var/lib/threaddock-monitor/threaddock.prom
 [Service]
 Group=threaddock-metrics
 ExecStart=
-ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/threaddock-collect-metrics.py --project threaddock-isolated-candidate --worker media --worker preview --worker egress --output /var/lib/threaddock-monitor/threaddock.prom
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/threaddock-collect-metrics.py --project threaddock-protected --worker media --worker preview --worker egress --details --output /var/lib/threaddock-monitor/threaddock.prom
 ```
 
 Редактируйте через `sudo systemctl edit threaddock-monitor.service`.
@@ -87,13 +87,18 @@ HTTPS-адрес Mini App без авторизации; он не доказы�
 
 Контроль копий включается отдельно: добавьте
 `--receipts /var/lib/threaddock-monitor/receipts` в ту же строку ExecStart.
-Создайте каталог root:root с правами 0700. Коллектор читает только два
-небольших файла; каждый содержит одну строку с UNIX-временем в секундах:
+Создайте каталог root:root с правами 0700. Коллектор читает небольшие файлы, каждый содержит одну строку с UNIX-временем в секундах:
 
 - `backup_snapshot`: время **создания** проверенной копии на другом
   носителе. Повторная отправка старого файла не делает копию новой.
 - `restore_verified`: время завершения последней независимой проверки
   восстановления, а не создания, отправки или проверки размера копии.
+- `vault_integrity_verified`: необязательная отметка успешного
+  `python -B -m scripts.check_vault_integrity /path/to/private-vault/archive`.
+  Запускайте проверку отдельно от частого сбора, например на подготовленной
+  копии. Для сверки хешей добавьте `--hashes`. Проверка читает метаданные и
+  шифротекст, не удаляет объекты и не расшифровывает сообщения. Таймер
+  мониторинга не запускает эту полную сверку.
 
 Оператор обновляет эти записи атомарной заменой файлов с правами 0600
 только после проверки, опираясь на независимый журнал. Не указывайте
@@ -128,7 +133,20 @@ ssh "$MONITOR_HOST" cat /var/lib/threaddock-monitor/threaddock.prom | python3 -m
 расследуйте отдельно. Удалять записи вручную нельзя.
 
 Для каждого выбранного воркера показываются healthcheck, память и доля
-времени ожидания CPU за 10 секунд (PSI при наличии cgroup v2). Для управления
+времени ожидания CPU за 10 секунд (PSI при наличии cgroup v2). С `--details`
+видны коммит Core, этапы загрузки и причины выбора VPS или ПК. Детали
+воркера обновляются раз в 10 секунд при `--diagnostics`. Счётчики этапов и
+маршрутов охватывают последние 128 наблюдений, а не весь срок работы.
+Отдельно показаны свободные каналы ПК и взятые им задачи. Отсутствие
+каналов не считается аварией, VPS продолжает обработку.
+
+При обычном сборе отдельно видны ожидающие и недоступные вложения Vault,
+а также суммарное число ошибок сохранения. Сбор не перечитывает объекты.
+Расход Apify берётся из последнего ответа сервиса по аккаунту, вместе с
+временем сверки. Это не сумма резервов ThreadDock и не счёт за один Actor.
+Если сервис ещё не подтвердил расход, фактическое значение не показывается.
+
+Для управления
 домашним узлом на самом ПК используйте `python3 -m ops.panel --local-node status`,
 `--local-node pause` и `--local-node resume`. Команды обращаются только к
 локальному unit и требуют обычных прав systemd.

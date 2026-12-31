@@ -2,10 +2,12 @@
 
 import asyncio
 import hashlib
+import re
 import uuid
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from config import Settings
@@ -18,6 +20,7 @@ from services.chat_tools import conversion_wire
 from services.cookies import remote_profile
 from services.links import VideoLink
 from services.preview import PREVIEW_BYTES, VIDEO_FORMATS
+from services.scratch_capacity import ScratchCapacity
 
 if TYPE_CHECKING:
     from services.chat_tools.conversion import ConversionRequest
@@ -51,7 +54,9 @@ async def connect(socket: str, attempt: str, profile: str):
 
 
 class RemoteMedia:
-    def __init__(self, settings: Settings, profile: str = "", *, admission: asyncio.BoundedSemaphore | None = None):
+    def __init__(
+        self, settings: Settings, profile: str = "", *, admission: asyncio.BoundedSemaphore | None = None, scratch=None
+    ):
         if profile and (not settings.media_auth_socket or profile != remote_profile(settings.media_auth_profile)):
             raise MediaError(T.text("SERVICES_DELIVERY_PERMISSION_REVOKED"), code="permission_revoked")
         self.socket = settings.media_auth_socket if profile else settings.media_socket
@@ -61,6 +66,7 @@ class RemoteMedia:
         self.limits = {key: getattr(settings, key) for key in wire.LIMITS}
         self.public_prepare_source_bytes = settings.public_prepare_source_bytes
         self.timeout = settings.request_timeout
+        self.scratch = scratch or ScratchCapacity(settings.effective_media_min_free_bytes)
         self.admission = admission
 
     async def _connect(self, attempt: str, op: str = "prepare"):
@@ -80,7 +86,7 @@ class RemoteMedia:
         raise ConnectionError
 
     @classmethod
-    def offline_preview(cls, settings: Settings, *, admission: asyncio.BoundedSemaphore | None = None):
+    def offline_preview(cls, settings: Settings, *, admission: asyncio.BoundedSemaphore | None = None, scratch=None):
         client = cls(settings, admission=admission)
         client.profile = wire.OFFLINE
         client.socket = settings.preview_socket
@@ -88,7 +94,7 @@ class RemoteMedia:
         return client
 
     @classmethod
-    def offline_chat_tools(cls, settings: Settings, *, admission: asyncio.BoundedSemaphore | None = None):
+    def offline_chat_tools(cls, settings: Settings, *, admission: asyncio.BoundedSemaphore | None = None, scratch=None):
         client = cls(settings, admission=admission)
         client.profile = wire.OFFLINE_CHAT
         client.socket = settings.chat_tools_socket
@@ -96,7 +102,9 @@ class RemoteMedia:
         return client
 
     @asynccontextmanager
-    async def _request(self, op: str, request: dict, source: Path | None = None, *, reserve=None, manifest=None):
+    async def _request(
+        self, op: str, request: dict, source: Path | None = None, *, reserve=None, manifest=None, album_files=None
+    ):
         if (self.profile == wire.OFFLINE and op != "preview") or (
             (self.profile == wire.OFFLINE_CHAT) != (op in wire.CHAT_OPERATIONS)
         ):
@@ -128,31 +136,51 @@ class RemoteMedia:
                         writer, attempt, op, {"budget_ms": remaining, "limits": self.limits, "params": request}
                     )
                     pending = source
+                    saw_manifest = False
                     while True:
                         _, kind, body = await wire.receive(reader, attempt)
                         if kind == "heartbeat":
                             wire.fields(body)
                             continue
                         if kind == "manifest":
-                            wire.fields(body, "kinds")
+                            wire.fields(body, "kinds", *(("identity",) if "identity" in body else ()))
+                            identity = body.get("identity", "")
+                            wire.check(
+                                type(identity) is str and (not identity or re.fullmatch(r"[a-f0-9]{64}", identity))
+                            )
                             kinds = body["kinds"]
-                            wire.check(reserve is not None and manifest is not None and not manifest)
+                            wire.check(reserve is not None and manifest is not None and not saw_manifest)
                             wire.check(type(kinds) is list and 0 < len(kinds) <= self.limits["max_photos"])
                             wire.check(all(k in ("Image", "Video") for k in kinds))
-                            manifest.extend("video" if k == "Video" else "photo" for k in kinds)
+                            manifest.observe(tuple("video" if k == "Video" else "photo" for k in kinds), identity)
+                            saw_manifest = True
                             continue
                         if kind == "reserve":
                             wire.check(reserve is not None and request.get("apify") is True)
-                            wire.fields(body, "url", "start", "end", "remaining_cents")
+                            observation = ("account_usage_microusd", "observed_at") if "observed_at" in body else ()
+                            wire.fields(body, "url", "start", "end", "remaining_cents", *observation)
                             url = wire.string(body["url"], 256)
                             canonical = apify_link(url, shares=False)
                             original = request["url"]
                             wire.check(
                                 canonical and canonical.url == url and (original == url or "/share/" in original)
                             )
-                            reserve(post_code(url), body["start"], body["end"], body["remaining_cents"])
+                            reserve(
+                                post_code(url),
+                                body["start"],
+                                body["end"],
+                                body["remaining_cents"],
+                                *(wire.integer(body[key], 2**64 - 1) for key in observation),
+                            )
                             reserve = None
                             await wire.send(writer, attempt, "reserved", {})
+                            continue
+                        if kind == "upload_album":
+                            wire.fields(body)
+                            wire.check(op == "slideshow" and not self.profile and album_files is not None)
+                            for path, size in album_files:
+                                await wire.send_file(writer, path, size, private=True)
+                            album_files = None
                             continue
                         if kind == "upload":
                             wire.fields(body)
@@ -178,7 +206,7 @@ class RemoteMedia:
                                 retryable=wire.flag(body["retryable"]),
                                 retry_after=wire.number(delay, maximum) if delay is not None else None,
                             )
-                        wire.check(kind == "result" and pending is None and reserve is None)
+                        wire.check(kind == "result" and pending is None and reserve is None and album_files is None)
                         yield reader, body
                         async with asyncio.timeout(wire.IDLE):
                             wire.check(not await reader.read(1))
@@ -191,6 +219,12 @@ class RemoteMedia:
             raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="worker_unavailable", retryable=True) from exc
         except (ValueError, TypeError, RecursionError, OverflowError) as exc:
             raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="invalid_output") from exc
+
+    async def _receive_outputs(self, reader, directory, files):
+        with self.scratch.claim(directory, sum(size for _, size in files)) as received:
+            for path, size in files:
+                await wire.receive_file(reader, path, size, output=True)
+                received(size)
 
     async def resolve(self, link: VideoLink, *, apify=False) -> VideoLink:
         params = {"url": link.url}
@@ -219,6 +253,8 @@ class RemoteMedia:
             "live_limit": render.live_limit,
             "prefer_tiktok_page": prefer_tiktok_page,
         }
+        if not render.slideshow:
+            params["slideshow"] = False
         if reserve is not None:
             params["apify"] = True
         if not self.profile and self.public_prepare_source_bytes > self.limits["max_download_bytes"]:
@@ -227,9 +263,25 @@ class RemoteMedia:
             "prepare", params, **({"reserve": reserve, "manifest": manifest} if reserve else {})
         ) as (reader, body):
             bundle, files = wire.decode_bundle(body, self.limits, link, directory)
-            for path, size in files:
-                await wire.receive_file(reader, path, size, output=True)
+            await self._receive_outputs(reader, directory, files)
             return bundle
+
+    async def slideshow_from_originals(
+        self, bundle: MediaBundle, directory: Path, render: RenderOptions
+    ) -> tuple[Asset, bool]:
+        wire.check(not self.profile and bundle.platform == "TikTok" and bundle.originals)
+        encoded, paths = wire.encode_bundle(bundle, SimpleNamespace(**self.limits))
+        files = [(path, size) for path, (_, size) in zip(paths, encoded["files"], strict=True)]
+        wire.check(sum(size for _, size in files) <= 2 * self.limits["max_download_bytes"])
+        params = {"album": encoded, "photo_seconds": render.photo_seconds, "live_limit": render.live_limit}
+        async with self._request("slideshow", params, album_files=files) as (reader, body):
+            # The worker may return only the derived video; original files stay untouched.
+            result, bodies = wire.decode_bundle(body, self.limits, VideoLink("", "TikTok"), directory)
+            wire.check(
+                result.video and len(result.assets) == len(bodies) == 1 and not result.media and not result.originals
+            )
+            await self._receive_outputs(reader, directory, bodies)
+            return result.video, result.has_audio
 
     async def extract_audio(self, source: Path, directory: Path) -> Asset | None:
         async with self._request("audio", {}, source) as (reader, body):
@@ -241,7 +293,7 @@ class RemoteMedia:
                 wire.number(body["duration"], self.limits["max_duration"] + 1),
                 **labels,
             )
-            await wire.receive_file(reader, audio.path(directory), size, output=True)
+            await self._receive_outputs(reader, directory, [(audio.path(directory), size)])
             return audio
 
     async def preview(self, source: Path, mime_type: str) -> bytes:

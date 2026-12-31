@@ -1,5 +1,3 @@
-const scanPageLimit = 768;
-
 function delay(milliseconds, signal) {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
@@ -46,9 +44,9 @@ export async function archivePage(model, pace, signal) {
 }
 
 export async function scanArchive(model, {
-  pace, signal, step, mode, budget = scanPageLimit,
+  pace, signal, step, mode, budget = Infinity,
 }) {
-  for (let index = 0; index < Math.min(budget, scanPageLimit); index++) {
+  for (let index = 0; index < budget; index++) {
     const page = await archivePage(model, pace, signal);
     if (page.status !== "loaded") return { page, incomplete: true };
     const stop = step(page, index);

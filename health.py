@@ -3,8 +3,11 @@
 import argparse
 import json
 import math
+import re
+import shutil
 import sqlite3
 import time
+import tomllib
 from contextlib import closing
 from pathlib import Path
 
@@ -29,6 +32,7 @@ def archive_pressure(directory: Path) -> list[str]:
     from archive.private_vault_retention import HiddenContextBudget
 
     limits = HiddenContextBudget()
+    attachments = []
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as vault:
             row = vault.execute("""
@@ -39,11 +43,22 @@ def archive_pressure(directory: Path) -> list[str]:
                     ) GROUP BY vault_id
                 )
             """).fetchone()
+            retries = vault.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='private_vault_media_retries'"
+            ).fetchone()
+            if retries:
+                pending, total = vault.execute(
+                    "SELECT count(descriptor), count(*) FROM private_vault_media_retries"
+                ).fetchone()
+                attachments = [
+                    f"threaddock_vault_pending_media {pending}",
+                    f"threaddock_vault_unavailable_media {total - pending}",
+                ]
     except sqlite3.Error:
         return ["threaddock_context_probe_ok 0"]
     capacities = (limits.per_vault_objects, limits.per_vault_bytes, limits.all_vaults_objects, limits.all_vaults_bytes)
     pressure = max((value or 0) / limit for value, limit in zip(row, capacities, strict=True))
-    return ["threaddock_context_probe_ok 1", f"threaddock_context_percent {pressure * 100:.3f}"]
+    return ["threaddock_context_probe_ok 1", f"threaddock_context_percent {pressure * 100:.3f}", *attachments]
 
 
 def apify_metrics(db) -> list[str]:
@@ -59,7 +74,17 @@ def apify_metrics(db) -> list[str]:
         return []
     if type(balance) is not int or not 0 <= balance < 10**19 or not isinstance(posts, dict):
         return []
-    return [f"threaddock_apify_remaining_cents {balance}", f"threaddock_apify_reserved_posts {len(posts)}"]
+    lines = [f"threaddock_apify_remaining_cents {balance}", f"threaddock_apify_reserved_posts {len(posts)}"]
+    usage, observed = data.get("account_usage_microusd"), data.get("observed_at")
+    if (
+        type(usage) is int
+        and 0 <= usage < 10**19
+        and type(observed) is int
+        and data["start"] <= observed <= time.time()
+    ):
+        lines.append(f"threaddock_apify_account_usage_microusd {usage}")
+        lines.append(f"threaddock_apify_observed_timestamp_seconds {observed}")
+    return lines
 
 
 def inspect(path: Path, metrics: bool = False, *, cipher: SqlCipher | CoreKeys | None = None) -> tuple[bool, list[str]]:
@@ -83,6 +108,12 @@ def inspect(path: Path, metrics: bool = False, *, cipher: SqlCipher | CoreKeys |
                 lines.extend(render(snapshot[0]))
             lines.append(f"threaddock_heartbeat_age_seconds {age if math.isfinite(age) else -1:.3f}")
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "archive_errors" in tables:
+                failures = db.execute(
+                    "SELECT coalesce(sum(count),0) FROM archive_errors "
+                    "WHERE code LIKE 'archive_media:%' OR code LIKE 'media:telegram_network:%'"
+                ).fetchone()[0]
+                lines.append(f"threaddock_archive_media_errors_total {failures}")
             for table, states in STATES.items():
                 if table not in tables:
                     continue
@@ -92,6 +123,23 @@ def inspect(path: Path, metrics: bool = False, *, cipher: SqlCipher | CoreKeys |
             oldest = db.execute("SELECT min(created_at) FROM jobs WHERE status='queued'").fetchone()[0]
             lines.append(f"threaddock_oldest_queued_seconds {max(0, time.time() - oldest) if oldest else 0:.3f}")
     return ready, lines
+
+
+def _instance_details(settings) -> list[str]:
+    lines = []
+    try:
+        version = tomllib.loads(Path(__file__).with_name("pyproject.toml").read_text())["project"]["version"]
+        if isinstance(version, str) and re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?:rc[0-9]{1,3})?", version):
+            lines.append(f'threaddock_version_info{{version="{version}"}} 1')
+    except (OSError, KeyError, ValueError, TypeError):
+        pass
+    for name, directory in (("public_spool", settings.media_disk_spool), ("api_files", settings.api_files_directory)):
+        if directory is not None:
+            try:
+                lines.append(f"threaddock_{name}_free_bytes {shutil.disk_usage(directory).free}")
+            except OSError:
+                continue
+    return lines
 
 
 def _probe(args: argparse.Namespace) -> tuple[bool, list[str]]:
@@ -107,7 +155,8 @@ def _probe(args: argparse.Namespace) -> tuple[bool, list[str]]:
     elif args.storage_mode in (None, "sqlite"):
         if args.key_directory is not None or args.key_version is not None:
             raise ValueError("Key options require explicit SQLCipher mode")
-        return inspect(path, args.metrics)
+        ready, lines = inspect(path, args.metrics)
+        return ready, lines + (_instance_details(settings) if args.metrics else [])
     else:
         if args.storage_mode != "sqlcipher" or args.key_directory is None or args.key_version is None:
             raise ValueError("Expected an explicit SQLCipher key directory and version")
@@ -118,7 +167,8 @@ def _probe(args: argparse.Namespace) -> tuple[bool, list[str]]:
     from sqlcipher3 import Error
 
     try:
-        return inspect(path, args.metrics, cipher=cipher)
+        ready, lines = inspect(path, args.metrics, cipher=cipher)
+        return ready, lines + (_instance_details(settings) if args.metrics else [])
     except Error:
         return False, []
 

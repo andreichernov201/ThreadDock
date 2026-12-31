@@ -27,9 +27,13 @@ from archive.private_vault_owner_erasure_http import PROTOCOL as CLEAR_PROTOCOL
 from archive.private_vault_owner_erasure_http import private_vault_clear_routes
 from archive.private_vault_record_erasure_http import (
     ACTION,
+    ATTACHMENT_ACTION,
+    ATTACHMENT_PREFIX,
+    ATTACHMENT_PROTOCOL,
     MAX_SELECTED_RECORDS,
     PREFIX,
     PROTOCOL,
+    private_vault_attachment_erasure_routes,
     private_vault_record_erasure_routes,
 )
 from prototypes.private_vault.attachment_store import CiphertextFiles, StagedAttachment, StoredAttachment
@@ -82,6 +86,7 @@ class SelectedVaultErasureTests(unittest.IsolatedAsyncioTestCase):
         app = self.fx.app(history=self.managed)
         access = app[PRIVATE_VAULT_HTTP_ACCESS]
         app.add_routes(private_vault_record_erasure_routes(access, self.requests))
+        app.add_routes(private_vault_attachment_erasure_routes(access, self.requests))
         app.add_routes(private_vault_clear_routes(access, self.requests))
         client = TestClient(TestServer(app), timeout=ClientTimeout(total=10))
         self.addAsyncCleanup(client.close)
@@ -210,6 +215,163 @@ class SelectedVaultErasureTests(unittest.IsolatedAsyncioTestCase):
         headers = {"Authorization": f"Bearer {session['token']}", "X-CSRF-Token": session["csrf"]}
         async with client.post(endpoint, headers=headers, json={}) as response:
             self.assertEqual(response.status, 404)
+
+    async def attachment_post(self, endpoint, *, status=200, owner=1, **body):
+        session = self.sessions[owner]
+        headers = {"Authorization": f"Bearer {session['token']}", "X-CSRF-Token": session["csrf"]}
+        payload = {"protocol": ATTACHMENT_PROTOCOL, "init_data": session["init_data"]} | body
+        async with self.client.post(f"{ATTACHMENT_PREFIX}/{endpoint}", headers=headers, json=payload) as response:
+            self.assertEqual(response.status, status)
+            if status < 400:
+                return await response.json()
+
+    async def test_selected_attachment_preserves_text_and_other_versions(self):
+        identity = self.redact_file.stem.split("-")[1]
+        # The existing synthetic add_attachment helper appends outside live ingest;
+        # reproduce the exact counters stored by the real live publisher.
+        with self.db:
+            self.db.execute(
+                "UPDATE private_vault_live_history SET objects=2,ciphertext_bytes=ciphertext_bytes+? WHERE record_id=?",
+                (self.redact_file.stat().st_size, self.visible.ref.record_id),
+            )
+        old = self.snapshot("before-media")
+        await self.attachment_post(
+            "prepare", status=403, owner=2, **self.context(SECOND), attachment_id=identity, remove_empty_record=False
+        )
+        plan = await self.attachment_post(
+            "prepare", **self.context(), attachment_id=identity, remove_empty_record=False
+        )
+        self.assertEqual((plan["records"], plan["attachments"]), (0, 1))
+        await self.post("confirm", status=403, action=ACTION, confirmation=plan["confirmation"])
+        await self.attachment_post("confirm", status=202, action=ATTACHMENT_ACTION, confirmation=plan["confirmation"])
+        self.apply()
+        self.assertEqual(
+            self.current_ids(), {self.keep.ref.record_id, self.hidden.ref.record_id, self.visible.ref.record_id}
+        )
+        self.assertFalse(self.redact_file.exists())
+        self.assertTrue(self.keep_file.exists() and self.other_file.exists())
+        self.assertEqual(
+            self.db.execute(
+                "SELECT objects FROM private_vault_live_history WHERE record_id=?", (self.visible.ref.record_id,)
+            ).fetchone()[0],
+            1,
+        )
+        with self.managed.view(1) as view:
+            self.assertEqual(view.erased_attachments([self.visible.ref.record_id]), [identity])
+        with self.managed.view(2) as view:
+            self.assertEqual(view.erased_attachments([self.visible.ref.record_id]), [])
+        with self.assertRaises(VaultBackupError):
+            self.restore(old, "stale-media")
+        fresh = self.restore(self.snapshot("after-media"), "restored-media")
+        self.assertEqual({p.name for p in (fresh / "objects").iterdir()}, {self.keep_file.name, self.other_file.name})
+
+    async def test_erasure_removes_only_selected_preview_and_never_resumes_stale_retry(self):
+        from archive.private_vault import HPKE_MAGIC
+        from prototypes.private_vault.deferred_media import RetryQueue
+        from prototypes.private_vault.timeline_index import consistent
+
+        child = self.redact_file.stem.split("-")[1]
+        sibling = self.keep_file.stem.split("-")[1]
+        pending = self.add_version(3, "Another change with a pending attachment")
+        unrelated_pending = self.fx.add(1, record_id(31), "Different pending attachment")
+        queue = RetryQueue(self.fx.vault, self.fx.author_key)
+        now = self.fx.now
+        payload = HPKE_MAGIC + secrets.token_bytes(128)
+
+        def pending_count(db, parent):
+            return db.execute(
+                "SELECT COUNT(*) FROM private_vault_media_retries WHERE parent_id=? AND descriptor IS NOT NULL",
+                (parent.record_id,),
+            ).fetchone()[0]
+
+        def preview(db, identity):
+            return db.execute(
+                "SELECT ciphertext FROM private_vault_media_thumbs WHERE child_id=?", (identity,)
+            ).fetchone()
+
+        with self.db:
+            self.db.execute(
+                "UPDATE private_vault_live_history SET objects=2,ciphertext_bytes=ciphertext_bytes+? WHERE record_id=?",
+                (self.redact_file.stat().st_size, self.visible.ref.record_id),
+            )
+            for identity in (child, sibling):
+                self.db.execute(
+                    "INSERT INTO private_vault_media_thumbs VALUES(?,?,?)",
+                    (self.visible.ref.vault_id, identity, payload),
+                )
+            for parent in (pending.ref, unrelated_pending.ref):
+                job = queue.job(parent, uuid4().hex, now + 600, {"source": "synthetic-ordinary-file"})
+                self.db.execute(
+                    "INSERT INTO private_vault_media_retries VALUES(?,?,?,?,?,0,?)",
+                    (*job.key, now, job.valid_until, job.descriptor),
+                )
+        self.assertTrue(consistent(self.db))
+        old = self.snapshot("before-exact-media")
+        with closing(sqlite3.connect(old[0] / DATABASE)) as offline:
+            self.assertEqual(preview(offline, child)[0], payload)
+            self.assertEqual(pending_count(offline, pending.ref), 0)
+            self.assertEqual(pending_count(offline, unrelated_pending.ref), 0)
+        plan = await self.attachment_post("prepare", **self.context(), attachment_id=child, remove_empty_record=False)
+        await self.attachment_post("confirm", status=202, action=ATTACHMENT_ACTION, confirmation=plan["confirmation"])
+        self.apply()
+        self.assertIsNone(preview(self.db, child))
+        self.assertEqual(preview(self.db, sibling)[0], payload)
+        self.assertEqual(pending_count(self.db, pending.ref), 1)
+        self.assertEqual(pending_count(self.db, unrelated_pending.ref), 1)
+        self.assertTrue(consistent(self.db))
+        with self.assertRaises(VaultBackupError):
+            self.restore(old, "would-resurrect-preview")
+        selection = await self.prepare(records=[pending.ref.record_id])
+        await self.post("confirm", action=ACTION, confirmation=selection["confirmation"], status=202)
+        self.apply()
+        self.assertIsNone(queue.lookup(pending.ref))
+        self.assertEqual(pending_count(self.db, unrelated_pending.ref), 1)
+        self.assertTrue(consistent(self.db))
+        fresh = self.restore(self.snapshot("after-exact-media"), "restored-exact-media")
+        with closing(sqlite3.connect(fresh / DATABASE)) as offline:
+            self.assertIsNone(preview(offline, child))
+            self.assertEqual(preview(offline, sibling)[0], payload)
+            self.assertEqual(pending_count(offline, unrelated_pending.ref), 0)
+            self.assertFalse(
+                offline.execute(
+                    "SELECT 1 FROM private_vault_media_retries WHERE parent_id=?", (pending.ref.record_id,)
+                ).fetchone()
+            )
+            self.assertTrue(consistent(offline))
+
+    async def test_empty_parent_removal_does_not_remove_route_history(self):
+        identity = self.redact_file.stem.split("-")[1]
+        plan = await self.attachment_post("prepare", **self.context(), attachment_id=identity, remove_empty_record=True)
+        self.assertEqual((plan["records"], plan["attachments"]), (1, 1))
+        await self.attachment_post("confirm", status=202, action=ATTACHMENT_ACTION, confirmation=plan["confirmation"])
+        self.apply()
+        self.assertEqual(self.current_ids(), {self.keep.ref.record_id, self.hidden.ref.record_id})
+        self.assertFalse(self.redact_file.exists())
+        self.assertTrue(self.keep_file.exists() and self.other_file.exists())
+
+    async def test_retirement_after_selected_attachment_erasure_remains_restorable(self):
+        from prototypes.private_vault.owner_erasure import owner_reset_selection, retirement_receipt
+
+        identity = self.redact_file.stem.split("-")[1]
+        plan = await self.attachment_post("prepare", **self.context(), attachment_id=identity, remove_empty_record=True)
+        await self.attachment_post("confirm", status=202, action=ATTACHMENT_ACTION, confirmation=plan["confirmation"])
+        self.apply()
+        plan = await self.post("prepare", clear=True, **self.context())
+        await self.post("confirm", clear=True, status=202, action=CLEAR_ACTION, confirmation=plan["confirmation"])
+        self.apply()
+        current = owner_reset_selection(self.db, 1, self.fx.author_key)
+        vault = current.vault_id
+        with self.witness.fence(expected=self.expected) as head:
+            reset = head.reset_for(vault)
+        with self.db:
+            self.db.execute(
+                "INSERT INTO private_vault_retired VALUES(?,?)",
+                (vault, retirement_receipt(reset.selection, self.fx.author_key)),
+            )
+            self.db.execute("DELETE FROM private_vault_record_exclusions WHERE vault_id=?", (vault,))
+            self.db.execute("DELETE FROM private_vaults WHERE vault_id=?", (vault,))
+        fresh = self.restore(self.snapshot("retired-media"), "restored-retired")
+        self.assertEqual({p.name for p in (fresh / "objects").iterdir()}, {self.other_file.name})
 
     async def test_confirmation_expands_linked_history_removes_only_selected_files_and_rejects_old_backup(self):
         old = self.snapshot("before")

@@ -49,17 +49,11 @@ def media_caption(bundle: MediaBundle, mode: DeliveryMode) -> str:
     if mode == "audio":
         return ""
     comment = comment_caption(bundle.comment) if bundle.comment else ""
-    if (
-        mode == "video"
-        and bundle.platform == "TikTok"
-        and bundle.motion_pending
-        and bundle.originals
-        and bundle.video is None
-        and not bundle.story
-    ):
-        # The source offered a soundtrack but there is no verified slideshow.
-        # Report the fallback without assuming which frames were Live Photos.
+    if bundle.platform == "TikTok" and bundle.originals and bundle.motion_pending and not bundle.story:
         note = T.text("SERVICES_TIKTOK_SLIDESHOW_ORIGINALS")
+        return _clip_caption(f"{note}\n\n{comment}" if comment else note)
+    if mode == "video" and bundle.slideshow_pending and bundle.video is None and not bundle.story:
+        note = T.text("SERVICES_TIKTOK_SLIDESHOW_UNAVAILABLE")
         return _clip_caption(f"{note}\n\n{comment}" if comment else note)
     return comment
 

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from core.models import Asset, MediaBundle
 from core.scheduling import INTERACTIVE_TIMEOUT, MAX_REQUEST_TIMEOUT
+from services.image_formats import image_header
 from services.links import VideoLink
 
 OFFLINE = "offline-preview-v1"
@@ -28,6 +29,7 @@ EXTENSIONS = {
     "video": {".mp4"},
     "live_photo": {".mp4"},
     "audio": {".m4a"},
+    "document": {".gif", ".webp", ".heic", ".heif", ".avif", ".png", ".jpg", ".jpeg", ".bmp", ".tif"},
 }
 LIMITS = {"max_download_bytes": 2**40, "max_upload_bytes": 2_000_000_000, "max_duration": 10**9, "max_photos": 1000}
 ERRORS = frozenset(
@@ -36,7 +38,7 @@ apify_public_unverified apify_budget apify_rate_limited apify_invalid_response a
 media_error file_too_large input_file_too_large duration_limit photo_count disk_full processing_timeout worker_unavailable
 conversion_failed invalid_output invalid_range round_duration live_unsupported permission_revoked source_rate_limited no_audio timeout
 encoder_unavailable format_unavailable gallery_metadata instagram_embed_missing instagram_share_login_required invalid_media invalid_image no_video
-photo_metadata photo_metadata_missing source_blocked source_temporary source_http extractor_failed authentication download_failed unavailable private restricted unsupported unsupported_url
+photo_metadata photo_metadata_missing incomplete_album source_blocked source_temporary source_http extractor_failed authentication download_failed unavailable private restricted unsupported unsupported_url
 """.split()
 )
 
@@ -96,6 +98,10 @@ def _reject(value):
     raise ValueError("Nonfinite number")
 
 
+def parse_json(data):
+    return json.loads(data, object_pairs_hook=_unique, parse_constant=_reject)
+
+
 async def send(writer: asyncio.StreamWriter, attempt: str, kind: str, body: dict) -> None:
     data = json.dumps(
         {"version": 1, "attempt_id": attempt, "type": kind, "body": body},
@@ -113,9 +119,7 @@ async def receive(reader: asyncio.StreamReader, expected: str | None = None):
     async with asyncio.timeout(IDLE):
         size = struct.unpack("!I", await reader.readexactly(4))[0]
         check(0 < size <= HEADER_LIMIT)
-        message = json.loads(
-            (await reader.readexactly(size)).decode(), object_pairs_hook=_unique, parse_constant=_reject
-        )
+        message = parse_json((await reader.readexactly(size)).decode())
     fields(message, "version", "attempt_id", "type", "body")
     integer(message["version"], 1, 1)
     attempt = string(message["attempt_id"], 32)
@@ -154,8 +158,9 @@ async def send_file(writer, path: Path, size: int, *, private: bool = False):
 
 def check_signature(path: Path, header: bytes):
     # The renderer emits only MP4/M4A and JPEG/PNG. Never decode media in Core.
-    if path.suffix in EXTENSIONS["photo"]:
-        check(header.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")))
+    if path.suffix in EXTENSIONS["document"]:
+        image = image_header(header)
+        check(image is not None and image[0] == (".jpg" if path.suffix == ".jpeg" else path.suffix))
     else:
         check(len(header) >= 12 and header[4:8] == b"ftyp")
 
@@ -218,13 +223,36 @@ def encode_bundle(bundle: MediaBundle, settings) -> tuple[dict, list[Path]]:
         "motion_pending": bundle.motion_pending,
         "files": [[path.suffix.lower(), file_size(path, settings.max_upload_bytes)] for path in paths],
     }
+    if bundle.story:
+        data["story"] = True
+    if bundle.slideshow_pending:
+        data["slideshow_pending"] = True
+    if bundle.publication_kinds:
+        data["publication_kinds"] = list(bundle.publication_kinds)
+    if bundle.publication_ids:
+        data["publication_ids"] = list(bundle.publication_ids)
     return data, paths
 
 
 def decode_bundle(
     data: dict, limits: dict, link: VideoLink, directory: Path
 ) -> tuple[MediaBundle, list[tuple[Path, int]]]:
-    fields(data, "title", "comment", "video", "audio", "originals", "media", "has_audio", "motion_pending", "files")
+    optional = tuple(
+        key for key in ("story", "slideshow_pending", "publication_kinds", "publication_ids") if key in data
+    )
+    fields(
+        data,
+        "title",
+        "comment",
+        "video",
+        "audio",
+        "originals",
+        "media",
+        "has_audio",
+        "motion_pending",
+        "files",
+        *optional,
+    )
     files = data["files"]
     check(type(files) is list and 1 <= len(files) <= 4 * limits["max_photos"] + 2)
     generation = uuid.uuid4().hex
@@ -249,7 +277,7 @@ def decode_bundle(
         labels = read_audio_labels(raw, kind, "kind", "duration", "width", "height", "filename", "photo_filename")
         check(kind in allowed)
         photo = raw["photo_filename"]
-        check((photo is not None) == (kind == "live_photo"))
+        check((kind != "live_photo" or photo is not None) and (photo is None or kind in {"live_photo", "video"}))
         check(integer(raw["width"], 65536) * integer(raw["height"], 65536) <= 80_000_000)
         return Asset(
             name(raw["filename"], kind),
@@ -263,8 +291,14 @@ def decode_bundle(
 
     def sequence(raw):
         check(type(raw) is list and len(raw) <= limits["max_photos"])
-        return tuple(asset(item, {"photo", "live_photo", "video"}) for item in raw)
+        return tuple(asset(item, {"photo", "live_photo", "video", "document"}) for item in raw)
 
+    kinds = data.get("publication_kinds", [])
+    check(type(kinds) is list and all(kind in ("photo", "video") for kind in kinds))
+    identities = data.get("publication_ids", [])
+    check(type(identities) is list and (not identities or len(identities) == len(kinds)))
+    check(all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", string(value, 64)) for value in identities))
+    check(len(set(identities)) == len(identities))
     bundle = MediaBundle(
         directory,
         link.url,
@@ -277,6 +311,18 @@ def decode_bundle(
         sequence(data["media"]),
         flag(data["motion_pending"]),
         string(data["comment"], 32768),
+        story=flag(data.get("story", False)),
+        slideshow_pending=flag(data.get("slideshow_pending", False)),
+        publication_kinds=tuple(kinds),
+        publication_ids=tuple(identities),
     )
+    if kinds:
+        check(len(kinds) == len(bundle.items("album")))
+        check(
+            all(
+                (item.kind == "video" if kind == "video" else item.kind in {"photo", "video", "document"})
+                for item, kind in zip(bundle.items("album"), kinds, strict=True)
+            )
+        )
     check(len(used) == len(files) and bundle.items("video"))
     return bundle, bodies

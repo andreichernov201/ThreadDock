@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import tempfile
 import time
@@ -65,5 +66,39 @@ class MetricsTest(unittest.TestCase):
             )
             self.assertEqual(
                 apify_metrics(db), ["threaddock_apify_remaining_cents 42", "threaddock_apify_reserved_posts 1"]
+            )
+            db.executescript("""
+                CREATE TABLE private_vault_media_retries(descriptor);
+                INSERT INTO private_vault_media_retries VALUES('fixture-descriptor'),(NULL),(NULL);
+            """)
+            self.assertEqual(
+                archive_pressure(Path(root))[-2:],
+                ["threaddock_vault_pending_media 1", "threaddock_vault_unavailable_media 2"],
+            )
+            observed = int(time.time()) - 1
+            db.execute(
+                "UPDATE state SET value=?",
+                (
+                    json.dumps(
+                        {
+                            "remaining_cents": 42,
+                            "available_cents": 9,
+                            "start": 1,
+                            "end": 9999999999,
+                            "posts": {},
+                            "account_usage_microusd": 4999000,
+                            "observed_at": observed,
+                        }
+                    ),
+                ),
+            )
+            self.assertEqual(
+                apify_metrics(db),
+                [
+                    "threaddock_apify_remaining_cents 9",
+                    "threaddock_apify_reserved_posts 0",
+                    "threaddock_apify_account_usage_microusd 4999000",
+                    f"threaddock_apify_observed_timestamp_seconds {observed}",
+                ],
             )
             db.close()

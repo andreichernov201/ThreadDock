@@ -1,6 +1,7 @@
 import { recipientFingerprint } from "./envelope.mjs";
 import { readAttachment } from "./read_attachment.mjs";
 import { TimelineAccessLost } from "./timeline_page.mjs";
+import { readHpkeThumbnail, THUMBNAIL_BYTES, THUMBNAIL_FORMAT } from "./hpke_vault.mjs";
 
 export const ATTACHMENT_PATH = "/api/private-vault/v2/attachment";
 const protocol = "threaddock.private-vault.attachment-stream.v1";
@@ -125,4 +126,37 @@ export async function openPrivateAttachment({
     } finally {
         for (const chunk of chunks) chunk.fill(0);
     }
+}
+
+export async function openPrivateThumbnail({ ownerId, keyPair, parentRef, attachmentRef, session, signal }) {
+    const response = await fetch("/api/private-vault/v2/attachments/thumbnail", {
+        method: "POST", credentials: "omit", cache: "no-store", redirect: "error", signal,
+        headers: { Authorization: "Bearer " + session.token, "X-CSRF-Token": session.csrf, "Content-Type": "application/json" },
+        body: JSON.stringify({ protocol: THUMBNAIL_FORMAT, init_data: session.init_data, parent_ref: parentRef, attachment_ref: attachmentRef }),
+    });
+    if (response.status === 401 || response.status === 423) throw new TimelineAccessLost();
+    if (response.status === 204 || response.status === 404) { await response.body?.cancel(); return null; }
+    const length = response.headers.get("Content-Length");
+    if (response.status !== 200 || !response.body || Number(length) > THUMBNAIL_BYTES ||
+        response.headers.get("Content-Type") !== "application/octet-stream") {
+        await response.body?.cancel().catch(() => {});
+        throw new Error("Cannot open private vault thumbnail");
+    }
+    const reader = response.body.getReader(), data = new Uint8Array(THUMBNAIL_BYTES);
+    let used = 0;
+    try {
+        for (;;) {
+            signal?.throwIfAborted();
+            const part = await reader.read();
+            if (part.done) break;
+            if (used + part.value.length > data.length) throw new Error();
+            data.set(part.value, used);
+            used += part.value.length;
+        }
+        if (length !== null && Number(length) !== used) throw new Error();
+        return await readHpkeThumbnail({ keyPair, ciphertext: data.subarray(0, used), parentRef, attachmentRef, ownerId });
+    } catch (error) {
+        await reader.cancel().catch(() => {});
+        throw error;
+    } finally { reader.releaseLock(); data.fill(0); }
 }

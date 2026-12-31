@@ -177,6 +177,7 @@ HANDLERS_COMMANDS_STATUS_PENDING = "Ожидание"
 HANDLERS_COMMANDS_STATUS_RUNNING = "Загрузка"
 HANDLERS_COMMANDS_STATUS_SENDING = "Отправка"
 HANDLERS_COMMANDS_STATUS_DONE = "Доставлено"
+HANDLERS_COMMANDS_STATUS_PARTIAL = "Отправлено частично"
 HANDLERS_COMMANDS_STATUS_FAILED = "Не загружено"
 HANDLERS_COMMANDS_STATUS_UNCERTAIN = "Отправка не подтверждена"
 HANDLERS_COMMANDS_NO_JOBS = "Нет загрузок."
@@ -198,6 +199,7 @@ SERVICES_HTTP_EMPTY_FILE = "Файл недоступен."
 SERVICES_HTTP_TOO_MANY_REDIRECTS = "Слишком много перенаправлений у ссылки."
 SERVICES_HTTP_SOURCE_UNAVAILABLE = "Источник временно недоступен. Попробуйте позже."
 SERVICES_JOBS_CHAT_DISABLED = "Обработка в этом чате отключена."
+SERVICES_JOBS_PARTIAL = "Отправлено частей: {sent} из {total}."
 SERVICES_JOBS_SEND_UNCERTAIN = (
     "Telegram не подтвердил отправку. Файл уже может быть в чате. Проверьте чат перед повтором."
 )
@@ -271,6 +273,7 @@ SERVICES_TIKTOK_INVALID_IMAGE = "Источник вернул неподдер�
 SERVICES_TIKTOK_PHOTO_POST_TOO_LARGE = "Фотопубликация превышает допустимый размер."
 SERVICES_TIKTOK_MUSIC_UNAVAILABLE = "Не удалось получить музыку фотопубликации."
 SERVICES_TIKTOK_SLIDESHOW_ORIGINALS = "Движение может отсутствовать. Отправляю доступные оригиналы."
+SERVICES_TIKTOK_SLIDESHOW_UNAVAILABLE = "Слайд-шоу недоступно. Отправляю оригиналы."
 SERVICES_TIKTOK_PHOTO_METADATA_UNAVAILABLE = (
     "Не удалось прочитать данные фотопубликации TikTok. Возможно, сайт изменил формат страницы или ограничил доступ."
 )
@@ -623,6 +626,7 @@ TELEGRAM_EN = {
     "HANDLERS_COMMANDS_HELP": "Send a link here or type @username and a link in any chat.\n\n/settings — photo format\n/status — downloads\n/photos — album\n/slideshow — slideshow with music\n\nGroup admins can turn downloads on with /enable or off with /disable.\n\n/archive — Telegram Business archive\n/optout — keep your messages out of all archives\n/optin — allow new messages again\n\nSupported sites include TikTok, Instagram, YouTube, VK, X, Reddit, Pinterest and Vimeo. The bot may send Apify a public Instagram link without parameters.",
     "HANDLERS_COMMANDS_NO_JOBS": "No downloads.",
     "HANDLERS_COMMANDS_STATUS_DONE": "Complete",
+    "HANDLERS_COMMANDS_STATUS_PARTIAL": "Partially delivered",
     "HANDLERS_COMMANDS_STATUS_FAILED": "Failed",
     "HANDLERS_COMMANDS_STATUS_PENDING": "Waiting",
     "HANDLERS_COMMANDS_STATUS_RUNNING": "Downloading",
@@ -669,6 +673,7 @@ TELEGRAM_EN = {
     "SERVICES_DELIVERY_ALBUM_ACTIONS": "Download separately",
     "SERVICES_DELIVERY_AUDIO": "Audio",
     "SERVICES_TIKTOK_SLIDESHOW_ORIGINALS": "Some motion may be missing. Sending available originals.",
+    "SERVICES_TIKTOK_SLIDESHOW_UNAVAILABLE": "Slideshow unavailable. Sending originals.",
     "SERVICES_DELIVERY_FILE_TOO_LARGE": "The file exceeds Telegram’s size limit.",
     "SERVICES_DELIVERY_ORIGINAL_PHOTOS": "Photos",
     "SERVICES_DELIVERY_PERMISSION_REVOKED": "Automatic downloads are disabled or access was removed.",
@@ -678,6 +683,7 @@ TELEGRAM_EN = {
     "SERVICES_JOBS_FILE_REJECTED": "Could not send this file.",
     "SERVICES_JOBS_INTERNAL_ERROR": "Could not complete the download.",
     "SERVICES_JOBS_RETRY": "Retry",
+    "SERVICES_JOBS_PARTIAL": "Parts delivered: {sent} of {total}.",
     "SERVICES_JOBS_SEND_UNCERTAIN": "Telegram didn’t confirm delivery. The file may already be in the chat. Check before retrying.",
     "SERVICES_LINKS_CREDENTIALS_OR_PORT": "Send a public link to the post.",
     "SERVICES_LINKS_INVALID_CHARACTERS": "Could not open the link.",

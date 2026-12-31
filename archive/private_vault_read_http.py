@@ -74,6 +74,11 @@ def _timeline_routes(
                     raise VaultAccessDenied("Private timeline view has changed")
                 records, continuation = page_records(rows, scope, after=after, limit=limit, now=now)
                 next_cursor = cursors.issue(continuation, actor, scope, now=now) if continuation is not None else None
+                erased = (
+                    history.erased_attachments([row["ref"]["record_id"] for row in records])
+                    if access.account_mode and hasattr(history, "erased_attachments")
+                    else []
+                )
         except InvalidReadCursor:
             raise web.HTTPBadRequest() from None
         return web.json_response(
@@ -85,6 +90,7 @@ def _timeline_routes(
                 "cursor": cursor,
                 "next_cursor": next_cursor,
                 "records": records,
+                **({"erased_attachments": erased} if erased else {}),
                 **(
                     access.ordinary.page(actor, scope, records, now)
                     if access.ordinary and request.headers.get("X-ThreadDock-Cache") == "v1"

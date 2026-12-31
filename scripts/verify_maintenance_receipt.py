@@ -148,7 +148,7 @@ REFRESH_REPORT = "threaddock-protected-refresh-verified-v1"
 VAULT_REFRESH_SCHEMA = "threaddock-protected-vault-refresh-offsite-v2"
 VAULT_REFRESH_REPORT = "threaddock-protected-vault-refresh-verified-v2"
 ACCOUNT_VAULT_PREDECESSOR = "28ad580a4e5b5a9cd4ffbccd1990adeb1cffc56a"
-ACCOUNT_VAULT_PREDECESSORS = frozenset(
+LEGACY_COBALT_ACCOUNT_PREDECESSORS = frozenset(
     {
         "0acb8002f09a3a9a3e18e36f497100b2064112b4",
         "5c9746d09d7b12172954a076ce988f6dca3e4b6e",
@@ -159,6 +159,11 @@ ACCOUNT_VAULT_PREDECESSORS = frozenset(
         "21a72983c15d83f6a551d708db47a2982583a0ba",
     }
 )
+
+# Reviewed Account Vault releases without the old Cobalt socket topology.
+ACCOUNT_VAULT_PREDECESSORS = LEGACY_COBALT_ACCOUNT_PREDECESSORS | {
+    "b03b075bbc59de120966e82acff62652253e5bbb",
+}
 
 
 def valid_refresh_checkpoint_pin(previous: str, checkpoint_sha256: str | None) -> bool:

@@ -13,7 +13,6 @@ from aiohttp import ClientError
 from core import texts as T
 from core.errors import MediaError
 from core.messages import is_disappearing
-from core.paths import local_path
 
 if TYPE_CHECKING:
     from services.application import Application
@@ -90,9 +89,7 @@ def temporary_work(app: "Application"):
     # Protected deployments already provision a verified scratch mount. The
     # local container uses /tmp (tmpfs), not the persistent application volume.
     root = (
-        local_path(app.pipeline.media_root, "work")
-        if app.settings.storage_mode == "sqlcipher"
-        else Path(tempfile.gettempdir())
+        app.settings.storage_media_scratch if app.settings.storage_mode == "sqlcipher" else Path(tempfile.gettempdir())
     )
     with tempfile.TemporaryDirectory(prefix="chat-tool-", dir=root) as work:
         yield Path(work)

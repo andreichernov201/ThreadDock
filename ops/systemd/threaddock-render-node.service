@@ -1,5 +1,6 @@
 [Unit]
 Description=ThreadDock public video render node
+StartLimitIntervalSec=0
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/etc/threaddock-node/ssh_config
@@ -9,7 +10,7 @@ ConditionPathExists=/dev/nvidia0
 Type=simple
 User=threaddock-render
 Group=threaddock-render
-ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/threaddock-render-node.py --connect
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/threaddock-node/current/node.py --connect
 Restart=always
 RestartSec=2s
 TimeoutStopSec=8s
@@ -39,7 +40,7 @@ DeviceAllow=/dev/nvidia-uvm rw
 LimitCORE=0
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-InaccessiblePaths=-/opt/threaddock -/var/backups -/run/credentials -/run/user
+InaccessiblePaths=-/opt/threaddock -/var/backups -/run/credentials -/run/user -/run/docker.sock -/run/podman -/run/containerd -/var/lib/docker -/var/lib/containers
 TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=1280M,mode=1777
 
 [Install]

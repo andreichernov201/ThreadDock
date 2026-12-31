@@ -33,6 +33,7 @@ function ordinaryLinks(ref, payload, accepts) {
 // page cursor and limit. Search and message details do not call the adapter.
 export async function openPrivateTimeline(
   { context, recordRecipient, keyPair, readPage, readMedia, accountWindow = false, history, now = unixSeconds },
+  seed,
 ) {
   const scope = timelineScope(context);
   const initialKeys = { publicKey: keyPair.publicKey, privateKey: keyPair.privateKey };
@@ -43,12 +44,14 @@ export async function openPrivateTimeline(
   const fingerprint = await publicKeyFingerprint(publicKey);
   let keys = initialKeys;
   let adapter = readPage, mediaAdapter = readMedia;
-  let operation, cursor = null, complete = false, pages = 0, bytes = 0;
-  let seen = new Set([null]);
-  let ordinaryMode = false;
-  const versions = new Map();
-  const aliases = new Map();
-  const seenRecords = new Set();
+  let operation, cursor = seed?.cursor ?? null, complete = seed?.complete ?? false,
+    pages = seed?.pages ?? 0, bytes = seed?.bytes ?? 0;
+  let seen = new Set(seed?.seen ?? [null]);
+  let ordinaryMode = seed?.ordinaryMode ?? false;
+  const versions = new Map(seed?.versions);
+  const aliases = new Map(seed?.aliases);
+  const seenRecords = new Set(seed?.seenRecords);
+  const forks = new Set();
 
   function clearWindow(start = null) {
     ordinaryMode = false;
@@ -81,7 +84,26 @@ export async function openPrivateTimeline(
 
   function lock() {
     keys = adapter = mediaAdapter = history = undefined;
+    for (const child of forks) child.lock();
+    forks.clear();
     cancel();
+  }
+
+  // Statistics can consume another bounded window without replacing the
+  // live feed or fetching its already-opened first page again.
+  async function fork(fromStart = false) {
+    if (!keys || operation) return null;
+    const activeKeys = keys;
+    const seed = fromStart ? undefined : { cursor, complete, pages, bytes, seen: new Set(seen), ordinaryMode,
+      versions: new Map(versions), aliases: new Map(aliases), seenRecords: new Set(seenRecords) };
+    const child = await openPrivateTimeline({ context: scope, recordRecipient, keyPair: keys,
+      readPage: adapter, readMedia: mediaAdapter && { ...mediaAdapter, open: async () => null, thumbnail: undefined }, accountWindow, history, now },
+    seed);
+    if (keys !== activeKeys) { child.lock(); return null; }
+    forks.add(child);
+    // The projected attachment links are required for counting available
+    // files, not for opening them in this independent scan.
+    return { view: child, release() { child.lock(); forks.delete(child); } };
   }
 
   function groups() {
@@ -177,6 +199,16 @@ export async function openPrivateTimeline(
               if (!isOpaqueId(attachmentId) || !mediaAdapter.accepts(item.mime_type)) return null;
               return { parentRef: row.ref, attachmentId, disposition: { protected: protectedMedia, ephemeral } };
             });
+            // Witnessed attachment deletion masks the immutable original
+            // metadata without changing its authenticated ciphertext.
+            if (incoming.erased?.size) {
+              const indexes = version.view.media.map((_, i) => i).filter(i => {
+                const file = version.view.media[i];
+                return !incoming.erased.has(file.attachment_id ?? file.id);
+              });
+              version.view = viewWithMedia(version.view, Object.freeze(indexes.map(i => version.view.media[i])));
+              version.mediaLinks = indexes.map(i => version.mediaLinks[i]);
+            }
           }
           return version;
         } catch {
@@ -234,12 +266,21 @@ export async function openPrivateTimeline(
     return !signal?.aborted && playable(id, index) === link ? blob : null;
   }
 
+  async function thumbnail(id, index, signal) {
+    const link = playable(id, index);
+    if (!link || !mediaAdapter?.thumbnail) return null;
+    const blob = await mediaAdapter.thumbnail(link, signal);
+    return !signal?.aborted && playable(id, index) === link ? blob : null;
+  }
+
   return Object.freeze({
     next,
     cancel,
     interrupt,
     lock,
+    fork,
     media,
+    thumbnail,
     get ordinaryMode() { return ordinaryMode; },
     canPlay: (id, index) => Boolean(playable(id, index)),
     expiresSoonest() {

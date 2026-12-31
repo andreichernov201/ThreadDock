@@ -5,7 +5,7 @@ import subprocess
 import sys
 import time
 
-from ops.collect_metrics import CORE_SERIES, NUMBER, QUEUES, WORKERS
+from ops.collect_metrics import CORE_SERIES, DETAIL_SERIES, NUMBER, QUEUES, RELEASE_SERIES, VERSION_SERIES, WORKERS
 
 HOST = {
     "collected_timestamp_seconds",
@@ -17,13 +17,53 @@ HOST = {
     "restore_verified_timestamp_seconds",
 }
 HOST.update(f"{worker}_{field}" for worker in WORKERS for field in ("ready", "memory_bytes", "cpu_psi_percent"))
-ALLOWED = CORE_SERIES | {"threaddock_monitor_" + key for key in HOST}
+ALLOWED = CORE_SERIES | DETAIL_SERIES | {"threaddock_monitor_" + key for key in HOST}
+STAGE_NAMES = {
+    "worker_queue": "Очередь воркера",
+    "classify": "Тип публикации",
+    "instagram_apify": "Apify",
+    "instagram_metadata": "Instagram",
+    "tiktok_direct": "TikTok: файл",
+    "tiktok_player": "TikTok: плеер",
+    "gallery": "Галерея",
+    "video_extractor": "Извлечение видео",
+    "network_process": "Загрузка в процессе",
+    "file_download": "Загрузка файла",
+    "ffprobe": "Проверка формата",
+    "remux": "Смена контейнера",
+    "verify_packets": "Проверка потока",
+    "decode": "Декодирование",
+    "transcode": "Перекодирование",
+    "video_prepare": "Подготовка видео",
+}
+ROUTE_REASONS = {
+    "ok": "ПК",
+    "busy": "занят",
+    "disconnected": "разрыв",
+    "invalid": "неверный результат",
+    "budget": "ресурсы",
+    "slower": "дольше VPS",
+    "timeout": "тайм-аут",
+    "fallback": "резерв",
+    "no_node": "нет готового канала",
+    "cancelled": "отменено",
+}
 
 
 def report(snapshot: str, now: int) -> str:
     values = {}
+    release = None
+    version = None
     for line in snapshot.splitlines():
         key, _, raw = line.partition(" ")
+        if RELEASE_SERIES.fullmatch(key):
+            if release is not None or raw != "1":
+                raise ValueError("Invalid release detail")
+            release = key.split('"')[1][:12]
+        if VERSION_SERIES.fullmatch(key):
+            if version is not None or raw != "1":
+                raise ValueError("Invalid version detail")
+            version = key.split('"')[1]
         if key not in ALLOWED:
             continue
         if key.removeprefix("threaddock_") in values or not NUMBER.fullmatch(raw):
@@ -47,8 +87,9 @@ def report(snapshot: str, now: int) -> str:
     timestamp = values.get("monitor_collected_timestamp_seconds", 0)
     if not 0 < timestamp <= now or now - timestamp > 180:
         return "ThreadDock    Нет свежего снимка. Состояние неизвестно."
+    label = " ".join(part for part in ("ThreadDock", version, release) if part)
     lines = [
-        f"ThreadDock    Снимок {int(now - timestamp)} с назад",
+        f"{label}   Снимок {int(now - timestamp)} с назад",
         f"Сбор {flag('monitor_probe_ok')}    Core {flag('ready')}    Воркеры {flag('monitor_workers_ready')}",
         f"Доступно RAM {number('monitor_host_memory_available_bytes', ' МиБ', 2**20)}    "
         f"Свободно на диске {number('disk_free_bytes', ' ГиБ', 2**30)}",
@@ -58,6 +99,21 @@ def report(snapshot: str, now: int) -> str:
         f"Core   RAM {number('memory_current_bytes', ' МиБ', 2**20)}   "
         f"Ожидание CPU {number('cpu_psi_percent', '%')}   OOM kill {number('oom_kill_total')}",
     ]
+    if "public_spool_free_bytes" in values:
+        lines.append(f"Буфер загрузчика: свободно {number('public_spool_free_bytes', ' ГиБ', 2**30)}")
+    if "api_files_free_bytes" in values:
+        lines.append(f"Диск Local Bot API: свободно {number('api_files_free_bytes', ' ГиБ', 2**30)}")
+    if "apify_account_usage_microusd" in values:
+        observed = values.get("apify_observed_timestamp_seconds", 0)
+        if 0 < observed <= now:
+            spent = number("apify_account_usage_microusd", " USD", 1_000_000)
+            lines.append(f"Apify   Расход аккаунта {spent}   Сверено {(now - observed) / 3600:.1f} ч назад")
+    if "archive_media_errors_total" in values:
+        lines.append(f"Ошибки сохранения вложений {number('archive_media_errors_total')}")
+    if "vault_pending_media" in values:
+        lines.append(
+            f"Вложения архива: ожидают {number('vault_pending_media')}   недоступны {number('vault_unavailable_media')}"
+        )
     for worker in WORKERS:
         key = f"monitor_{worker}_"
         if key + "ready" in values:
@@ -86,7 +142,27 @@ def report(snapshot: str, now: int) -> str:
         f"Подготовлено {number('prepared_total')}    Из кэша Telegram {number('telegram_hits_total')}    "
         f"Повторы {number('retried_total')}"
     )
+    if "monitor_pc_idle" in values:
+        lines.append(f"ПК   Готовых каналов {number('monitor_pc_idle')}   Задач {number('monitor_pc_active')}")
+    for stage, label in (("node_fetch", "Загрузка с ПК"), ("remote_render", "Обработка на ПК")):
+        decisions = []
+        for reason, title in ROUTE_REASONS.items():
+            key = f'monitor_pc_routes{{stage="{stage}",reason="{reason}"}}'
+            if key in values:
+                decisions.append(f"{title}: {number(key)}")
+        if decisions:
+            lines.append(label + " · " + ", ".join(decisions))
+    for stage, label in STAGE_NAMES.items():
+        p50, p95 = (
+            number(f'monitor_stage_millis{{stage="{stage}",quantile="{q}"}}', " с", 1000) for q in ("0.5", "0.95")
+        )
+        if p50 != "—":
+            ok = number(f'monitor_stage_samples{{stage="{stage}",outcome="ok"}}')
+            error = number(f'monitor_stage_samples{{stage="{stage}",outcome="error"}}')
+            lines.append(f"{label}    p50 {p50}   p95 {p95}   Успех {ok}   Ошибки {error}")
     lines.append(f"Снимок {age('backup_snapshot')}    Проверка восстановления {age('restore_verified')}")
+    if "monitor_vault_integrity_verified_timestamp_seconds" in values:
+        lines.append(f"Целостность архива проверена {age('vault_integrity_verified')}")
     return "\n".join(lines)
 
 

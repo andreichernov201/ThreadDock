@@ -543,6 +543,17 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, second)
         self.media.video.download.assert_awaited_once()
 
+    async def test_non_tiktok_album_and_video_share_one_generation(self):
+        url = "https://www.instagram.com/reel/Fixture/"
+        first = await self.pipeline.fetch(url, render=RenderOptions(slideshow=False))
+        second = await self.pipeline.fetch(url, render=RenderOptions())
+        self.assertEqual(first.directory, second.directory)
+        self.media.video.download.assert_awaited_once()
+        for prefs in (RenderOptions(), RenderOptions(5, 10)):
+            photo = replace(prefs, slideshow=False)
+            self.assertEqual(prefs.cache_key("post"), photo.cache_key("post", platform="Instagram"))
+            self.assertNotEqual(prefs.cache_key("post"), photo.cache_key("post", platform="TikTok"))
+
     async def test_custom_render_has_own_cache_and_does_not_change_shared_tools(self):
         url = "https://youtu.be/abc"
         base = normalize_url(url).cache_key

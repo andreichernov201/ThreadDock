@@ -140,6 +140,8 @@ class _AppFixture(unittest.IsolatedAsyncioTestCase):
                     "chat_tools_socket": str(self.root / "chat.sock"),
                     "max_download_bytes": 4 * MiB,
                     "storage_mode": "sqlcipher",
+                    "storage_media_scratch": self.work,
+                    "effective_media_min_free_bytes": 1024**2,
                 }
             )
         )

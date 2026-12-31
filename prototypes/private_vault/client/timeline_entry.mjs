@@ -18,7 +18,8 @@ function attachment(item) {
     throw new Error("Invalid private timeline attachment");
   }
   return Object.freeze({ kind: item.kind, filename: item.filename, mime_type: item.mime_type, size: item.size,
-    ...(isOpaqueId(item.attachment_id) && { attachment_id: item.attachment_id }) });
+    ...(isOpaqueId(item.attachment_id) && { attachment_id: item.attachment_id }),
+    ...(/^[0-9a-f]{64}$/.test(item.source_media_key ?? "") && { source_media_key: item.source_media_key }) });
 }
 
 const legacyFormat = "threaddock.private-vault.legacy-metadata.v1";

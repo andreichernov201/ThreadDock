@@ -19,10 +19,10 @@ AGE_LICENSE_SHA256 = "afbdb4e07a359499db587ae632815809b1fc1670a92d5449af112ce9a6
 ROOT = Path("/opt/threaddock-vault")
 PROTOTYPES = Path("/app/prototypes/private_vault")
 RUNTIME = frozenset(
-    "age_sealer attachment_read_adapter attachment_store author_policy backup durable_sqlite "
+    "age_sealer attachment_read_adapter attachment_store author_policy backup deferred_media durable_sqlite "
     "erasure_authority erasure_types hidden_context_sweep hpke_sealer intake_adapter intake_history "
     "owner_erasure owner_erasure_requests pilot_composition record_erasure sqlite_store "
-    "timeline_read_adapter timeline_store".split()
+    "timeline_index timeline_read_adapter timeline_store".split()
 )
 MIGRATION = frozenset({"migration_import", "migration_rehearsal", "migration_saved_bytes", "migration_source"})
 ACCOUNT_RUNTIME = RUNTIME | MIGRATION
@@ -131,8 +131,12 @@ def verify_account():
     from archive.private_vault_candidate import CandidateAssets
     from archive.vault_migrate import migrate
     from archive.vault_runtime import VaultRuntime
+    from scripts.check_vault_integrity import inspect
 
-    require(callable(VaultRuntime) and callable(migrate), "Missing archive entry point")
+    require(
+        callable(VaultRuntime) and callable(migrate) and callable(inspect),
+        "Missing archive entry point",
+    )
     root = Path("/opt/vault")
     require(
         set(p.name for p in PROTOTYPES.iterdir()) == {f"{name}.py" for name in ACCOUNT_RUNTIME},

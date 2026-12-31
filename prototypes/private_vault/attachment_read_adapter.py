@@ -25,10 +25,15 @@ class _AttachmentTransfer:
     permit: AttachmentReadPermit
     _files: CiphertextFiles
     _current: Callable[[int], AttachmentReadPermit]
+    _preview: Callable[[], bytes | None]
 
     def recheck(self, *, now: int) -> None:
         if self._current(now) != self.permit:
             raise VaultAccessDenied("Private attachment changed during transfer")
+
+    def thumbnail(self, *, now: int) -> bytes | None:
+        self.recheck(now=now)
+        return self._preview()
 
     def open(self) -> AbstractContextManager[CiphertextFileCursor]:
         selection = self.permit.selection
@@ -59,4 +64,8 @@ class SQLiteCiphertextAttachments:
                 with current_erasure(guard, self._expected):
                     return self._history.attachment(owner_id, selection, now=at, erasure_scope=erasure_scope)
 
-            yield _AttachmentTransfer(current(now), self._files, current)
+            def preview():
+                with current_erasure(guard, self._expected):
+                    return self._history.thumbnail(selection)
+
+            yield _AttachmentTransfer(current(now), self._files, current, preview)

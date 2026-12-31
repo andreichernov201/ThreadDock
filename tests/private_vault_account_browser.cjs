@@ -124,7 +124,7 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     assert.ok(await audio.evaluate((node) => node.controls && node.paused));
     assert.ok(await other.locator("#vault-media").isHidden());
     await screenshot(other, "inline-audio");
-    assert.equal(await other.locator("#archive-vault-details .attachment-title").textContent(), "Аудио");
+    assert.equal(await other.locator("#archive-vault-details .attachment-title").count(), 0);
     assert.equal(await other.locator("#archive-vault-details .media-attachment").count(), 0);
     await other.locator("#archive-vault-details .record-toolbar button").click();
     assert.ok(await audio.evaluate((node) => node.paused && !node.hasAttribute("src")));
@@ -151,6 +151,7 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     await missing.locator("#privacy-remove").click();
     await missing.locator("#privacy-dialog[open] #privacy-cancel").click();
     await missing.locator("#privacy-remove").waitFor();
+    assert.equal(await missing.locator("#vault-status").getAttribute("data-result"), "failed");
     assert.ok(await missing.locator("#vault-open").isVisible());
     assert.equal(storage.size, 0);
   } finally {
@@ -180,17 +181,20 @@ test("returning to Telegram reopens an unlocked archive within the original sign
     }, hidden);
     await page.getByRole("button", { name: "Поиск", exact: true }).click();
     await page.locator("#global-search").fill("Synthetic");
+    const original = await row.elementHandle();
     await visibility(true);
     await row.waitFor({state: "hidden"});
-    await page.clock.fastForward(30000);
+    await page.clock.fastForward(60000);
     await visibility(false);
     await row.waitFor();
     assert.equal(await page.locator("#global-search").inputValue(), "Synthetic");
-    const transition = type => page.evaluate(type => window.dispatchEvent(new Event(type)), type);
+    assert.ok(await original.evaluate(node => node.isConnected));
+    const transition = type => page.evaluate(type => window.dispatchEvent(new PageTransitionEvent(type, { persisted: true })), type);
     await transition("pagehide");
-    await row.waitFor({state: "detached"});
+    await row.waitFor({state: "hidden"});
     await transition("pageshow");
     await row.waitFor();
+    assert.ok(await original.evaluate(node => node.isConnected));
     await transition("pagehide");
     await page.clock.fastForward(301000);
     await transition("pageshow");
@@ -408,14 +412,14 @@ test("history transfer uses the signed account session and leaves new entries vi
 });
 
 async function checkReturningPreview(page) {
-  const still = page.locator('.media-preview[aria-label="sample.png"] canvas');
+  const still = page.locator('.media-preview[aria-label="sample.png"] img');
   await page.locator('.media-preview[aria-label="sample.png"]').scrollIntoViewIfNeeded();
   await still.waitFor();
   await still.evaluate(canvas => { window.originalStill = canvas; canvas.parentElement.style.transform = "translateY(2000px)"; });
   await page.waitForFunction(() => window.originalStill.getBoundingClientRect().top > innerHeight);
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await page.evaluate(() => { window.originalStill.parentElement.style.transform = ""; });
-  assert.ok(await still.evaluate(canvas => canvas === window.originalStill && canvas.width > 0));
+  assert.ok(await still.evaluate(canvas => canvas === window.originalStill && canvas.naturalWidth > 0));
 }
 
 test("encrypted photos, videos and voice notes open in the feed detail and release their URLs on close", async () => {
@@ -460,7 +464,7 @@ test("encrypted photos, videos and voice notes open in the feed detail and relea
       assert.ok(await page.evaluate((url) => window.revoked.has(url), url));
     }
     await tab(page, "gallery").click();
-    await page.locator(".media-preview canvas").nth(1).waitFor({timeout:10000});
+    await page.locator('.media-preview[aria-label="sample.png"] img').waitFor({timeout:10000});
     await screenshot(page, "previews");
     await checkReturningPreview(page);
     for (const [width, height] of [[390,812], [812,390], [1080,812], [320,812]]) {
@@ -468,7 +472,7 @@ test("encrypted photos, videos and voice notes open in the feed detail and relea
       const tile = page.locator('.media-preview[aria-label="sample.png"]');
       await tile.scrollIntoViewIfNeeded();
       const frame = await tile.boundingBox();
-      const preview = await tile.locator("canvas").boundingBox();
+      const preview = await tile.locator("img").boundingBox();
       assert.ok(Math.abs(frame.width - preview.width) <= 1 && Math.abs(frame.height - preview.height) <= 1);
       await screenshot(page, "previews-" + width);
     }
@@ -480,7 +484,7 @@ test("encrypted photos, videos and voice notes open in the feed detail and relea
     assert.ok(close.y >= photo.y + photo.height && Math.abs(close.x + close.width - photo.x - photo.width) <= 2);
     await page.locator("#vault-media button").click();
     await tab(page, "feed").click();
-    assert.equal(await page.locator(".media-preview canvas").count(), 0);
+    assert.equal(await page.locator(".media-preview img:visible").count(), 0);
   } finally {
     await browser.close();
     await server.close();
@@ -558,8 +562,12 @@ test("the complete signed feed sorts retained rows by event time, not encrypted 
     const rows = page.locator("#archive-vault-feed .event-text");
     await rows.first().waitFor({timeout:30000});
     assert.ok(await rows.count() <= 64);
+    const existing = await rows.first().elementHandle();
     for (let i=64; i<count; i+=64) {
-      await page.locator("#vault-feed-extend").click({timeout:30000});
+      await page.waitForFunction(i => document.getElementById("vault-feed-extend") ||
+        document.querySelectorAll("#archive-vault-feed .event-text").length > i, i);
+      if (await rows.count() <= i) await page.evaluate(() => document.getElementById("vault-feed-extend")?.click());
+      assert.ok(await existing.evaluate(node => node.isConnected));
     }
     await rows.nth(count - 1).waitFor({ timeout: count === 788 ? 90000 : 30000 });
     assert.equal(await rows.count(), count);
@@ -570,6 +578,11 @@ test("the complete signed feed sorts retained rows by event time, not encrypted 
       const elapsed = dataRequests.at(-1).at - dataRequests[0].at;
       assert.ok(elapsed >= (dataRequests.length - 11) * 2600 - 750, "respects the owner read pacing budget");
     }
+    await page.setViewportSize({ width: 320, height: 812 });
+    await page.getByRole("button", { name: "Фильтры", exact: true }).click();
+    await screenshot(page, "history-filters-320");
+    await page.getByRole("button", { name: "Фильтры", exact: true }).click();
+    await page.setViewportSize({ width: 375, height: 812 });
     await screenshot(page, "history-complete-" + count);
     await page.locator("#archive-vault-feed .event-row").first().click();
     const details = page.locator("#archive-vault-details");
@@ -737,10 +750,54 @@ test("ordinary mode keeps a thumbnail when scrolling back", async () => {
     await page.getByText("Вернуться в Vault", {exact:true}).waitFor();
     const warm = await open(390);
     await warm.locator("#archive-vault-feed .event-row").nth(2).waitFor();
+    let transfers = 0;
+    warm.on("request", r => { if (new URL(r.url()).pathname === "/api/private-vault/v2/attachment") transfers++; });
+    const thumbnail = warm.waitForRequest(r => new URL(r.url()).pathname === "/api/private-vault/v2/attachments/thumbnail");
     await tab(warm, "gallery").click();
+    await thumbnail;
+    assert.equal(transfers, 0);
+    assert.equal(await warm.locator(".media-preview img").count(), 0);
+    await warm.locator('.media-preview[aria-label="sample.png"]').click();
+    await warm.locator("#vault-media img").waitFor();
+    await warm.locator("#vault-media button").click();
     await checkReturningPreview(warm);
+    assert.equal(transfers, 1);
   } finally {
     await browser.close();
     await server.close();
   }
+});
+
+
+test("prepared thumbnail does not fetch the original until opened", async () => {
+  const { server, browser, open } = await accountFixture();
+  try {
+    const first = await open(375);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    const fixture = await server.send({ op: "prepared-thumbnail", owner: 41 });
+    const page = await open(375);
+    await tab(page, "feed").waitFor();
+    await page.locator("#archive-vault-feed .event-row").first().waitFor();
+    let originals = 0;
+    page.on("request", r => { if (new URL(r.url()).pathname === "/api/private-vault/v2/attachment") originals++; });
+    const responsePromise = page.waitForResponse(r => new URL(r.url()).pathname === "/api/private-vault/v2/attachments/thumbnail" && r.status() === 200);
+    await tab(page, "gallery").click();
+    const taken = await responsePromise;
+    const ciphertext = await taken.body();
+    assert.equal(ciphertext.length, fixture.sealed_bytes);
+    assert.ok(ciphertext.length <= 16 * 1024);
+    assert.equal(taken.headers()["content-type"], "application/octet-stream");
+    assert.ok(ciphertext.subarray(0, 7).equals(Buffer.from("TDHPKE\x01")));
+    await page.waitForFunction(() => document.querySelector('.media-preview[aria-label="prepared.png"] img')?.naturalWidth === 16);
+    assert.equal(originals, 0);
+    await page.locator('.media-preview[aria-label="prepared.png"]').click();
+    await page.waitForFunction(() => document.querySelector("#vault-media img")?.naturalWidth === 320);
+    assert.equal(originals, 1);
+    await page.locator("#vault-media button").click();
+    assert.equal(await page.locator('.media-preview[aria-label="prepared.png"] img').evaluate(img=>img.naturalWidth), 16);
+    console.info(JSON.stringify({ sealedThumbnailBytes: fixture.sealed_bytes, originalBytes: fixture.original_bytes,
+      thumbnailWidth:16, originalWidth:320, originalRequests:originals }));
+  } finally { await browser.close(); await server.close(); }
 });

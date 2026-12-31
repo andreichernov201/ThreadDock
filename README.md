@@ -38,4 +38,6 @@ uv run --locked --extra media python main.py --check --no-token
 
 Локальный профиль Docker использует SQLite. Для публичной Mini App нужен [HTTPS](docs/vps.md). Перед [обновлением](docs/deployment.md) проверьте восстановление копии: [обычная SQLite](docs/backups.md) или [защищённое хранилище](docs/modernization/protected-backup.md). Для обновления защищённого тома с Private Vault действует [отдельный порядок](docs/modernization/protected-refresh.md).
 
+[Стенд для больших файлов](docs/large-files.md) · [Мониторинг](docs/monitoring.md)
+
 [Изменения](CHANGELOG.md) · [Архитектура](docs/architecture.md) · [Проверка в Telegram](docs/release-checklist.md) · [Сообщить об уязвимости](SECURITY.md)
