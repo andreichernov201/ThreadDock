@@ -74,6 +74,18 @@ class ResolverTests(unittest.IsolatedAsyncioTestCase):
             (SlideMotion(declared=True), SlideMotion(("https://v.tiktokcdn-us.com/motion.mp4",), True)),
         )
 
+    def test_missing_still_identity_does_not_discard_the_independently_bound_slide(self):
+        data = json.loads(self.response())
+        stills = data["items"][0]["image_post_info"]["images"]
+        stills[0] = {"video": {"url_list": ["https://v.tiktokcdn.com/unbound.mp4"]}}
+        self.assertEqual(
+            parse_live_photos(json.dumps(data).encode(), self.identifier, self.images),
+            (SlideMotion(), SlideMotion(("https://v.tiktokcdn-us.com/motion.mp4",), True)),
+        )
+        self.assertIsNone(parse_live_photos(json.dumps(data).encode(), self.identifier, (self.images[1],) * 2))
+        del stills[1]["display_image"]
+        self.assertIsNone(parse_live_photos(json.dumps(data).encode(), self.identifier, self.images))
+
     def test_private_or_duplicate_still_metadata_cannot_bind_motion(self):
         self.assertIsNone(parse_live_photos(self.response(is_private=True), self.identifier, self.images))
         data = json.loads(self.response())

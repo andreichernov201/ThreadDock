@@ -820,6 +820,25 @@ test("historical photo preview is prepared once and reused by a new WebView", as
     await page.getByText("Вернуться в Vault", {exact:true}).waitFor();
     const warm = await open(390);
     await warm.locator("#archive-vault-feed .event-row").nth(2).waitFor();
+    // The existing photo has no thumbnail. A denied read is not that
+    // absence, and a denied prepare has not persisted a thumbnail yet.
+    const photoId = "00000000007940008000000000000079";
+    const previewPath = "/api/private-vault/v2/attachments/thumbnail";
+    const denied = new Set(), previewStatuses = new Map();
+    const photoPreview = request => request.postDataJSON()?.attachment_ref?.record_id === photoId;
+    await warm.route(new RegExp(previewPath + "(?:/prepare)?$"), async route => {
+      const request = route.request(), path = new URL(request.url()).pathname;
+      if (photoPreview(request) && !denied.has(path)) {
+        denied.add(path);
+        await route.fulfill({ status: 429, headers: { "Retry-After": "1" } });
+      } else await route.continue();
+    });
+    warm.on("response", response => {
+      const path = new URL(response.url()).pathname;
+      if (!path.startsWith(previewPath) || !photoPreview(response.request())) return;
+      if (!previewStatuses.has(path)) previewStatuses.set(path, []);
+      previewStatuses.get(path).push(response.status());
+    });
     let transfers = 0, originalsAtFirstThumbnail;
     warm.on("request", r => {
       const path = new URL(r.url()).pathname;
@@ -827,11 +846,14 @@ test("historical photo preview is prepared once and reused by a new WebView", as
       if (path === "/api/private-vault/v2/attachments/thumbnail" && originalsAtFirstThumbnail === undefined) originalsAtFirstThumbnail = transfers;
     });
     const thumbnail = warm.waitForRequest(r => new URL(r.url()).pathname === "/api/private-vault/v2/attachments/thumbnail");
-    const prepared = warm.waitForResponse(r => new URL(r.url()).pathname === "/api/private-vault/v2/attachments/thumbnail/prepare" && r.status() === 204);
+    const prepared = warm.waitForResponse(r => new URL(r.url()).pathname === previewPath + "/prepare" && r.status() === 204,
+      { timeout: 15000 });
     await tab(warm, "gallery").click();
     await thumbnail;
     assert.equal(originalsAtFirstThumbnail, 0);
     await prepared;
+    assert.deepEqual(previewStatuses.get(previewPath), [429, 204]);
+    assert.deepEqual(previewStatuses.get(previewPath + "/prepare"), [429, 204]);
     await checkReturningPreview(warm);
     assert.equal(transfers, 1, "only the confirmed-missing small photo is fetched in background");
     assert.equal(await warm.locator('.media-preview[aria-label="sample.webm"] img').count(), 0);
@@ -872,9 +894,17 @@ test("prepared thumbnail does not fetch the original until opened", async () => 
     assert.ok(ciphertext.subarray(0, 7).equals(Buffer.from("TDHPKE\x01")));
     await page.waitForFunction(() => document.querySelector('.media-preview[aria-label="prepared.png"] img')?.naturalWidth === 16);
     assert.equal(originals, 0);
+    let attempts = 0;
+    await page.route("**/api/private-vault/v2/attachment", async route => {
+      if (++attempts === 1) await route.fulfill({ status: 429, headers: { "Retry-After": "1" } });
+      else await route.continue();
+    });
+    const admitted = page.waitForResponse(r => new URL(r.url()).pathname === "/api/private-vault/v2/attachment" && r.status() === 200,
+      { timeout: 15000 });
     await page.locator('.media-preview[aria-label="prepared.png"]').click();
+    await admitted;
     await page.waitForFunction(() => document.querySelector("#vault-media img")?.naturalWidth === 320);
-    assert.equal(originals, 1);
+    assert.equal(originals, 2, "one denied request and one successful original transfer");
     await page.locator("#vault-media button").click();
     assert.equal(await page.locator('.media-preview[aria-label="prepared.png"] img').evaluate(img=>img.naturalWidth), 16);
     console.info(JSON.stringify({ sealedThumbnailBytes: fixture.sealed_bytes, originalBytes: fixture.original_bytes,

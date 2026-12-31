@@ -169,8 +169,17 @@ def _player_motion(item: dict | None, images: tuple[tuple[str, ...], ...]) -> tu
         if not isinstance(actual, dict):
             return None
         expected_ids = _still_ids(expected)
-        actual_ids = _still_ids(actual.get("display_image"))
-        if not expected_ids & actual_ids or seen & (expected_ids | actual_ids):
+        if not expected_ids or seen & expected_ids:
+            return None
+        display_image = actual.get("display_image")
+        if display_image is None:
+            # An omitted identity cannot bind anything on this slide, but
+            # does not invalidate a different independently matched slide.
+            seen.update(expected_ids)
+            result.append(SlideMotion())
+            continue
+        actual_ids = _still_ids(display_image)
+        if not expected_ids & actual_ids or seen & actual_ids:
             # Neither a different still nor an ambiguous duplicate can bind a clip.
             return None
         seen.update(expected_ids | actual_ids)

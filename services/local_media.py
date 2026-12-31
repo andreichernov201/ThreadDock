@@ -209,9 +209,15 @@ class LocalMedia:
                 with media_stage("video_extractor", link.platform):
                     if instagram_embed_fallback is not None:
                         identity = expected_ids[0] if expected_ids else publication_post_id(link.url)
-                        require_audio = bool(instagram_embed_fallback[0][1].get("audio_expected"))
+                        rendition = instagram_embed_fallback[0][1]
+                        require_audio = bool(rendition.get("audio_expected"))
+                        quality = (
+                            {"minimum_dimensions": (rendition["width"], rendition["height"])}
+                            if rendition.get("rendition_explicit")
+                            else {}
+                        )
                         source, title = await video_adapter.download(
-                            link, directory, expected_id=identity, require_audio=require_audio
+                            link, directory, expected_id=identity, require_audio=require_audio, **quality
                         )
                         if require_audio:
                             source_info = await tools.probe(source)

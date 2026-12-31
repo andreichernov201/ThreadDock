@@ -30,11 +30,17 @@ def preferred_format(
     public: bool = True,
     split_limit: int | None = None,
     require_audio: bool = False,
+    minimum_dimensions: tuple[int, int] | None = None,
 ) -> str:
     raw = settings.max_download_bytes
     pair = min(raw, split_limit) if public and split_limit is not None else raw
     transport = min(raw, settings.max_upload_bytes)
     split_transport = min(transport, pair)
+    # A verified embed rendition already exists. The optional lookup must
+    # not spend a download on a lower resolution than that known fallback.
+    floor = f"[width>={minimum_dimensions[0]}][height>={minimum_dimensions[1]}]" if minimum_dimensions else ""
+    single = f"b{SAFE_PROTOCOL}{floor}"
+    video_only = f"bv{SAFE_PROTOCOL}{floor}"
 
     def size_limit(maximum: int) -> str:
         return f"[filesize<=?{maximum}][filesize_approx<=?{maximum}]"
@@ -45,32 +51,32 @@ def preferred_format(
     if link.platform == "Instagram":
         # Instagram can omit codec labels on its ready MP4 renditions.
         ready_video, ready_audio = AVC.replace("~=", "~=?"), AAC.replace("~=", "~=?")
-    direct = f"b{SAFE_PROTOCOL}{HD}[ext=mp4]{ready_video}{ready_audio}{fit}"
-    avc_video = f"bv{SAFE_PROTOCOL}{HD}{AVC}{size_limit(split_transport * 9 // 10)}"
+    direct = f"{single}{HD}[ext=mp4]{ready_video}{ready_audio}{fit}"
+    avc_video = f"{video_only}{HD}{AVC}{size_limit(split_transport * 9 // 10)}"
     aac_audio = f"ba{SAFE_PROTOCOL}{AAC}{size_limit(split_transport // 10)}"
     split = f"{avc_video}+{aac_audio}"
-    generic = f"bv{SAFE_PROTOCOL}{source}+ba{SAFE_PROTOCOL}{source}/b{SAFE_PROTOCOL}{source}"
+    generic = f"{video_only}{source}+ba{SAFE_PROTOCOL}{source}/{single}{source}"
     if not require_audio:
-        generic += f"/bv{SAFE_PROTOCOL}{source}"
+        generic += f"/{video_only}{source}"
     if public:
         # yt-dlp filters tracks before merging. Share the source budget, allowing
         # more room for audio on long clips. When merge space is tight, never
         # fall back to an unrestricted pair or drop the audio to make it fit.
         if pair < raw:
-            generic = f"b{SAFE_PROTOCOL}{source}"
+            generic = f"{single}{source}"
         pairs = "/".join(
-            f"bv{SAFE_PROTOCOL}{size_limit(pair - audio)}+ba{SAFE_PROTOCOL}{size_limit(audio)}"
+            f"{video_only}{size_limit(pair - audio)}+ba{SAFE_PROTOCOL}{size_limit(audio)}"
             for audio in (pair // 20, pair // 10, pair // 5)
         )
-        generic = f"{pairs}/b{SAFE_PROTOCOL}{size_limit(raw)}/{generic}"
+        generic = f"{pairs}/{single}{size_limit(raw)}/{generic}"
     # Prefer one compatible download for Reels, but keep YouTube's separate
     # HD video when its progressive rendition is of lower quality.
     preferred = f"{split}/{direct}" if link.platform == "YouTube" else f"{direct}/{split}"
 
     def fitting_generic(dimensions):
-        direct_other = f"b{SAFE_PROTOCOL}{dimensions}{fit}"
+        direct_other = f"{single}{dimensions}{fit}"
         pair_other = (
-            f"bv{SAFE_PROTOCOL}{dimensions}{size_limit(split_transport * 9 // 10)}"
+            f"{video_only}{dimensions}{size_limit(split_transport * 9 // 10)}"
             f"+ba{SAFE_PROTOCOL}{size_limit(split_transport // 10)}"
         )
         return f"{pair_other}/{direct_other}" if link.platform == "YouTube" else f"{direct_other}/{pair_other}"
@@ -108,6 +114,7 @@ def build_command(
     split_limit: int | None = None,
     expected_id: str | None = None,
     require_audio: bool = False,
+    minimum_dimensions: tuple[int, int] | None = None,
 ) -> list[str]:
     match_filter = "!is_live & !is_upcoming & live_status!=?post_live"
     if expected_id is not None:
@@ -166,6 +173,7 @@ def build_command(
             public=not (scope and scope.cookie_profile),
             split_limit=split_limit,
             require_audio=require_audio,
+            minimum_dimensions=minimum_dimensions,
         ),
         "--downloader",
         "native",
@@ -280,7 +288,13 @@ class YtDlpAdapter:
         self.settings = settings
 
     async def download(
-        self, link: VideoLink, directory: Path, *, expected_id: str | None = None, require_audio: bool = False
+        self,
+        link: VideoLink,
+        directory: Path,
+        *,
+        expected_id: str | None = None,
+        require_audio: bool = False,
+        minimum_dimensions: tuple[int, int] | None = None,
     ) -> tuple[Path | list[Path], str]:
         disk_limit = self.settings.max_download_bytes * 3
         split_limit = None
@@ -303,6 +317,7 @@ class YtDlpAdapter:
                     split_limit=split_limit,
                     expected_id=expected_id,
                     require_audio=require_audio,
+                    minimum_dimensions=minimum_dimensions,
                 ),
                 timeout=self.settings.download_timeout,
                 progress_timeout=min(12, self.settings.extractor_timeout)

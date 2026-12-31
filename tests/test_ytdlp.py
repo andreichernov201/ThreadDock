@@ -82,6 +82,17 @@ class AdapterTests(DatabaseFixture, unittest.TestCase):
         self.assertNotIn("private", str(error))
         self.assertNotIn("https", str(error))
 
+    def test_instagram_verified_fallback_sets_a_floor_for_every_video_selector(self):
+        link = normalize_url("https://www.instagram.com/reel/fixture")
+        for split_limit in (None, 24_000_000):
+            selection = preferred_format(self.settings, link, split_limit=split_limit, minimum_dimensions=(720, 1280))
+            video_parts = [
+                part for option in selection.split("/") for part in option.split("+") if not part.startswith("ba")
+            ]
+            self.assertTrue(video_parts)
+            for part in video_parts:
+                self.assertIn("[width>=720][height>=1280]", part)
+
 
 class SessionPreservationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def test_downloading_a_file_uses_a_separate_progress_window(self):

@@ -588,6 +588,42 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.media.gallery.render_entries.assert_awaited_once()
         self.media.gallery.download.assert_not_awaited()
 
+    async def test_instagram_verified_embed_prevents_an_optional_low_quality_download(self):
+        from core.models import MediaBundle
+
+        entries = [
+            (
+                "https://cdninstagram.com/video.mp4",
+                {"type": "video", "shortcode": "example", "width": 720, "height": 1280, "rendition_explicit": True},
+            )
+        ]
+        self.media.instagram.entries = AsyncMock(return_value=entries)
+
+        async def quality_download(link, directory, **kwargs):
+            self.assertEqual(kwargs["expected_id"], "example")
+            self.assertEqual(kwargs["minimum_dimensions"], (720, 1280))
+            raise MediaError("No matching rendition", code="format_unavailable")
+
+        async def render(link, directory, actual):
+            self.assertEqual(actual, entries)
+            (directory / "native.mp4").write_bytes(b"fixture")
+            return MediaBundle(
+                directory,
+                link.url,
+                link.platform,
+                "Reel",
+                Asset("native.mp4", "video", width=720, height=1280),
+                publication_kinds=("video",),
+                publication_ids=("example",),
+            )
+
+        self.media.video.download = AsyncMock(side_effect=quality_download)
+        self.media.gallery.render_entries = AsyncMock(side_effect=render)
+        result = await self.pipeline.fetch("https://www.instagram.com/reel/example/")
+        self.assertEqual((result.video.width, result.video.height), (720, 1280))
+        self.media.video.download.assert_awaited_once()
+        self.media.gallery.render_entries.assert_awaited_once()
+
     async def test_oversized_optional_instagram_rendition_keeps_verified_embed_under_same_limit(self):
         from core.models import MediaBundle
 
