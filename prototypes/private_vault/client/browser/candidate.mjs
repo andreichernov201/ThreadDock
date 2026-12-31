@@ -49,7 +49,25 @@ function mountCandidate(root) {
     },
   }) : null;
   const timelineOptions = { settings: privacy?.open, hasPin: () => login?.hasPin, exclude: privacy?.exclude, media,
-    locale: () => locale, lock: lockArchive, eraseAttachment, checkFreshness: () => renew(false), cache: () => vault?.statisticsCache(),
+    locale: () => locale, lock: lockArchive, eraseAttachment, checkFreshness: async (signal, retry = true) => {
+      let fresh;
+      for (let attempt = 0; attempt < (retry ? 3 : 1); attempt++) {
+        signal?.throwIfAborted();
+        fresh = await renew(false);
+        if (fresh || !retry) break;
+        const remaining = activityRetryUntil - Date.now();
+        if (!(remaining > 0 && remaining <= 30000) || attempt === 2) break;
+        await waitForActivity(remaining + 50, signal);
+      }
+      signal?.throwIfAborted();
+      if (fresh && !fresh.authorized) {
+        // A statistics refresh also learns about erasures. Clear the old
+        // feed/player immediately, not on the next general activity ping.
+        if (lastFreshness && !sameErasure(lastFreshness, fresh)) updateFreshness(fresh);
+        else lastFreshness = fresh;
+      }
+      return fresh;
+    }, cache: () => vault?.statisticsCache(),
   };
   const timeline = account
     ? accountArchive(root, el, accessLost, timelineOptions)
@@ -63,13 +81,14 @@ function mountCandidate(root) {
   reconnect.className = "archive-reconnect";
   reconnect.setAttribute("role", "status");
   document.body.append(reconnect);
-  let lastPing = 0;
+  let lastPing = 0, activityRetryUntil = 0;
   let pendingRenew;
   const localPinExpired = () => Boolean(login?.hasPin && lockStarted && Date.now() >= lockStarted + login.autoLock * 1000);
   function updateFreshness(fresh) {
-    if (lastFreshness && (!fresh || !sameErasure(lastFreshness, fresh))) timeline.refresh?.();
-    timeline.setFreshness?.(fresh);
+    const revoked = lastFreshness && (!fresh || !sameErasure(lastFreshness, fresh));
     lastFreshness = fresh;
+    if (revoked && timeline.hasLoadedRecords?.() !== false) timeline.refresh?.();
+    timeline.setFreshness?.(fresh);
   }
   function cancelGrace() {
     clearTimeout(retryTimer);
@@ -78,8 +97,16 @@ function mountCandidate(root) {
     media.resumePreviews();
   }
 
+  function waitForActivity(milliseconds, signal) {
+    return new Promise((resolve, reject) => {
+      signal?.throwIfAborted();
+      const abort = () => { clearTimeout(timer); reject(signal.reason); };
+      const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, milliseconds);
+      signal?.addEventListener("abort", abort, { once: true });
+    });
+  }
   function renew(activeUse = true) {
-    if (!account || !login || ended || pin || localPinExpired()) return Promise.resolve(null);
+    if (!account || !login || ended || pin || localPinExpired() || Date.now() < activityRetryUntil) return Promise.resolve(null);
     if (pendingRenew) return pendingRenew;
     const pending = new AbortController();
     activity = pending;
@@ -92,6 +119,7 @@ function mountCandidate(root) {
           data: { protocol: "threaddock.account.activity.v1", init_data: session.init_data },
         });
         if (pending.signal.aborted || ended || !Number.isSafeInteger(result.expires)) return null;
+        activityRetryUntil = 0;
         launch.expires = result.expires * 1000;
         if (launch.expires <= Date.now()) return null;
         clearTimeout(expiry);
@@ -100,7 +128,8 @@ function mountCandidate(root) {
         return statsFreshness(result) ?? { authorized: true };
       } catch (error) {
         if (!pending.signal.aborted && error instanceof VaultHTTPError) {
-          if (error.status === 423 && login?.hasPin) lockArchive();
+          if (error.status === 429) activityRetryUntil = Date.now() + (error.retryAfter ?? 8) * 1000;
+          else if (error.status === 423 && login?.hasPin) lockArchive();
           else if ([401, 403, 423].includes(error.status)) accessLost();
         }
         return null;
@@ -245,6 +274,7 @@ function mountCandidate(root) {
   function clearView() {
     activity?.abort();
     activity = pendingRenew = undefined;
+    activityRetryUntil = 0;
     lastFreshness = undefined;
     cancelGrace();
     historyTransfer?.cancel();
@@ -563,7 +593,7 @@ function mountCandidate(root) {
       cancelGrace();
       return;
     }
-    if (!document.hidden) retryTimer = setTimeout(foregrounded, 3000);
+    if (!document.hidden) retryTimer = setTimeout(foregrounded, Math.max(3000, Math.min(2 ** 31 - 1, activityRetryUntil - Date.now())));
   }
 
   function backgrounded() {

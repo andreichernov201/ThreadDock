@@ -23,19 +23,38 @@ GPU = ("nvidia0", "nvidiactl", "nvidia-uvm")
 def available(*, encoding=False):
     if os.getloadavg()[0] > max(1, (os.cpu_count() or 1) / 3):
         return False
-    usage = subprocess.check_output(
-        [
-            "/usr/bin/nvidia-smi",
-            "-i",
-            "0",
-            "--query-gpu=utilization.gpu,memory.used,utilization.encoder",
-            "--format=csv,noheader,nounits",
-        ],
-        timeout=2,
-        stderr=subprocess.DEVNULL,
-    )
-    load, memory, encoder = map(int, usage.split(b","))
+    try:
+        usage = subprocess.check_output(
+            [
+                "/usr/bin/nvidia-smi",
+                "-i",
+                "0",
+                "--query-gpu=utilization.gpu,memory.used,utilization.encoder",
+                "--format=csv,noheader,nounits",
+            ],
+            timeout=2,
+            stderr=subprocess.DEVNULL,
+        )
+        load, memory, encoder = map(int, usage.split(b","))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        diagnostic("load_probe", "error")
+        return False
     return load < (70 if encoding else 35) and memory < 8192 and (encoding or encoder < 10)
+
+
+class RenderBusy(Exception):
+    """An accepted task yielded to a busy PC."""
+
+
+def diagnostic(stage, outcome):
+    print(f"node_stage stage={stage} outcome={outcome}", file=sys.stderr, flush=True)
+
+
+def decline(writer):
+    # A one-byte framed refusal after the P acknowledgement. Older VPS clients
+    # reject it as an undersized result; newer clients distinguish busy from error.
+    writer.write(SIZE.pack(1) + b"-")
+    writer.flush()
 
 
 def readable_output(directory):
@@ -170,17 +189,22 @@ def render(directory, bitrate, bounds, limit, *, cancelled, progress):
             "output.mp4",
         ]
     )
+    diagnostic("render", "started")
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as job:
         try:
             deadline = time.monotonic() + 55 + limit / 1_000_000
             sample = time.monotonic() + 3
             previous = 0
             while job.poll() is None:
-                if cancelled() or time.monotonic() > deadline:
+                if cancelled():
+                    diagnostic("render", "disconnected")
+                    return False
+                if time.monotonic() > deadline:
+                    diagnostic("render", "timeout")
                     return False
                 if time.monotonic() >= sample:
                     if not available(encoding=True):
-                        return False
+                        raise RenderBusy
                     try:
                         info = (directory / "output.mp4").lstat()
                     except FileNotFoundError:
@@ -190,7 +214,11 @@ def render(directory, bitrate, bounds, limit, *, cancelled, progress):
                         previous = info.st_size
                     sample = time.monotonic() + 3
                 time.sleep(0.25)
-            return job.returncode == 0
+            if job.returncode:
+                diagnostic("render", "process_error")
+                return False
+            diagnostic("render", "ok")
+            return True
         finally:
             if job.poll() is None:
                 job.kill()
@@ -356,8 +384,13 @@ def serve(reader, writer, *, header=None):
         or not 0 < limit <= 2_000_000_000
         or not 80000 <= rate <= MAX_RENDER_RATE
         or (w, h, fps) not in BOUNDS
-        or not available()
     ):
+        diagnostic("render_admission", "invalid")
+        writer.write(b"-")
+        writer.flush()
+        return
+    if not available():
+        diagnostic("render_admission", "busy")
         writer.write(b"-")
         writer.flush()
         return
@@ -369,19 +402,36 @@ def serve(reader, writer, *, header=None):
             return
         writer.write(b"P")
         writer.flush()
+        diagnostic("render_admission", "accepted")
         with (directory / "input.mp4").open("xb") as source:
             while size:
                 part = reader.read(min(size, 65536))
                 if not part:
+                    diagnostic("render_input", "disconnected")
                     return
                 source.write(part)
                 size -= len(part)
         with (directory / "input.mp4").open("rb") as media:
             if media.read(8)[4:] != b"ftyp":
+                diagnostic("render_input", "invalid")
                 return
-        if not available() or not render(
-            directory, rate, (w, h, fps), limit, cancelled=monitor_peer(writer), progress=lambda: progress_mark(writer)
-        ):
+        try:
+            # Admission already happened before transferring the source. Keep
+            # the existing in-flight load ceiling, not the idle threshold.
+            if not available(encoding=True):
+                raise RenderBusy
+            if not render(
+                directory,
+                rate,
+                (w, h, fps),
+                limit,
+                cancelled=monitor_peer(writer),
+                progress=lambda: progress_mark(writer),
+            ):
+                return
+        except RenderBusy:
+            diagnostic("render", "busy")
+            decline(writer)
             return
         with readable_output(directory) as result:
             length = os.fstat(result.fileno()).st_size

@@ -6,7 +6,7 @@ import { archiveIcon } from "./archive_icons.mjs";
 import { dashboard, defaultFilters } from "./archive_dashboard.mjs";
 import { metricIndex } from "./archive_metrics.mjs";
 import { archivePage, archivePacer, scanArchive } from "./archive_scan.mjs";
-import { sameFreshness } from "../stats_cache.mjs";
+import { sameErasure, sameFreshness } from "../stats_cache.mjs";
 
 const tabs = Object.freeze({ feed: "ACTIVITY", gallery: "MEDIA", stats: "STATISTICS", settings: "SETTINGS" });
 const eventIcons = Object.freeze({
@@ -137,7 +137,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   let more = true, full = false, later = false, selected, status = "", captureState;
   let statsFilter = defaultFilters();
   let summary, activeSearch = "", archiveComplete = false, omitted = false, searchDone = false;
-  let statsScan, statsFreshness, cacheController, lastFreshness, renderedStats;
+  let statsScan, statsFreshness, statsBase, feedFreshness, cacheController, lastFreshness, renderedStats;
   let chat = "", searchProcessed = 0;
   const pace = archivePacer();
   let projection;
@@ -425,6 +425,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       (file.ephemeral ?? version.ephemeral) === false ? attachmentKey(version, index) : undefined;
     if (view?.canPlay(version.id, index)) media.open(
       signal => view.media(version.id, index, signal), filename, inline, previewKey,
+      previewKey ? (file, signal) => view.prepareThumbnail(version.id, index, file, signal) : undefined,
     );
   }
 
@@ -486,10 +487,10 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     const c = copy();
     galleryObserver.disconnect();
     const keys = new Set();
-    const cards = data.gallery.slice(0, galleryLimit).map(({ version, attachment, index, available }) => {
+    const cards = data.gallery.slice(0, galleryLimit).map(({ version, attachment, index, available, saved = available }) => {
       const key = attachmentKey(version, index);
       keys.add(key);
-      const signature = JSON.stringify([version.id, version.title, version.protected, version.ephemeral, attachment, available]);
+      const signature = JSON.stringify([version.id, version.title, version.protected, version.ephemeral, attachment, available, saved]);
       const previous = galleryCards.get(key);
       if (previous?.signature === signature) {
         media.showPreview(previous.preview, key);
@@ -514,7 +515,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       const measure = formatNumber(units[0], units[1]);
       info.append(element("strong", "", filename), element("small", "", (c.ATTACHMENT_TYPES[kind] ?? c.ATTACHMENT) + " · " + measure),
         element("small", "", version.title),
-        element("span", "badge" + (available ? " green" : ""), available ? c.SAVED : c.MEDIA_UNAVAILABLE));
+        element("span", "badge" + (saved ? " green" : ""), saved ? c.SAVED : c.MEDIA_UNAVAILABLE));
       const protectedMedia = attachment.protected ?? version.protected;
       const ephemeral = attachment.ephemeral ?? version.ephemeral;
       if (available && protectedMedia === false && ephemeral === false && ["photo", "live_photo", "animation", "video", "video_note"].includes(kind)) {
@@ -522,7 +523,11 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
         media.showPreview(preview, key, async signal => {
           await pace(signal);
           return view.thumbnail(version.id, index, signal);
-        });
+        }, kind === "photo" ? {
+          mime: attachment.mime_type, size,
+          load: async signal => { await pace(signal); return view.media(version.id, index, signal); },
+          persist: (file, signal) => view.prepareThumbnail(version.id, index, file, signal),
+        } : undefined);
       }
       if (protectedMedia) info.append(element("span", "badge media-tag", c.VAULT_PROTECTED));
       if (ephemeral) info.append(element("span", "badge media-tag", version.temporary_kind === "view_once" ? c.VAULT_VIEW_ONCE : c.VAULT_DISAPPEARING));
@@ -872,6 +877,11 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     if (!model || request) return;
     const running = start("feed");
     try {
+      // Capture the revision before reading the first page. Otherwise a
+      // later full statistics scan could miss insertions ahead of its cursor.
+      const checked = await checkFreshness?.(running.controller.signal, false);
+      running.controller.signal.throwIfAborted();
+      feedFreshness = checked?.authorized ? undefined : checked;
       const result = await scanArchive(running.view, {
         pace, signal: running.controller.signal, mode: "feed", budget: ACCOUNT_TIMELINE_WINDOW_PAGES,
         step(page, index) {
@@ -893,6 +903,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   function reset() {
     stopScan();
     model.cancel();
+    feedFreshness = undefined;
     clearFeed();
     clearGallery();
     media.clearPreviews();
@@ -905,119 +916,173 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
 
   function refresh() {
     if (!model) return;
-    invalidateStatistics();
+    retainStatisticsBase(lastFreshness);
+    invalidateStatistics(true);
     reset();
     return opening();
   }
 
-  function invalidateStatistics() {
+  function retainStatisticsBase(target) {
+    if (summary?.complete && summary.expires > Date.now() / 1000 && sameErasure(statsFreshness, target)) {
+      statsBase = { index: summary, freshness: statsFreshness };
+    }
+    if (!sameErasure(statsBase?.freshness, target) || statsBase?.index.expires <= Date.now() / 1000) statsBase = undefined;
+  }
+
+  function invalidateStatistics(keepBase = false) {
     cacheController?.abort();
     cacheController = undefined;
     if (request?.kind === "stats") stopScan();
     statsScan?.release();
     statsScan = summary = statsFreshness = undefined;
+    if (!keepBase) statsBase = undefined;
   }
 
   function setFreshness(fresh) {
     if (sameFreshness(lastFreshness, fresh)) return;
-    if (lastFreshness && (summary || statsScan) && !sameFreshness(statsFreshness, fresh)) {
-      invalidateStatistics();
-      if (model && active === "stats") render();
+    if (!sameFreshness(feedFreshness, fresh)) feedFreshness = undefined;
+    if (lastFreshness && (summary || statsScan || statsBase) && !sameFreshness(statsFreshness, fresh)) {
+      retainStatisticsBase(fresh);
+      invalidateStatistics(true);
+      if (model && active === "stats") {
+        render();
+        if (!request) queueMicrotask(() => { if (model && active === "stats" && !request) collectStatistics(); });
+      }
     }
     lastFreshness = fresh;
   }
 
-  // Statistics use a fork of the already-read window. It retains only compact
-  // observations as it advances; the feed, selected filters and gallery stay put.
+  async function freshStatistics(signal) {
+    const authorized = await checkFreshness?.(signal);
+    return { authorized: !checkFreshness || Boolean(authorized), freshness: authorized?.authorized ? null : authorized };
+  }
+
+  // A complete result is reused only at the same revision, or advanced by
+  // an authenticated additive delta. Erasure, a changed mode, expired data,
+  // or an unavailable revision chain always falls back to a full scan.
   async function collectStatistics() {
     if (!model || request) return;
     const running = start("stats"), signal = running.controller.signal;
     let current;
     try {
-      const authorized = await checkFreshness?.();
+      const initial = await freshStatistics(signal);
       signal.throwIfAborted();
-      if (checkFreshness && !authorized) { status = "failed"; return; }
-      current = authorized?.authorized ? null : authorized;
+      if (!initial.authorized) { status = "failed"; return; }
+      current = initial.freshness;
       if (!current && lastFreshness) { status = "failed"; return; }
       if (summary?.complete && summary.expires > Date.now() / 1000 && sameFreshness(statsFreshness, current)) return;
+      retainStatisticsBase(current);
       lastFreshness = current;
       if (statsScan && !sameFreshness(statsFreshness, current)) {
         statsScan.release();
-        statsScan = summary = undefined;
+        statsScan = undefined;
       }
+      if (!statsScan) summary = statsBase && { ...statsBase.index, complete: false };
       statsFreshness = current;
       const store = await cache?.();
       signal.throwIfAborted();
       if (!statsScan && store && current) {
         const saved = await store.get(current);
         signal.throwIfAborted();
-        if (saved) { summary = saved; return; }
-      }
-      if (!statsScan) {
-        const fork = await model.fork(later || omitted);
-        if (signal.aborted || request !== running) { fork?.release(); signal.throwIfAborted(); return; }
-        if (!fork) { status = "failed"; return; }
-        const totals = metricIndex();
-        if (!later && !omitted) totals.collect(currentData(), model.expiresSoonest());
-        statsScan = { ...fork, totals, more: later || omitted || more, full: !later && !omitted && full,
-          omitted: false, processed: !later && !omitted ? [...currentData().groups.values()].reduce((n, group) => n + group.versions.length, 0) : 0 };
-      }
-      const job = statsScan;
-      running.view = job.view;
-      function publish(complete = false) { summary = job.totals.result(complete); }
-      if (job.more && job.full) {
-        if (!job.view.nextWindow()) { status = "failed"; return; }
-        job.full = false;
-      }
-      if (job.more) {
-        const result = await scanArchive(job.view, {
-          pace, signal, mode: "stats",
-          step(page, index) {
-            job.more = page.more;
-            job.full = page.windowFull;
-            job.omitted ||= Boolean(page.omitted);
-            job.processed += page.opened ?? 0;
-            if (page.windowFull || !page.more) {
-              job.totals.collect(archiveData(job.view), job.view.expiresSoonest());
-              publish();
-              job.full = false;
-            }
-            // Avoid rebuilding charts at every page; show progress periodically.
-            if (!index || index % 8 === 7) render();
-          },
-        });
+        if (saved) {
+          const checked = await freshStatistics(signal);
+          signal.throwIfAborted();
+          if (sameFreshness(current, checked.freshness)) { summary = saved; statsBase = undefined; return; }
+          if (!checked.authorized || !checked.freshness) { status = "failed"; return; }
+          // Data changed while decrypting the saved index. It can still be
+          // the base of an additive update, never a current complete result.
+          if (sameErasure(current, checked.freshness)) statsBase = { index: saved, freshness: current };
+          else statsBase = undefined;
+          current = statsFreshness = lastFreshness = checked.freshness;
+        } else if (!statsBase) statsBase = await store.getBase(current);
         signal.throwIfAborted();
-        if (result.page?.status === "locked") return accessLost();
-        if (result.page?.status === "reset") {
-          job.release();
-          statsScan = summary = undefined;
-          status = "reset";
-          return;
-        }
-        if (result.incomplete) {
-          job.totals.collect(archiveData(job.view), job.view.expiresSoonest());
-          publish();
-          status = "failed";
-          return;
-        }
       }
-      const authorization = await checkFreshness?.();
-      signal.throwIfAborted();
-      const confirmed = authorization?.authorized ? null : authorization;
-      // A revision changed while the archive was being scanned, or some
-      // encrypted rows could not be opened. Never present these as complete.
-      const complete = !job.omitted && (!checkFreshness || Boolean(authorization)) &&
-        (!current && !confirmed || sameFreshness(current, confirmed)) &&
-        job.totals.result(false).expires > Date.now() / 1000;
-      publish(complete);
-      job.release();
-      statsScan = undefined;
-      if (!complete) { status = "omitted"; return; }
-      statsFreshness = lastFreshness = confirmed;
-      if (store && confirmed) {
-        cacheController?.abort();
-        cacheController = new AbortController();
-        store.save(summary, confirmed, cacheController.signal);
+      let allowDelta = true;
+      for (;;) {
+        signal.throwIfAborted();
+        if (!statsScan) {
+          let fork, delta = false;
+          if (allowDelta && statsBase && sameErasure(statsBase.freshness, current) &&
+            !sameFreshness(statsBase.freshness, current)) {
+            fork = await model.fork(true, { base: statsBase.freshness.revision, target: current.revision });
+            delta = Boolean(fork);
+          }
+          const seedFeed = !delta && !later && !omitted && sameFreshness(feedFreshness, current);
+          if (!fork) fork = await model.fork(!seedFeed);
+          if (signal.aborted || request !== running) { fork?.release(); signal.throwIfAborted(); return; }
+          if (!fork) { status = "failed"; return; }
+          const totals = metricIndex(delta ? statsBase.index : undefined);
+          if (seedFeed) totals.collect(currentData(), model.expiresSoonest());
+          statsScan = { ...fork, totals, delta, more: !seedFeed || more, full: seedFeed && full,
+            omitted: false, processed: seedFeed ? [...currentData().groups.values()].reduce((n, group) => n + group.versions.length, 0) : 0 };
+        }
+        const job = statsScan;
+        running.view = job.view;
+        function publish(complete = false) { summary = job.totals.result(complete); }
+        if (job.more && job.full) {
+          if (!job.view.nextWindow()) { status = "failed"; return; }
+          job.full = false;
+        }
+        if (job.more) {
+          const result = await scanArchive(job.view, {
+            pace, signal, mode: "stats",
+            step(page, index) {
+              job.more = page.more;
+              job.full = page.windowFull;
+              job.omitted ||= Boolean(page.omitted);
+              job.processed += page.opened ?? 0;
+              if (page.windowFull || !page.more) {
+                job.totals.collect(archiveData(job.view), job.view.expiresSoonest());
+                publish();
+                job.full = false;
+              }
+              if (!index || index % 8 === 7) render();
+            },
+          });
+          signal.throwIfAborted();
+          if (result.page?.status === "locked") return accessLost();
+          if (result.page?.status === "reset" && job.delta) {
+            // The server rejected old revision/cursor or no longer has the
+            // complete chain. Do not mix its partial additions into a scan.
+            job.release();
+            statsScan = summary = statsBase = undefined;
+            allowDelta = false;
+            const checked = await freshStatistics(signal);
+            signal.throwIfAborted();
+            if (!checked.authorized || !checked.freshness) { status = "failed"; return; }
+            current = statsFreshness = lastFreshness = checked.freshness;
+            continue;
+          }
+          if (result.page?.status === "reset") {
+            job.release();
+            statsScan = summary = undefined;
+            status = "reset";
+            return;
+          }
+          if (result.incomplete) {
+            job.totals.collect(archiveData(job.view), job.view.expiresSoonest());
+            publish();
+            status = "failed";
+            return;
+          }
+        }
+        const confirmed = await freshStatistics(signal);
+        signal.throwIfAborted();
+        const complete = !job.omitted && confirmed.authorized &&
+          (!current && !confirmed.freshness || sameFreshness(current, confirmed.freshness)) &&
+          job.totals.result(false).expires > Date.now() / 1000;
+        publish(complete);
+        job.release();
+        statsScan = undefined;
+        if (!complete) { status = "omitted"; return; }
+        statsBase = undefined;
+        statsFreshness = lastFreshness = confirmed.freshness;
+        if (store && confirmed.freshness) {
+          cacheController?.abort();
+          cacheController = new AbortController();
+          store.save(summary, confirmed.freshness, cacheController.signal);
+        }
+        return;
       }
     } catch {
       if (request === running) status = "failed";
@@ -1078,7 +1143,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     media.clearPreviews();
     stopScan();
     invalidateStatistics();
-    lastFreshness = undefined;
+    lastFreshness = feedFreshness = undefined;
     model?.lock();
     model = summary = projection = undefined;
     statsFilter = defaultFilters();
@@ -1120,6 +1185,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     refresh,
     updateState(state) { captureState = state; renderState(state); },
     canResume: () => Boolean(model),
+    hasLoadedRecords: () => Boolean(model && currentData().groups.size),
     setFreshness,
     updateLock: render,
     openSettings: () => navigate("settings"),

@@ -3,7 +3,8 @@
 // A server-verified revision must match before any saved summary is used.
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 const fields = ["messages", "activity", "deletions", "files"];
-const format = 1;
+// v2 includes exact stored-file availability and deterministic latest-version ordering.
+const format = 2;
 
 function database() {
   return new Promise((resolve, reject) => {
@@ -44,9 +45,14 @@ export function statsFreshness(value) {
   return { revision, until, ordinary: value.ordinary, erasure, orderComplete: value.timeline_order_complete !== false };
 }
 
+function validFreshness(value) {
+  return Boolean(value && typeof value.revision === "string" && /^[\w.:-]{1,256}$/.test(value.revision) &&
+    typeof value.erasure === "string" && /^[\w.:-]{1,256}$/.test(value.erasure) && typeof value.ordinary === "boolean" &&
+    (value.until === null || Number.isSafeInteger(value.until) && value.until > Date.now() / 1000));
+}
+
 export function sameErasure(a, b) {
-  return Boolean(a && b && a.erasure === b.erasure && a.ordinary === b.ordinary &&
-    (a.until === null || a.until > Date.now() / 1000));
+  return Boolean(validFreshness(a) && validFreshness(b) && a.erasure === b.erasure && a.ordinary === b.ordinary);
 }
 
 export function sameFreshness(a, b) {
@@ -61,18 +67,35 @@ export async function statisticsCache(identity, context) {
   const key = await crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: encoder.encode(scope),
     info: encoder.encode("ThreadDock/archive-statistics/v1") }, input, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
   const binding = freshness => encoder.encode(JSON.stringify([format, scope, freshness.revision, freshness.erasure, freshness.until, freshness.ordinary]));
+  async function decode(saved, freshness) {
+    if (!saved || !validFreshness(freshness)) return undefined;
+    try {
+      const data = await crypto.subtle.decrypt({ name: "AES-GCM", iv: saved.iv,
+        additionalData: binding(freshness) }, key, saved.data);
+      const index = JSON.parse(decoder.decode(data));
+      const expires = index.expires === null ? Infinity : index.expires;
+      if (!(expires > Date.now() / 1000) || !fields.every(field => Array.isArray(index[field]))) return undefined;
+      return { complete: true, expires, ...Object.fromEntries(fields.map(field => [field, new Map(index[field])])) };
+    } catch { return undefined; }
+  }
   return {
     async get(freshness) {
-      if (!sameFreshness(freshness, freshness)) return undefined;
+      if (!validFreshness(freshness)) return undefined;
+      try { return await decode(await transaction("readonly", store => store.get(id)), freshness); }
+      catch { return undefined; }
+    },
+    // Opaque revision metadata is stored alongside, never inside plaintext
+    // observations. The same revision fields authenticate the ciphertext.
+    // A caller may use an older snapshot only after the server proves the
+    // additive delta from that exact revision. It is not a current result.
+    async getBase(current) {
+      if (!validFreshness(current)) return undefined;
       try {
         const saved = await transaction("readonly", store => store.get(id));
-        if (!saved) return undefined;
-        const data = await crypto.subtle.decrypt({ name: "AES-GCM", iv: saved.iv,
-          additionalData: binding(freshness) }, key, saved.data);
-        const index = JSON.parse(decoder.decode(data));
-        const expires = index.expires === null ? Infinity : index.expires;
-        if (!(expires > Date.now() / 1000) || !fields.every(field => Array.isArray(index[field]))) return undefined;
-        return { complete: true, expires, ...Object.fromEntries(fields.map(field => [field, new Map(index[field])])) };
+        const freshness = saved?.freshness;
+        if (!sameErasure(freshness, current) || sameFreshness(freshness, current)) return undefined;
+        const index = await decode(saved, freshness);
+        return index && { index, freshness };
       } catch { return undefined; }
     },
     async save(index, freshness, signal) {
@@ -83,7 +106,8 @@ export async function statisticsCache(identity, context) {
           ...Object.fromEntries(fields.map(field => [field, Array.from(index[field])])) }));
         const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: binding(freshness) }, key, value);
         value.fill(0);
-        if (!signal?.aborted) await transaction("readwrite", store => store.put({ iv, data }, id));
+        if (!signal?.aborted) await transaction("readwrite", store => store.put({ iv, data, freshness: { revision: freshness.revision, erasure: freshness.erasure,
+          ordinary: freshness.ordinary, until: freshness.until } }, id));
       } catch { /* Device storage may be disabled or full. Session still works. */ }
     },
     async clear() {

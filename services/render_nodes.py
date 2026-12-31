@@ -346,6 +346,10 @@ class RenderNodes:
                             async with asyncio.timeout(NODE_IDLE):
                                 await writer.drain()
                         length = await frame_size(reader, reply == b"P")
+                        if reply == b"P" and length == 1:
+                            async with asyncio.timeout(NODE_IDLE):
+                                outcome = "busy" if await reader.readexactly(1) == b"-" else "invalid"
+                            continue
                         if not 12 <= length <= budget:
                             outcome = "invalid"
                             continue

@@ -939,6 +939,9 @@ class SQLiteErasureWitness:
                     if intent.kind == "expiry-through":
                         if intent.effective_at < state.head.expiry_through:
                             raise ErasureAuthorityError("The expiry cutoff cannot move backward")
+                        from prototypes.private_vault.timeline_index import before_attachment_erasure
+
+                        before_attachment_erasure(source, expires_through=intent.effective_at)
                         source.execute(
                             "DELETE FROM private_vault_attachments WHERE expires_at<=?", (intent.effective_at,)
                         )

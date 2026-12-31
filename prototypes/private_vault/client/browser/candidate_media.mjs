@@ -1,18 +1,85 @@
 import { livePhotoType, playableAttachmentKind } from "../attachment_http.mjs";
 import { TimelineAccessLost } from "../timeline_page.mjs";
+import { backgroundPhoto, backgroundPreview, encodePreview, BACKFILL_MAX_BYTES, BACKFILL_MAX_ITEMS } from "./prepared_preview.mjs";
+import { THUMBNAIL_JPEG_BYTES } from "../hpke_vault.mjs";
 
 // Native controls play a verified local copy. No download link or remote player is needed.
 export function candidateMedia(root, text, accessLost) {
   const body = root.querySelector("#vault-media-body");
   const status = root.querySelector("#vault-media-status");
   let operation, url, poster, player;
-  // Fetch only the prepared encrypted thumbnail for visible cards, never a
-  // full original in the background. Older files get a still after opening.
+  // Prepared previews come first. The legacy fallback is confined to one
+  // small visible ordinary photo at a time; large media use explicit opens.
   const thumbnails = new Map(), previewURLs = new Map(), previewTargets = new Map();
   const loaders = new Map(), visible = new Set(), prefetch = new Map(), missing = new Set(), attempted = new Set();
-  let thumbnailBytes = 0, hidden = false;
+  const legacy = new Map(), confirmedMissing = new Set(), backfilled = new Set(), writes = new Map();
+  let thumbnailBytes = 0, hidden = false, epoch = 0, backfillTimer, backfillJob, writeJob,
+    backfillBytes = 0, backfillItems = 0;
 
-  function stopPrefetch() { for (const controller of prefetch.values()) controller.abort(); }
+  function stopPrefetch(preserve) {
+    for (const controller of prefetch.values()) controller.abort();
+    clearTimeout(backfillTimer);
+    backfillTimer = undefined;
+    if (backfillJob && backfillJob !== preserve) backfillJob.controller.abort();
+  }
+
+  function stopWrites() { writes.clear(); writeJob?.controller.abort(); }
+
+  function pumpWrites() {
+    if (hidden || writeJob || !writes.size) return;
+    const [key, job] = writes.entries().next().value;
+    writes.delete(key);
+    if (job.epoch !== epoch) return pumpWrites();
+    const controller = new AbortController();
+    writeJob = { key, controller };
+    Promise.resolve().then(() => job.persist(job.file, AbortSignal.any([controller.signal, AbortSignal.timeout(12000)])))
+      .catch(error => { if (!controller.signal.aborted && error instanceof TimelineAccessLost) accessLost(); })
+      .finally(() => { writeJob = undefined; pumpWrites(); });
+  }
+
+  function persistPreview(key, file, persist) {
+    if (hidden || !persist || file.type !== "image/jpeg" || file.size > THUMBNAIL_JPEG_BYTES || writes.has(key) || writeJob?.key === key) return;
+    if (writes.size >= 4) return;
+    writes.set(key, { file, persist, epoch });
+    pumpWrites();
+  }
+
+  function scheduleBackfill() {
+    if (hidden || operation || prefetch.size || backfillJob || backfillTimer || backfillItems >= BACKFILL_MAX_ITEMS) return;
+    const node = [...visible].find(candidate => {
+      const key = previewTargets.get(candidate), plan = legacy.get(candidate);
+      return candidate.isConnected && key && plan && confirmedMissing.has(key) && !backfilled.has(key) &&
+        !thumbnails.has(key) && backfillBytes + plan.size <= BACKFILL_MAX_BYTES;
+    });
+    if (!node) return;
+    // Do not fetch a source just because a card appeared during fast scrolling.
+    backfillTimer = setTimeout(() => {
+      backfillTimer = undefined;
+      const key = previewTargets.get(node), plan = legacy.get(node);
+      if (hidden || operation || prefetch.size || !visible.has(node) || !node.isConnected || !key || !plan ||
+        backfilled.has(key) || thumbnails.has(key)) return pump();
+      const controller = new AbortController();
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]);
+      const job = { node, key, controller, promoted: false, epoch, file: Promise.resolve().then(() => plan.load(signal)) };
+      backfillJob = job;
+      backfilled.add(key);
+      backfillItems++;
+      backfillBytes += plan.size;
+      (async () => {
+        try {
+          const original = await job.file;
+          if (job.promoted || controller.signal.aborted || job.epoch !== epoch) return;
+          const file = await backgroundPreview(original, signal);
+          if (file && !job.promoted && !signal.aborted && job.epoch === epoch && visible.has(node)) {
+            cachePreview(key, file);
+            persistPreview(key, file, plan.persist);
+          }
+        } catch (error) {
+          if (!controller.signal.aborted && error instanceof TimelineAccessLost) accessLost();
+        } finally { if (backfillJob === job) backfillJob = undefined; pump(); }
+      })();
+    }, 1000);
+  }
   function pump() {
     if (operation || hidden) return;
     for (const node of visible) {
@@ -27,7 +94,7 @@ export function candidateMedia(root, text, accessLost) {
           const file = await load(AbortSignal.any([controller.signal, AbortSignal.timeout(16000)]));
           if (controller.signal.aborted || previewTargets.get(node) !== key) return;
           if (file) cachePreview(key, file);
-          else missing.add(key);
+          else { missing.add(key); if (file === null) confirmedMissing.add(key); }
         } catch (error) {
           if (!controller.signal.aborted) {
             if (error instanceof TimelineAccessLost) accessLost();
@@ -42,11 +109,15 @@ export function candidateMedia(root, text, accessLost) {
         }
       })();
     }
+    scheduleBackfill();
   }
   const observer = new IntersectionObserver(entries => {
     for (const { target, isIntersecting } of entries) {
       if (isIntersecting && target.isConnected) visible.add(target);
-      else { visible.delete(target); attempted.delete(target); prefetch.get(target)?.abort(); }
+      else {
+        visible.delete(target); attempted.delete(target); prefetch.get(target)?.abort();
+        if (backfillJob?.node === target && !backfillJob.promoted) backfillJob.controller.abort();
+      }
     }
     pump();
   });
@@ -62,17 +133,25 @@ export function candidateMedia(root, text, accessLost) {
   function detachPreview(node) {
     previewTargets.delete(node);
     loaders.delete(node);
+    legacy.delete(node);
     visible.delete(node);
     attempted.delete(node);
     observer.unobserve(node);
     prefetch.get(node)?.abort();
+    if (backfillJob?.node === node && !backfillJob.promoted) backfillJob.controller.abort();
     dropPreviewURL(node);
   }
 
   function clearPreviews() {
+    epoch++;
+    stopWrites();
     for (const node of previewURLs.keys()) dropPreviewURL(node);
     previewTargets.clear();
     loaders.clear();
+    legacy.clear();
+    confirmedMissing.clear();
+    backfilled.clear();
+    backfillItems = backfillBytes = 0;
     visible.clear();
     attempted.clear();
     observer.disconnect();
@@ -82,8 +161,9 @@ export function candidateMedia(root, text, accessLost) {
     thumbnailBytes = 0;
   }
 
-  function showPreview(node, key, load) {
+  function showPreview(node, key, load, plan) {
     previewTargets.set(node, key);
+    if (plan && backgroundPhoto(plan.mime, plan.size)) legacy.set(node, plan);
     if (load && !loaders.has(node)) { loaders.set(node, load); observer.observe(node); }
     const file = thumbnails.get(key);
     if (!file) return dropPreviewURL(node);
@@ -103,6 +183,7 @@ export function candidateMedia(root, text, accessLost) {
     if (!(file instanceof Blob) || file.size > 80 * 1024 || thumbnails.has(key)) return;
     thumbnails.set(key, file);
     missing.delete(key);
+    confirmedMissing.delete(key);
     thumbnailBytes += file.size;
     while (thumbnailBytes > 4 * 1024 * 1024 || thumbnails.size > 64) {
       const oldest = thumbnails.keys().next().value;
@@ -113,22 +194,17 @@ export function candidateMedia(root, text, accessLost) {
     for (const [node, selected] of previewTargets) if (selected === key && node.isConnected) showPreview(node, key);
   }
 
-  function retain(key, element, pending) {
+  async function retain(key, element, pending, persist) {
     if (!key || pending.signal.aborted || thumbnails.has(key)) return;
-    const width = element.videoWidth || element.naturalWidth;
-    const height = element.videoHeight || element.naturalHeight;
-    if (!(width > 0 && height > 0)) return;
-    const scale = Math.min(1, 360 / Math.max(width, height));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(width * scale));
-    canvas.height = Math.max(1, Math.round(height * scale));
+    const generation = epoch;
     try {
-      canvas.getContext("2d").drawImage(element, 0, 0, canvas.width, canvas.height);
-      canvas.toBlob(file => {
-        canvas.width = canvas.height = 0;
-        if (!pending.signal.aborted) cachePreview(key, file);
-      }, "image/webp", .72);
-    } catch { canvas.width = canvas.height = 0; }
+      const file = await encodePreview(element);
+      // Closing the player is allowed; closing/locking the archive or moving
+      // to background cancels the scoped preview before it can be retained.
+      if (!file || generation !== epoch || hidden) return;
+      cachePreview(key, file);
+      persistPreview(key, file, persist);
+    } catch { /* An unsupported image/decoder does not break the player. */ }
   }
 
   function reset() {
@@ -163,17 +239,24 @@ export function candidateMedia(root, text, accessLost) {
   });
   root.addEventListener("cancel", close);
 
-  async function open(load, filename, inline, previewKey) {
+  async function open(load, filename, inline, previewKey, persist) {
     reset();
     if (inline && root.open) root.close();
     if (inline) inline.append(status, body);
     else if (!root.open) root.showModal();
     const pending = new AbortController();
     operation = pending;
-    stopPrefetch();
+    // If the user opens a photo already being fetched for a legacy preview,
+    // promote that exact source request instead of downloading it twice.
+    const promoted = backfillJob && backfillJob.key === previewKey && !backfillJob.controller.signal.aborted ? backfillJob : undefined;
+    if (promoted) {
+      promoted.promoted = true;
+      pending.signal.addEventListener("abort", () => promoted.controller.abort(), { once: true });
+    }
+    stopPrefetch(promoted);
     status.textContent = text("MEDIA_OPENING");
     try {
-      let file = await load(pending.signal);
+      let file = await (promoted ? promoted.file : load(pending.signal));
       if (operation !== pending) return;
       if (!(file instanceof Blob)) throw new Error();
       const kind = playableAttachmentKind(file.type);
@@ -205,7 +288,7 @@ export function candidateMedia(root, text, accessLost) {
         file = file.slice(split, file.size, "video/mp4");
       }
       if (previewKey && (kind === "image" || kind === "video")) {
-        element.addEventListener(kind === "image" ? "load" : "loadeddata", () => retain(previewKey, element, pending),
+        element.addEventListener(kind === "image" ? "load" : "loadeddata", () => retain(previewKey, element, pending, persist),
           { signal: pending.signal, once: true });
       }
       url = URL.createObjectURL(file);
@@ -225,14 +308,14 @@ export function candidateMedia(root, text, accessLost) {
         retry.className = "button subtle";
         retry.type = "button";
         retry.textContent = text("MEDIA_RETRY");
-        retry.onclick = () => open(load, filename, inline, previewKey);
+        retry.onclick = () => open(load, filename, inline, previewKey, persist);
         status.append(" ", retry);
       }
     }
   }
 
   return { open, close, showPreview, detachPreview, clearPreviews,
-    pause() { hidden = true; stopPrefetch(); if (player instanceof HTMLMediaElement) player.pause(); },
-    resumePreviews() { hidden = false; pump(); },
+    pause() { hidden = true; stopPrefetch(); stopWrites(); if (player instanceof HTMLMediaElement) player.pause(); },
+    resumePreviews() { hidden = false; pump(); pumpWrites(); },
   };
 }

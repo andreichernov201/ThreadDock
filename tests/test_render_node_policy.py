@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 from core.models import Asset, MediaBundle
 from ops import render_node
@@ -126,6 +126,7 @@ class NodePolicy(unittest.IsolatedAsyncioTestCase):
         for address, expected in (("9.8.7.5", True), ("2001:4860:abcd::3", True), ("9.9.9.9", False)):
             self.assertEqual(any(ipaddress.ip_address(address) in subnet for subnet in blocked), expected)
 
+    @unittest.skipUnless(hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"), "Requires POSIX descriptor guards")
     async def test_output_descriptor_only_accepts_a_single_link_regular_file(self):
         (self.work / "output.mp4").write_bytes(b"fixture")
         with render_node.readable_output(self.work) as source:
@@ -211,6 +212,7 @@ class NodePolicy(unittest.IsolatedAsyncioTestCase):
             gate.release()
             self.assertEqual(gate.reserved, 0)
 
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "Requires POSIX descriptor guards")
     async def test_byte_identical_fast_path_can_stream_a_job_local_hardlink(self):
         original = self.work / "source.mp4"
         data = b"0000ftypfixture"
@@ -221,6 +223,7 @@ class NodePolicy(unittest.IsolatedAsyncioTestCase):
         public_node.send_body(output, len(data), stream)
         self.assertEqual(stream.getvalue(), data + hashlib.sha256(data).digest())
 
+    @unittest.skipUnless(hasattr(render_node.select, "poll"), "Requires POSIX poll")
     async def test_local_input_reader_times_out_a_partial_offer(self):
         with patch("ops.render_node.select.poll") as new_poll:
             new_poll.return_value.poll.return_value = []
@@ -271,3 +274,59 @@ class NodePolicy(unittest.IsolatedAsyncioTestCase):
         self.assertLess(budget, 203_000_000)
         writer.write(b"-")
         self.assertFalse(await asyncio.wait_for(job, 5))
+
+    async def test_admitted_busy_frame_falls_back_without_cooldown(self):
+        info = MediaInfo(40, 3840, 2160, "hevc", "", frame_rate=60)
+        plan = replace(
+            plan_quality(info, 2_000_000_000, 0.9, True, Strategy.BALANCED),
+            video_bitrate=36_000_000,
+            bounds=(3840, 2160, 60),
+        )
+        source = self.work / "source.mp4"
+        source.write_bytes(b"0000ftypfixture")
+        _, reader, writer = await self.connect()
+        job = asyncio.create_task(self.pool.render(source, self.work / "result.mp4", info, plan, 2_000_000_000))
+        await reader.readexactly(HEADER.size)
+        writer.write(b"P")
+        await reader.readexactly(source.stat().st_size)
+        writer.write(SIZE.pack(1) + b"-")
+        self.assertFalse(await asyncio.wait_for(job, 5))
+        self.assertEqual(self.pool.active, 0)
+        self.assertEqual(self.pool.retry_at, {})
+        self.assertFalse((self.work / "result.mp4").exists())
+
+
+class AdmittedRenderPolicy(unittest.TestCase):
+    def request(self):
+        raw = b"0000ftypfixture"
+        return io.BytesIO(HEADER.pack(b"TDR1", len(raw), 1024**2, 500000, 640, 360, 24) + raw)
+
+    def test_second_check_preserves_in_progress_load_budget(self):
+        output = io.BytesIO()
+
+        def render(directory, *_args, **_kwargs):
+            (directory / "output.mp4").write_bytes(b"0000ftyprendered")
+            return True
+
+        with (
+            patch.object(render_node, "available", side_effect=[True, True]) as available,
+            patch.object(render_node, "monitor_peer", return_value=lambda: False),
+            patch.object(render_node, "render", side_effect=render),
+        ):
+            render_node.serve(self.request(), output)
+        self.assertEqual(available.call_args_list, [call(), call(encoding=True)])
+        self.assertEqual(output.getvalue(), b"P" + SIZE.pack(16) + b"0000ftyprendered")
+
+    def test_explicit_busy_refusal_after_acceptance(self):
+        for available_values, during_render in (([True, False], False), ([True, True], True)):
+            with self.subTest(during_render=during_render):
+                output = io.BytesIO()
+                with (
+                    patch.object(render_node, "available", side_effect=available_values) as available,
+                    patch.object(render_node, "monitor_peer", return_value=lambda: False),
+                    patch.object(render_node, "render", side_effect=render_node.RenderBusy) as render,
+                ):
+                    render_node.serve(self.request(), output)
+                self.assertEqual(available.call_args_list, [call(), call(encoding=True)])
+                self.assertEqual(render.called, during_render)
+                self.assertEqual(output.getvalue(), b"P" + SIZE.pack(1) + b"-")

@@ -110,8 +110,10 @@ class BusinessPollingTests(unittest.IsolatedAsyncioTestCase):
         }.items():
             self.enterContext(patch.object(main, name, value))
         self.enterContext(patch("archive.vault_runtime.VaultRuntime"))
+        tasks_before = asyncio.all_tasks()
         with self.assertRaisesRegex(RuntimeError, "before acknowledging"):
             await asyncio.wait_for(main.main(), 10)
+        self.assertFalse(asyncio.all_tasks() - tasks_before, "Emergency intake pause leaked a polling task")
         self.assertEqual(offsets, [None])
         self.assertEqual(list(saved.execute("SELECT id FROM fixture")), [])
 

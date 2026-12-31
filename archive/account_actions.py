@@ -63,6 +63,12 @@ def _put(db, key, value):
         db.execute("INSERT OR REPLACE INTO state(key,value) VALUES(?,?)", (key, json.dumps(value)))
 
 
+def timeline_mode(db, owner):
+    options = _get(db, SETTINGS + str(owner)) or {}
+    mode = options.get("ordinary")
+    return (mode, options["mode_epoch"]) if "mode_epoch" in options else mode
+
+
 def forget_settings(db, owner):
     db.execute("DELETE FROM state WHERE key=? OR key GLOB ?", (SETTINGS + str(owner), f"{TOPIC}{owner}/*"))
 
@@ -166,6 +172,7 @@ def routes(access, service):
                 access.recheck(request, actor)
                 return web.json_response({"ok": True})
             if section == "history-mode" and values.keys() == {"mode", "confirmation"}:
+                options["mode_epoch"] = secrets.token_hex(16)
                 if (
                     values["mode"] == "ordinary"
                     and isinstance(values["confirmation"], str)

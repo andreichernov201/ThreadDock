@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Aes128Gcm, CipherSuite, DhkemX25519HkdfSha256, HkdfSha256 } from "@hpke/core";
-import { generateRecordKey, publicRecordKey, readHpkeThumbnail, THUMBNAIL_FORMAT } from "./hpke_vault.mjs";
+import { generateRecordKey, publicRecordKey, readHpkeThumbnail, sealHpkeThumbnail, THUMBNAIL_FORMAT, THUMBNAIL_JPEG_BYTES } from "./hpke_vault.mjs";
 import { publicKeyFingerprint, sealInfo } from "./vault_wire.mjs";
 
 const encoder = new TextEncoder();
@@ -30,4 +30,10 @@ test("prepared thumbnail binds the exact owner, parent, child and recipient", as
   await assert.rejects(readHpkeThumbnail({ ...args, parentRef: { ...parentRef, key_epoch: 2 } }));
   await assert.rejects(readHpkeThumbnail({ ...args, ciphertext: ciphertext.slice(0, -1) }));
   await assert.rejects(readHpkeThumbnail({ ...args, ciphertext: new Uint8Array(16 * 1024 + 1) }));
+  const clientSealed = await sealHpkeThumbnail({ ...args, file: new Blob([jpeg], { type: "image/jpeg" }) });
+  assert.notDeepEqual(clientSealed, ciphertext);
+  assert.deepEqual(new Uint8Array(await (await readHpkeThumbnail({ ...args, ciphertext: clientSealed })).arrayBuffer()), jpeg);
+  await assert.rejects(readHpkeThumbnail({ ...args, ciphertext: clientSealed, ownerId: ownerId + 1 }));
+  await assert.rejects(sealHpkeThumbnail({ ...args, file: new Blob([new Uint8Array(THUMBNAIL_JPEG_BYTES + 1)], { type: "image/jpeg" }) }));
+  await assert.rejects(sealHpkeThumbnail({ ...args, file: new Blob([jpeg], { type: "image/png" }) }));
 });

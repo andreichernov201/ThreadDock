@@ -4,8 +4,13 @@ import { calendarKey } from "./archive_data.mjs";
 const wordLimit = 32768;
 function newer(a, b) {
     if (!b || a.changed !== b.changed) return !b || a.changed > b.changed;
+    const imported = Number(a.position !== null) - Number(b.position !== null);
+    if (imported) return imported < 0;
     if (a.position !== b.position) return a.position < b.position;
-    return a.order > b.order;
+    if (a.fromReply !== b.fromReply) return !a.fromReply;
+    if (a.order !== b.order) return a.order > b.order;
+    if (a.edited !== b.edited) return a.edited;
+    return a.id < b.id;
 }
 
 // Full scans cross bounded decryption windows. Retain numeric observations
@@ -33,8 +38,10 @@ export function metricIndex(seed) {
                 chat: sourceChat(v),
                 outgoing: v.outgoing,
                 changed: v.changed_at,
-                position: v.legacy_source?.position ?? -1,
+                position: facts?.position ?? v.legacy_source?.position ?? null,
+                fromReply: Boolean(facts?.fromReply),
                 order: facts?.order ?? 0,
+                edited: v.kind === "edit",
                 reply: Boolean(facts?.reply),
                 length: 0,
                 link: false,
@@ -61,7 +68,7 @@ export function metricIndex(seed) {
             }
         }
         for (const row of data.gallery) {
-            if (!row.available) continue;
+            if (!(row.saved ?? row.available)) continue;
             const id = row.attachment.attachment_id ?? row.attachment.id ??
                 row.version.id + ":" + row.index;
             if (files.has(id)) continue;

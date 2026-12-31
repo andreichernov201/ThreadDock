@@ -1,7 +1,7 @@
 import { recipientFingerprint } from "./envelope.mjs";
 import { readAttachment } from "./read_attachment.mjs";
 import { TimelineAccessLost } from "./timeline_page.mjs";
-import { readHpkeThumbnail, THUMBNAIL_BYTES, THUMBNAIL_FORMAT } from "./hpke_vault.mjs";
+import { readHpkeThumbnail, sealHpkeThumbnail, THUMBNAIL_BYTES, THUMBNAIL_FORMAT } from "./hpke_vault.mjs";
 
 export const ATTACHMENT_PATH = "/api/private-vault/v2/attachment";
 const protocol = "threaddock.private-vault.attachment-stream.v1";
@@ -135,7 +135,7 @@ export async function openPrivateThumbnail({ ownerId, keyPair, parentRef, attach
         body: JSON.stringify({ protocol: THUMBNAIL_FORMAT, init_data: session.init_data, parent_ref: parentRef, attachment_ref: attachmentRef }),
     });
     if (response.status === 401 || response.status === 423) throw new TimelineAccessLost();
-    if (response.status === 204 || response.status === 404) { await response.body?.cancel(); return null; }
+    if (response.status === 204) { await response.body?.cancel(); return null; }
     const length = response.headers.get("Content-Length");
     if (response.status !== 200 || !response.body || Number(length) > THUMBNAIL_BYTES ||
         response.headers.get("Content-Type") !== "application/octet-stream") {
@@ -159,4 +159,21 @@ export async function openPrivateThumbnail({ ownerId, keyPair, parentRef, attach
         await reader.cancel().catch(() => {});
         throw error;
     } finally { reader.releaseLock(); data.fill(0); }
+}
+
+export async function preparePrivateThumbnail({ ownerId, keyPair, parentRef, attachmentRef, session, file, signal }) {
+    signal?.throwIfAborted();
+    const ciphertext = await sealHpkeThumbnail({ ownerId, keyPair, parentRef, attachmentRef, file });
+    try {
+        signal?.throwIfAborted();
+        const response = await fetch("/api/private-vault/v2/attachments/thumbnail/prepare", {
+            method: "POST", credentials: "omit", cache: "no-store", redirect: "error", signal,
+            headers: { Authorization: "Bearer " + session.token, "X-CSRF-Token": session.csrf, "Content-Type": "application/json" },
+            body: JSON.stringify({ protocol: THUMBNAIL_FORMAT, init_data: session.init_data,
+                parent_ref: parentRef, attachment_ref: attachmentRef, ciphertext: btoa(String.fromCharCode(...ciphertext)) }),
+        });
+        await response.body?.cancel().catch(() => {});
+        if (response.status === 401 || response.status === 423) throw new TimelineAccessLost();
+        return response.status === 204;
+    } finally { ciphertext.fill(0); }
 }

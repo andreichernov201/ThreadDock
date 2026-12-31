@@ -1,6 +1,7 @@
 """Explicit ciphertext transfer. The browser, not the bot, opens the age stream."""
 
 import asyncio
+import base64
 import hashlib
 import hmac
 from collections.abc import AsyncIterator, Callable
@@ -160,4 +161,32 @@ def private_vault_attachment_routes(
                     raise VaultAccessDenied("Invalid private thumbnail")
                 return web.Response(body=value, content_type="application/octet-stream", headers=headers)
 
-    return [web.post(ATTACHMENT_STREAM_PATH, download), web.post(private_thumbnail.PATH, thumbnail)]
+    async def prepare_thumbnail(request):
+        actor, now, body = await access.authorize(
+            request, protocol=private_thumbnail.FORMAT, fields={"parent_ref", "attachment_ref", "ciphertext"}
+        )
+        try:
+            selection = AttachmentSelection(_reference(body["parent_ref"]), _reference(body["attachment_ref"]))
+            raw = body["ciphertext"]
+            if not isinstance(raw, str) or len(raw) > 4 * ((private_thumbnail.MAX_SEALED + 2) // 3):
+                raise ValueError
+            sealed = base64.b64decode(raw, validate=True)
+            if not HPKE_OVERHEAD < len(sealed) <= private_thumbnail.MAX_SEALED or not sealed.startswith(HPKE_MAGIC):
+                raise ValueError
+        except (ValueError, TypeError):
+            raise web.HTTPBadRequest() from None
+        with vault_operation(), reader.prepare(actor.owner_id, selection, now=now) as transfer:
+            permit = transfer.permit
+            if (
+                type(permit) is not AttachmentReadPermit
+                or permit.scope.owner_id != actor.owner_id
+                or permit.selection != selection
+            ):
+                raise VaultAccessDenied("Private thumbnail permit is outside the request scope")
+            transfer.publish_thumbnail(sealed, now=access.recheck(request, actor))
+        return web.Response(status=204, headers={"Cache-Control": "no-store"})
+
+    routes = [web.post(ATTACHMENT_STREAM_PATH, download), web.post(private_thumbnail.PATH, thumbnail)]
+    if access.account_mode:
+        routes.append(web.post(private_thumbnail.PREPARE_PATH, prepare_thumbnail))
+    return routes

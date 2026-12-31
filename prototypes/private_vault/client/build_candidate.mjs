@@ -51,6 +51,7 @@ const MODULES = [
     "browser/candidate_media.mjs",
     "browser/candidate_text.mjs",
     "browser/privacy.mjs",
+    "browser/prepared_preview.mjs",
     "browser/timeline.mjs",
     "browser/webcrypto.mjs",
     "device_keys.mjs",

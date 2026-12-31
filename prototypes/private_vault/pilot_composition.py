@@ -239,7 +239,13 @@ class PairedVaultPilot:
         )
         history = SQLiteCiphertextHistory(database, author_key=author_key)
         self.views = SQLiteManagedCiphertextHistory(history, witness=witness, expected_erasure=expected)
-        self.attachments = SQLiteCiphertextAttachments(history, files, witness=witness, expected_erasure=expected)
+        self.attachments = SQLiteCiphertextAttachments(
+            history,
+            files,
+            witness=witness,
+            expected_erasure=expected,
+            thumbnail_quota=quota_bytes if permits is not None else None,
+        )
 
     def web_app(self, archive, *, assets: CandidateAssets):
         return create_web_app(

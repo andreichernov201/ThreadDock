@@ -268,7 +268,7 @@ class SelectedVaultErasureTests(unittest.IsolatedAsyncioTestCase):
     async def test_erasure_removes_only_selected_preview_and_never_resumes_stale_retry(self):
         from archive.private_vault import HPKE_MAGIC
         from prototypes.private_vault.deferred_media import RetryQueue
-        from prototypes.private_vault.timeline_index import consistent
+        from prototypes.private_vault.timeline_index import consistent, history_counter_errors
 
         child = self.redact_file.stem.split("-")[1]
         sibling = self.keep_file.stem.split("-")[1]
@@ -292,7 +292,7 @@ class SelectedVaultErasureTests(unittest.IsolatedAsyncioTestCase):
         with self.db:
             self.db.execute(
                 "UPDATE private_vault_live_history SET objects=2,ciphertext_bytes=ciphertext_bytes+? WHERE record_id=?",
-                (self.redact_file.stat().st_size, self.visible.ref.record_id),
+                (self.redact_file.stat().st_size + len(payload), self.visible.ref.record_id),
             )
             for identity in (child, sibling):
                 self.db.execute(
@@ -306,6 +306,7 @@ class SelectedVaultErasureTests(unittest.IsolatedAsyncioTestCase):
                     (*job.key, now, job.valid_until, job.descriptor),
                 )
         self.assertTrue(consistent(self.db))
+        self.assertEqual(history_counter_errors(self.db), 0)
         old = self.snapshot("before-exact-media")
         with closing(sqlite3.connect(old[0] / DATABASE)) as offline:
             self.assertEqual(preview(offline, child)[0], payload)
@@ -319,6 +320,7 @@ class SelectedVaultErasureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pending_count(self.db, pending.ref), 1)
         self.assertEqual(pending_count(self.db, unrelated_pending.ref), 1)
         self.assertTrue(consistent(self.db))
+        self.assertEqual(history_counter_errors(self.db), 0)
         with self.assertRaises(VaultBackupError):
             self.restore(old, "would-resurrect-preview")
         selection = await self.prepare(records=[pending.ref.record_id])
@@ -327,6 +329,7 @@ class SelectedVaultErasureTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(queue.lookup(pending.ref))
         self.assertEqual(pending_count(self.db, unrelated_pending.ref), 1)
         self.assertTrue(consistent(self.db))
+        self.assertEqual(history_counter_errors(self.db), 0)
         fresh = self.restore(self.snapshot("after-exact-media"), "restored-exact-media")
         with closing(sqlite3.connect(fresh / DATABASE)) as offline:
             self.assertIsNone(preview(offline, child))

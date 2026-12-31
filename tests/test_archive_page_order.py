@@ -85,7 +85,8 @@ class PageOrderTests(unittest.TestCase):
             return account_revision(db, o, mode, now)
 
         a, b = token(1), token(2)
-        self.record(db, 1, "r", 110)
+        with db:
+            self.record(db, 1, "r", 110)
         self.assertEqual(b, token(2))
         self.assertNotEqual(a["timeline_revision"], token(1)["timeline_revision"])
         self.assertEqual(a["timeline_erasure_revision"], token(1)["timeline_erasure_revision"])
@@ -97,7 +98,8 @@ class PageOrderTests(unittest.TestCase):
             self.assertTrue(ordinary["ordinary"])
             self.assertNotEqual(ordinary["timeline_revision"], rev["timeline_revision"])
             self.assertEqual(token(1), rev)
-        db.execute("DELETE FROM private_vault_records_v2 WHERE record_id='r'")
+        with db:
+            db.execute("DELETE FROM private_vault_records_v2 WHERE record_id='r'")
         self.assertNotEqual(token(1)["timeline_erasure_revision"], rev["timeline_erasure_revision"])
         self.assertEqual(token(2), b)
 

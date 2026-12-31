@@ -734,7 +734,7 @@ test("standard mode requires confirmation, warms only ordinary rows and clears o
   }
 });
 
-test("ordinary mode keeps a thumbnail when scrolling back", async () => {
+test("historical photo preview is prepared once and reused by a new WebView", async () => {
   const { server, browser, open } = await accountFixture();
   try {
     const first = await open(375);
@@ -750,18 +750,28 @@ test("ordinary mode keeps a thumbnail when scrolling back", async () => {
     await page.getByText("Вернуться в Vault", {exact:true}).waitFor();
     const warm = await open(390);
     await warm.locator("#archive-vault-feed .event-row").nth(2).waitFor();
-    let transfers = 0;
-    warm.on("request", r => { if (new URL(r.url()).pathname === "/api/private-vault/v2/attachment") transfers++; });
+    let transfers = 0, originalsAtFirstThumbnail;
+    warm.on("request", r => {
+      const path = new URL(r.url()).pathname;
+      if (path === "/api/private-vault/v2/attachment") transfers++;
+      if (path === "/api/private-vault/v2/attachments/thumbnail" && originalsAtFirstThumbnail === undefined) originalsAtFirstThumbnail = transfers;
+    });
     const thumbnail = warm.waitForRequest(r => new URL(r.url()).pathname === "/api/private-vault/v2/attachments/thumbnail");
+    const prepared = warm.waitForResponse(r => new URL(r.url()).pathname === "/api/private-vault/v2/attachments/thumbnail/prepare" && r.status() === 204);
     await tab(warm, "gallery").click();
     await thumbnail;
-    assert.equal(transfers, 0);
-    assert.equal(await warm.locator(".media-preview img").count(), 0);
-    await warm.locator('.media-preview[aria-label="sample.png"]').click();
-    await warm.locator("#vault-media img").waitFor();
-    await warm.locator("#vault-media button").click();
+    assert.equal(originalsAtFirstThumbnail, 0);
+    await prepared;
     await checkReturningPreview(warm);
-    assert.equal(transfers, 1);
+    assert.equal(transfers, 1, "only the confirmed-missing small photo is fetched in background");
+    assert.equal(await warm.locator('.media-preview[aria-label="sample.webm"] img').count(), 0);
+    const reopened = await open(390);
+    await reopened.locator("#archive-vault-feed .event-row").nth(2).waitFor();
+    let coldOriginals = 0;
+    reopened.on("request", r => { if (new URL(r.url()).pathname === "/api/private-vault/v2/attachment") coldOriginals++; });
+    await tab(reopened, "gallery").click();
+    await checkReturningPreview(reopened);
+    assert.equal(coldOriginals, 0, "stored client-sealed preview works in a clean WebView");
   } finally {
     await browser.close();
     await server.close();
@@ -799,5 +809,45 @@ test("prepared thumbnail does not fetch the original until opened", async () => 
     assert.equal(await page.locator('.media-preview[aria-label="prepared.png"] img').evaluate(img=>img.naturalWidth), 16);
     console.info(JSON.stringify({ sealedThumbnailBytes: fixture.sealed_bytes, originalBytes: fixture.original_bytes,
       thumbnailWidth:16, originalWidth:320, originalRequests:originals }));
+  } finally { await browser.close(); await server.close(); }
+});
+
+
+test("statistics merge a late addition via delta and rescan after erasure", async () => {
+  const { server, browser, open } = await accountFixture();
+  try {
+    const first = await open(375);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    await server.send({ op: "multi-page-history", owner: 41, records: 275 });
+    const page = await open(375);
+    let pages = 0, deltas = 0;
+    page.on("request", request => {
+      const path = new URL(request.url()).pathname;
+      if (path === "/api/private-vault/v2/timeline/page") pages++;
+      if (path === "/api/private-vault/v2/timeline/delta") deltas++;
+    });
+    await page.locator("#archive-vault-feed .event-row").first().waitFor();
+    const total = '[data-statistics="messages"] .dashboard-metric strong';
+    async function count(expected) {
+      await page.waitForFunction(({ selector, value }) => document.querySelector(selector)?.textContent === value &&
+        document.querySelector(".vault-stats .insight-note")?.textContent.includes("по всем доступным"),
+      { selector: total, value: String(expected) }, { timeout: 60000 });
+    }
+    await tab(page, "stats").click();
+    await count(274);
+    const initialPages = pages;
+    await server.send({ op: "incremental-history", owner: 41 });
+    await tab(page, "feed").click();
+    await tab(page, "stats").click();
+    await count(275);
+    assert.ok(deltas > 0);
+    assert.equal(pages, initialPages, "additions must not rescan the history");
+    await server.send({ op: "erase-author", owner: 41 });
+    await tab(page, "feed").click();
+    await tab(page, "stats").click();
+    await count(274);
+    assert.ok(pages > initialPages, "erasure requires a fresh authoritative scan");
   } finally { await browser.close(); await server.close(); }
 });

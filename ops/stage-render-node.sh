@@ -13,7 +13,7 @@ cleanup() {
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-git archive --format=tar "$rev" -- core services worker config.py README.md Dockerfile pyproject.toml uv.lock ops/render_node.py ops/systemd/threaddock-render-node.service | tar -xf - -C "$work"
+git archive --format=tar "$rev" -- core services worker config.py README.md Dockerfile pyproject.toml uv.lock ops/render_node.py ops/deno_oci.py ops/systemd/threaddock-render-node.service | tar -xf - -C "$work"
 mkdir -p "$dest"
 base="$dest/usr/local/lib/threaddock-node"
 release="$base/releases/$rev"
@@ -25,14 +25,19 @@ UV_PROJECT_ENVIRONMENT="$root/venv" uv sync --locked --extra media --no-dev --no
 # Use the same reviewed Deno image as the release, without executing it.
 mapfile -t image < <(sed -nE 's#^FROM (denoland/deno:bin-[0-9.]+@sha256:[0-9a-f]{64}) AS deno$#docker.io/\1#p' Dockerfile)
 [[ ${#image[@]} == 1 ]]
-if ! podman image exists "${image[0]}"; then
-    podman pull --quiet --platform linux/amd64 "${image[0]}" >/dev/null
+if [[ -n ${THREADDOCK_DENO_OCI_DIR:-} ]]; then
+    [[ "$THREADDOCK_DENO_OCI_DIR" == /* ]]
+    /usr/bin/python3 -I -B ops/deno_oci.py "$THREADDOCK_DENO_OCI_DIR" "${image[0]##*@}" "$root/venv/bin/deno"
+else
+    if ! podman image exists "${image[0]}"; then
+        podman pull --quiet --platform linux/amd64 "${image[0]}" >/dev/null
+    fi
+    container=$(podman create --platform linux/amd64 --network none --entrypoint /deno "${image[0]}" --version)
+    podman cp "$container:/deno" "$root/venv/bin/deno"
+    chmod 755 "$root/venv/bin/deno"
+    podman rm "$container" >/dev/null
+    container=
 fi
-container=$(podman create --platform linux/amd64 --network none --entrypoint /deno "${image[0]}" --version)
-podman cp "$container:/deno" "$root/venv/bin/deno"
-chmod 755 "$root/venv/bin/deno"
-podman rm "$container" >/dev/null
-container=
 find core services worker -type f -name '*.py' -print0 | while IFS= read -r -d '' file; do
     install -Dm644 "$file" "$root/$file"
 done

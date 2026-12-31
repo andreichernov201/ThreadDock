@@ -81,15 +81,9 @@ def _inventory(db: sqlite3.Connection, objects: Path, *, hashes: bool) -> dict:
             OR a.consent_epoch!=r.consent_epoch OR
             (r.expires_at IS NOT NULL AND (a.expires_at IS NULL OR a.expires_at>r.expires_at))
     """).fetchone()[0]
-    report["history_counter_errors"] = db.execute("""
-        SELECT count(*) FROM private_vault_live_history h
-        JOIN private_vault_records_v2 r USING(vault_id,record_id)
-        LEFT JOIN (
-            SELECT vault_id,parent_id,count(*) AS n,sum(ciphertext_size) AS size
-            FROM private_vault_attachments GROUP BY vault_id,parent_id
-        ) a ON (a.vault_id,a.parent_id)=(h.vault_id,h.record_id)
-        WHERE h.objects!=1+coalesce(a.n,0) OR h.ciphertext_bytes!=length(r.ciphertext)+coalesce(a.size,0)
-    """).fetchone()[0]
+    from prototypes.private_vault.timeline_index import history_counter_errors
+
+    report["history_counter_errors"] = history_counter_errors(db)
     report["retained_events"] = db.execute(
         "SELECT count(*) FROM private_vault_live_history WHERE retained=1"
     ).fetchone()[0]

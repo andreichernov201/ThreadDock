@@ -33,7 +33,8 @@ function validCursor(value) {
 
 export function readTimelinePage(page, scope, fingerprint, cursor, seen, now, limit = TIMELINE_PAGE_SIZE) {
   const extended = Object.hasOwn(page ?? {}, "erased_attachments");
-  const fields = extended ? [...pageFields, "erased_attachments"] : pageFields;
+  const availability = Object.hasOwn(page ?? {}, "available_attachments");
+  const fields = [...pageFields, ...(extended ? ["erased_attachments"] : []), ...(availability ? ["available_attachments"] : [])];
   if (
     !hasFields(page, fields) || page.format !== TIMELINE_PAGE_FORMAT ||
     page.owner_id !== scope.owner_id || page.vault_id !== scope.vault_id || page.key_epoch !== scope.key_epoch ||
@@ -41,7 +42,9 @@ export function readTimelinePage(page, scope, fingerprint, cursor, seen, now, li
     (page.next_cursor !== null && seen.has(page.next_cursor)) ||
     !Array.isArray(page.records) || page.records.length > limit ||
     (extended && (!Array.isArray(page.erased_attachments) || page.erased_attachments.length > limit * 128 ||
-      !page.erased_attachments.every(isOpaqueId)))
+      !page.erased_attachments.every(isOpaqueId))) ||
+    (availability && (!Array.isArray(page.available_attachments) || page.available_attachments.length > limit * 128 ||
+      !page.available_attachments.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(isOpaqueId))))
   ) {
     throw new Error("Invalid private timeline page");
   }
@@ -63,6 +66,9 @@ export function readTimelinePage(page, scope, fingerprint, cursor, seen, now, li
       records.push({ ref, ciphertext: row.ciphertext });
     }
   }
+  const erased = extended ? new Set(page.erased_attachments) : undefined;
+  const available = availability ? new Set(page.available_attachments.map(pair => pair.join(":"))) : undefined;
+  if (availability && page.available_attachments.some(pair => erased?.has(pair[1]))) throw new Error("Conflicting attachment state");
   return { records, next: page.next_cursor, omitted: page.records.length - records.length,
-    ...(extended && { erased: new Set(page.erased_attachments) }) };
+    ...(extended && { erased }), ...(availability && { available }) };
 }

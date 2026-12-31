@@ -10,6 +10,7 @@ from archive.protected import finish_io
 
 FORMAT = "threaddock.private-thumbnail.v1"
 PATH = "/api/private-vault/v2/attachments/thumbnail"
+PREPARE_PATH = PATH + "/prepare"
 MAX_JPEG = 10 * 1024
 MAX_SEALED = 16 * 1024
 MAX_SIDE = 320

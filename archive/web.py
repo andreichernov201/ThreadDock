@@ -1009,9 +1009,9 @@ def create_web_app(
             from archive import account_actions
             from prototypes.private_vault.timeline_index import account_revision
 
-            options = account_actions._get(repository.db, account_actions.SETTINGS + str(actor.owner_id)) or {}
+            mode = account_actions.timeline_mode(repository.db, actor.owner_id)
             return web.json_response(
-                {"expires": int(deadline), **account_revision(runtime.db, actor.owner_id, options.get("ordinary"), now)}
+                {"expires": int(deadline), **account_revision(runtime.db, actor.owner_id, mode, now)}
             )
 
         @routes.post("/api/private-vault/v2/account")

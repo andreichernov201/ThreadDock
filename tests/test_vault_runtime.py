@@ -435,7 +435,11 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         from archive.service import ArchiveService
         from config import Settings
         from prototypes.private_vault.rehearsal import fixture
-        from prototypes.private_vault.timeline_index import consistent
+        from prototypes.private_vault.timeline_index import (
+            before_attachment_erasure,
+            consistent,
+            history_counter_errors,
+        )
         from storage.database import Database
 
         # A generated 16×16 solid-color MJPEG frame. No external media or service.
@@ -500,11 +504,14 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         self.assertNotIn("small_fixture", str(capture))
         self.assertNotIn("original_fixture", str(capture))
         self.assertTrue(consistent(runtime.db))
+        self.assertEqual(history_counter_errors(runtime.db), 0)
         with runtime.db:
+            before_attachment_erasure(runtime.db, key=(vault, child))
             runtime.db.execute("DELETE FROM private_vault_attachments WHERE vault_id=? AND record_id=?", (vault, child))
         self.assertIsNone(runtime.db.execute("SELECT 1 FROM private_vault_media_thumbs").fetchone())
         self.assertEqual(self.store.media_bytes(vault), 0)
         self.assertTrue(consistent(runtime.db))
+        self.assertEqual(history_counter_errors(runtime.db), 0)
 
     async def test_source_remains_read_only_and_one_account_restores(self):
         from archive.vault_migrate import migrate

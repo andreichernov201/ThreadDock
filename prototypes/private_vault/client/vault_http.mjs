@@ -1,7 +1,8 @@
 export class VaultHTTPError extends Error {
-  constructor(status) {
+  constructor(status, retryAfter) {
     super("Private vault request was not accepted");
     this.status = status;
+    if (typeof retryAfter === "string" && /^\d{1,6}$/.test(retryAfter)) this.retryAfter = Math.max(1, Number(retryAfter));
   }
 }
 
@@ -57,7 +58,7 @@ export async function postVaultJSON(path, { session, data, signal, historyCache 
   });
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
-    throw new VaultHTTPError(response.status);
+    throw new VaultHTTPError(response.status, response.headers.get("Retry-After"));
   }
   return bodyJSON(response, maxBytes);
 }

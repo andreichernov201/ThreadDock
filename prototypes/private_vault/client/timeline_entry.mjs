@@ -224,7 +224,8 @@ export function timelineVersion(ref, capture) {
   });
   sourceChats.set(view, source_chat_id);
   const message = JSON.stringify([ref.vault_id, connection_id, source_chat_id, telegram_id, sent_at]);
-  reporting.set(view, { message, reply: positive(payload.reply_to), order: update_id ?? 0 });
+  reporting.set(view, { message, reply: positive(payload.reply_to), order: update_id ?? 0,
+    position: history?.position ?? null, fromReply: captured_from_reply });
   return {
     message,
     expires: ref.expires_at,

@@ -93,17 +93,44 @@ export async function readHpkeMessage({ keyPair, ciphertext, expected, ownerId }
 
 export const THUMBNAIL_FORMAT = "threaddock.private-thumbnail.v1";
 export const THUMBNAIL_BYTES = 16 * 1024;
-export async function readHpkeThumbnail({ keyPair, ciphertext, parentRef, attachmentRef, ownerId }) {
+export const THUMBNAIL_JPEG_BYTES = 10 * 1024;
+async function thumbnailInfo(keyPair, parentRef, attachmentRef, ownerId) {
   const fingerprint = await publicKeyFingerprint(await publicRecordKey(keyPair.publicKey));
   if (!Number.isSafeInteger(ownerId) || ownerId < 1 || !validRecordRef(parentRef) || !validRecordRef(attachmentRef) ||
     parentRef.recipient_fingerprint !== fingerprint || parentRef.record_id === attachmentRef.record_id ||
     ["vault_id", "key_epoch", "consent_epoch", "expires_at"].some(name => parentRef[name] !== attachmentRef[name])) throw new Error();
-  const info = sealInfo(THUMBNAIL_FORMAT, [ownerId, parentRef.vault_id, parentRef.record_id,
+  return sealInfo(THUMBNAIL_FORMAT, [ownerId, parentRef.vault_id, parentRef.record_id,
     attachmentRef.record_id, parentRef.key_epoch, parentRef.consent_epoch, fingerprint, parentRef.expires_at]);
+}
+function validJpeg(bytes) {
+  return bytes.length >= 4 && bytes.length <= THUMBNAIL_JPEG_BYTES && bytes[0] === 255 && bytes[1] === 216 &&
+    bytes.at(-2) === 255 && bytes.at(-1) === 217;
+}
+export async function readHpkeThumbnail({ keyPair, ciphertext, parentRef, attachmentRef, ownerId }) {
+  const info = await thumbnailInfo(keyPair, parentRef, attachmentRef, ownerId);
   const value = await openEnvelope(keyPair.privateKey, ciphertext, THUMBNAIL_BYTES, info);
   if (!hasFields(value, ["format", "mime", "data"]) || value.format !== THUMBNAIL_FORMAT || value.mime !== "image/jpeg" ||
     typeof value.data !== "string" || value.data.length > THUMBNAIL_BYTES || !/^[A-Za-z0-9+/]+={0,2}$/.test(value.data)) throw new Error();
   const bytes = Uint8Array.from(atob(value.data), c => c.charCodeAt(0));
-  if (bytes.length < 4 || bytes[0] !== 255 || bytes[1] !== 216 || bytes.at(-2) !== 255 || bytes.at(-1) !== 217) throw new Error();
+  if (!validJpeg(bytes)) throw new Error();
   return new Blob([bytes], { type: "image/jpeg" });
+}
+
+// A client-generated thumbnail is sealed to the same existing record key
+// and exact parent/attachment scope. The server receives ciphertext only.
+export async function sealHpkeThumbnail({ keyPair, file, parentRef, attachmentRef, ownerId }) {
+  if (!(file instanceof Blob) || file.type !== "image/jpeg" || file.size > THUMBNAIL_JPEG_BYTES) throw new Error();
+  const info = await thumbnailInfo(keyPair, parentRef, attachmentRef, ownerId);
+  const jpeg = new Uint8Array(await file.arrayBuffer());
+  let plain;
+  try {
+    if (!validJpeg(jpeg)) throw new Error();
+    plain = new TextEncoder().encode(JSON.stringify({ format: THUMBNAIL_FORMAT, mime: "image/jpeg", data: btoa(String.fromCharCode(...jpeg)) }));
+    const sender = await suite.createSenderContext({ recipientPublicKey: keyPair.publicKey, info });
+    const sealed = new Uint8Array(await sender.seal(plain)), enc = new Uint8Array(sender.enc);
+    const result = new Uint8Array(magic.length + enc.length + sealed.length);
+    result.set(magic); result.set(enc, magic.length); result.set(sealed, magic.length + enc.length);
+    if (result.length > THUMBNAIL_BYTES) throw new Error();
+    return result;
+  } finally { jpeg.fill(0); plain?.fill(0); }
 }

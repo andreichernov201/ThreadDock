@@ -201,6 +201,7 @@ class SharedAdmissionTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await asyncio.gather(*requests), [self.link] * 3)
 
 
+@unittest.skipUnless(hasattr(asyncio, "start_unix_server"), "Requires Unix worker profiles")
 class CachedAlbumTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.settings = replace(self.settings, media_mode="isolated", media_socket=str(self.root / "public.sock"))

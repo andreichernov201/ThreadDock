@@ -221,18 +221,12 @@ def apply_record_erasure(db: sqlite3.Connection, erasure: OwnerRecordErasure, *,
         # Keep the encrypted message body, detach only the selected object and correct
         # the physical archive counters. The witnessed exclusion prevents restoration.
         item = erasure.attachments[0]
-        parent = db.execute(
-            "SELECT parent_id FROM private_vault_attachments WHERE vault_id=? AND record_id=?",
-            (erasure.vault_id, item.record_id),
-        ).fetchone()[0]
+        from prototypes.private_vault.timeline_index import before_attachment_erasure
+
+        before_attachment_erasure(db, key=(erasure.vault_id, item.record_id))
         db.execute(
             "DELETE FROM private_vault_attachments WHERE vault_id=? AND record_id=?",
             (erasure.vault_id, item.record_id),
-        )
-        db.execute(
-            """UPDATE private_vault_live_history SET objects=objects-1,ciphertext_bytes=ciphertext_bytes-?
-               WHERE vault_id=? AND record_id=?""",
-            (item.receipt.size, erasure.vault_id, parent),
         )
     db.executemany(
         "DELETE FROM private_vault_records_v2 WHERE vault_id=? AND record_id=?",

@@ -13,7 +13,7 @@ from scripts.check_vault_integrity import inspect
 class VaultIntegrityDiagnosticTests(unittest.TestCase):
     def test_inventory_and_hashes_are_read_only(self):
         with tempfile.TemporaryDirectory() as work:
-            root = Path(work)
+            root = Path(work).resolve()
             objects = root / "objects"
             objects.mkdir()
             dbpath = root / DATABASE

@@ -7,7 +7,7 @@ import stat
 import struct
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 _SYSTEM = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 _LUKS2 = re.compile(r"CRYPT-LUKS2-[0-9a-f]{32}-.+")
@@ -70,9 +70,11 @@ def _check_swap() -> None:
         raise ValueError("Unable to verify operator swap")
     for row in rows[1:]:
         path, kind, *_ = row.split()
-        path = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), path))
-        if not path.is_absolute():
+        # /proc/swaps always uses Unix syntax, independent of the test host.
+        decoded = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), path)
+        if not PurePosixPath(decoded).is_absolute():
             raise ValueError("Unrecognized operator swap")
+        path = Path(decoded)
         if kind == "file":
             _require_luks2_mount(path)
             continue

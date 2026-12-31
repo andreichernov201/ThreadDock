@@ -183,3 +183,27 @@ test("deletion keeps its update order while displaying a prior revision", () => 
     assert.deepEqual(data.events.map(row => row.id), ["delete", "edit"]);
     assert.equal(data.events[0].version, original);
 });
+
+test("additive statistics merge agrees with a full scan for late history, edit, deletion and saved child replay", () => {
+    const original = version(1, t - 10, false, "old", 1), edit = version(1, t - 10, false, "new version https://example.test", 2);
+    const other = version(2, t - 100, true, "peer", 1), late = version(3, t - 7 * 86400, false, "older import", 1);
+    const event = (id, kind, group_id, occurred_at) => ({ id, kind, category: kind, group_id, chat: 17, occurred_at });
+    const file = (version, saved, available = saved) => ({ version, saved, available, attachment: { attachment_id: "child", kind: "document" } });
+    const base = metricIndex();
+    base.collect({ groups: new Map([["original", {versions: [original]}], ["other", {versions: [other]}]]), events: [],
+        gallery: [file(original, false)] }, t + 300);
+    const delta = metricIndex(base.result(true));
+    delta.collect({ groups: new Map([["edit", {versions: [edit]}], ["late", {versions: [late]}]]),
+        events: [event("edit-1", "edited", "edit", t - 8), event("delete-1", "deleted", "edit", t - 4)],
+        gallery: [file(original, true, false)] }, t + 250);
+    // Parent replay after media completion must not count its body or event twice.
+    delta.collect({ groups: new Map([["replayed", {versions: [original]}]]), events: [], gallery: [file(original, true, false)] }, t + 250);
+    const full = metricIndex();
+    full.collect({ groups: new Map([["merged", {versions: [edit, original]}], ["other", {versions: [other]}], ["late", {versions: [late]}]]),
+        events: [event("edit-1", "edited", "merged", t - 8), event("delete-1", "deleted", "merged", t - 4)],
+        gallery: [file(original, true, false)] }, t + 250);
+    for (const field of ["messages", "activity", "deletions", "files"]) assert.deepEqual(delta.result(true)[field], full.result(true)[field]);
+    assert.deepEqual(metrics(delta.result(true), filter, new Map(), now), metrics(full.result(true), filter, new Map(), now));
+    assert.equal(base.result(true).files.size, 0);
+    assert.equal(delta.result(true).files.size, 1);
+});

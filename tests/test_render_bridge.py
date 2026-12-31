@@ -41,8 +41,18 @@ class BridgeProfileTests(unittest.TestCase):
     def test_absence_is_vps_only_and_speed_is_local_policy(self):
         self.assertIs(profile.runtime_model(original := self.model(), 0), original)
         with tempfile.TemporaryDirectory() as work:
-            folder = Path(work)
-            self.assertEqual(profile.configured(folder), 0)
+            self.assertEqual(profile.configured(Path(work).resolve()), 0)
+        for value in ("0", "1001", "../32", "1.5", " 12"):
+            with self.assertRaises(ValueError):
+                profile.speed(value)
+        with self.assertRaises(ValueError):
+            profile.from_running([*profile.COMMAND, "--render-mbps", "10", "extra"])
+
+    @unittest.skipUnless(os.name == "posix", "Local maintenance pins require POSIX ownership and file modes")
+    def test_local_speed_pin_requires_a_canonical_private_path(self):
+        with tempfile.TemporaryDirectory() as work:
+            # Darwin's TMPDIR may be a symlink through /var.
+            folder = Path(work).resolve()
             pin = folder / profile.CONFIG
             pin.write_text("35\n")
             os.chmod(pin, 0o600)
@@ -51,5 +61,8 @@ class BridgeProfileTests(unittest.TestCase):
                 pin.write_text(value)
                 with self.assertRaises(ValueError):
                     profile.configured(folder)
-        with self.assertRaises(ValueError):
-            profile.from_running([*profile.COMMAND, "--render-mbps", "10", "extra"])
+            pin.write_text("35\n")
+            alias = folder / "alias"
+            alias.symlink_to(folder, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                profile.configured(alias)

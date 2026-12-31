@@ -41,6 +41,21 @@ def intake_must_retry(event, database_errors) -> bool:
     )
 
 
+async def stop_receiver(dispatcher: Dispatcher, polling: asyncio.Task) -> None:
+    if polling.done():
+        await asyncio.gather(polling, return_exceptions=True)
+        return
+    # Cancelling start_polling directly strands aiogram's inner receiver tasks
+    # (including the deliberately blocked unacknowledged Business update).
+    try:
+        await dispatcher.stop_polling()
+    except RuntimeError:
+        # A failed background service may finish before polling even starts.
+        if not polling.done():
+            polling.cancel()
+    await asyncio.gather(polling, return_exceptions=True)
+
+
 async def main() -> None:
     settings = load_settings()
     storage = validate_runtime(settings)
@@ -143,9 +158,8 @@ async def main() -> None:
                     app.accepting = False
                     app.queue.stopping.set()
                     app.archive.stopping.set()
-                    polling.cancel()
+                    await stop_receiver(dispatcher, polling)
                     ingestion_failed.cancel()
-                    await asyncio.gather(polling, return_exceptions=True)
                     if app.chat_tools is not None:
                         await app.chat_tools.close()
                     await app.inline_videos.close()

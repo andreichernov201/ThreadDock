@@ -252,6 +252,21 @@ async def operation(fixture: AttachmentReadFixture, body: dict) -> dict:
             ref = recipient.record_ref(identifier, now + retention)
             permit = fixture.vault.prepare_author(ref, owner, now)
             writer.publish(writer.prepare(recipient, ref, value, now=now), now=now, author=permit)
+    elif action == "incremental-history":
+        from archive.private_vault import PrivateVaultWriter
+        from prototypes.private_vault.timeline_rehearsal import capture
+
+        now = int(time.time())
+        recipient = fixture.vault.paired_recipients_for_capture(owner).record
+        retention = fixture.vault.paired_status(owner).retention_seconds
+        writer = PrivateVaultWriter(fixture.sealer, fixture.vault.paired_writes())
+        value = capture(owner, "Late incremental fixture", 90001, message_id=90001, fixture_time=now + 90)
+        value["sender_id"] = ERASED_AUTHOR
+        value["outgoing"] = False
+        value["payload"]["media"] = []
+        ref = recipient.record_ref(record_id(90001), now + retention)
+        permit = fixture.vault.prepare_author(ref, ERASED_AUTHOR, now)
+        writer.publish(writer.prepare(recipient, ref, value, now=now), now=now, author=permit)
     elif action == "erase-author":
         fixture.erase_author(ERASED_AUTHOR)
     elif action == "revoke":
@@ -285,6 +300,9 @@ async def serve(setup: dict, directory: Path) -> None:
             default = create_web_app(fx.service)
             assert all(not resource.canonical.startswith("/private-vault") for resource in default.router.resources())
             if setup.get("account"):
+                # Match the production account reader's bounded thumbnail
+                # reservation; the generic attachment fixture is read-only.
+                fx.reader._thumbnail_quota = 1_000_000
                 from types import SimpleNamespace
 
                 from archive.vault_runtime import OwnerClear

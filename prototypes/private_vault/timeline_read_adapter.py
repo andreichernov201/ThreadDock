@@ -38,6 +38,26 @@ class _TimelineView:
                 }
             )
 
+    def available_attachments(self, scope, parent_ids, *, now):
+        with current_erasure(self.guard, self.expected):
+            if scope.owner_id != self.owner_id:
+                raise VaultAccessDenied("Wrong private attachment owner")
+            return self.history.available_attachments(scope, parent_ids, now=now, erasure_scope=self.erasure)
+
+    def delta_bounds(self, scope, mode, base, target, *, now):
+        with current_erasure(self.guard, self.expected):
+            if scope.owner_id != self.owner_id:
+                raise VaultAccessDenied("Wrong private delta owner")
+            return self.history.delta_bounds(scope, mode, base, target, now=now)
+
+    def delta(self, scope, bounds, *, after, limit, now):
+        with current_erasure(self.guard, self.expected):
+            if scope.owner_id != self.owner_id:
+                raise VaultAccessDenied("Wrong private delta owner")
+            return self.history.delta_managed(
+                scope, bounds, after=after, limit=limit, now=now, erasure_scope=self.erasure
+            )
+
     async def read(self, scope: PairedHpkeReadScope, *, after: str, limit: int, now: int) -> tuple[SealedRecord, ...]:
         if self.owner_id != scope.owner_id:
             raise VaultAccessDenied("Private timeline view belongs to another account")

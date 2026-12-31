@@ -1136,6 +1136,9 @@ class SQLiteVaultStore:
             if self._db.execute("SELECT 1 FROM private_vault_erasure_applied LIMIT 1").fetchone():
                 raise VaultAccessDenied("Use the managed private vault expiry authority")
             self._purge_challenges(now)
+            from prototypes.private_vault.timeline_index import before_attachment_erasure
+
+            before_attachment_erasure(self._db, expires_through=now)
             self._db.execute("DELETE FROM private_vault_attachments WHERE expires_at<=?", (now,))
             return self._db.execute(
                 """DELETE FROM private_vault_records_v2 AS r WHERE expires_at<=? OR EXISTS (

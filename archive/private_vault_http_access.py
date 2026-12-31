@@ -75,7 +75,12 @@ def _not_an_integer(_: str) -> None:
 
 
 async def _read_body(request: web.Request, *, protocol: str, fields: set[str]) -> dict:
-    limit = ordinary_history.MAX_BYTES if protocol == ordinary_history.PROTOCOL else MAX_BODY
+    from archive.private_thumbnail import FORMAT, PREPARE_PATH
+
+    if protocol == FORMAT and request.path == PREPARE_PATH:
+        limit = 48 * 1024  # Bounded sealed preview plus signed Telegram identity.
+    else:
+        limit = ordinary_history.MAX_BYTES if protocol == ordinary_history.PROTOCOL else MAX_BODY
     if request.content_type != "application/json" or request.query_string:
         raise web.HTTPBadRequest()
     if request.content_length is not None and request.content_length > limit:
@@ -122,7 +127,9 @@ class PrivateVaultHTTPAccess:
             raise ValueError("A trusted Telegram bot ID is required")
         self.account_mode = account_mode
         self.ordinary = ordinary_history.OrdinaryHistory(repository) if account_mode else None
-        self._activity_requests = RequestLimits(capacity=4, per_minute=8)
+        # A stats refresh verifies both ends of a revision and a tab switch can
+        # concurrently verify the feed. Keep this cheap owner-scoped check responsive.
+        self._activity_requests = RequestLimits(capacity=8, per_minute=24)
         self._cache_requests = RequestLimits(capacity=12, per_minute=24)
         self._repository = repository
         self._bot_id = bot_id
@@ -180,6 +187,7 @@ class PrivateVaultHTTPAccess:
             limits = self._settings_requests
         if self._view_requests and protocol in {
             "threaddock.private-vault.timeline-page.v1",
+            "threaddock.private-vault.timeline-delta.v1",
             "threaddock.private-vault.attachment-stream.v1",
         }:
             limits = self._view_requests
@@ -234,6 +242,11 @@ class PrivateVaultHTTPAccess:
         self.admit_owner(owner_id)
         scope = self._scopes.get(session["token_hash"], int(session["expires_at"]), now)
         return VerifiedVaultSession(owner_id, scope, expires_at), now, body
+
+    def ordinary_mode(self, owner_id):
+        from archive import account_actions
+
+        return account_actions.timeline_mode(self._repository.db, owner_id)
 
     def recheck(self, request: web.Request, actor: VerifiedVaultSession) -> int:
         owner = current_owner(request, self._repository)

@@ -32,7 +32,7 @@ function ordinaryLinks(ref, payload, accepts) {
 // The adapter is already bound to the verified account. It receives only the
 // page cursor and limit. Search and message details do not call the adapter.
 export async function openPrivateTimeline(
-  { context, recordRecipient, keyPair, readPage, readMedia, accountWindow = false, history, now = unixSeconds },
+  { context, recordRecipient, keyPair, readPage, readDelta, readMedia, accountWindow = false, history, now = unixSeconds },
   seed,
 ) {
   const scope = timelineScope(context);
@@ -43,7 +43,7 @@ export async function openPrivateTimeline(
   }
   const fingerprint = await publicKeyFingerprint(publicKey);
   let keys = initialKeys;
-  let adapter = readPage, mediaAdapter = readMedia;
+  let adapter = readPage, deltaAdapter = readDelta, mediaAdapter = readMedia;
   let operation, cursor = seed?.cursor ?? null, complete = seed?.complete ?? false,
     pages = seed?.pages ?? 0, bytes = seed?.bytes ?? 0;
   let seen = new Set(seed?.seen ?? [null]);
@@ -83,7 +83,7 @@ export async function openPrivateTimeline(
   }
 
   function lock() {
-    keys = adapter = mediaAdapter = history = undefined;
+    keys = adapter = deltaAdapter = mediaAdapter = history = undefined;
     for (const child of forks) child.lock();
     forks.clear();
     cancel();
@@ -91,14 +91,15 @@ export async function openPrivateTimeline(
 
   // Statistics can consume another bounded window without replacing the
   // live feed or fetching its already-opened first page again.
-  async function fork(fromStart = false) {
-    if (!keys || operation) return null;
+  async function fork(fromStart = false, revisions) {
+    if (!keys || operation || revisions && !deltaAdapter) return null;
     const activeKeys = keys;
-    const seed = fromStart ? undefined : { cursor, complete, pages, bytes, seen: new Set(seen), ordinaryMode,
+    const seed = fromStart || revisions ? undefined : { cursor, complete, pages, bytes, seen: new Set(seen), ordinaryMode,
       versions: new Map(versions), aliases: new Map(aliases), seenRecords: new Set(seenRecords) };
     const child = await openPrivateTimeline({ context: scope, recordRecipient, keyPair: keys,
-      readPage: adapter, readMedia: mediaAdapter && { ...mediaAdapter, open: async () => null, thumbnail: undefined }, accountWindow, history, now },
-    seed);
+      readPage: revisions ? deltaAdapter(revisions.base, revisions.target) : adapter,
+      readMedia: mediaAdapter && { ...mediaAdapter, open: async () => null, thumbnail: undefined, prepare: undefined },
+      accountWindow, history: revisions ? undefined : history, now }, seed);
     if (keys !== activeKeys) { child.lock(); return null; }
     forks.add(child);
     // The projected attachment links are required for counting available
@@ -186,6 +187,7 @@ export async function openPrivateTimeline(
           if (!cached && cache) await cache.add(row, capture).catch(() => {});
           if (version.view.historical_event) {
             version.mediaLinks = [];
+            version.stored = [];
             return version;
           }
           version.mediaLinks = mediaAdapter ? ordinaryLinks(row.ref, capture.payload, mediaAdapter.accepts) : [];
@@ -193,10 +195,14 @@ export async function openPrivateTimeline(
             const saved = version.view.saved_attachments;
             const source = saved ?? capture.payload.media;
             if (saved?.length) version.view = viewWithMedia(version.view, saved);
-            version.mediaLinks = source.map((item) => {
+            version.stored = source.map(item => {
+              const id = saved ? item.id : item.attachment_id;
+              return isOpaqueId(id) && (incoming.available ? incoming.available.has(row.ref.record_id + ":" + id) : mediaAdapter.accepts(item.mime_type));
+            });
+            version.mediaLinks = source.map((item, index) => {
               const attachmentId = saved ? item.id : item.attachment_id;
               const { protected: protectedMedia, ephemeral } = saved ? item : capture.payload;
-              if (!isOpaqueId(attachmentId) || !mediaAdapter.accepts(item.mime_type)) return null;
+              if (!version.stored[index] || !mediaAdapter.accepts(item.mime_type)) return null;
               return { parentRef: row.ref, attachmentId, disposition: { protected: protectedMedia, ephemeral } };
             });
             // Witnessed attachment deletion masks the immutable original
@@ -208,8 +214,9 @@ export async function openPrivateTimeline(
               });
               version.view = viewWithMedia(version.view, Object.freeze(indexes.map(i => version.view.media[i])));
               version.mediaLinks = indexes.map(i => version.mediaLinks[i]);
+              version.stored = indexes.map(i => version.stored[i]);
             }
-          }
+          } else version.stored = version.mediaLinks.map(Boolean);
           return version;
         } catch {
           omitted++;
@@ -273,6 +280,13 @@ export async function openPrivateTimeline(
     return !signal?.aborted && playable(id, index) === link ? blob : null;
   }
 
+  async function prepareThumbnail(id, index, file, signal) {
+    const link = playable(id, index);
+    if (!link || link.disposition?.protected !== false || link.disposition?.ephemeral !== false || !mediaAdapter?.prepare) return false;
+    const prepared = await mediaAdapter.prepare(link, file, signal);
+    return Boolean(prepared && !signal?.aborted && playable(id, index) === link);
+  }
+
   return Object.freeze({
     next,
     cancel,
@@ -281,8 +295,13 @@ export async function openPrivateTimeline(
     fork,
     media,
     thumbnail,
+    prepareThumbnail,
     get ordinaryMode() { return ordinaryMode; },
     canPlay: (id, index) => Boolean(playable(id, index)),
+    hasStored(id, index) {
+      const version = versions.get(id);
+      return Boolean(keys && version && (version.expires === null || version.expires > now()) && version.stored?.[index]);
+    },
     expiresSoonest() {
       let earliest = Infinity;
       for (const { expires } of versions.values()) {
