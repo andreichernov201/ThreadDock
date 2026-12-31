@@ -429,6 +429,31 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured.exception.code, "source_http")
         self.assertTrue(captured.exception.retryable)
 
+    async def test_access_denial_outlasts_generic_misses_without_trying_a_paid_route(self):
+        async def prepare(link, directory, *, render, prefer_tiktok_page, provider=None, **_):
+            self.assertIsNone(provider, "An explicit denial must not trigger Apify")
+            return await self.media.prepare(link, directory, render, prefer_tiktok_page, CacheScope("local"))
+
+        executor = SimpleNamespace(prepare=AsyncMock(side_effect=prepare))
+        for url in ("https://x.com/fixture/status/123", "https://www.pinterest.com/pin/123/"):
+            for code in ("authentication", "source_not_found"):
+                with self.subTest(url=url, denial=code):
+                    self.media.video.download.side_effect = MediaError("Network unavailable", code="source_temporary")
+                    denial = MediaError("Explicit source denial", code=code)
+                    self.media.gallery.download.side_effect = denial
+                    with self.assertRaises(MediaError) as caught:
+                        await self.pipeline._public_with_fallback(
+                            executor, normalize_url(url), self.root, RenderOptions(), False, True
+                        )
+                    self.assertIs(caught.exception, denial)
+        self.assertEqual(executor.prepare.await_count, 4)
+
+    async def test_access_denial_from_gallery_does_not_break_successful_native_video(self):
+        self.media.gallery.download.side_effect = MediaError("Authentication", code="authentication")
+        bundle = await self.pipeline.fetch("https://x.com/fixture/status/123")
+        self.assertIsNotNone(bundle.video)
+        self.media.video.download.assert_awaited_once()
+
     async def test_video_route_can_use_photo_fallback(self):
         from core.errors import MediaError
         from core.models import MediaBundle

@@ -70,7 +70,7 @@ def _cdn_rendition(url) -> bool:
     return host in {"cdninstagram.com", "fbcdn.net"} or host.endswith((".cdninstagram.com", ".fbcdn.net"))
 
 
-def _best_rendition(node: dict, video: bool) -> tuple[str | None, tuple[int, int], bool]:
+def best_rendition(node: dict, video: bool) -> tuple[str | None, tuple[int, int], bool]:
     primary = node.get("video_url" if video else "display_url")
     dimensions = node.get("dimensions")
     primary_size = (
@@ -147,7 +147,7 @@ def parse_embed(page: str, expected_id: str, maximum: int) -> list[tuple[str, di
                 seen.add(identity)
             # Missing video_url must not silently turn a video into its still cover.
             kind = "video" if node.get("is_video") is True else "image" if node.get("is_video") is False else None
-            url, (width, height), explicit = _best_rendition(node, kind == "video") if kind else (None, (0, 0), False)
+            url, (width, height), explicit = best_rendition(node, kind == "video") if kind else (None, (0, 0), False)
             if not isinstance(url, str) or not url:
                 raise ValueError
             check_https_url(url)

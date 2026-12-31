@@ -261,6 +261,8 @@ class GalleryAdapter:
                     )
                     if key in rendered:
                         asset, kind, sound = rendered[key]
+                        if metadata.get("audio_expected") and not sound:
+                            raise MediaError(T.SERVICES_MEDIA_INVALID_FILE, code="invalid_media")
                         if asset is not None:
                             assets.append(asset)
                             kinds.append(kind)

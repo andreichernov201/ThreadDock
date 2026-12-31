@@ -128,6 +128,8 @@ class PublicHttp:
         try:
             from curl_cffi.requests import AsyncSession, RequestsError
         except ImportError:
+            if terminal_html:
+                raise MediaError(T.SERVICES_HTTP_SOURCE_UNAVAILABLE, code="network", retryable=True) from None
             if accept is not None:
                 target = (
                     await self.resolve(url, accept, allowed=allowed)
@@ -197,7 +199,14 @@ class PublicHttp:
             raise MediaError(T.SERVICES_HTTP_SOURCE_UNAVAILABLE, code="network", retryable=True) from error
 
     async def get(
-        self, url: str, limit: int, *, destination: Path | None = None, budget: DownloadBudget | None = None
+        self,
+        url: str,
+        limit: int,
+        *,
+        destination: Path | None = None,
+        budget: DownloadBudget | None = None,
+        allowed: Callable[[str], bool] | None = None,
+        accept: str | None = None,
     ) -> HttpResult:
         started = time.monotonic()
         outcome = "cancelled"
@@ -205,7 +214,7 @@ class PublicHttp:
             for attempt in range(2):
                 try:
                     async with asyncio.timeout(self.file_timeout.total if destination is not None else None):
-                        result = await self._get(url, limit, destination, budget)
+                        result = await self._get(url, limit, destination, budget, allowed=allowed, accept=accept)
                 except MediaError as error:
                     if (
                         attempt
@@ -234,11 +243,24 @@ class PublicHttp:
                 round((time.monotonic() - started) * 1000),
             )
 
-    async def _get(self, url: str, limit: int, destination: Path | None, budget: DownloadBudget | None) -> HttpResult:
+    async def _get(
+        self,
+        url: str,
+        limit: int,
+        destination: Path | None,
+        budget: DownloadBudget | None,
+        *,
+        allowed: Callable[[str], bool] | None,
+        accept: str | None,
+    ) -> HttpResult:
         options = {"timeout": self.file_timeout} if destination is not None else {}
+        if accept is not None:
+            options["headers"] = {"Accept": accept}
         try:
             for _ in range(8):
                 check_https_url(url)
+                if allowed is not None and not allowed(url):
+                    raise MediaError(T.SERVICES_HTTP_UNSAFE_MEDIA_URL, code="unsafe_url")
                 async with self.session.get(url, proxy=self.proxy.url, allow_redirects=False, **options) as response:
                     if response.status in REDIRECT_STATUS:
                         if not (location := response.headers.get("Location")):

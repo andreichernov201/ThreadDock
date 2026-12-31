@@ -17,6 +17,7 @@ from services.instagram_share import resolve_instagram_share
 from services.links import LinkError, VideoLink
 from services.media import MediaTools
 from services.media_stages import media_stage
+from services.threads import ThreadsSource, resolve_threads_short
 from services.tiktok import PhotoModeError, TikTokPhotos
 from services.youtube_posts import YouTubePosts
 from services.ytdlp import YtDlpAdapter
@@ -54,12 +55,15 @@ class LocalMedia:
         self.instagram = InstagramEmbed(settings, http)
         self.comments = TikTokComments(http)
         self.youtube_posts = YouTubePosts(http, settings.max_photos)
+        self.threads = ThreadsSource(http, settings.max_photos)
 
     async def resolve(self, link: VideoLink) -> VideoLink:
         if link.is_short_tiktok:
             return await self.comments.resolve(link)
         if link.platform == "Instagram" and link.is_short:
             return await resolve_instagram_share(self.http, self.settings, link)
+        if link.platform == "Threads":
+            return await resolve_threads_short(self.http, link) if link.is_short else link
         try:
             async with asyncio.timeout(4):
                 target = await self.http.resolve(link.url, lambda url: link.short_target(url) is not None)
@@ -83,7 +87,7 @@ class LocalMedia:
         if (
             not scope.cookie_profile
             and getattr(settings, "profile", None) == ""
-            and link.platform in {"TikTok", "YouTube", "Instagram"}
+            and link.platform in {"TikTok", "YouTube", "Instagram", "Threads"}
         ):
             tools = MediaTools(settings)
             tools.public_original = True
@@ -106,6 +110,20 @@ class LocalMedia:
         expected_count = None
         expected_kinds = expected_ids = ()
         instagram_embed_fallback = None
+        source_denial = None
+
+        def remember_source_failure(error: MediaError) -> None:
+            nonlocal source_denial
+            preserve_limits(error)
+            # Preserve a specific denial if all native adapters miss.
+            if source_denial is None and error.code in {"authentication", "source_not_found"}:
+                source_denial = error
+
+        if link.platform == "Threads":
+            with media_stage("threads_public_metadata", link.platform):
+                entries = await self.threads.entries(link)
+            with media_stage("threads_media", link.platform):
+                return await gallery.render_entries(link, directory, entries, fetch=self.threads.fetch)
         if link.youtube_post_id:
             with media_stage("youtube_post", link.platform):
                 entries = await self.youtube_posts.entries(link)
@@ -135,7 +153,7 @@ class LocalMedia:
                 else:
                     bundle = await gallery.render_entries(link, directory, entries)
             except MediaError as error:
-                preserve_limits(error)
+                remember_source_failure(error)
                 instagram_gallery = instagram_gallery or isinstance(error, InstagramGalleryError)
                 if isinstance(error, InstagramGalleryError) and error.count is not None:
                     expected_count = error.count
@@ -151,7 +169,7 @@ class LocalMedia:
                 with media_stage("tiktok_direct", link.platform):
                     bundle = await photos.download(link, directory)
             except MediaError as error:
-                preserve_limits(error)
+                remember_source_failure(error)
                 photo_error = error
                 logger.info("tiktok_photo_probe_failed code=%s", error.code)
         if bundle is None and link.platform in {"Instagram", "Reddit", "Pinterest", "TikTok", "X"}:
@@ -178,7 +196,7 @@ class LocalMedia:
                             **({"expected_count": expected_count} if expected_count is not None else {}),
                         )
                 except MediaError as error:
-                    preserve_limits(error)
+                    remember_source_failure(error)
                     logger.info("gallery_probe_failed platform=%s code=%s", link.platform, error.code)
                     if isinstance(photo_error, PhotoModeError):
                         raise photo_error from error
@@ -212,7 +230,7 @@ class LocalMedia:
                     and video_error.retry_after is None
                 )
                 if not size_fallback:
-                    preserve_limits(video_error)
+                    remember_source_failure(video_error)
                 if instagram_embed_fallback is not None:
                     # A failed extractor may leave partial files. We already
                     # have the exact public embed URL; do not resolve it again.
@@ -223,7 +241,7 @@ class LocalMedia:
                         with media_stage("instagram_embed_fallback", link.platform):
                             bundle = await gallery.render_entries(link, directory, instagram_embed_fallback)
                     except MediaError as error:
-                        preserve_limits(error)
+                        remember_source_failure(error)
                         logger.info("instagram_embed_fallback_failed code=%s", error.code)
                         if size_fallback:
                             raise video_error from error
@@ -234,7 +252,7 @@ class LocalMedia:
                         with media_stage("tiktok_direct", link.platform):
                             bundle = await photos.download(link, directory)
                     except MediaError as error:
-                        preserve_limits(error)
+                        remember_source_failure(error)
                         photo_error = error
                         logger.info("tiktok_photo_fallback_failed code=%s", error.code)
                 if bundle is None:
@@ -243,9 +261,13 @@ class LocalMedia:
                             with media_stage("gallery", link.platform):
                                 bundle = await gallery.download(link, directory)
                         except MediaError as error:
-                            preserve_limits(error)
+                            remember_source_failure(error)
                             logger.info("gallery_fallback_failed code=%s", error.code)
                 if bundle is None:
+                    if source_denial is not None and source_denial is not video_error:
+                        raise source_denial from video_error
+                    if source_denial is not None:
+                        raise
                     if photo_error and video_error.code == "extractor_failed":
                         raise photo_error from video_error
                     raise

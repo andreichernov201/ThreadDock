@@ -3,7 +3,7 @@
 import asyncio
 import json
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -24,9 +24,17 @@ from core.instagram_apify import (
 from core.models import MediaBundle, RenderOptions
 from services.apify_requests import apify_link, post_code
 from services.gallery import GalleryAdapter
-from services.http import REDIRECT_STATUS, DownloadBudget, PublicHttp, check_https_url, response_error
+from services.http import (
+    REDIRECT_STATUS,
+    DeclaredSizeExceeded,
+    DownloadBudget,
+    PublicHttp,
+    check_https_url,
+    response_error,
+)
 from services.image_formats import image_format
-from services.instagram import embed_post
+from services.instagram import best_rendition, embed_post
+from services.instagram_share import resolve_instagram_share
 from services.links import VideoLink
 from services.media import MediaTools
 from services.media_stages import media_stage
@@ -45,7 +53,15 @@ def restricted(item: dict) -> bool:
     )
 
 
-def first_party_items(page: str, expected: str, maximum: int) -> tuple[tuple[str, str], ...]:
+@dataclass(frozen=True)
+class PublicItem:
+    shortcode: str
+    kind: str
+    audio_expected: bool = False
+    preferred_video: tuple[str, int] | None = None
+
+
+def first_party_items(page: str, expected: str, maximum: int) -> tuple[PublicItem, ...]:
     """Anonymous embed proves ordinary access even if a media URL is absent."""
     try:
         post = embed_post(page, expected)
@@ -65,8 +81,19 @@ def first_party_items(page: str, expected: str, maximum: int) -> tuple[tuple[str
             code = node.get("shortcode")
             if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", code):
                 raise ValueError
-            items.append((code, "Video" if node["is_video"] else "Image"))
-        if not items or len({code for code, _ in items}) != len(items):
+            video = node["is_video"]
+            preferred = None
+            if video:
+                url, (width, height), explicit = best_rendition(node, video=True)
+                if explicit and url:
+                    try:
+                        preferred = media_url(url), width * height
+                    except MediaError:
+                        pass  # The public proof does not depend on a media URL.
+            items.append(
+                PublicItem(code, "Video" if video else "Image", video and node.get("has_audio") is True, preferred)
+            )
+        if not items or len({item.shortcode for item in items}) != len(items):
             raise ValueError
         return tuple(items)
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
@@ -100,9 +127,7 @@ def unique_fields(pairs):
     return fields
 
 
-def parse_entries(
-    payload: bytes, canonical: VideoLink, expected: tuple[tuple[str, str], ...]
-) -> list[tuple[str, dict]]:
+def parse_entries(payload: bytes, canonical: VideoLink, expected: tuple[PublicItem, ...]) -> list[tuple[str, dict]]:
     """No profiles, ambiguous matches, partial albums, covers or standalone music."""
     try:
         records = json.loads(payload, object_pairs_hook=unique_fields)
@@ -129,7 +154,8 @@ def parse_entries(
         if len(nodes) != len(expected):
             raise ValueError
         entries = []
-        for node, (code, kind) in zip(nodes, expected, strict=True):
+        for node, verified in zip(nodes, expected, strict=True):
+            code, kind = verified.shortcode, verified.kind
             if (
                 not isinstance(node, dict)
                 or restricted(node)
@@ -138,12 +164,22 @@ def parse_entries(
                 raise ValueError
             video = kind == "Video"
             url = media_url(node.get("videoUrl") if video else node.get("displayUrl"))
-            entries.append(
-                (
-                    url,
-                    {"type": "video" if video else "image", "extension": "mp4" if video else "jpg", "shortcode": code},
-                )
-            )
+            meta = {"type": "video" if video else "image", "extension": "mp4" if video else "jpg", "shortcode": code}
+            if video and verified.audio_expected:
+                meta["audio_expected"] = True
+            if video and verified.preferred_video:
+                preferred, pixels = verified.preferred_video
+                width, height = node.get("dimensionsWidth"), node.get("dimensionsHeight")
+                if (
+                    preferred != url
+                    and type(width) is int
+                    and type(height) is int
+                    and 0 < width <= 16384
+                    and 0 < height <= 16384
+                    and width * height < pixels
+                ):
+                    meta["preferred_video_url"] = preferred
+            entries.append((url, meta))
         if not entries:
             raise ValueError
         return entries
@@ -184,20 +220,28 @@ class Apify:
                 # followed unless it names an ordinary Instagram post.
                 async with self.http.session.get(candidate.url, **options) as response:
                     check_public_status(response)
+                    status = response.status
                     location = response.headers.get("Location", "")
-                    target = (
-                        apify_link(urljoin(candidate.url, location), shares=False)
-                        if response.status in REDIRECT_STATUS and location
-                        else None
+                    html_landing = response.content_type == "text/html"
+                if status in REDIRECT_STATUS and location:
+                    target = await resolve_instagram_share(
+                        self.http, self.settings, candidate, redirect_url=urljoin(candidate.url, location)
                     )
-                if target is None:
+                elif status == 200 and html_landing:
+                    # An ordinary HTTP200 share landing can redirect with a
+                    # browser TLS client. Reuse the same guarded resolver,
+                    # without repeating the completed plain request.
+                    target = await resolve_instagram_share(self.http, self.settings, candidate, browser_only=True)
+                else:
+                    raise failure("apify_public_unverified")
+                if target.is_short or apify_link(target.url, shares=False) != target:
                     raise failure("apify_public_unverified")
                 candidate = target
             return candidate
         except (aiohttp.ClientError, TimeoutError, ValueError):
             raise failure("apify_public_unverified") from None
 
-    async def verify_public(self, link: VideoLink) -> tuple[VideoLink, tuple[tuple[str, str], ...]]:
+    async def verify_public(self, link: VideoLink) -> tuple[VideoLink, tuple[PublicItem, ...]]:
         candidate = await self.resolve_share(link)
         options = {
             "proxy": self.http.proxy.url,
@@ -222,22 +266,24 @@ class Apify:
                     raise failure("apify_public_unverified")
                 result = await PublicHttp._read(response, "", PUBLIC_METADATA_LIMIT, None, None)
             expected = first_party_items(result.body.decode("utf-8", errors="replace"), code, self.settings.max_photos)
-            if "/reel/" in candidate.url and expected != ((code, "Video"),):
+            if "/reel/" in candidate.url and (
+                len(expected) != 1 or (expected[0].shortcode, expected[0].kind) != (code, "Video")
+            ):
                 raise failure("apify_public_unverified")
             return candidate, expected
         except (aiohttp.ClientError, TimeoutError, ValueError):
             raise failure("apify_public_unverified") from None
 
-    async def entries(self, canonical: VideoLink, expected: tuple[tuple[str, str], ...]) -> list[tuple[str, dict]]:
+    async def entries(self, canonical: VideoLink, expected: tuple[PublicItem, ...]) -> list[tuple[str, dict]]:
         if not post_code(canonical.url):
             raise failure("apify_public_unverified")
         return parse_entries(await self.exchange(canonical.url), canonical, expected)
 
     @staticmethod
-    async def exchange(command: str) -> bytes:
+    async def exchange(command: str, *, seconds: float = APIFY_ACTOR_SECONDS + 8) -> bytes:
         writer = None
         try:
-            async with asyncio.timeout(APIFY_ACTOR_SECONDS + 8):
+            async with asyncio.timeout(seconds):
                 reader, writer = await asyncio.open_unix_connection(str(APIFY_SOCKET))
                 writer.write(command.encode("ascii") + b"\n")
                 await writer.drain()
@@ -292,7 +338,7 @@ class Apify:
                 ):
                     raise failure("apify_invalid_response")
                 if response.content_length is not None and response.content_length > min(limit, budget.remaining):
-                    raise MediaError(T.text("SERVICES_HTTP_SOURCE_TOO_LARGE"), code="file_too_large")
+                    raise DeclaredSizeExceeded()
                 await PublicHttp._read(response, "", limit, destination, budget)
             with destination.open("rb") as stream:
                 header = stream.read(12)
@@ -304,6 +350,21 @@ class Apify:
                 raise failure("apify_invalid_response")
         except (aiohttp.ClientError, TimeoutError):
             raise failure() from None
+
+    async def download_preferred(self, preferred, url, limit, *, destination, budget):
+        if preferred:
+            try:
+                await self.download(preferred, limit, destination=destination, budget=budget)
+                return
+            except MediaError as error:
+                if error.retry_after is not None or (
+                    not isinstance(error, DeclaredSizeExceeded)
+                    and error.code not in {"apify_invalid_response", "apify_unavailable", "empty_response"}
+                ):
+                    raise
+                # Still the same verified child and the same Actor run.
+                destination.unlink(missing_ok=True)
+        await self.download(url, limit, destination=destination, budget=budget)
 
     async def limits(self):
         async with asyncio.timeout(5):
@@ -334,4 +395,15 @@ class Apify:
             tools.public_original = True
             tools.render_nodes = getattr(settings, "render_nodes", None)
             gallery = GalleryAdapter(settings, self.http, tools, slideshow=render.slideshow)
-            return await gallery.render_entries(link, directory, entries, fetch=self.download)
+            preferred = {}
+            for url, metadata in entries:
+                variant = metadata.get("preferred_video_url")
+                # A repeated source URL must not take another child's rendition.
+                previous = preferred.setdefault(url, variant)
+                if previous != variant:
+                    preferred[url] = None
+
+            async def fetch(url, limit, *, destination, budget):
+                await self.download_preferred(preferred[url], url, limit, destination=destination, budget=budget)
+
+            return await gallery.render_entries(link, directory, entries, fetch=fetch)

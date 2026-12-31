@@ -5,6 +5,7 @@ from aiogram.types import Message
 
 from core.errors import MediaError
 from core.messages import has_media
+from services.apify_fallback import accepts_fallback
 from services.apify_requests import apify_link
 from services.application import Application
 from services.links import extract_urls
@@ -30,12 +31,14 @@ async def handle_links(message: Message, app: Application) -> None:
     if text.startswith("/"):
         return
     entities = message.entities if message.text else message.caption_entities
-    eligible = bool(
+    paid_allowed = bool(
         getattr(app.settings, "apify_enabled", False)
         and not message.has_protected_content
         and not message.forward_origin
-        and any(apify_link(url) for url in extract_urls(text, entities or ()))
     )
+    urls = extract_urls(text, entities or ()) if paid_allowed else ()
+    eligible = any(apify_link(url) for url in urls)
+    fallback = any(accepts_fallback(url) for url in urls)
     try:
         _, errors = app.submit(
             destination,
@@ -43,6 +46,7 @@ async def handle_links(message: Message, app: Application) -> None:
             entities or (),
             direct=message.chat.type == "private",
             **({"instagram": True} if eligible else {}),
+            **({"apify_fallback": True} if fallback else {}),
         )
     except MediaError as error:
         await app.delivery.text(destination, str(error))

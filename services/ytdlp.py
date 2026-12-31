@@ -217,33 +217,59 @@ def source_error(stderr: bytes) -> MediaError:
         )
     ):
         return MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
+    # Explicit access restrictions take precedence over a generic transport
+    # status or a transient error in the same extractor diagnostic.
+    if (
+        any(
+            phrase in text
+            for phrase in (
+                "private video",
+                "video is private",
+                "this video is private",
+                "account is private",
+                "age-restricted",
+                "age restricted",
+                "confirm your age",
+                "login required",
+                "requires login",
+                "members-only",
+                "members only",
+                "only available to subscribers",
+                "subscribers only",
+                "subscription required",
+                "paid content",
+                "paywall",
+                "drm protected",
+                "drm-protected",
+                "protected by drm",
+            )
+        )
+        or re.search(r"\b401\b", text)
+        or "unauthorized" in text
+    ):
+        return MediaError(T.SERVICES_YTDLP_RESTRICTED, code="authentication")
+    if any(
+        phrase in text for phrase in ("has been removed", "video was removed", "video was deleted", "does not exist")
+    ) or re.search(r"\b404\b", text):
+        return MediaError(T.SERVICES_YTDLP_UNAVAILABLE, code="source_not_found")
     if "too many requests" in text or re.search(r"\b429\b", text):
         return MediaError(T.SERVICES_YTDLP_SOURCE_UNAVAILABLE, code="source_rate_limited", retryable=True)
+    # The exact anonymous YouTube bot check is not a private/age gate.
+    if re.search(r"\bsign in to confirm (?:you['’]re|you are) not a bot\b", text):
+        return MediaError(T.SERVICES_YTDLP_SOURCE_UNAVAILABLE, code="source_blocked", retryable=True)
+    if any(word in text for word in ("private", "log in", "sign in", "cookies")):
+        return MediaError(T.SERVICES_YTDLP_RESTRICTED, code="authentication")
     if any(word in text for word in ("timed out", "temporary", "resolve", "connection", "reset by peer")) or re.search(
         r"\b(?:500|502|503|504)\b", text
     ):
         return MediaError(T.SERVICES_YTDLP_SOURCE_UNAVAILABLE, code="source_temporary", retryable=True)
     if any(word in text for word in ("403", "captcha", "challenge", "status code 0", "impersonat", "cloudflare")):
         return MediaError(T.SERVICES_YTDLP_BLOCKED, code="source_blocked", retryable=True)
-    if any(
-        word in text
-        for word in (
-            "401",
-            "unauthorized",
-            "private",
-            "login required",
-            "log in",
-            "sign in",
-            "cookies",
-            "age-restricted",
-        )
-    ):
-        return MediaError(T.SERVICES_YTDLP_RESTRICTED, code="authentication")
     if any(word in text for word in ("max-filesize", "larger than max", "file is larger")):
         return MediaError(T.SERVICES_YTDLP_DOWNLOAD_TOO_LARGE, code="file_too_large")
     if "requested format" in text or "no video formats" in text:
         return MediaError(T.SERVICES_YTDLP_FORMAT_UNAVAILABLE, code="format_unavailable")
-    if any(word in text for word in ("not available", "has been removed", "does not exist", "404", "unavailable")):
+    if any(word in text for word in ("not available", "unavailable")):
         return MediaError(T.SERVICES_YTDLP_UNAVAILABLE, code="unavailable")
     return MediaError(T.SERVICES_YTDLP_DOWNLOAD_FAILED, code="extractor_failed")
 

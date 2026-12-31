@@ -23,6 +23,35 @@ class AdapterTests(DatabaseFixture, unittest.TestCase):
     def test_tiktok_challenge_is_explained(self):
         self.assertEqual(source_error(b"Video not available, status code 0").code, "source_blocked")
 
+    def test_youtube_public_bot_check_is_not_private_or_age_restricted(self):
+        for phrase in ("Sign in to confirm you're not a bot", "Sign in to confirm you’re not a bot"):
+            error = source_error(("ERROR: [youtube] " + phrase + ". Use --cookies-from-browser.").encode())
+            self.assertEqual(error.code, "source_blocked")
+            self.assertTrue(error.retryable)
+            self.assertNotIn("cookies", str(error))
+        for phrase in ("Sign in to confirm your age", "Private video", "This video is age-restricted"):
+            error = source_error(("ERROR: [youtube] " + phrase).encode())
+            self.assertEqual(error.code, "authentication")
+            self.assertFalse(error.retryable)
+        self.assertEqual(
+            source_error(b"ERROR: Private video. Sign in to confirm you are not a bot").code, "authentication"
+        )
+
+    def test_explicit_access_denial_precedes_network_and_bot_check(self):
+        for message in (
+            "Private video. HTTP Error 403",
+            "Sign in to confirm your age. HTTP Error 403",
+            "Login required; connection reset",
+            "This video is DRM protected",
+            "only available to subscribers",
+            "Private video: sign in to confirm you are not a bot",
+        ):
+            with self.subTest(message=message):
+                error = source_error(message.encode())
+                self.assertEqual(error.code, "authentication")
+                self.assertFalse(error.retryable)
+        self.assertEqual(source_error(b"Video has been removed. HTTP Error 404").code, "source_not_found")
+
     def test_unauthorized_source_is_not_retried_as_an_extractor_bug(self):
         error = source_error(b"401 Unauthorized")
         self.assertEqual(error.code, "authentication")

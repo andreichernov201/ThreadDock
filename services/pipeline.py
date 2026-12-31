@@ -18,6 +18,7 @@ from core import texts as T
 from core.errors import MediaError
 from core.models import CacheScope, MediaBundle, RenderOptions
 from core.paths import local_path
+from services.apify_fallback import can_fallback, fallback_request
 from services.apify_requests import apify_link
 from services.cookies import cookie_path
 from services.links import VideoLink, normalize_url
@@ -176,6 +177,7 @@ class MediaPipeline:
         render: RenderOptions = RenderOptions(),
         audio: bool = False,
         allow_apify_source: bool = False,
+        allow_video_fallback: bool = False,
         requester: int = 0,
         source_manifest: PublicationManifest | None = None,
     ) -> MediaBundle:
@@ -241,6 +243,7 @@ class MediaPipeline:
                     render=render,
                     audio=audio,
                     allow_apify_source=allow_apify_source,
+                    allow_video_fallback=allow_video_fallback,
                     requester=requester,
                     source_manifest=source_manifest or PublicationManifest(),
                 )
@@ -284,7 +287,10 @@ class MediaPipeline:
 
         def reserve(code, start, end, remaining_cents, *measurement):
             if not self.database.reserve_apify_run(
-                billing=(start, end, remaining_cents), code=code, measurement=measurement
+                billing=(start, end, remaining_cents),
+                code=code,
+                measurement=measurement,
+                monthly_cap_cents=self.settings.apify_monthly_max_cents,
             ):
                 raise MediaError(T.text("HANDLERS_APIFY_BUDGET"), code="apify_budget")
 
@@ -301,6 +307,47 @@ class MediaPipeline:
             fallback = await executor.prepare(link, directory, render=render, prefer_tiktok_page=False)
             manifest.check(fallback)
             return fallback
+
+    async def _public_with_fallback(self, executor, link, directory, render, prefer_tiktok_page, enabled):
+        try:
+            return await executor.prepare(link, directory, render=render, prefer_tiktok_page=prefer_tiktok_page)
+        except MediaError as primary:
+            if not enabled or not can_fallback(primary) or not (route := fallback_request(link)):
+                raise
+            # The first attempt's partial files cannot become part of the second result.
+            for path in directory.iterdir():
+                if path.is_file() and not path.is_symlink():
+                    path.unlink()
+                else:
+                    raise primary
+
+            def reserve(code, start, end, remaining_cents, *measurement):
+                if code != route.publication_id or not self.database.reserve_apify_run(
+                    billing=(start, end, remaining_cents),
+                    code=code,
+                    measurement=measurement,
+                    provider=route.provider,
+                    max_charge_microusd=route.max_charge_microusd,
+                    monthly_cap_cents=self.settings.apify_monthly_max_cents,
+                ):
+                    raise MediaError(T.text("HANDLERS_APIFY_BUDGET"), code="apify_budget")
+
+            logger.info("apify_fallback platform=%s primary=%s", link.platform, primary.code)
+            try:
+                candidate = normalize_url(route.canonical_url)
+                result = await executor.prepare(
+                    candidate,
+                    directory,
+                    render=render,
+                    prefer_tiktok_page=False,
+                    provider=route.provider,
+                    reserve=reserve,
+                )
+                return replace(result, source_url=link.url)
+            except MediaError as fallback:
+                logger.info("apify_fallback_failed platform=%s code=%s", link.platform, fallback.code)
+                # A failed or settled paid attempt never causes another paid call.
+                raise primary from fallback
 
     async def _copy_assets(self, bundle, destination, *, cancelled=None):
         files = [(asset, asset.path(bundle.directory)) for asset in bundle.assets]
@@ -358,6 +405,7 @@ class MediaPipeline:
         render: RenderOptions,
         audio: bool,
         allow_apify_source: bool,
+        allow_video_fallback: bool,
         requester: int,
         source_manifest: PublicationManifest,
     ) -> MediaBundle:
@@ -409,8 +457,19 @@ class MediaPipeline:
                             )
                         if executor is None:
                             return await self._local().prepare(link, directory, render, prefer_tiktok_page, scope)
-                        return await executor.prepare(
-                            link, directory, render=render, prefer_tiktok_page=prefer_tiktok_page
+                        return await self._public_with_fallback(
+                            executor,
+                            link,
+                            directory,
+                            render,
+                            prefer_tiktok_page,
+                            allow_video_fallback
+                            and isolated
+                            and self.settings.apify_enabled
+                            and not force
+                            and not audio
+                            and not scope.cookie_profile
+                            and not scope.apify,
                         )
 
                     shareable = (

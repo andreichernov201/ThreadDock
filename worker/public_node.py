@@ -12,10 +12,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+from core.errors import MediaError
 from services import media_wire as wire
 from services.links import normalize_url
 from services.processes import process_limits
-from services.render_nodes import public_target
+from services.render_nodes import fetch_failure_marker, public_target
 from worker.server import execute
 from worker.settings import WorkerSettings
 
@@ -122,7 +123,14 @@ def send_body(path, length, stream):
 def main():
     stream = sys.stdout.buffer
     with tempfile.TemporaryDirectory() as work:
-        result, paths = asyncio.run(run(sys.stdin.buffer.read(8193), Path(work), stream))
+        try:
+            result, paths = asyncio.run(run(sys.stdin.buffer.read(8193), Path(work), stream))
+        except MediaError as error:
+            # No exception text or arbitrary provider result crosses the bridge.
+            marker = fetch_failure_marker(wire.error_code(error.code))
+            stream.write(struct.pack("!I", 1) + marker)
+            stream.flush()
+            return
         header = json.dumps(result, allow_nan=False).encode()
         wire.check(len(header) <= wire.HEADER_LIMIT)
         stream.write(struct.pack("!I", len(header)) + header)

@@ -29,6 +29,16 @@ class ConfigurationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.settings({"COOKIES_ALLOWED_USER_IDS": value})
 
+    def test_apify_budget_is_configurable_and_zero_disables_reservations(self):
+        self.assertEqual(self.settings({}).apify_monthly_max_cents, 500)
+        self.assertEqual(self.settings({"APIFY_MONTHLY_MAX_CENTS": "1500"}).apify_monthly_max_cents, 1500)
+        self.assertEqual(self.settings({"APIFY_MONTHLY_MAX_CENTS": "0"}).apify_monthly_max_cents, 0)
+        for value in ("-1", "inf", "1000000001", "1.50"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.settings({"APIFY_MONTHLY_MAX_CENTS": value})
+        with self.assertRaises(ValueError):
+            Settings(token="", apify_monthly_max_cents=True)
+
     def test_bad_numbers_boolean_and_ids(self):
         for environment in (
             {"DOWNLOAD_WORKERS": "0"},

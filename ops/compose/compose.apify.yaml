@@ -3,12 +3,14 @@ services:
   bot:
     environment:
       APIFY_ENABLED: ${APIFY_ENABLED:-true}
+      APIFY_MONTHLY_MAX_CENTS: ${APIFY_MONTHLY_MAX_CENTS:-500}
   media:
     environment:
       MEDIA_APIFY_SOCKET: /run/egress/apify.sock
   egress:
     environment:
       APIFY_API_TOKEN_FILE: /run/secrets/apify_api_token
+      APIFY_MONTHLY_MAX_CENTS: ${APIFY_MONTHLY_MAX_CENTS:-500}
     volumes:
       - type: bind
         source: ${APIFY_TOKEN_PATH:?Set the path to the scoped Apify token file}

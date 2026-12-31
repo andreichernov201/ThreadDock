@@ -15,7 +15,7 @@ from pathlib import Path
 
 from core.errors import InvalidInlineTicket, QueueFull
 from core.fairness import RequesterRotation
-from core.instagram_apify import FREE_CYCLE_CENTS, RUN_CENTS, validate_cycle
+from core.instagram_apify import FREE_CYCLE_CENTS
 from core.models import CHAT_TOOL_DOWNLOAD_PREFIX, CacheScope, Destination, Job, MediaBundle, RenderOptions
 from core.scheduling import DEFAULT_REQUEST_TIMEOUT, Candidate, Estimate
 from storage.business import BUSINESS_READY, BUSINESS_SCHEMA, BusinessDedup
@@ -85,7 +85,12 @@ CONVERSATION_HEAD = """NOT EXISTS (SELECT 1 FROM jobs p WHERE p.chat_id=j.chat_i
 def _request_digest(key: str) -> str:
     # Preserve routing flags without repeating Telegram IDs in a unique index.
     prefix = next(
-        (p for p in (CHAT_TOOL_DOWNLOAD_PREFIX, "instagram:", "apify:", "callback:") if key.startswith(p)), ""
+        (
+            p
+            for p in (CHAT_TOOL_DOWNLOAD_PREFIX, "instagram:", "apify:", "apify-fallback:", "callback:")
+            if key.startswith(p)
+        ),
+        "",
     )
     return prefix + "sha256:" + hashlib.sha256(key.encode()).hexdigest()
 
@@ -246,47 +251,44 @@ class Database(BusinessDedup, ReplyStore):
         with self.connection:
             self.connection.execute("INSERT OR REPLACE INTO state VALUES (?, ?)", (key, value))
 
-    def reserve_apify_run(self, *, billing, code: str, measurement=()) -> bool:
-        """Reserve before sending. Account usage is observed, not an invoice for this run."""
-        start, end, remaining = billing
-        now = time.time()
-        validate_cycle(start, end, remaining, now)
-        if not code:
-            return False
-        if measurement:
-            usage, observed = measurement
-            if (
-                type(usage) is not int
-                or not 0 <= usage < 2**64
-                or type(observed) is not int
-                or not max(start, int(now) - 60) <= observed <= min(end, int(now) + 5)
-            ):
-                raise ValueError("Invalid billing observation")
-        post = hashlib.sha256(f"{start}:post:{code}".encode()).hexdigest()
+    def reserve_apify_run(
+        self,
+        *,
+        billing,
+        code: str,
+        measurement=(),
+        provider: str = "instagram",
+        max_charge_cents: int | None = None,
+        max_charge_microusd: int | None = None,
+        monthly_cap_cents: int = FREE_CYCLE_CENTS,
+    ) -> bool:
+        """Reserve the fixed Core route's maximum cost before sending any paid request.
+
+        Provider, amount and cap are trusted Core configuration, not worker inputs.
+        A one-use attempt remains reserved whether the external response succeeds,
+        fails, or arrives after disconnect.
+        """
+        from storage.apify_budget import reserve
+
         with self.connection as db:
             db.execute("BEGIN IMMEDIATE")
             saved = db.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()
-            ledger = json.loads(saved[0]) if saved else None
-            if ledger and start != ledger["start"] and start < ledger["end"]:
-                return False
-            if not ledger or start != ledger["start"]:
-                ledger = {"start": start, "end": end, "posts": {}}
-            if ledger["end"] != end:
-                return False
-            if measurement and observed >= ledger.get("observed_at", 0):
-                ledger.update(account_usage_microusd=usage, observed_at=observed)
-            # A balance read can lag a POST. Neither an unbilled result nor
-            # an uncertain timeout releases its reservation.
-            ceiling = FREE_CYCLE_CENTS - len(ledger["posts"]) * RUN_CENTS
-            available = min(remaining, ceiling, ledger.get("available_cents", ceiling))
-            granted = post not in ledger["posts"] and available >= RUN_CENTS
-            if granted:
-                available -= RUN_CENTS
-                ledger["posts"][post] = 1
-            ledger.update(available_cents=available, remaining_cents=remaining)
-            db.execute(
-                "INSERT OR REPLACE INTO state VALUES ('apify-cycle-v2',?)", (json.dumps(ledger, separators=(",", ":")),)
+            granted, ledger = reserve(
+                saved[0] if saved else None,
+                billing=billing,
+                code=code,
+                measurement=measurement,
+                provider=provider,
+                max_charge_cents=max_charge_cents,
+                max_charge_microusd=max_charge_microusd,
+                monthly_cap_cents=monthly_cap_cents,
+                now=time.time(),
             )
+            if ledger is not None:
+                db.execute(
+                    "INSERT OR REPLACE INTO state VALUES ('apify-cycle-v2',?)",
+                    (json.dumps(ledger, separators=(",", ":")),),
+                )
         return granted
 
     def recover(self) -> int:

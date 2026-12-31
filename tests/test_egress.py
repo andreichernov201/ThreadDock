@@ -23,6 +23,16 @@ class EgressTest(unittest.IsolatedAsyncioTestCase):
             "i.ytimg.com",
             "rr1.googlevideo.com",
             "video.twimg.com",
+            "rutube.ru",
+            "salam-2.rutube.ru",
+            "pic.rutubelist.ru",
+            "clips.twitch.tv",
+            "usher.ttvnw.net",
+            "static-cdn.jtvnw.net",
+            "threads.com",
+            "www.threads.com",
+            "threads.net",
+            "www.threads.net",
         ):
             self.assertTrue(authorized_host(name))
         for name in (
@@ -34,6 +44,14 @@ class EgressTest(unittest.IsolatedAsyncioTestCase):
             "::1",
             "127.0.0.1",
             "example.org",
+            "rutube.ru.invalid",
+            "ttvnw.net.invalid",
+            "notjtvnw.net",
+            "cloudfront.net",
+            "threads.com.invalid",
+            "notthreads.net",
+            "api.threads.net",
+            "unknown.threads.com",
         ):
             self.assertFalse(authorized_host(name))
 

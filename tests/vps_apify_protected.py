@@ -154,6 +154,53 @@ class ApifyTopologyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             apify.validate_roundtrip(self.folder, model, docker)
 
+    def test_custom_budget_only_reaches_egress_and_is_validated_live(self):
+        default = apify.runtime_model(base_model(), self.directory)
+        self.assertNotIn(apify.CAP_ENV, default["services"]["egress"]["environment"])
+        model = apify.runtime_model(base_model(), self.directory, monthly_cap_cents=1500)
+        for role, service in model["services"].items():
+            value = service.get("environment", {}).get(apify.CAP_ENV)
+            self.assertEqual(value, "1500" if role == "egress" else None)
+        docker = Mock(return_value=b"APIFY_MONTHLY_MAX_CENTS=1500\n\n")
+        self.assertEqual(apify.live_monthly_cap(docker), 1500)
+        self.assertIn(apify.CAP_ENV, docker.call_args.args[3])
+        for malformed in (
+            b"APIFY_MONTHLY_MAX_CENTS=500=secret\n",
+            b"APIFY_MONTHLY_MAX_CENTS=-1\n",
+            b"secret\n",
+            b"APIFY_MONTHLY_MAX_CENTS=500\nAPIFY_MONTHLY_MAX_CENTS=1000\n",
+        ):
+            docker.return_value = malformed
+            with self.assertRaises(ValueError):
+                apify.live_monthly_cap(docker)
+        docker.return_value = b"\n"
+        self.assertEqual(apify.live_monthly_cap(docker), 500)
+
+    def test_offline_core_probe_exports_only_validated_numeric_budget(self):
+        core = {"APIFY_ENABLED": "true", "APIFY_MONTHLY_MAX_CENTS": "1500", "BOT_TOKEN": "fixture-do-not-export"}
+        with (
+            patch.dict(sys.modules, {"dotenv": SimpleNamespace(dotenv_values=lambda *args, **kwargs: core)}),
+            redirect_stdout(io.StringIO()) as stdout,
+        ):
+            exec(refresh.runtime_config_probe(True, report_cap=True), {})
+        output = stdout.getvalue().encode()
+        self.assertNotIn(b"fixture-do-not-export", output)
+        self.assertEqual(apify.core_config_output(output), (True, 1500))
+        for malformed in (
+            b"protected-apify-config-active\napify-monthly-max-cents=-1\n",
+            b"protected-apify-config-active\nsecret\n",
+        ):
+            with self.assertRaises(ValueError):
+                apify.core_config_output(malformed)
+        outputs = iter((output, TOKEN_OUTPUT))
+        with (
+            patch.object(apify, "check_directory"),
+            patch.object(apify, "mount_stamp", return_value=CORE_STAMP),
+            patch.object(refresh, "docker", side_effect=lambda *args, **kwargs: next(outputs)),
+        ):
+            result = refresh.verify_runtime_config(base_model(), self.folder / "core.env", self.directory)
+        self.assertEqual(result, apify.RuntimeConfig(True, CORE_STAMP, TOKEN_STAMP, 1500))
+
     def test_config_probe_checks_only_the_egress_mount_with_egress_identity(self):
         outputs = iter((b"protected-apify-config-active\n", TOKEN_OUTPUT))
         with (
@@ -254,11 +301,21 @@ class ApifyReloadTests(unittest.TestCase):
             )
         )
         self.enterContext(patch.object(apify, "mount_stamp", return_value=CORE_STAMP))
+        self.live_cap = self.enterContext(patch.object(apify, "live_monthly_cap", return_value=500))
         self.enterContext(redirect_stdout(io.StringIO()))
 
     def test_configuration_check_does_not_restart_or_replace(self):
         reload.reload(apply=False)
         refresh.docker.assert_not_called()
+
+    def test_same_container_reload_refuses_changed_cap_before_restart(self):
+        refresh.verify_runtime_config.return_value = apify.RuntimeConfig(True, CORE_STAMP, TOKEN_STAMP, 1500)
+        with self.assertRaisesRegex(ValueError, "changed monthly cap"):
+            reload.reload(apply=True)
+        refresh.docker.assert_not_called()
+        self.live_cap.return_value = 1500
+        reload.reload(apply=False)
+        self.assertEqual(refresh.running.call_args.args[1]["services"]["egress"]["environment"][apify.CAP_ENV], "1500")
 
     def test_apply_restarts_same_core_and_egress_ids_and_checks_live_binds(self):
         refresh.docker.side_effect = [b"", TOKEN_OUTPUT, b"", b"", b"protected-apify-config-active\n" + CORE_STAMP]

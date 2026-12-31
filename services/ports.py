@@ -59,7 +59,17 @@ class JobQueueStore(CacheLookup, Protocol):
 class MediaCache(CacheLookup, Protocol):
     """Persistent index. The application owns paths, publication and leases."""
 
-    def reserve_apify_run(self, *, billing, code: str, measurement=()) -> bool: ...
+    def reserve_apify_run(
+        self,
+        *,
+        billing,
+        code: str,
+        measurement=(),
+        provider: str = "instagram",
+        max_charge_cents: int | None = None,
+        max_charge_microusd: int | None = None,
+        monthly_cap_cents: int = 500,
+    ) -> bool: ...
 
     def remember_cache_alias(
         self, alias: str, key: str, canonical_url: str, *, scope: CacheScope | None = None

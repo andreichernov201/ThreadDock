@@ -1,14 +1,16 @@
 import asyncio
+import importlib.util
 import json
 import socket
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from core.errors import MediaError
-from services.http import HttpResult
+from services.apify import Apify
+from services.http import HttpResult, PublicHttp
 from services.instagram_share import metadata_permalink, public_permalink, resolve_instagram_share
 from services.links import normalize_url
 from services.render_nodes import HEADER, RenderNodes, public_target
@@ -39,6 +41,7 @@ class SharePermalinkTests(unittest.TestCase):
             "https://www.instagram.com/share/reels/FixtureCode/",
             "https://www.instagram.com/challenge/p/FixtureCode/",
             "https://www.instagram.com/reel/FixtureCode/?access_key=hidden",
+            "https://www.instagram.com/reel/FixtureCode/?avpt=opaque",
             "https://www.instagram.com/reel/FixtureCode/?img_index=2",
             "https://www.instagram.com.evil.example/reel/FixtureCode/",
             "https://a@www.instagram.com/reel/FixtureCode/",
@@ -87,6 +90,74 @@ class ShareResolutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await resolve_instagram_share(self.http, self.settings, SHARE), CANONICAL)
         self.http.get_browser.assert_awaited_once()
         self.assertTrue(self.http.get_browser.await_args.kwargs["allowed"](ALIAS))
+
+    async def test_opaque_redirect_value_is_discarded_before_independent_public_proof(self):
+        # Sanitized shape observed from an actual Instagram share redirect.
+        redirect = CANONICAL.url + "?avpt=SyntheticOpaque"
+        self.http.get_browser.return_value = HttpResult(b"", redirect, "")
+        with patch(
+            "services.apify.Apify.verify_public",
+            new=AsyncMock(return_value=(CANONICAL, (("FixtureCode", "Video"),))),
+        ) as verify:
+            self.assertEqual(await resolve_instagram_share(self.http, self.settings, SHARE), CANONICAL)
+            verify.assert_awaited_once_with(CANONICAL)
+        options = self.http.get_browser.await_args.kwargs
+        self.assertTrue(options["accept"](redirect))
+        self.assertTrue(options["allowed"](redirect))
+        for target in (
+            redirect + "&avpt=duplicate",
+            redirect + "&img_index=2",
+            redirect + "&access_key=private",
+            SHARE.url + "?avpt=opaque",
+            "https://www.instagram.com/share/reel/FixtureCode/?avpt=opaque",
+            "https://www.instagram.com/stories/reel/FixtureCode/?avpt=opaque",
+        ):
+            self.assertFalse(options["accept"](target))
+            self.assertFalse(options["allowed"](target))
+        self.assertIsNone(public_permalink(redirect, tracking=True))
+
+    @unittest.skipUnless(importlib.util.find_spec("curl_cffi"), "curl_cffi media extra is not installed")
+    async def test_browser_stops_at_opaque_redirect_and_checks_only_clean_permalink(self):
+        client = PublicHttp()
+        client.proxy = SimpleNamespace(url="http://guard")
+        client.resolve = AsyncMock(return_value=SHARE.url)
+        response = SimpleNamespace(
+            status_code=302,
+            headers={"Location": CANONICAL.url + "?avpt=SyntheticOpaque"},
+            aclose=AsyncMock(),
+            aiter_content=Mock(side_effect=AssertionError("Must not download a body")),
+        )
+        browser = SimpleNamespace(get=AsyncMock(return_value=response))
+        context = AsyncMock()
+        context.__aenter__.return_value = browser
+        with (
+            patch("curl_cffi.requests.AsyncSession", return_value=context),
+            patch(
+                "services.apify.Apify.verify_public",
+                new=AsyncMock(return_value=(CANONICAL, (("FixtureCode", "Video"),))),
+            ) as verify,
+        ):
+            self.assertEqual(await resolve_instagram_share(client, self.settings, SHARE), CANONICAL)
+        browser.get.assert_awaited_once_with(SHARE.url, timeout=8, allow_redirects=False, stream=True)
+        response.aclose.assert_awaited_once()
+        verify.assert_awaited_once_with(CANONICAL)
+
+    async def test_opaque_redirect_cannot_use_unverified_target_or_repeat_probe(self):
+        self.http.resolve.return_value = CANONICAL.url + "?avpt=SyntheticOpaque"
+        with patch(
+            "services.apify.Apify.verify_public",
+            new=AsyncMock(side_effect=MediaError("unverified", code="apify_public_unverified")),
+        ) as verify:
+            self.assertEqual(await resolve_instagram_share(self.http, self.settings, SHARE), SHARE)
+            verify.assert_awaited_once_with(CANONICAL)
+            self.http.get_browser.assert_not_awaited()
+        with patch(
+            "services.apify.Apify.verify_public",
+            new=AsyncMock(side_effect=MediaError("throttled", code="source_rate_limited", retry_after=5)),
+        ):
+            with self.assertRaises(MediaError):
+                await resolve_instagram_share(self.http, self.settings, SHARE)
+            self.http.get_browser.assert_not_awaited()
 
     async def test_terminal_metadata_requires_anonymous_public_embed_proof(self):
         self.http.get_browser.return_value = HttpResult(head(CANONICAL.url, ALIAS), SHARE.url, "text/html")
@@ -149,3 +220,91 @@ class ShareResolutionTests(unittest.IsolatedAsyncioTestCase):
                 pool.close()
                 if not job.done():
                     job.cancel()
+
+
+class PaidShareResolutionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.settings = WorkerSettings(apify_enabled=True)
+        self.client = PublicHttp()
+        self.client.proxy = SimpleNamespace(url="http://guard")
+        self.client.get_browser = AsyncMock()
+        self.client.resolve = AsyncMock()
+        self.provider = Apify(self.client, self.settings)
+
+    @staticmethod
+    def response(status, *, content_type="", headers=None, body=b""):
+        async def chunks(size):
+            yield body
+
+        response = SimpleNamespace(
+            status=status,
+            content_type=content_type,
+            headers=headers or {},
+            content_length=len(body),
+            content=SimpleNamespace(iter_chunked=chunks),
+        )
+        context = AsyncMock()
+        context.__aenter__.return_value = response
+        return context
+
+    def embed(self):
+        body = (
+            b'"contextJSON":'
+            + json.dumps({"gql_data": {"shortcode_media": {"shortcode": "FixtureCode", "is_video": True}}}).encode()
+        )
+        return self.response(200, content_type="text/html", body=body)
+
+    async def test_plain_200_browser_302_avpt_uses_exact_anonymous_proof(self):
+        self.client.session = SimpleNamespace(
+            get=Mock(
+                side_effect=[
+                    self.response(200, content_type="text/html"),
+                    self.embed(),
+                ]
+            )
+        )
+        redirect = CANONICAL.url + "?avpt=SyntheticOpaque"
+        self.client.get_browser.return_value = HttpResult(b"", redirect, "")
+        self.assertEqual(await self.provider.resolve_share(SHARE), CANONICAL)
+        requests = [item.args[0] for item in self.client.session.get.call_args_list]
+        self.assertEqual(requests, [SHARE.url, "https://www.instagram.com/p/FixtureCode/embed/captioned/"])
+        self.client.resolve.assert_not_awaited()
+        self.client.get_browser.assert_awaited_once()
+        self.assertTrue(self.client.get_browser.await_args.kwargs["accept"](redirect))
+
+    async def test_direct_302_keeps_fast_path_and_never_uses_opaque_token(self):
+        self.client.session = SimpleNamespace(
+            get=Mock(return_value=self.response(302, headers={"Location": CANONICAL.url}))
+        )
+        self.assertEqual(await self.provider.resolve_share(SHARE), CANONICAL)
+        self.client.session.get.assert_called_once()
+        self.client.get_browser.assert_not_awaited()
+        self.client.resolve.assert_not_awaited()
+
+        self.client.session.get = Mock(
+            side_effect=[
+                self.response(302, headers={"Location": CANONICAL.url + "?avpt=Opaque"}),
+                self.embed(),
+            ]
+        )
+        self.assertEqual(await self.provider.resolve_share(SHARE), CANONICAL)
+        requests = [item.args[0] for item in self.client.session.get.call_args_list]
+        self.assertEqual(requests, [SHARE.url, "https://www.instagram.com/p/FixtureCode/embed/captioned/"])
+        self.client.get_browser.assert_not_awaited()
+
+    async def test_login_private_throttle_selector_and_non_html_never_trigger_browser(self):
+        cases = [
+            self.response(302, headers={"Location": "/accounts/login/?opaque=1"}),
+            self.response(302, headers={"Location": CANONICAL.url + "?access_key=hidden"}),
+            self.response(302, headers={"Location": CANONICAL.url + "?img_index=2"}),
+            self.response(403),
+            self.response(429, headers={"Retry-After": "30"}),
+            self.response(200, content_type="video/mp4"),
+        ]
+        for response in cases:
+            self.client.session = SimpleNamespace(get=Mock(return_value=response))
+            with self.assertRaises(MediaError):
+                await self.provider.resolve_share(SHARE)
+            self.client.session.get.assert_called_once()
+            self.client.resolve.assert_not_awaited()
+            self.client.get_browser.assert_not_awaited()

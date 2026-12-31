@@ -9,13 +9,15 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from core.errors import MediaError
 from core.models import Asset, MediaBundle
 from ops import render_node
 from services import media_wire as wire
-from services.links import normalize_url
+from services.links import VideoLink, normalize_url
 from services.media import MediaTools
 from services.quality import MediaInfo, Strategy, plan_quality
-from services.render_nodes import HEADER, SIZE, RenderNodes, public_target
+from services.render_nodes import FETCH_FAILURES, HEADER, SIZE, RenderNodes, public_target
+from worker import public_node
 from worker.public_node import prepare
 from worker.settings import WorkerSettings
 
@@ -71,6 +73,33 @@ class NodeTests(unittest.IsolatedAsyncioTestCase):
         bundle = await job
         self.assertEqual(bundle.video.path(self.root).read_bytes(), self.source.read_bytes())
 
+    async def test_new_and_legacy_remote_source_failure_fall_back_without_partial_result(self):
+        link = normalize_url("https://www.youtube.com/shorts/Synthetic01")
+        params = dict(url=link.url, photo_seconds=3, live_limit=0, prefer_tiktok_page=False)
+        settings = WorkerSettings()
+        for marker, reason in (*FETCH_FAILURES.items(), (b"?", None), (b"", None)):
+            reader, writer = await self.connect()
+            with self.assertLogs("services.media", level="INFO") as logs:
+                job = asyncio.create_task(self.pool.fetch(link, self.root, settings, params))
+                magic, size, *_ = HEADER.unpack(await asyncio.wait_for(reader.readexactly(HEADER.size), 2))
+                self.assertEqual(magic, b"TDF1")
+                writer.write(b"P")
+                await reader.readexactly(size)
+                if marker:
+                    writer.write(SIZE.pack(1) + marker)
+                else:
+                    writer.close()  # Legacy fail-by-EOF sender.
+                self.assertIsNone(await asyncio.wait_for(job, 2))
+            if reason:
+                self.assertIn("outcome=fallback", logs.output[-1])
+                self.assertIn("reason=" + reason, logs.output[-1])
+            else:
+                self.assertIn("outcome=invalid" if marker else "outcome=disconnected", logs.output[-1])
+            self.assertEqual(self.pool.active, 0)
+            self.assertFalse(self.target.exists())
+            # Reset per-route transport cooldown for the next independent case.
+            self.pool.retry_at.clear()
+
     async def test_only_closed_public_requests_reach_the_worker(self):
         params = dict(
             url="https://www.instagram.com/p/Example/", photo_seconds=3, live_limit=0, prefer_tiktok_page=False
@@ -106,6 +135,50 @@ class NodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("--clearenv", command)
         self.assertNotIn("--share-net", command)
         self.assertNotIn("/etc/threaddock-node", command)
+
+    async def test_recorded_rutube_and_twitch_can_use_only_exact_canonical_public_targets(self):
+        identity = "abcdef0123456789abcdef0123456789"
+        urls = (
+            f"https://rutube.ru/video/{identity}/",
+            f"https://rutube.ru/shorts/{identity}/",
+            "https://www.twitch.tv/videos/123456789",
+            "https://clips.twitch.tv/SyntheticClip-Ab_12",
+        )
+        settings = WorkerSettings()
+        limits = {name: getattr(settings, name) for name in wire.LIMITS}
+        with patch("worker.public_node.execute", new=AsyncMock(return_value="prepared")) as execute:
+            for url in urls:
+                with self.subTest(url=url):
+                    link = normalize_url(url)
+                    self.assertEqual(public_target(link), url)
+                    params = dict(url=url, photo_seconds=3, live_limit=0, prefer_tiktok_page=False)
+                    payload = json.dumps({"params": params, "limits": limits}).encode()
+                    self.assertEqual(await prepare(payload, self.root), "prepared")
+                    self.assertEqual(execute.await_args.args[2], params)
+            execute.reset_mock()
+            invalid = (
+                ("Rutube", f"https://www.rutube.ru/video/{identity}/"),
+                ("Rutube", f"https://rutube.ru/video/{identity}"),
+                ("Rutube", f"https://rutube.ru/video/{identity.upper()}/"),
+                ("Rutube", f"https://rutube.ru/video/{identity}/?token=fake"),
+                ("Rutube", f"https://rutube.ru/video/{identity}/#fragment"),
+                ("Twitch", "https://twitch.tv/videos/123456789"),
+                ("Twitch", "https://www.twitch.tv/sample_user/clip/SyntheticClip-Ab_12"),
+                ("Twitch", "https://clips.twitch.tv/SyntheticClip-Ab_12?token=fake"),
+                ("Twitch", "https://clips.twitch.tv/embed"),
+                ("Twitch", "https://www.twitch.tv/sample_user"),
+                ("Twitch", "https://www.twitch.tv:443/videos/123456789"),
+                ("Twitch", "https://www.twitch.tv:bad/videos/123456789"),
+                ("Twitch", "https://user@www.twitch.tv/videos/123456789"),
+            )
+            for platform, url in invalid:
+                with self.subTest(url=url):
+                    self.assertIsNone(public_target(VideoLink(url, platform)))
+                    params = dict(url=url, photo_seconds=3, live_limit=0, prefer_tiktok_page=False)
+                    payload = json.dumps({"params": params, "limits": limits}).encode()
+                    with self.assertRaises(ValueError):
+                        await prepare(payload, self.root)
+            execute.assert_not_awaited()
 
     async def test_second_node_gets_the_whole_input_after_interrupted_reply(self):
         reader, first = await self.connect()
@@ -192,3 +265,28 @@ class NodeTests(unittest.IsolatedAsyncioTestCase):
                 render_node.serve(stream, output)
             self.assertEqual(output.getvalue(), b"-")
             self.assertEqual(stream.read(), b"private")
+
+
+class PublicNodeFailureTests(unittest.TestCase):
+    def test_sender_emits_only_fixed_failure_marker_and_old_decoder_rejects_it(self):
+        for code, expected in (
+            ("authentication", b"A"),
+            ("source_blocked", b"B"),
+            ("network", b"T"),
+            ("unknown_provider_secret", b"E"),
+        ):
+            stream = io.BytesIO()
+            with (
+                patch("worker.public_node.sys.stdin", new=type("Input", (), {"buffer": io.BytesIO(b"request")})()),
+                patch("worker.public_node.sys.stdout", new=type("Output", (), {"buffer": stream})()),
+                patch(
+                    "worker.public_node.run",
+                    new=AsyncMock(side_effect=MediaError("https://secret.invalid/", code=code)),
+                ),
+            ):
+                public_node.main()
+            self.assertEqual(stream.getvalue(), SIZE.pack(1) + expected)
+            # Old TDF1 receivers attempt JSON parsing of the result, reject
+            # this marker, and follow their existing invalid-result fallback.
+            with self.assertRaises(ValueError):
+                wire.parse_json(expected)

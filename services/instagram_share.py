@@ -3,7 +3,7 @@
 import asyncio
 import re
 from html.parser import HTMLParser
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from core.errors import MediaError
 from services.links import PLATFORM_HOSTS, VideoLink
@@ -33,7 +33,7 @@ _TRACKING = {"igsh", "igshid", "fbclid", "utm_source", "utm_medium", "utm_campai
 _METADATA_LIMIT = 1024**2
 
 
-def first_party_parts(url: str, *, tracking=False):
+def first_party_parts(url: str, *, tracking=False, terminal_redirect=False):
     if not isinstance(url, str):
         return None
     try:
@@ -48,7 +48,12 @@ def first_party_parts(url: str, *, tracking=False):
             return None
         if parts.query:
             pairs = parse_qsl(parts.query, keep_blank_values=True, max_num_fields=16)
-            if not tracking or not pairs or any(key not in _TRACKING for key, _ in pairs):
+            keys = [key for key, _ in pairs]
+            # avpt is opaque, not a tracking key. Recognize it exclusively on
+            # terminal redirect candidates, where it is discarded before an
+            # independent anonymous public proof. Never follow it.
+            allowed = _TRACKING | {"avpt"} if terminal_redirect else _TRACKING
+            if not tracking or not keys or any(key not in allowed for key in keys) or keys.count("avpt") > 1:
                 return None
         return parts
     except (ValueError, TypeError):
@@ -63,6 +68,16 @@ def public_permalink(url: str, *, tracking=False) -> VideoLink | None:
         return None
     kind = "p" if match["kind"] == "p" else "reel"
     return VideoLink(f"https://www.instagram.com/{kind}/{match['code']}/", "Instagram")
+
+
+def _redirect_permalink(url: str) -> tuple[VideoLink, bool] | None:
+    if target := public_permalink(url, tracking=True):
+        return target, False
+    parts = first_party_parts(url, tracking=True, terminal_redirect=True)
+    if parts is None or not any(key == "avpt" for key, _ in parse_qsl(parts.query, keep_blank_values=True)):
+        return None
+    target = public_permalink(urlunsplit(parts._replace(query="")))
+    return (target, True) if target else None
 
 
 class _HeadPermalinks(HTMLParser):
@@ -116,13 +131,15 @@ def _throttled(error: MediaError) -> bool:
     return error.code == "source_rate_limited" or error.retry_after is not None
 
 
-async def resolve_instagram_share(http, settings, link: VideoLink) -> VideoLink:
+async def resolve_instagram_share(
+    http, settings, link: VideoLink, *, browser_only=False, redirect_url=None
+) -> VideoLink:
     original = first_party_parts(link.url)
     if link.platform != "Instagram" or original is None or not _SHARE.fullmatch(original.path):
         return link
 
     def accept(url):
-        return public_permalink(url, tracking=True) is not None
+        return _redirect_permalink(url) is not None
 
     def allowed(url):
         # The opaque token stays at Instagram. Do not follow login/challenge,
@@ -132,36 +149,53 @@ async def resolve_instagram_share(http, settings, link: VideoLink) -> VideoLink:
         parts = first_party_parts(url, tracking=True)
         return parts is not None and parts.path.rstrip("/") == original.path.rstrip("/")
 
+    async def prove_public(target):
+        # The clean URL alone must work anonymously. Never pass an opaque
+        # redirect value to the embed endpoint, provider or remote node.
+        from services.apify import Apify
+
+        try:
+            verified, _ = await Apify(http, settings).verify_public(target)
+            return verified if verified == target else None
+        except MediaError as error:
+            if _throttled(error):
+                raise
+            return None
+
+    async def redirect_result(candidate):
+        target, requires_proof = candidate
+        return (await prove_public(target) or link) if requires_proof else target
+
     try:
         async with asyncio.timeout(6):
-            try:
-                async with asyncio.timeout(1.5):
-                    result = await http.resolve(link.url, accept, allowed=allowed)
-                if target := public_permalink(result, tracking=True):
-                    return target
-            except MediaError as error:
-                if _throttled(error):
-                    raise
-                if error.code in {"unsafe_url", "source_http"}:
-                    return link
-            except TimeoutError:
-                pass
+            if redirect_url is not None:
+                # The caller already received this first-party redirect. Do
+                # not follow an opaque token or try a login redirect again.
+                candidate = _redirect_permalink(redirect_url)
+                return await redirect_result(candidate) if candidate else link
+            if not browser_only:
+                try:
+                    async with asyncio.timeout(1.5):
+                        result = await http.resolve(link.url, accept, allowed=allowed)
+                    if candidate := _redirect_permalink(result):
+                        return await redirect_result(candidate)
+                except MediaError as error:
+                    if _throttled(error):
+                        raise
+                    if error.code in {"unsafe_url", "source_http"}:
+                        return link
+                except TimeoutError:
+                    pass
             # Anonymous browser-compatible metadata only; no cookies, provider
             # call, audio/video body download or repeated login/rate-limit probe.
             result = await http.get_browser(
                 link.url, _METADATA_LIMIT, accept=accept, allowed=allowed, terminal_html=True
             )
-            if target := public_permalink(result.url, tracking=True):
-                return target
+            if candidate := _redirect_permalink(result.url):
+                return await redirect_result(candidate)
             if result.content_type == "text/html" and allowed(result.url):
                 if target := metadata_permalink(result.body):
-                    # Ambiguous HTML is not enough. Reuse the existing free
-                    # anonymous embed proof, never the paid Actor or token.
-                    from services.apify import Apify
-
-                    verified, _ = await Apify(http, settings).verify_public(target)
-                    if verified == target:
-                        return target
+                    return await prove_public(target) or link
     except MediaError as error:
         if _throttled(error):
             raise

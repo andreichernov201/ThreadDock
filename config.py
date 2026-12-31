@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 
 from core import image_policy
 from core import texts as T
+from core.instagram_apify import FREE_CYCLE_CENTS
 from core.scheduling import DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT
 from services.chat_tools.commands import PREFIXES
 
@@ -116,6 +117,7 @@ class Settings:
     attachment_key_version: int | None = None
     public_prepare_source_bytes: int = 0
     apify_enabled: bool = False
+    apify_monthly_max_cents: int = FREE_CYCLE_CENTS
     apify_allowed_user_ids: frozenset[int] = frozenset()
     chat_tools_enabled: bool = False
     chat_tools_owner_ids: frozenset[int] = frozenset()
@@ -184,6 +186,8 @@ class Settings:
             or versions != (None, None)
         ):
             raise ValueError("Key settings require explicit STORAGE_MODE=sqlcipher")
+        if type(self.apify_monthly_max_cents) is not int or not 0 <= self.apify_monthly_max_cents <= 10**9:
+            raise ValueError("Invalid APIFY_MONTHLY_MAX_CENTS")
         if any(user_id <= 0 for user_id in self.apify_allowed_user_ids) or (
             (self.apify_enabled or self.apify_allowed_user_ids) and self.media_mode != "isolated"
         ):
@@ -344,6 +348,7 @@ def load_settings(*, require_token: bool = True) -> Settings:
         cookies_file=(PROJECT_ROOT / cookies).resolve() if cookies else None,
         cookies_allowed_user_ids=_ids("COOKIES_ALLOWED_USER_IDS"),
         apify_enabled=_boolean("APIFY_ENABLED", bool(_ids("APIFY_ALLOWED_USER_IDS"))),
+        apify_monthly_max_cents=_integer("APIFY_MONTHLY_MAX_CENTS", FREE_CYCLE_CENTS, minimum=0),
         apify_allowed_user_ids=_ids("APIFY_ALLOWED_USER_IDS"),
         tiktok_live_photos=_boolean("TIKTOK_LIVE_PHOTOS", True),
         groups_enabled=_ids("ALLOWED_GROUP_IDS"),

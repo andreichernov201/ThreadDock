@@ -24,6 +24,7 @@ from core.errors import MediaError, MissingAsset
 from core.logging import log_context
 from core.models import Job, RenderOptions
 from services.access import job_origin_permitted
+from services.apify_fallback import FALLBACK_PREFIX
 from services.apify_requests import apify_link
 from services.cookies import job_permitted
 from services.delivery import TelegramDelivery
@@ -255,7 +256,14 @@ class JobQueue:
             return T.text("DOWNLOAD_INSTAGRAM_DIRECT_LINK")
         if retryable:
             return T.text("DOWNLOAD_TRY_LATER")
-        if code in {"unavailable", "authentication", "source_blocked", "source_http", "photo_metadata_missing"}:
+        if code in {
+            "unavailable",
+            "authentication",
+            "source_blocked",
+            "source_http",
+            "source_not_found",
+            "photo_metadata_missing",
+        }:
             return T.text("DOWNLOAD_UNAVAILABLE")
         return T.text("DOWNLOAD_FAILED")
 
@@ -465,6 +473,16 @@ class JobQueue:
             and self._active_job(job.id)["request_key"].startswith("instagram:")
         ):
             options["requester"] = job.destination.requester_id
+        if (
+            getattr(self.settings, "apify_enabled", False)
+            and not force
+            and job.attempts == 1
+            and job.mode != "audio"
+            and not job.cache_scope.cookie_profile
+            and not job.cache_scope.apify
+            and self._active_job(job.id)["request_key"].startswith(FALLBACK_PREFIX)
+        ):
+            options["allow_video_fallback"] = True
         if job.mode == "audio":
             options["audio"] = True
         if job.render != RenderOptions():

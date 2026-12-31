@@ -7,7 +7,9 @@
 - [ ] `docker compose up -d --build`; контейнер становится healthy.
 - [ ] `/start` и `/help` в личке; ссылка с дополнительным текстом.
 - [ ] По одному доступному видео со звуком: TikTok, Instagram Reels, YouTube,
-      YouTube Shorts, VK Видео, VK Клипы, X, Reddit и Pinterest.
+      YouTube Shorts, VK Видео, VK Клипы, X, Reddit, Pinterest, Vimeo, Rutube и Twitch.
+- [ ] Rutube: видео и Shorts; Twitch: запись и клип. Проверить отказ для
+      каналов, плейлистов и прямых эфиров.
 - [ ] TikTok Photo Mode: одна фотография с музыкой, несколько с музыкой,
       публикация без музыки. Проверить порядок, длительность, фото-оригиналы и аудио.
 - [ ] Две ссылки в одном сообщении; сообщения из двух чатов параллельно.

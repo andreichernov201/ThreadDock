@@ -22,6 +22,7 @@ from services.access import (
     sender_permitted,
     strict_business_owner,
 )
+from services.apify_fallback import FALLBACK_PREFIX, accepts_fallback
 from services.chat_tools.runtime import ChatTools
 from services.cookies import private_scope
 from services.delivery import TelegramDelivery
@@ -167,6 +168,7 @@ class Application:
         inline_ticket: str | None = None,
         from_chat_tool: bool = False,
         instagram: bool = False,
+        apify_fallback: bool = False,
     ) -> tuple[int, list[str]]:
         if from_chat_tool:
             if direct or inline_ticket:
@@ -209,8 +211,16 @@ class Application:
                 continue
             if link.cache_key not in seen:
                 seen.add(link.cache_key)
+                route = prefix
+                if (
+                    (apify_fallback or inline_ticket)
+                    and not from_chat_tool
+                    and mode != "audio"
+                    and accepts_fallback(link.url)
+                ):
+                    route = FALLBACK_PREFIX
                 request_key = (
-                    f"{prefix}{destination.business_id}:{destination.chat_id}:{destination.message_id}:{link.cache_key}"
+                    f"{route}{destination.business_id}:{destination.chat_id}:{destination.message_id}:{link.cache_key}"
                 )
                 requests.append(
                     (

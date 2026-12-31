@@ -342,6 +342,9 @@ if any(values.get(key) not in (None, '') for key in vault + local_api):
     raise SystemExit(1)
 if any((values.get(key) or '').strip() for key in ('APIFY_API_TOKEN', 'APIFY_API_TOKEN_FILE', 'MEDIA_APIFY_SOCKET')):
     raise SystemExit(1)
+budget = values.get('APIFY_MONTHLY_MAX_CENTS')
+if budget is not None and not (re.fullmatch(r'[0-9]{1,10}', budget) and int(budget) <= 10**9):
+    raise SystemExit(1)
 owners_raw = (values.get('APIFY_ALLOWED_USER_IDS') or '').strip()
 owners = [value.strip() for value in owners_raw.split(',') if value.strip()]
 allowed = globals().get('ALLOW_APIFY', False)
@@ -358,6 +361,8 @@ if owners_raw and not (
 ):
     raise SystemExit(1)
 print('protected-apify-config-active' if automatic else 'protected-dormant-config-ok')
+if globals().get('REPORT_APIFY_CAP', False) and budget is not None and int(budget) != 500:
+    print('apify-monthly-max-cents=' + str(int(budget)))
 """
 
 
@@ -408,8 +413,8 @@ def offline_config_probe(image, user, source, target, script):
     )
 
 
-def runtime_config_probe(allow_apify):
-    return f"ALLOW_APIFY = {allow_apify}\n" + DORMANT_PROBE
+def runtime_config_probe(allow_apify, *, report_cap=False):
+    return f"ALLOW_APIFY = {allow_apify}\nREPORT_APIFY_CAP = {report_cap}\n" + DORMANT_PROBE
 
 
 def verify_runtime_config(model, core_env, directory=None):
@@ -421,10 +426,10 @@ def verify_runtime_config(model, core_env, directory=None):
         "10001:10001",
         core_env,
         "/app/.env",
-        runtime_config_probe(directory is not None),
+        runtime_config_probe(directory is not None, report_cap=True),
     )
-    enabled = directory is not None and output == b"protected-apify-config-active\n"
-    require(enabled or output == b"protected-dormant-config-ok\n", "Protected configuration probe failed")
+    enabled, monthly_cap = apify.core_config_output(output)
+    require(not enabled or directory is not None, "Protected configuration probe failed")
     if directory is None:
         return apify.RuntimeConfig()
     require(apify.mount_stamp(core_env) == core_stamp, "Core config changed during preflight")
@@ -436,7 +441,7 @@ def verify_runtime_config(model, core_env, directory=None):
         apify.SECRET_MOUNT,
         apify.token_probe(enabled),
     )
-    return apify.RuntimeConfig(enabled, core_stamp, apify.token_stamp(output))
+    return apify.RuntimeConfig(enabled, core_stamp, apify.token_stamp(output), monthly_cap)
 
 
 def report_apify_socket(enabled):
@@ -735,7 +740,11 @@ def refresh(
         require(compatible_topology(old, previous, new_base, candidate), "Runtime topology differs")
         require_dormant(new_base)
         old = predecessor_mounts(old, before)
-        old = apify.runtime_model(old, apify.profile_directory(previous, protected))
+        old_apify_directory = apify.profile_directory(previous, protected)
+        old_cap = apify.FREE_CYCLE_CENTS
+        if old_apify_directory is not None and (previous / "storage/apify_budget.py").is_file():
+            old_cap = apify.live_monthly_cap(docker)
+        old = apify.runtime_model(old, old_apify_directory, monthly_cap_cents=old_cap)
         apify_directory = None if abort_before_write else apify.profile_directory(candidate, protected)
         new = apify.runtime_model(new_base, apify_directory)
         # Match the live predecessor first; opt-in may be enabled or disabled for
@@ -786,10 +795,14 @@ def refresh(
         require(holders == [bot], "Unexpected live holder of the protected volume")
         public_check(origin, previous)
         runtime_config = apify.RuntimeConfig()
-        if apify_directory is not None or new_speed:
-            apify.validate_roundtrip(candidate, new, docker)
         if apify_directory is not None:
             runtime_config = verify_runtime_config(new_base, host.core_env, apify_directory)
+            if runtime_config.monthly_cap_cents != apify.FREE_CYCLE_CENTS:
+                new = apify.runtime_model(new_base, apify_directory, monthly_cap_cents=runtime_config.monthly_cap_cents)
+                if new_speed:
+                    new = render_node.runtime_model(new, new_speed)
+        if apify_directory is not None or new_speed:
+            apify.validate_roundtrip(candidate, new, docker)
         print("protected-refresh-preflight-ok", flush=True)
         if not apply:
             return

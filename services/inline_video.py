@@ -22,6 +22,7 @@ from core import texts as T
 from core.errors import QueueFull
 from core.models import Asset, CacheScope, DeliveryMode, RenderOptions
 from core.scheduling import INTERACTIVE_TIMEOUT
+from services.apify_fallback import accepts_fallback
 from services.delivery import send_group, send_single, sent_file_id
 from services.inline_media import InlineResult, edit_media, inline_result
 from services.links import LinkError, VideoLink, extract_urls, normalize_url
@@ -456,6 +457,13 @@ class InlineVideos:
                     scope=context.scope,
                     render=context.render_for(mode),
                     audio=mode == "audio",
+                    **(
+                        {"allow_video_fallback": True}
+                        if getattr(self.settings, "apify_enabled", False)
+                        and mode != "audio"
+                        and accepts_fallback(link.url)
+                        else {}
+                    ),
                     **(
                         {"requester": context.scope.subject}
                         if getattr(self.settings, "apify_enabled", False) and link.platform == "Instagram"

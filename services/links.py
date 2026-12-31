@@ -7,9 +7,13 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
-from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from core import texts as T
+
+THREADS_HOST = "www.threads.com"
+THREADS_POST = re.compile(r"/@([A-Za-z0-9._]{1,30})/post/([A-Za-z0-9_-]{1,64})/?")
+THREADS_SHORT = re.compile(r"/t/([A-Za-z0-9_-]{1,64})/?")
 
 
 class LinkError(ValueError):
@@ -53,23 +57,37 @@ class VideoLink:
         parts = urlsplit(self.url)
         if self.platform == "Instagram":
             return bool(re.fullmatch(r"/share/(?:reels?/|p/)?[\w-]+/?", parts.path, re.ASCII))
+        if self.platform == "Threads":
+            return bool(THREADS_SHORT.fullmatch(parts.path))
         if self.platform == "Reddit":
             return parts.hostname == "redd.it" or bool(re.fullmatch(r"/r/[^/]+/s/[\w-]+/?", parts.path, re.ASCII))
         return self.platform == "Pinterest" and parts.hostname == "pin.it"
 
     @property
     def publication_id(self) -> str:
-        path = urlsplit(self.url).path
+        parts = urlsplit(self.url)
+        path = parts.path
+        if self.platform == "Threads":
+            match = THREADS_POST.fullmatch(path)
+            return match[2] if match else ""
         pattern = {
             "TikTok": r"/(?:@[^/]+/)?(?:video|photo|story|stories)/(\d+)/?",
             "Instagram": r"/(?:[\w.]+/)?(?:reel|reels|tv|p)/([\w-]+)/?",
             "Reddit": r"/(?:r/[^/]+/)?comments/([a-z0-9]+)(?:/[^/]+)?/?",
             "Pinterest": r"/pin/(?:[^/]+--)?([0-9]+)/?",
+            "Rutube": r"/(?:video|shorts)/([0-9a-f]{32})/",
+            "Twitch": (
+                r"/([A-Za-z0-9_-]{1,128})" if parts.hostname == "clips.twitch.tv" else r"/videos/([1-9][0-9]{0,19})"
+            ),
         }.get(self.platform)
         match = re.fullmatch(pattern, path, re.ASCII) if pattern else None
         return match[1] if match else ""
 
     def short_target(self, url: str) -> VideoLink | None:
+        if self.platform == "Threads":
+            alias = THREADS_SHORT.fullmatch(urlsplit(self.url).path)
+            target = threads_permalink(url, allow_query=True)
+            return target if alias and target and alias[1] == target.publication_id else None
         target = normalize_url(url)
         if target.platform != self.platform:
             raise LinkError("SERVICES_LINKS_UNSUPPORTED_SITE")
@@ -144,12 +162,15 @@ class VideoLink:
 PLATFORM_HOSTS = {
     "TikTok": {"tiktok.com", "www.tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"},
     "Instagram": {"instagram.com", "www.instagram.com", "m.instagram.com"},
+    "Threads": {"threads.com", THREADS_HOST, "threads.net", "www.threads.net"},
     "YouTube": {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "www.youtu.be"},
     "VK": {"vk.com", "www.vk.com", "m.vk.com", "vkvideo.ru", "www.vkvideo.ru", "m.vkvideo.ru"},
     "X": {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"},
     "Vimeo": {"vimeo.com", "www.vimeo.com"},
     "Reddit": {"reddit.com", "www.reddit.com", "old.reddit.com", "m.reddit.com", "redd.it", "v.redd.it"},
     "Pinterest": {"pinterest.com", "www.pinterest.com", "pinterest.ru", "www.pinterest.ru", "pin.it"},
+    "Rutube": {"rutube.ru", "www.rutube.ru"},
+    "Twitch": {"twitch.tv", "www.twitch.tv", "m.twitch.tv", "clips.twitch.tv"},
 }
 _URL_PATTERN = re.compile(r"\b(?:https?://|www\.)[^\s<>\"'«»]+", re.IGNORECASE)
 # Only selectors used by supported routes may reach the queue, a worker, or
@@ -162,6 +183,37 @@ _QUERY_KEYS = {
     "VK": {"z", "w", "oid", "id", "hash", "hd", "list", "access_key", "video", "clip"},
     "Vimeo": {"h"},
 }
+
+
+def threads_url_parts(url: str, *, allow_query: bool = False) -> SplitResult | None:
+    """Check first-party URLs from a redirect or anonymous publication document."""
+    if (
+        not isinstance(url, str)
+        or len(url) > 8192
+        or "\\" in url
+        or any(char.isspace() or ord(char) < 33 or ord(char) == 127 for char in url)
+    ):
+        return None
+    try:
+        parts = urlsplit(url)
+        if (
+            parts.scheme != "https"
+            or parts.hostname not in PLATFORM_HOSTS["Threads"]
+            or parts.netloc.lower() != parts.hostname
+            or parts.fragment
+            or (not allow_query and parts.query)
+        ):
+            return None
+        return parts
+    except ValueError:
+        return None
+
+
+def threads_permalink(url: str, *, allow_query: bool = False) -> VideoLink | None:
+    parts = threads_url_parts(url, allow_query=allow_query)
+    if parts is None or not (post := THREADS_POST.fullmatch(parts.path)):
+        return None
+    return VideoLink(f"https://{THREADS_HOST}/@{post[1].lower()}/post/{post[2]}", "Threads")
 
 
 def _publication_query(platform: str, query: str) -> list[tuple[str, str]]:
@@ -267,5 +319,35 @@ def normalize_url(raw_url: str) -> VideoLink:
             host, path, query = "www.youtube.com", "/post/" + post[1], []
         elif path.startswith("/post/"):
             raise LinkError("SERVICES_LINKS_INVALID_URL")
+    if platform == "Threads":
+        if post := THREADS_POST.fullmatch(path):
+            path = f"/@{post[1].lower()}/post/{post[2]}"
+        elif short := THREADS_SHORT.fullmatch(path):
+            path = "/t/" + short[1]
+        else:
+            raise LinkError("SERVICES_LINKS_PUBLICATION_REQUIRED")
+        host, query = THREADS_HOST, []
+    if platform == "Rutube":
+        recording = re.fullmatch(r"/(video|shorts)/([0-9a-fA-F]{32})/?", path)
+        if not recording:
+            raise LinkError("SERVICES_LINKS_PUBLICATION_REQUIRED")
+        host, path, query = "rutube.ru", f"/{recording[1]}/{recording[2].lower()}/", []
+    if platform == "Twitch":
+        # Only archived VODs and standalone clips. A channel can be live and
+        # does not identify a single recorded publication.
+        vod = re.fullmatch(r"/videos/([1-9][0-9]{0,19})/?", path) if host != "clips.twitch.tv" else None
+        clip = re.fullmatch(
+            r"/([A-Za-z0-9_-]{1,128})/?"
+            if host == "clips.twitch.tv"
+            else r"/[A-Za-z0-9_]{1,64}/clip/([A-Za-z0-9_-]{1,128})/?",
+            path,
+        )
+        if vod:
+            host, path = "www.twitch.tv", f"/videos/{vod[1]}"
+        elif clip and clip[1].lower() not in {"embed", "create"}:
+            host, path = "clips.twitch.tv", f"/{clip[1]}"
+        else:
+            raise LinkError("SERVICES_LINKS_PUBLICATION_REQUIRED")
+        query = []
     # Пользовательские HTTP-ссылки повышаем до HTTPS. Фрагмент серверу не нужен.
     return VideoLink(urlunsplit(("https", host, path, urlencode(query), "")), platform)

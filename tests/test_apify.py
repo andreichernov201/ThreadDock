@@ -22,13 +22,14 @@ from aiogram.types import Message, Update
 
 from core.errors import MediaError
 from core.instagram_apify import APIFY_BODY_LIMIT, APIFY_REPLY, APIFY_SOCKET
-from core.models import Asset, CacheScope, Destination, MediaBundle
+from core.models import Asset, CacheScope, Destination, MediaBundle, RenderOptions
 from handlers import chat_tools, commands, links
-from services.apify import Apify, first_party_items, parse_entries
+from services.apify import Apify, PublicItem, first_party_items, parse_entries
 from services.apify_gateway import ACTOR, HOST, MAX_CLIENTS, ApifyGateway, actor_response, billing
 from services.apify_requests import apify_link
 from services.application import Application
 from services.cookies import media_permitted
+from services.http import DeclaredSizeExceeded
 from services.resources import Pressure
 from storage.database import Database
 from tests.support import DatabaseFixture
@@ -120,7 +121,7 @@ class ApifyPolicyTests(DatabaseFixture, unittest.TestCase):
                 self.assertIsNone(apify_link(url))
 
     def test_album_matches_exact_order_and_never_uses_cover_for_video(self):
-        expected = (("child1", "Image"), ("child2", "Video"))
+        expected = (PublicItem("child1", "Image"), PublicItem("child2", "Video"))
         link = apify_link(POST)
         first = photo_row("child1", CDN_PHOTO)
         second = video_row("child2", CDN_VIDEO)
@@ -152,7 +153,7 @@ class ApifyPolicyTests(DatabaseFixture, unittest.TestCase):
 
     def test_public_embed_does_not_require_filename_but_rejects_private_or_partial(self):
         media = {"shortcode": CODE, "is_video": True, "owner": {"is_private": False}}
-        self.assertEqual(first_party_items(embed(media).decode(), CODE, 10), ((CODE, "Video"),))
+        self.assertEqual(first_party_items(embed(media).decode(), CODE, 10), (PublicItem(CODE, "Video"),))
         for item in (
             {**media, "is_private": True},
             {**media, "owner": {"is_private": True}},
@@ -162,6 +163,45 @@ class ApifyPolicyTests(DatabaseFixture, unittest.TestCase):
         ):
             with self.subTest(item=item), self.assertRaises(MediaError):
                 first_party_items(embed(item).decode(), CODE, 10)
+
+    def test_verified_carousel_carries_audio_and_only_explicit_same_child_quality(self):
+        higher = CDN_VIDEO.replace("video.mp4", "better.mp4")
+        expected = first_party_items(
+            embed(
+                {
+                    "shortcode": CODE,
+                    "edge_sidecar_to_children": {
+                        "edges": [
+                            {"node": {"shortcode": "still", "is_video": False}},
+                            {
+                                "node": {
+                                    "shortcode": "motion",
+                                    "is_video": True,
+                                    "has_audio": True,
+                                    "video_versions": [
+                                        {"url": higher, "width": 1080, "height": 1920},
+                                        {"url": "https://foreign.invalid/video.mp4", "width": 2160, "height": 3840},
+                                    ],
+                                }
+                            },
+                        ],
+                    },
+                }
+            ).decode(),
+            CODE,
+            10,
+        )
+        self.assertEqual(expected[1], PublicItem("motion", "Video", True, (higher, 1080 * 1920)))
+        motion = {**video_row("motion", CDN_VIDEO), "dimensionsWidth": 640, "dimensionsHeight": 1136}
+        row = {"shortCode": CODE, "url": POST, "type": "Sidecar", "childPosts": [photo_row("still", CDN_PHOTO), motion]}
+        entries = parse_entries(json.dumps([row]).encode(), apify_link(POST), expected)
+        self.assertNotIn("audio_expected", entries[0][1])
+        self.assertTrue(entries[1][1]["audio_expected"])
+        self.assertEqual(entries[1][1]["preferred_video_url"], higher)
+        for width, height in ((1080, 1920), (None, None), ("640", "1136")):
+            motion.update(dimensionsWidth=width, dimensionsHeight=height)
+            entries = parse_entries(json.dumps([row]).encode(), apify_link(POST), expected)
+            self.assertNotIn("preferred_video_url", entries[1][1])
 
     def test_atomic_same_post_and_cycle_reset(self):
         now = int(time.time())
@@ -221,6 +261,218 @@ class ApifyPolicyTests(DatabaseFixture, unittest.TestCase):
         self.assertFalse(self.database.reserve_apify_run(billing=(*cycle[:2], 20), code=CODE))
         with self.assertRaises(ValueError):
             self.database.reserve_apify_run(billing=cycle, code=CODE, measurement=(1, int(time.time()) + 600))
+
+    def test_shared_provider_reservations_preserve_old_instagram_identity(self):
+        import hashlib
+
+        now = int(time.time())
+        cycle = (now - 10, now + 600, 500)
+        post = hashlib.sha256(f"{cycle[0]}:post:{CODE}".encode()).hexdigest()
+        self.database.set_state(
+            "apify-cycle-v2",
+            json.dumps(
+                {
+                    "start": cycle[0],
+                    "end": cycle[1],
+                    "posts": {post: 1},
+                    "remaining_cents": 500,
+                    "available_cents": 499,
+                }
+            ),
+        )
+        reserve = self.database.reserve_apify_run
+        self.assertFalse(reserve(billing=cycle, code=CODE))
+        self.assertTrue(reserve(billing=cycle, code=CODE, provider="tiktok", max_charge_cents=3))
+        self.assertFalse(reserve(billing=cycle, code=CODE, provider="tiktok", max_charge_cents=4))
+        self.assertTrue(reserve(billing=cycle, code=CODE, provider="rutube", max_charge_cents=495))
+        self.assertFalse(reserve(billing=cycle, code="new", provider="instagram", max_charge_cents=2))
+        self.assertTrue(reserve(billing=cycle, code="new", provider="instagram"))
+        other = Database(self.root / self.database_name, self.root)
+        self.addCleanup(other.close)
+        self.assertFalse(other.reserve_apify_run(billing=cycle, code="new", provider="tiktok"))
+        ledger = json.loads(
+            other.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0]
+        )
+        self.assertEqual(sum(ledger["posts"].values()), 500)
+        self.assertEqual(ledger["available_cents"], 0)
+        self.assertEqual(ledger["posts"][post], 1)
+        self.assertNotIn(CODE, json.dumps(ledger))
+
+    def test_threads_has_distinct_publication_identity_but_shares_the_account_cap(self):
+        import hashlib
+
+        now = int(time.time())
+        start, end = now - 10, now + 600
+        cycle = (start, end, 3)
+        reserve = self.database.reserve_apify_run
+        self.assertTrue(reserve(billing=cycle, code=CODE))
+        self.assertTrue(reserve(billing=cycle, code=CODE, provider="threads", max_charge_cents=2))
+        self.assertFalse(reserve(billing=cycle, code=CODE, provider="threads"))
+        self.assertFalse(reserve(billing=cycle, code="new", provider="pinterest"))
+        state = json.loads(
+            self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0]
+        )
+        legacy_key = hashlib.sha256(f"{start}:post:{CODE}".encode()).hexdigest()
+        threads_key = hashlib.sha256(f"{start}:post:threads:{CODE}".encode()).hexdigest()
+        self.assertEqual(state["posts"], {legacy_key: 1, threads_key: 2})
+        self.assertEqual(state["available_microusd"], 0)
+        self.assertNotIn(CODE, json.dumps(state))
+
+    def test_old_053_spent_ledger_does_not_create_new_credit(self):
+        import hashlib
+
+        now = int(time.time())
+        start, end = now - 10, now + 600
+        post = hashlib.sha256(f"{start}:post:{CODE}".encode()).hexdigest()
+        self.database.set_state(
+            "apify-cycle-v2", json.dumps({"start": start, "end": end, "spent": 497, "posts": {post: 1}, "users": {}})
+        )
+        reserve = self.database.reserve_apify_run
+        cycle = (start, end, 500)
+        self.assertFalse(reserve(billing=cycle, code=CODE))
+        self.assertTrue(reserve(billing=cycle, code=CODE, provider="tiktok", max_charge_cents=2))
+        self.assertFalse(reserve(billing=cycle, code=CODE, provider="rutube", max_charge_cents=2))
+        self.assertTrue(reserve(billing=cycle, code=CODE, provider="rutube"))
+        state = json.loads(
+            self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0]
+        )
+        self.assertEqual((state["spent"], state["available_cents"]), (500, 0))
+        self.assertFalse(reserve(billing=cycle, code="other"))
+        # A non-overlapping real billing cycle is the only reset.
+        with patch("storage.database.time.time", return_value=end + 20):
+            self.assertTrue(reserve(billing=(end, end + 600, 500), code=CODE, provider="tiktok"))
+
+    def test_migrated_legacy_ledger_can_use_explicit_higher_cap_without_reopening_twice(self):
+        now = int(time.time())
+        start, end = now - 10, now + 600
+        self.database.set_state(
+            "apify-cycle-v2", json.dumps({"start": start, "end": end, "spent": 499, "posts": {}, "users": {}})
+        )
+        reserve = self.database.reserve_apify_run
+        cycle = (start, end, 1000)
+        self.assertTrue(
+            reserve(billing=cycle, code="one", provider="tiktok", max_charge_microusd=4300, monthly_cap_cents=1000)
+        )
+        self.assertTrue(
+            reserve(billing=cycle, code="two", provider="tiktok", max_charge_microusd=4300, monthly_cap_cents=1000)
+        )
+        state = json.loads(
+            self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0]
+        )
+        self.assertEqual(state["available_microusd"], 5_001_400)
+        # Simulate the legacy version reserving a further whole cent.
+        state["spent"] += 1
+        self.database.set_state("apify-cycle-v2", json.dumps(state))
+        self.assertTrue(
+            reserve(billing=cycle, code="three", provider="tiktok", max_charge_microusd=4300, monthly_cap_cents=1000)
+        )
+        state = json.loads(
+            self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0]
+        )
+        self.assertEqual(state["available_microusd"], 4_987_100)
+
+    def test_concurrent_providers_share_last_reservation(self):
+        now = int(time.time())
+        cycle = (now - 10, now + 600, 5)
+        gate = threading.Barrier(2)
+
+        def run(provider):
+            db = Database(self.root / self.database_name, self.root)
+            try:
+                gate.wait(timeout=5)
+                return db.reserve_apify_run(billing=cycle, code=CODE, provider=provider, max_charge_cents=3)
+            finally:
+                db.close()
+
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sum(pool.map(run, ["tiktok", "rutube"])), 1)
+        self.assertFalse(self.database.reserve_apify_run(billing=cycle, code="other", max_charge_cents=3))
+        self.assertTrue(self.database.reserve_apify_run(billing=cycle, code="other", max_charge_cents=2))
+
+    def test_configured_cap_and_microusd_reservation_do_not_round_each_run(self):
+        now = int(time.time())
+        start, end = now - 10, now + 600
+        reserve = self.database.reserve_apify_run
+        cycle = (start, end, 1000)
+        # Exact .0043 USD cap: 2000 attempts reserve 8.60 USD, not 20 USD.
+        for i in range(2000):
+            self.assertTrue(
+                reserve(billing=cycle, provider="tiktok", code=str(i), max_charge_microusd=4300, monthly_cap_cents=1000)
+            )
+        state = json.loads(
+            self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0]
+        )
+        self.assertEqual(sum(state["charges_microusd"].values()), 8_600_000)
+        self.assertEqual(state["available_microusd"], 1_400_000)
+        self.assertFalse(
+            reserve(billing=cycle, provider="tiktok", code="0", max_charge_microusd=4300, monthly_cap_cents=1000)
+        )
+        self.assertFalse(
+            reserve(billing=cycle, provider="x", code="future", max_charge_microusd=4300, monthly_cap_cents=500)
+        )
+        self.assertTrue(
+            reserve(
+                billing=(start, end, 2000),
+                provider="x",
+                code="future",
+                max_charge_microusd=4300,
+                monthly_cap_cents=2000,
+            )
+        )
+
+    def test_cap_increase_cannot_reopen_credit_above_observed_account_usage(self):
+        now = int(time.time())
+        start, end = now - 10, now + 600
+        reserve = self.database.reserve_apify_run
+        self.assertFalse(reserve(billing=(start, end, 0), code="old", measurement=(8_000_000, now)))
+        self.assertFalse(
+            reserve(
+                billing=(start, end, 1000),
+                code="large",
+                measurement=(1_000_000, now),
+                max_charge_cents=201,
+                monthly_cap_cents=1000,
+            )
+        )
+        self.assertTrue(
+            reserve(
+                billing=(start, end, 1000),
+                code="small",
+                measurement=(1_000_000, now),
+                max_charge_cents=200,
+                monthly_cap_cents=1000,
+            )
+        )
+        self.assertFalse(reserve(billing=(start, end, 1000), code="next", monthly_cap_cents=1000))
+        self.assertFalse(reserve(billing=(start, end, 1000), code="off", monthly_cap_cents=0))
+        ledger = json.loads(
+            self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0]
+        )
+        self.assertEqual(ledger["account_usage_peak_microusd"], 8_000_000)
+        self.assertEqual(ledger["available_microusd"], 0)
+
+    def test_invalid_budget_state_and_mismatched_account_observation_fail_closed(self):
+        now = int(time.time())
+        cycle = (now - 10, now + 600, 500)
+        reserve = self.database.reserve_apify_run
+        for provider, cost, code in [
+            ("unknown", 1, CODE),
+            ("tiktok", True, CODE),
+            ("rutube", 0, CODE),
+            ("rutube", 501, CODE),
+            ("tiktok", 1, "https://example.invalid"),
+            ("instagram", 1, ""),
+        ]:
+            self.assertFalse(reserve(billing=cycle, code=code, provider=provider, max_charge_cents=cost))
+        self.assertFalse(reserve(billing=cycle, code=CODE, provider="tiktok", measurement=(4_999_000, now)))
+        self.assertFalse(reserve(billing=cycle, code="fresh", provider="rutube"))
+        corrupt = json.dumps({"start": cycle[0], "end": cycle[1], "posts": {"x": -4}, "available_cents": 500})
+        self.database.set_state("apify-cycle-v2", corrupt)
+        self.assertFalse(reserve(billing=cycle, code=CODE, provider="rutube"))
+        self.assertEqual(
+            self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0],
+            corrupt,
+        )
 
     def test_persisted_manifest_rejects_reordered_children_of_the_same_kind(self):
         from core.instagram_apify import child_fingerprint
@@ -305,6 +557,8 @@ class ApifyGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["maxTotalChargeUsd"], ["0.01"])
         self.assertEqual(params["restartOnError"], ["false"])
         self.assertEqual(params["timeout"], ["20"])
+        self.assertIn("dimensionsWidth", params["fields"][0].split(","))
+        self.assertIn("dimensionsHeight", params["fields"][0].split(","))
         self.assertNotIn(TOKEN, target.query)
         self.assertEqual(json.loads(body), {"directUrls": [REEL], "resultsType": "reels", "resultsLimit": 1})
         gateway._checked = (time.monotonic(), billing(limits()))
@@ -383,6 +637,72 @@ class ApifyGatewayTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertEqual(await asyncio.wait_for(gateway._run_actor(REEL, "reel"), timeout=0.25), (502, 0, b""))
         writer.close.assert_called_once()
+
+
+class ApifyQualityTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_reuses_same_actor_mp4_on_preferred_header_limit_and_requires_known_sound(self):
+        higher = CDN_VIDEO.replace("video.mp4", "better.mp4")
+        canonical = apify_link(REEL)
+        verified = canonical, (PublicItem(CODE, "Video", True, (higher, 1080 * 1920)),)
+        row = {**video_row(CODE, CDN_VIDEO), "dimensionsWidth": 640, "dimensionsHeight": 1136}
+        provider = Apify(None, WorkerSettings())
+        tools = SimpleNamespace(
+            probe=AsyncMock(return_value=SimpleNamespace(video_codec="h264", duration=1, audio_codec="")),
+            compatible_video=AsyncMock(),
+        )
+
+        async def download(url, limit, *, destination, budget):
+            if url == higher:
+                raise DeclaredSizeExceeded()
+            self.assertEqual(url, CDN_VIDEO)
+            destination.write_bytes(b"synthetic carrier")
+
+        with (
+            patch.object(provider, "exchange", AsyncMock(return_value=json.dumps([row]).encode())) as actor,
+            patch.object(provider, "download", AsyncMock(side_effect=download)) as fetch,
+            patch("services.apify.MediaTools", return_value=tools),
+            self.assertRaises(MediaError) as caught,
+        ):
+            await provider.prepare(canonical, self.root, RenderOptions(), verified)
+        self.assertEqual(caught.exception.code, "invalid_media")
+        self.assertEqual([call.args[0] for call in fetch.await_args_list], [higher, CDN_VIDEO])
+        actor.assert_awaited_once_with(REEL)
+        tools.compatible_video.assert_not_awaited()
+
+    async def test_same_url_is_not_redownloaded_and_cannot_drop_required_sound(self):
+        canonical = apify_link(POST)
+        verified = canonical, (PublicItem("one", "Video"), PublicItem("two", "Video", True))
+        row = {
+            "shortCode": CODE,
+            "url": POST,
+            "type": "Sidecar",
+            "childPosts": [video_row("one", CDN_VIDEO), video_row("two", CDN_VIDEO)],
+        }
+        provider = Apify(None, WorkerSettings())
+
+        async def convert(source, directory, *, info):
+            destination = directory / "converted.mp4"
+            destination.write_bytes(source.read_bytes())
+            return Asset(destination.name, "video", 1, 320, 240), False
+
+        tools = SimpleNamespace(
+            probe=AsyncMock(return_value=SimpleNamespace(video_codec="h264", duration=1, audio_codec="")),
+            compatible_video=AsyncMock(side_effect=convert),
+        )
+
+        async def download(url, limit, *, destination, budget):
+            destination.write_bytes(b"synthetic carrier")
+
+        with (
+            patch.object(provider, "exchange", AsyncMock(return_value=json.dumps([row]).encode())),
+            patch.object(provider, "download", AsyncMock(side_effect=download)) as fetch,
+            patch("services.apify.MediaTools", return_value=tools),
+            self.assertRaises(MediaError) as caught,
+        ):
+            await provider.prepare(canonical, self.root, RenderOptions(), verified)
+        self.assertEqual(caught.exception.code, "invalid_media")
+        fetch.assert_awaited_once()
+        tools.compatible_video.assert_awaited_once()
 
 
 @unittest.skipUnless(os.name == "posix", "Unix transports")
@@ -484,7 +804,7 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             capture_output=True,
         )
         self.responses = {
-            SHARE: _Response(302, headers={"Location": REEL + "?tracking=discard"}),
+            SHARE: _Response(302, headers={"Location": REEL + "?igsh=discard"}),
             EMBED: _Response(200, "text/html", embed({"shortcode": CODE, "is_video": True})),
             CDN_VIDEO: _Response(200, "video/mp4", out.read_bytes()),
         }
@@ -510,6 +830,54 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.database.get_job(same.id)["status"], "done")
         self.upstream.assert_awaited_once()
         self.limits.assert_awaited_once()
+
+    async def test_generic_public_video_fallback_runs_only_after_primary_and_reserves(self):
+        url = "https://www.youtube.com/shorts/AbCdEfGhIj0"
+        canonical = "https://www.youtube.com/watch?v=AbCdEfGhIj0"
+        calls = []
+
+        async def primary(link, directory, *args, **kwargs):
+            calls.append(("primary", link.url))
+            raise MediaError("synthetic source failure", code="extractor_failed")
+
+        async def provider(http, settings, link, route, directory, render):
+            calls.append(("provider", route.canonical_url))
+            # The worker may start the Actor only after Core's persisted reservation.
+            ledger = json.loads(
+                self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0]
+            )
+            self.assertEqual(len(ledger["posts"]), 1)
+            self.assertEqual(
+                sum(ledger["charges_microusd"].get(key, cents * 10_000) for key, cents in ledger["posts"].items()),
+                route.max_charge_microusd,
+            )
+            (directory / "video.mp4").write_bytes(b"\x00\x00\x00\x18ftypisom" + b"fixture-only")
+            return MediaBundle(
+                directory,
+                link.url,
+                link.platform,
+                "Fixture",
+                Asset("video.mp4", "video", 1, 320, 240),
+                publication_kinds=("video",),
+            )
+
+        with (
+            patch("worker.server.LocalMedia.prepare", new=AsyncMock(side_effect=primary)),
+            patch("worker.server.prepare_video", new=AsyncMock(side_effect=provider)),
+        ):
+            await self.submit(url)
+            job = self.database.claim()
+            self.assertTrue(self.database.get_job(job.id)["request_key"].startswith("apify-fallback:"))
+            await self.app.queue._process(job)
+            self.assertEqual(self.database.get_job(job.id)["status"], "done")
+            self.assertEqual(calls, [("primary", url), ("provider", canonical)])
+            self.send_video.assert_awaited_once()
+            self.assertFalse(job.cache_scope.apify)
+            self.upstream.assert_not_awaited()  # No Instagram Actor call.
+            # A subsequent request reuses the ordinary audience cache.
+            await self.submit(url, message_id=2)
+            await self.app.queue._process(self.database.claim())
+            self.assertEqual(len(calls), 2)
 
     async def test_concurrent_public_group_and_business_share_work_only(self):
         pipeline = self.app.pipeline

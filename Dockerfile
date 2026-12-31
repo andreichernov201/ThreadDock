@@ -61,7 +61,7 @@ RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv uv sync --locked --no-de
 FROM runtime AS egress
 WORKDIR /app
 COPY core/ core/
-COPY services/__init__.py services/network.py services/egress.py services/apify_gateway.py services/
+COPY services/__init__.py services/network.py services/egress.py services/apify_gateway.py services/apify_artifact.py services/
 RUN install -d -o 10003 -g 10001 -m 0750 /run/egress /run/egress-auth
 USER 10003:10001
 CMD ["python", "-B", "-m", "services.egress"]

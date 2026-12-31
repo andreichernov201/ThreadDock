@@ -709,6 +709,9 @@ test("standard mode requires confirmation, warms only ordinary rows and clears o
     assert.equal((await cached).status(), 200);
     assert.ok(!sent.some(body => body.includes("Synthetic candidate visible history")));
     await page.getByText("Вернуться в Vault", {exact:true}).waitFor();
+    // The following visits are distinct WebView sessions. Do not retain a
+    // previous page's polling/refresh jobs after its assertions are complete.
+    await page.close();
     const responses = [];
     async function reopen() {
       const view = await open(390, async p => p.route("**/timeline/page", async route => {
@@ -732,9 +735,22 @@ test("standard mode requires confirmation, warms only ordinary rows and clears o
     }));
     await damaged.getByRole("button", {name:/Synthetic candidate visible history/}).waitFor();
     assert.equal(attempts,2);
+    await damaged.close();
+    await warm.bringToFront();
     await tab(warm, "settings").click();
-    await warm.locator("#history-mode .setting-footer button").click();
-    await warm.getByText("Перейти в обычный режим", {exact:true}).waitFor();
+    const returnToVault = warm.getByRole("button", {name:"Вернуться в Vault", exact:true});
+    const changed = warm.waitForResponse(response => {
+      const request = response.request();
+      if (new URL(request.url()).pathname !== "/api/private-vault/v2/actions") return false;
+      const data = request.postDataJSON();
+      return data.section === "history-mode" && data.values.mode === "vault";
+    });
+    await returnToVault.click();
+    const result = await changed;
+    assert.equal(result.status(), 200, "the server must accept returning to Vault");
+    assert.equal((await result.json()).ordinary, false);
+    await warm.getByRole("button", {name:"Перейти в обычный режим", exact:true}).waitFor();
+    await warm.close();
     await reopen();
     assert.equal((await responses.at(-1)).ordinary, undefined);
   } finally {

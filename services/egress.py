@@ -8,7 +8,7 @@ import sys
 from contextlib import AsyncExitStack
 from pathlib import Path
 
-from core.instagram_apify import APIFY_SOCKET
+from core.instagram_apify import APIFY_SOCKET, FREE_CYCLE_CENTS
 from services.apify_gateway import ApifyGateway, read_token
 from services.network import SafeProxy
 
@@ -27,12 +27,19 @@ x.com twitter.com twimg.com
 vimeo.com vimeocdn.com vod-adaptive-ak.vimeocdn.com
 reddit.com redd.it redditmedia.com redditstatic.com
 pinterest.com pinterest.ru pin.it pinimg.com
+rutube.ru rutubelist.ru twitch.tv ttvnw.net jtvnw.net
 """.split()
 )
 
 
 def authorized_host(host: str) -> bool:
-    if host.lower() == "yt3.googleusercontent.com":
+    if host.lower() in {
+        "yt3.googleusercontent.com",
+        "threads.com",
+        "www.threads.com",
+        "threads.net",
+        "www.threads.net",
+    }:
         return True
     labels = host.lower().split(".")
     return (
@@ -101,7 +108,11 @@ async def main():
             await serve_unix(stack, path, Gateway(restricted=path == AUTH_SOCKET), 512)
         if token_file := os.getenv("APIFY_API_TOKEN_FILE"):
             try:
-                await serve_unix(stack, APIFY_SOCKET, ApifyGateway(read_token(token_file), token_file=token_file), 512)
+                raw_cap = os.getenv("APIFY_MONTHLY_MAX_CENTS", str(FREE_CYCLE_CENTS))
+                if not re.fullmatch(r"[0-9]{1,10}", raw_cap) or int(raw_cap) > 10**9:
+                    raise ValueError("Invalid Apify monthly cap")
+                gateway = ApifyGateway(read_token(token_file), token_file=token_file, monthly_cap_cents=int(raw_cap))
+                await serve_unix(stack, APIFY_SOCKET, gateway, 512)
             except (OSError, ValueError):
                 print("Apify relay unavailable; existing egress is unchanged.", file=sys.stderr)
         await asyncio.Future()

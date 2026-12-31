@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from core.errors import MediaError
 from services.instagram_share import public_permalink
+from services.links import LinkError, normalize_url
 from services.quality import MediaInfo, QualityPlan
 from services.resources import result_space
 
@@ -26,12 +27,30 @@ BLOCK = 65536
 MAX_SOURCE = 2_000_000_000
 MAX_RENDER_RATE = 50_000_000
 logger = logging.getLogger("services.media")
+# P-capable TDF1 peers can end with a one-byte failure instead of closing
+# silently. Older receivers reject the marker as non-JSON and fall back.
+FETCH_FAILURES = {
+    b"A": "authentication",
+    b"B": "source_blocked",
+    b"R": "source_rate_limited",
+    b"T": "source_temporary",
+    b"U": "unavailable",
+    b"H": "source_http",
+    b"E": "worker_error",
+}
+
+
+def fetch_failure_marker(code):
+    return next((marker for marker, reason in FETCH_FAILURES.items() if reason == code), b"E")
 
 
 def public_target(link):
     # No share tokens, comments, signed URLs, playlists, stories or credentials.
-    parts = urlsplit(link.url)
-    if parts.scheme != "https" or parts.fragment or parts.username or parts.port:
+    try:
+        parts = urlsplit(link.url)
+        if parts.scheme != "https" or parts.fragment or parts.username is not None or parts.port is not None:
+            return None
+    except ValueError:
         return None
     if link.platform == "YouTube" and re.fullmatch(
         r"https://(?:www[.])?(?:youtube[.]com/(?:watch[?]v=|shorts/)|youtu[.]be/)[a-zA-Z0-9_-]{11}", link.url
@@ -46,6 +65,14 @@ def public_target(link):
     if link.platform == "Instagram":
         target = public_permalink(link.url)
         return target.url if target else None
+    if link.platform in {"Rutube", "Twitch"}:
+        try:
+            canonical = normalize_url(link.url)
+        except LinkError:
+            return None
+        # The worker boundary accepts the exact canonical post, not an alias
+        # containing a share selector or access token that happens to normalize.
+        return link.url if canonical.platform == link.platform and canonical.url == link.url else None
     patterns = {
         "Vimeo": r"https://(?:www[.])?vimeo[.]com/[0-9]+/?",
         "Pinterest": r"https://(?:www[.])?pinterest[.]com/pin/[0-9]+/?",
@@ -228,6 +255,7 @@ class RenderNodes:
             started = time.monotonic()
             paths = []
             outcome = "disconnected"
+            reason = None
             accepted = False
             try:
                 async with asyncio.timeout(settings.request_timeout):
@@ -243,7 +271,17 @@ class RenderNodes:
                     length = await frame_size(reader, reply == b"P")
                     wire.check(0 < length <= wire.HEADER_LIMIT)
                     async with asyncio.timeout(NODE_IDLE):
-                        body = wire.parse_json(await reader.readexactly(length))
+                        raw = await reader.readexactly(length)
+                    if reply == b"P" and length == 1:
+                        reason = FETCH_FAILURES.get(raw)
+                        if reason is not None:
+                            # A source-side failure is not a broken connection.
+                            # Leave the authoritative local public path intact.
+                            outcome = "fallback"
+                            return None
+                        outcome = "invalid"
+                        continue
+                    body = wire.parse_json(raw)
                     output_limits = limits
                     if return_limit is not None:
                         # A large source allowance does not enlarge Core's retained
@@ -279,7 +317,7 @@ class RenderNodes:
             except (MediaError, ValueError, TypeError, RecursionError):
                 outcome = "invalid"
             finally:
-                stage("node_fetch", link.platform, outcome, started)
+                stage("node_fetch", link.platform, outcome, started, reason=reason)
                 if accepted:
                     self.active -= 1
                 if accepted and outcome in {"timeout", "disconnected", "invalid"}:

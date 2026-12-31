@@ -46,10 +46,12 @@ def reload(*, apply):
         document, digests, _ = refresh.manifest(release)
         base = refresh.prepare_model(release, digests, host, authorized=auth)
         refresh._paths(base, release)
-        model = apify.runtime_model(base, directory)
+        live_cap = apify.live_monthly_cap(refresh.docker)
+        model = apify.runtime_model(base, directory, monthly_cap_cents=live_cap)
         images = refresh.image_ids(set(document["images"].values()))
         observed = refresh.running(release, model, images, volume)
         config = refresh.verify_runtime_config(base, host.core_env, directory)
+        refresh.require(config.monthly_cap_cents == live_cap, "A changed monthly cap requires a protected refresh")
         state = "enabled" if config.enabled else "disabled"
         print(f"protected-apify-preflight-{state}", flush=True)
         if not apply:
@@ -79,7 +81,7 @@ def reload(*, apply):
                     + apify.STAT_STAMP
                     + """
 import os
-if any(key in os.environ for key in ("APIFY_ENABLED", "APIFY_ALLOWED_USER_IDS", "APIFY_API_TOKEN", "APIFY_API_TOKEN_FILE")):
+if any(key in os.environ for key in ("APIFY_ENABLED", "APIFY_MONTHLY_MAX_CENTS", "APIFY_ALLOWED_USER_IDS", "APIFY_API_TOKEN", "APIFY_API_TOKEN_FILE")):
     raise SystemExit(1)
 print(*stamp(os.stat('/app/.env')))
 """

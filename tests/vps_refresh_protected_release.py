@@ -490,7 +490,7 @@ class ProtectedRefreshPublicationTests(unittest.TestCase):
         directory = self.protected / "apify-egress"
         with (
             patch.object(refresh.apify, "profile_directory", side_effect=[None, directory]),
-            patch.object(refresh.apify, "runtime_model", side_effect=lambda model, _: model),
+            patch.object(refresh.apify, "runtime_model", side_effect=lambda model, _, **kwargs: model),
             patch.object(refresh.apify, "validate_roundtrip"),
             patch.object(refresh, "verify_runtime_config", side_effect=ValueError("Invalid token metadata")),
         ):
@@ -505,7 +505,7 @@ class ProtectedRefreshPublicationTests(unittest.TestCase):
         directory = self.protected / "apify-egress"
         with (
             patch.object(refresh.apify, "profile_directory", side_effect=[None, directory]),
-            patch.object(refresh.apify, "runtime_model", side_effect=lambda model, _: model),
+            patch.object(refresh.apify, "runtime_model", side_effect=lambda model, _, **kwargs: model),
             patch.object(refresh.apify, "validate_roundtrip"),
             patch.object(
                 refresh,

@@ -120,7 +120,7 @@ class RemoteMedia:
             async with asyncio.timeout_at(deadline), self.admission or nullcontext():
                 if loop.time() >= deadline:
                     raise TimeoutError
-                if request.get("apify") is True:
+                if request.get("apify") is True or "apify_provider" in request:
                     wire.check(not self.profile and op in {"prepare", "resolve"})
                     # Keep the optional paid route on its configured main worker.
                     reader, writer = await connect(self.socket, attempt, self.profile)
@@ -156,6 +156,44 @@ class RemoteMedia:
                             saw_manifest = True
                             continue
                         if kind == "reserve":
+                            if "apify_provider" in request:
+                                from core.apify_provider import provider_request
+
+                                wire.check(reserve is not None and not self.profile)
+                                wire.fields(
+                                    body,
+                                    "provider",
+                                    "url",
+                                    "publication_id",
+                                    "start",
+                                    "end",
+                                    "remaining_cents",
+                                    "account_usage_microusd",
+                                    "observed_at",
+                                )
+                                route = provider_request(request["apify_provider"], request["url"])
+                                wire.check(
+                                    route is not None
+                                    and body["provider"] == route.provider
+                                    and body["url"] == route.canonical_url
+                                    and body["publication_id"] == route.publication_id
+                                )
+                                reserve(
+                                    route.publication_id,
+                                    *(
+                                        wire.integer(body[key], 2**64 - 1)
+                                        for key in (
+                                            "start",
+                                            "end",
+                                            "remaining_cents",
+                                            "account_usage_microusd",
+                                            "observed_at",
+                                        )
+                                    ),
+                                )
+                                reserve = None
+                                await wire.send(writer, attempt, "reserved", {})
+                                continue
                             wire.check(reserve is not None and request.get("apify") is True)
                             observation = ("account_usage_microusd", "observed_at") if "observed_at" in body else ()
                             wire.fields(body, "url", "start", "end", "remaining_cents", *observation)
@@ -246,6 +284,7 @@ class RemoteMedia:
         prefer_tiktok_page: bool,
         reserve=None,
         manifest=None,
+        provider=None,
     ) -> MediaBundle:
         params = {
             "url": link.url,
@@ -255,7 +294,15 @@ class RemoteMedia:
         }
         if not render.slideshow:
             params["slideshow"] = False
-        if reserve is not None:
+        if provider is not None:
+            from core.apify_provider import provider_request
+
+            route = provider_request(provider, link.url)
+            wire.check(
+                reserve is not None and route is not None and route.canonical_url == link.url and not self.profile
+            )
+            params["apify_provider"] = provider
+        elif reserve is not None:
             params["apify"] = True
         if not self.profile and self.public_prepare_source_bytes > self.limits["max_download_bytes"]:
             params["source_limit_bytes"] = self.public_prepare_source_bytes

@@ -6,6 +6,7 @@ import logging
 import shutil
 import tempfile
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,6 +17,8 @@ from core.instagram_apify import child_fingerprint
 from core.models import MediaBundle, RenderOptions
 from services import media_wire as wire
 from services.apify import Apify
+from services.apify_fallback import fallback_request
+from services.apify_video import prepare_video, verify_candidate
 from services.cookies import local_scope
 from services.http import PublicHttp
 from services.links import VideoLink, normalize_url
@@ -102,6 +105,23 @@ async def execute(
         if "slideshow" in params:
             keys += ("slideshow",)
             options["slideshow"] = wire.flag(params["slideshow"])
+        if "apify_provider" in params:
+            wire.fields(params, *keys, "apify_provider")
+            route = fallback_request(link)
+            wire.check(
+                settings.apify_enabled
+                and not settings.profile
+                and route is not None
+                and route == verified
+                and route.provider == params["apify_provider"]
+                and route.canonical_url == link.url
+                and not wire.flag(params["prefer_tiktok_page"])
+            )
+            render = RenderOptions(
+                wire.integer(params["photo_seconds"], 10), wire.integer(params["live_limit"], 10), **options
+            )
+            async with source_permit(source_lock):
+                return wire.encode_bundle(await prepare_video(http, settings, link, route, directory, render), settings)
         if "apify" in params:
             wire.fields(params, *keys, "apify")
             wire.check(wire.flag(params["apify"]) and settings.apify_enabled and not settings.profile)
@@ -181,6 +201,7 @@ class Server:
     def __init__(self, settings: WorkerSettings):
         self.settings = settings
         self.slot = asyncio.Semaphore(settings.slots)
+        self.apify_slot = asyncio.Lock()
         self.governor = Governor(settings.slots)
         self.large_source = (
             SourceScratch(
@@ -269,9 +290,13 @@ class Server:
     async def _lease(self, reader, writer, attempt, settings, op, params, streaming):
         queued = time.monotonic()
         temp = settings.disk_spool or Path(tempfile.gettempdir())
+        paid = op == "prepare" and ("apify" in params or "apify_provider" in params)
+        # Observe the account only after owning the single paid route and source
+        # scratch permit; the Egress freshness window must cover the actual POST.
         async with (
+            self.apify_slot if paid else nullcontext(),
             self.slot,
-            source_permit(self.large_source if op not in {"prepare", "resolve"} else None),
+            source_permit(self.large_source if paid or op not in {"prepare", "resolve"} else None),
             self.governor.admit(temp) as limit,
         ):
             logging.getLogger("services.media_stages").info(
@@ -345,7 +370,9 @@ class Server:
                 extraction = settings
                 if op == "prepare" and settings.public_prepare_source_bytes > settings.max_download_bytes:
                     extraction = replace(settings, max_download_bytes=settings.public_prepare_source_bytes)
-                options = {"source_lock": self.large_source} if op == "prepare" and self.large_source else {}
+                options = (
+                    {"source_lock": self.large_source} if op == "prepare" and self.large_source and not paid else {}
+                )
                 if album is not None:
                     options["album"] = album
                 if (
@@ -354,6 +381,40 @@ class Server:
                     and extraction.max_download_bytes != settings.max_download_bytes
                 ):
                     options["return_limit"] = settings.max_download_bytes
+                if op == "prepare" and "apify_provider" in params:
+                    wire.check(settings.apify_enabled and not settings.profile and "apify" not in params)
+                    link = normalize_url(wire.string(params.get("url"), 8192))
+                    route = fallback_request(link)
+                    wire.check(
+                        route is not None
+                        and route.canonical_url == link.url
+                        and route.provider == params["apify_provider"]
+                    )
+                    async with PublicHttp(download_timeout=settings.download_timeout) as http:
+                        await _race(verify_candidate(http, route), _watch_disconnect(reader))
+                        start, end, remaining_cents, *usage = await _race(
+                            Apify(http, settings).limits(), _watch_disconnect(reader)
+                        )
+                    # Generic paid routes require a fresh measured account observation.
+                    wire.check(len(usage) == 2)
+                    await wire.send(
+                        writer,
+                        attempt,
+                        "reserve",
+                        {
+                            "provider": route.provider,
+                            "url": route.canonical_url,
+                            "publication_id": route.publication_id,
+                            "start": start,
+                            "end": end,
+                            "remaining_cents": remaining_cents,
+                            "account_usage_microusd": usage[0],
+                            "observed_at": usage[1],
+                        },
+                    )
+                    _, kind, decision = await wire.receive(reader, attempt)
+                    wire.check(kind == "reserved" and decision == {})
+                    options["verified"] = route
                 if op == "prepare" and "apify" in params:
                     wire.check(wire.flag(params["apify"]) and settings.apify_enabled and not settings.profile)
                     link = normalize_url(wire.string(params.get("url"), 8192))
@@ -365,8 +426,8 @@ class Server:
                             attempt,
                             "manifest",
                             {
-                                "kinds": [kind for _, kind in verified[1]],
-                                "identity": child_fingerprint(tuple(code for code, _ in verified[1])),
+                                "kinds": [item.kind for item in verified[1]],
+                                "identity": child_fingerprint(tuple(item.shortcode for item in verified[1])),
                             },
                         )
                         start, end, remaining_cents, *usage = await _race(provider.limits(), _watch_disconnect(reader))
