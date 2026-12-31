@@ -212,13 +212,15 @@ class ProcessTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             with (
                 self.subTest(pressure=pressure),
                 process_limits(network=1, compute=1),
-                patch("services.processes.asyncio.create_subprocess_exec", side_effect=OSError(pressure, "test")),
+                patch("services.processes.asyncio.create_subprocess_exec", side_effect=OSError(pressure, "test")) as spawn,
             ):
-                for _ in range(2):
+                # Check errno mapping and permit release, not subsecond scheduling latency.
+                for attempt in range(1, 3):
                     with self.assertRaises(MediaError) as raised:
-                        await run_process(["program"], timeout=0.1, resource="compute")
+                        await run_process(["program"], timeout=5, resource="compute")
                     self.assertEqual(raised.exception.code, expected)
                     self.assertTrue(raised.exception.retryable)
+                    self.assertEqual(spawn.await_count, attempt)
 
     def test_cleanup_rejects_parent_or_outside_directory(self):
         with self.assertRaises(ValueError):

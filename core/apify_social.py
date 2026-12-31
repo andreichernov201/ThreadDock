@@ -385,6 +385,50 @@ def pinterest_image_url(raw: object) -> bool:
     return bool(parts and parts.hostname == "i.pinimg.com" and _PIN_IMAGE.fullmatch(parts.path))
 
 
+def _unmarked_single_pin(row: dict, expected_id: str) -> bool:
+    # The Actor omits both carousel flags on some detailed still Pins. Their
+    # absence alone is not evidence that the publication has only one image.
+    if (
+        "isStoryPin" in row
+        or "isCarousel" in row
+        or row.get("isVideo") is not False
+        or row.get("source") != "pin_detail"
+        or row.get("detailsFetched") is not True
+        or row.get("sourceUrls") != [f"https://www.pinterest.com/pin/{expected_id}/"]
+        or _dimension(row.get("width")) is None
+        or _dimension(row.get("height")) is None
+    ):
+        return False
+    duration = row.get("videoDuration")
+    if duration is not None and (type(duration) not in (int, float) or duration != 0):
+        return False
+    for key in ("slides", "carouselData", "carouselItems", "storyData", "pages", "mediaItems", "videos", "videoUrls"):
+        if row.get(key) not in (None, {}, []):
+            return False
+    for key in ("mediaCount", "itemCount", "slideCount", "pageCount"):
+        count = row.get(key)
+        if count is not None and (type(count) is not int or count not in (0, 1)):
+            return False
+    images = row.get("imageUrls")
+    if not isinstance(images, dict):
+        return False
+    original = images.get("original")
+    if not pinterest_image_url(original) or row.get("imageUrl") != original:
+        return False
+    path = urlsplit(original).path
+    if not path.startswith("/originals/") or path.endswith(".gif"):
+        return False
+    # Every rendition must identify the same original, not another carousel item.
+    for key, image in images.items():
+        if (
+            not re.fullmatch(r"(?:original|thumbnail|[1-9][0-9]{1,3}x)", key)
+            or not pinterest_image_url(image)
+            or urlsplit(image).path.split("/", 2)[2] != path.split("/", 2)[2]
+        ):
+            return False
+    return True
+
+
 def _parse_pin(row: dict, expected_id: str) -> SocialDirect:
     is_video = row.get("isVideo")
     _require_public(row, still_image=is_video is False)
@@ -397,7 +441,8 @@ def _parse_pin(row: dict, expected_id: str) -> SocialDirect:
     if type(is_video) is not bool:
         raise ValueError
     if row.get("isStoryPin") is not False or row.get("isCarousel") is not False:
-        raise ValueError
+        if not _unmarked_single_pin(row, expected_id):
+            raise ValueError
     if row.get("storyPinData") not in (None, {}, []):
         raise ValueError
     if row.get("carouselCount") is not None and (

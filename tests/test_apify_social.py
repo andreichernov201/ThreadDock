@@ -99,6 +99,37 @@ def _photo_pin():
     }
 
 
+def _detail_photo_pin():
+    # Recorded pin_detail response shape, with the original ID and CDN path
+    # replaced by fixture values. The Actor omitted both carousel flags.
+    base = "https://i.pinimg.com"
+    image = "ab/cd/ef/0123456789abcdef0123456789abcdef.jpg"
+    return {
+        "type": "pin",
+        "id": _PIN_ID,
+        "url": _PIN,
+        "isVideo": False,
+        "source": "pin_detail",
+        "detailsFetched": True,
+        "sourceUrls": [_PIN],
+        "width": 1963,
+        "height": 2902,
+        "imageUrl": f"{base}/originals/{image}",
+        "imageUrls": {
+            name: f"{base}/{size}/{image}"
+            for name, size in (
+                ("170x", "236x"),
+                ("236x", "236x"),
+                ("474x", "474x"),
+                ("564x", "564x"),
+                ("736x", "736x"),
+                ("original", "originals"),
+                ("thumbnail", "236x"),
+            )
+        },
+    }
+
+
 def _vk():
     return {
         "videoId": _VK_ID,
@@ -305,6 +336,74 @@ class SocialContractTests(unittest.TestCase):
         row["isPlayable"] = False
         result = parse_social_direct(_payload([row]), "pinterest", _PIN)
         self.assertEqual(result.items[0].url, row["imageUrl"])
+
+    def test_pinterest_unmarked_detail_photo_uses_exact_original(self):
+        row = _detail_photo_pin()
+        result = parse_social_direct(_payload([row]), "pinterest", _PIN)
+        self.assertEqual(result.publication_id, _PIN_ID)
+        self.assertEqual(
+            [(item.kind, item.media_id, item.url) for item in result.items],
+            [("photo", _PIN_ID, row["imageUrl"])],
+        )
+
+    def test_pinterest_unmarked_detail_photo_rejects_ambiguous_evidence(self):
+        row = _detail_photo_pin()
+        original = row["imageUrl"]
+        resized = row["imageUrls"]["736x"]
+        patches = (
+            {"isVideo": None},
+            {"isVideo": 0},
+            {"isVideo": True},
+            {"isStoryPin": False},
+            {"isCarousel": False},
+            {"isStoryPin": None, "isCarousel": None},
+            {"isStoryPin": True},
+            {"isCarousel": True},
+            {"source": "search"},
+            {"detailsFetched": False},
+            {"detailsFetched": 1},
+            {"sourceUrls": []},
+            {"sourceUrls": [_PIN, _PIN]},
+            {"sourceUrls": [_PIN.replace(_PIN_ID, "999")]},
+            {"id": "999"},
+            {"url": _PIN.replace(_PIN_ID, "999")},
+            {"canonicalUrl": _PIN.replace(_PIN_ID, "999")},
+            {"width": None},
+            {"width": True},
+            {"height": 0},
+            {"height": 16385},
+            {"imageUrl": resized},
+            {"imageUrl": resized, "imageUrls": {"736x": resized}},
+            {"imageUrl": resized, "imageUrls": {"original": resized}},
+            {"imageUrls": {**row["imageUrls"], "736x": resized.replace("0123456789", "abcdef1234")}},
+            {"imageUrls": {**row["imageUrls"], "736x": resized.replace("i.pinimg.com", "media.example")}},
+            {"imageUrls": {"original": original, "slides": [resized]}},
+            {"imageUrl": original.replace(".jpg", ".gif"), "imageUrls": {"original": original.replace(".jpg", ".gif")}},
+            {"videoUrl": "https://v1.pinimg.com/videos/mc/720p/aa/bb/cc/fixture.mp4"},
+            {"videoDuration": 6.3},
+            {"videoDuration": True},
+            {"isPlayable": True},
+            {"storyPinData": {"pages": [1]}},
+            {"carouselCount": 2},
+            {"carouselCount": True},
+            {"slides": [{"imageUrl": resized}]},
+            {"slideCount": 2},
+            {"carouselData": {"images": [resized]}},
+            {"carouselItems": [resized]},
+            {"mediaCount": 2},
+            {"videoUrls": ["https://v1.pinimg.com/example.mp4"]},
+            {"board": {"owner": {"isPrivate": True}}},
+        )
+        for patch in patches:
+            with self.subTest(patch=patch):
+                with self.assertRaises(SocialResponseError):
+                    parse_social_direct(_payload([{**row, **patch}]), "pinterest", _PIN)
+        for key in ("isVideo", "source", "detailsFetched", "sourceUrls", "width", "height", "imageUrl", "imageUrls"):
+            with self.subTest(missing=key):
+                with self.assertRaises(SocialResponseError):
+                    parse_social_direct(_payload([{k: v for k, v in row.items() if k != key}]), "pinterest", _PIN)
+        with self.assertRaises(SocialResponseError):
+            parse_social_direct(_payload([row, row]), "pinterest", _PIN)
 
     def test_pinterest_photo_never_substitutes_a_cover_or_follows_foreign_media(self):
         still, video = _photo_pin(), _pin()
