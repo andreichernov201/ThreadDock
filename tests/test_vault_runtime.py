@@ -30,6 +30,132 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         self.addCleanup(runtime.db.close)
         return runtime
 
+    async def test_switching_business_bots_preserves_owner_preferences_and_pause(self):
+        import asyncio
+        import time
+        from unittest.mock import AsyncMock
+
+        from archive import account_actions
+        from archive.account_privacy import exclusions
+        from archive.intake import VaultCaptureResult
+        from archive.service import ArchiveService
+        from config import Settings
+        from prototypes.private_vault.rehearsal import fixture
+        from services.application import Application
+        from storage.database import Database
+
+        settings = Settings(token="test", data_dir=self.root, business_enabled=True)
+        bot = SimpleNamespace(id=11, get_business_connection=AsyncMock())
+
+        def start():
+            database = Database(self.root / "return.sqlite3", self.root)
+            self.addCleanup(database.close)
+            service = ArchiveService(settings, database, bot)
+            service.repository.ensure_owner(1)
+            runtime = self.runtime(service)
+            service.use_vault(runtime)
+            return SimpleNamespace(archive=service, database=database, chat_tools=None)
+
+        app = start()
+
+        def connection(key, enabled, owner=1):
+            return SimpleNamespace(
+                id=key, user=SimpleNamespace(id=owner), is_enabled=enabled, rights=SimpleNamespace(can_reply=True)
+            )
+
+        def switch(key, enabled):
+            Application.connection_changed(app, connection(key, enabled))
+
+        async def message(key, index, peer=101):
+            base = fixture(1, sent_at=int(time.time()) - 1)
+            item = base.model_copy(
+                update={
+                    "document": None,
+                    "caption": None,
+                    "text": "fixture",
+                    "business_connection_id": key,
+                    "message_id": index,
+                    "chat": base.chat.model_copy(update={"id": peer}),
+                }
+            )
+            return await app.archive.capture(item, update_id=index)
+
+        switch("first", True)
+        runtime = app.archive.vault_runtime
+        self.store = runtime.store
+        self.enrollment = runtime.stack.pairing.enrollment
+        self.identities[1] = self.root / "return.age-key"
+        self.enroll(1)
+        state = self.store.paired_status(1)
+        account_actions._put(
+            app.database.connection, account_actions.SETTINGS + "1", dict(ordinary=True, read=True, selected=[101])
+        )
+        exclusions(app.archive, 1, 102, True)
+        self.assertEqual(await message("first", 1), VaultCaptureResult.STORED)
+        switch("first", False)
+        self.assertIsNone(await message("first", 2))
+        runtime.db.close()
+        app.database.close()
+        app = start()
+        switch("second", True)
+        self.assertEqual(await message("second", 3), VaultCaptureResult.STORED)
+        self.assertEqual(await message("second", 4, 102), VaultCaptureResult.DENIED)
+        self.assertIsNone(await message("first", 5))
+        self.assertEqual(app.archive.vault_runtime.store.paired_status(1), state)
+        preferences = account_actions.settings(app.archive, 1)
+        self.assertTrue(preferences["ordinary"])
+        self.assertEqual(preferences["selected"], [101])
+        bot.get_business_connection.assert_not_awaited()
+        switch("second", False)
+        switch("second", True)
+        self.assertEqual(await message("second", 6), VaultCaptureResult.STORED)
+        # Missing disconnect. A stale connection must be confirmed by Telegram.
+        switch("third", True)
+        bot.get_business_connection.side_effect = [connection("second", False, owner=2)]
+        self.assertEqual(await message("third", 7), VaultCaptureResult.DENIED)
+        self.assertTrue(app.database.connection_info("second")["enabled"])
+        switch("third", True)
+        bot.get_business_connection.side_effect = TimeoutError()
+        self.assertEqual(await message("third", 11), VaultCaptureResult.DENIED)
+        self.assertTrue(app.database.connection_info("second")["enabled"])
+        switch("third", True)
+
+        async def verify(key):
+            await asyncio.sleep(0)
+            return connection(key, key == "third")
+
+        bot.get_business_connection.reset_mock()
+        bot.get_business_connection.side_effect = verify
+        self.assertEqual(
+            await asyncio.gather(message("third", 12), message("third", 13)), [VaultCaptureResult.STORED] * 2
+        )
+        self.assertEqual(bot.get_business_connection.await_count, 2)
+        self.assertFalse(app.database.connection_info("second")["enabled"])
+        self.assertIsNone(await message("second", 9))
+        account_actions._put(app.database.connection, account_actions.SETTINGS + "1", dict(ordinary=False))
+        switch("third", False)
+        switch("fourth", True)
+        self.assertEqual(await message("fourth", 14), VaultCaptureResult.STORED)
+        self.assertFalse(account_actions.settings(app.archive, 1)["ordinary"])
+        # An intervening revocation wins over a stale response from Telegram.
+        switch("fifth", True)
+
+        async def revoke(key):
+            if key == "fifth":
+                switch("fifth", False)
+            return connection(key, key == "fifth")
+
+        bot.get_business_connection.side_effect = revoke
+        self.assertIsNone(await message("fifth", 15))
+        self.assertTrue(app.database.connection_info("fourth")["enabled"])
+        self.assertFalse(app.database.connection_info("fifth")["enabled"])
+        app.archive.vault_runtime.pause(1)
+        switch("fourth", False)
+        switch("sixth", True)
+        self.assertEqual(await message("sixth", 16), VaultCaptureResult.DENIED)
+        self.assertFalse(app.archive.vault_runtime.store.paired_status(1).capture_enabled)
+        self.assertFalse(account_actions.settings(app.archive, 1)["ordinary"])
+
     async def test_vault_extended_media_roundtrip(self):
         import hashlib
         import time

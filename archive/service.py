@@ -12,6 +12,7 @@ from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import Event
+from weakref import WeakValueDictionary
 
 from aiogram.enums import ContentType
 from aiogram.exceptions import (
@@ -114,6 +115,8 @@ class ArchiveService:
         self.vault_runtime = None
         self._ingress = ingress
         self._vault_connections_in_flight: dict[int, set[asyncio.Event]] = {}
+        self._recheck_connections: dict[int, tuple[str, float]] = {}
+        self._connection_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self.history_cache = None
         self._vault_authors_in_flight: dict[int, set[asyncio.Event]] = {}
         self.previews = VideoPreviews(
@@ -188,12 +191,58 @@ class ArchiveService:
 
     def connection_changed(self, connection) -> None:
         owner_id = connection.user.id
+        self._invalidate_connection(owner_id)
+        if self._ingress_mode(owner_id) is ArchiveWriteMode.LEGACY:
+            self._save_legacy_connection(connection)
+
+    def _invalidate_connection(self, owner_id: int) -> None:
+        self._recheck_connections.pop(owner_id, None)
         for capture in self._vault_connections_in_flight.get(owner_id, ()):
             capture.set()
         if self._ingress is not None and self._ingress.invalidate_vault_connection is not None:
             self._ingress.invalidate_vault_connection(owner_id)
-        if self._ingress_mode(owner_id) is ArchiveWriteMode.LEGACY:
-            self._save_legacy_connection(connection)
+
+    async def _check_previous_connection(self, owner: int, identifier: str) -> None:
+        # Let concurrent messages wait for the same Telegram decision.
+        async with self._connection_locks.setdefault(owner, asyncio.Lock()):
+            await self._reconcile_connections(owner, identifier)
+
+    async def _reconcile_connections(self, owner: int, identifier: str) -> None:
+        # A disconnect update can be missed while ThreadDock is offline.
+        now = time.monotonic()
+        last, retry = self._recheck_connections.get(owner, ("", 0))
+        if last == identifier and retry > now:
+            return
+        previous = self.database.other_enabled_connections(owner, identifier)
+        if not previous:
+            return
+        self._recheck_connections[owner] = (identifier, now + 30)
+        changed = asyncio.Event()
+        inflight = self._vault_connections_in_flight.setdefault(owner, set())
+        inflight.add(changed)
+        try:
+            async with asyncio.timeout(5):
+                for old in previous:
+                    prior = await self.bot.get_business_connection(old)
+                    if changed.is_set() or prior.id != old or prior.user.id != owner or prior.is_enabled is not False:
+                        return
+                current = await self.bot.get_business_connection(identifier)
+                if current.id != identifier or current.user.id != owner or current.is_enabled is not True:
+                    return
+            if changed.is_set() or previous != self.database.other_enabled_connections(owner, identifier):
+                return
+            info = self.database.connection_info(identifier)
+            if not info or info["owner_id"] != owner or not info["enabled"]:
+                return
+            for old in previous:
+                self.database.save_connection(old, owner, False, False)
+            self._invalidate_connection(owner)
+        except (TelegramAPIError, OSError, TimeoutError):
+            logger.warning("archive_connection_check result=unconfirmed")
+        finally:
+            inflight.discard(changed)
+            if not inflight:
+                self._vault_connections_in_flight.pop(owner, None)
 
     async def ensure_connection(self, identifier: str) -> ArchiveIngressRoute | None:
         info = self.database.connection_info(identifier)
@@ -213,6 +262,17 @@ class ArchiveService:
             return None
         owner_id = info["owner_id"]
         mode = self._ingress_mode(owner_id)
+        if (
+            self.vault_runtime is not None
+            and mode is ArchiveWriteMode.VAULT
+            and info["enabled"]
+            and self.database.has_other_enabled_connection(owner_id, identifier)
+        ):
+            await self._check_previous_connection(owner_id, identifier)
+            info = self.database.connection_info(identifier)
+            if not info or info["owner_id"] != owner_id or not info["enabled"]:
+                return None
+            mode = self._ingress_mode(owner_id)
         if mode is ArchiveWriteMode.LEGACY:
             if connection is None and self.repository.connection(owner_id, identifier) is None:
                 connection = await self.bot.get_business_connection(identifier)

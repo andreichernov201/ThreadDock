@@ -1001,6 +1001,15 @@ class Database(BusinessDedup, ReplyStore):
                 "INSERT OR REPLACE INTO connections VALUES (?,?,?,?)", (identifier, owner_id, enabled, can_reply)
             )
 
+    def other_enabled_connections(self, owner_id: int, identifier: str) -> tuple[str, ...]:
+        return tuple(
+            row[0]
+            for row in self.connection.execute(
+                "SELECT id FROM connections WHERE owner_id=? AND id!=? AND enabled=1 ORDER BY id",
+                (owner_id, identifier),
+            )
+        )
+
     def has_other_enabled_connection(self, owner_id: int, identifier: str) -> bool:
         return (
             self.connection.execute(
