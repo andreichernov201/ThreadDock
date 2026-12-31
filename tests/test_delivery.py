@@ -73,6 +73,24 @@ class DeliveryTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(item.caption is None for item in media[1:]))
         self.assertNotIn("caption", self.bot.send_document.call_args.kwargs)
 
+    async def test_restart_rejects_shortened_album_after_first_ten(self):
+        job, bundle = self.job(mode="photos"), self.bundle(photos=11)
+        self.bot.send_media_group.return_value = [sent(i + 1, "document") for i in range(10)]
+        self.bot.send_document.side_effect = TelegramBadRequest(method=None, message="retry")
+        with self.assertRaises(TelegramBadRequest):
+            await self.delivery.deliver(job, bundle)
+        self.database.status(job.id, "queued")
+        self.database.recover()
+        resumed = self.database.claim()
+        self.assertEqual(resumed.progress, 1)
+        with self.assertRaises(MediaError) as error:
+            await self.delivery.deliver(resumed, replace(bundle, originals=bundle.originals[:9]))
+        self.assertEqual(error.exception.code, "album_changed")
+        self.bot.send_document.side_effect = None
+        await self.delivery.deliver(resumed, bundle)
+        self.bot.send_media_group.assert_awaited_once()
+        self.assertEqual(self.database.get_job(job.id)["progress"], 2)
+
     async def test_cached_video_does_not_require_local_file(self):
         job, bundle = self.job(), self.bundle()
         (bundle.directory / "video.mp4").unlink()

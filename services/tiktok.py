@@ -88,7 +88,7 @@ def _urls(value) -> tuple[str, ...]:
     return ()
 
 
-def _rendition_rank(variant):
+def _rendition_rank(variant, limit=49_000_000):
     address = variant.get("PlayAddr")
 
     def positive(value):
@@ -96,10 +96,13 @@ def _rendition_rank(variant):
 
     pixels = positive(address.get("Width")) * positive(address.get("Height")) if isinstance(address, dict) else 0
     fps = positive(variant.get("FPS"))
-    return (pixels, fps, bool(pixels and fps and variant.get("CodecType") == "h264"), positive(variant.get("Bitrate")))
+    size = positive(address.get("DataSize")) if isinstance(address, dict) else 0
+    size = size or positive(variant.get("DataSize"))
+    compatible = variant.get("CodecType") in {"h264", "avc1"}
+    return (pixels, fps, bool(pixels and fps and compatible), size <= limit, positive(variant.get("Bitrate")))
 
 
-def _publication(html, expected_id):
+def _publication(html, expected_id, limit=49_000_000):
     clip = None
     parser = _PageState()
     parser.feed(html)
@@ -147,7 +150,7 @@ def _publication(html, expected_id):
                     variants = video.get("bitrateInfo") or []
                     if isinstance(variants, list):
                         variants = [v for v in variants if isinstance(v, dict)]
-                        for variant in sorted(variants, key=_rendition_rank, reverse=True):
+                        for variant in sorted(variants, key=lambda row: _rendition_rank(row, limit), reverse=True):
                             address = variant.get("PlayAddr") or {}
                             key = str(address.get("UrlKey", "")) if isinstance(address, dict) else ""
                             if "dash" not in str(variant.get("Format", "")).lower() and "bytevc2" not in key:
@@ -218,7 +221,11 @@ class TikTokPhotos:
         confirmed_photo = "/photo/" in link.url or "/photo/" in response.url
         try:
             with media_stage("classify", "TikTok"):
-                item = _publication(response.body.decode("utf-8", errors="replace"), match[1] if match else None)
+                item = _publication(
+                    response.body.decode("utf-8", errors="replace"),
+                    match[1] if match else None,
+                    getattr(self.settings, "max_upload_bytes", 49_000_000),
+                )
                 post = item if isinstance(item, PhotoPost) else None
             if post is None and match and "/photo/" in response.url:
                 # The public photo route can omit itemStruct while the canonical
@@ -378,7 +385,13 @@ class TikTokPhotos:
         if incomplete:
             logger.info("tiktok_photo_motion incomplete=true playable=%s slides=%s", len(motion_paths), len(images))
         slideshow = music or (motion_paths and len(images) > 1)
-        if slideshow and not incomplete and not post.story and not re.search(r"/stor(?:y|ies)(?:/|$)", link.url):
+        if (
+            slideshow
+            and not post.motion_pending
+            and not incomplete
+            and not post.story
+            and not re.search(r"/stor(?:y|ies)(?:/|$)", link.url)
+        ):
             try:
                 if motion_paths:
                     video, has_audio = await self.media.slideshow(images, music, directory, motion=motion_paths)

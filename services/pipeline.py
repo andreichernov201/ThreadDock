@@ -123,7 +123,9 @@ class MediaPipeline:
             try:
                 yield
             except MediaError as error:
-                if error.code == "source_rate_limited":
+                if error.code == "source_rate_limited" or (
+                    error.code == "source_http" and error.retry_after is not None
+                ):
                     if error.retry_after is None:
                         error.retry_after = 60.0
                     self._instagram_retry_at = max(self._instagram_retry_at, time.monotonic() + error.retry_after)
@@ -204,7 +206,12 @@ class MediaPipeline:
                                 if requester and isinstance(resolver, RemoteMedia):
                                     try:
                                         link = await resolver.resolve(link, apify=True)
-                                    except MediaError:
+                                    except MediaError as error:
+                                        if error.retry_after is not None or error.code in {
+                                            "source_rate_limited",
+                                            "source_http",
+                                        }:
+                                            raise
                                         requester = 0
                                         logger.info("instagram_fallback reason=share")
                                 else:
@@ -265,21 +272,26 @@ class MediaPipeline:
         if not candidate:
             raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="permission_revoked")
 
+        manifest = []
+
         def reserve(code, start, end, remaining_cents):
             if not self.database.reserve_apify_run(billing=(start, end, remaining_cents), code=code):
                 raise MediaError(T.text("HANDLERS_APIFY_BUDGET"), code="apify_budget")
 
         try:
             return await executor.prepare(
-                candidate, directory, render=render, prefer_tiktok_page=False, reserve=reserve
+                candidate, directory, render=render, prefer_tiktok_page=False, reserve=reserve, manifest=manifest
             )
         except MediaError as error:
-            if diagnostic:
+            if diagnostic or error.retry_after is not None or error.code in {"source_rate_limited", "source_http"}:
                 raise
             logger.info("instagram_fallback reason=%s", error.code)
             for path in directory.iterdir():
                 path.unlink()
-            return await executor.prepare(link, directory, render=render, prefer_tiktok_page=False)
+            fallback = await executor.prepare(link, directory, render=render, prefer_tiktok_page=False)
+            if manifest and [item.kind for item in fallback.items("album")] != manifest:
+                raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="incomplete_album", retryable=True)
+            return fallback
 
     async def _public_prepare(self, key, directory, prepare):
         # Only live, unauthenticated public requests with identical render options

@@ -112,7 +112,9 @@ class JobQueue:
     async def _worker(self) -> None:
         while not self.stopping.is_set():
             self.changed.clear()
-            job = self.database.claim(parallel=True)
+            # A small protected tmpfs cannot pin multiple lookahead generations
+            # while the oldest item is waiting for a source cooldown.
+            job = self.database.claim(parallel=self.settings.storage_mode != "sqlcipher")
             if job is None:
                 await self._wait_for_work(self.database.retry_poll_interval())
                 continue

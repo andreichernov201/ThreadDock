@@ -95,7 +95,15 @@ async def execute(settings: WorkerSettings, op: str, params: dict, directory: Pa
         scope = local_scope(settings, use_cookies=bool(settings.profile))
         comment = asyncio.create_task(media.comments.text(link)) if link.comment_id else None
         try:
-            bundle = await media.prepare(link.without_comment if comment else link, directory, render, prefer, scope)
+            nodes = settings.render_nodes if not settings.profile and not comment else None
+            bundle = await nodes.fetch(link, directory, settings, params) if nodes else None
+            if bundle is None:
+                local_start = asyncio.get_running_loop().time()
+                bundle = await media.prepare(
+                    link.without_comment if comment else link, directory, render, prefer, scope
+                )
+                if nodes:
+                    nodes.observe(link.platform, False, asyncio.get_running_loop().time() - local_start)
             if comment:
                 bundle = replace(bundle, comment=await comment)
         finally:
@@ -279,9 +287,10 @@ class Server:
                     wire.check(wire.flag(params["apify"]) and settings.apify_enabled and not settings.profile)
                     link = normalize_url(wire.string(params.get("url"), 8192))
                     async with PublicHttp(download_timeout=settings.download_timeout) as http:
-                        verified, (start, end, remaining_cents) = await _race(
-                            Apify(http, settings).preflight(link), _watch_disconnect(reader)
-                        )
+                        provider = Apify(http, settings)
+                        verified = await _race(provider.verify_public(link), _watch_disconnect(reader))
+                        await wire.send(writer, attempt, "manifest", {"kinds": [kind for _, kind in verified[1]]})
+                        start, end, remaining_cents = await _race(provider.limits(), _watch_disconnect(reader))
                     await wire.send(
                         writer,
                         attempt,

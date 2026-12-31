@@ -76,7 +76,16 @@ class LocalMedia:
             )
             tools = MediaTools(settings)
             photos = TikTokPhotos(settings, self.photos.http, tools)
-        if render != RenderOptions() or scope.cookie_profile:
+        if (
+            not scope.cookie_profile
+            and getattr(settings, "profile", None) == ""
+            and link.platform in {"TikTok", "YouTube", "Instagram"}
+        ):
+            tools = MediaTools(settings)
+            tools.public_original = True
+            tools.render_nodes = getattr(settings, "render_nodes", None)
+            photos = TikTokPhotos(settings, self.photos.http, tools)
+        if tools is not self.tools or scope.cookie_profile:
             gallery = GalleryAdapter(settings, self.http, tools, scope=scope)
         # Never mutate shared adapters. Concurrent public jobs keep a public context.
         video_adapter, instagram = self.video, self.instagram

@@ -69,7 +69,7 @@ class CacheScope:
 
     def stored_key(self, media_key: str, *, legacy: bool = False) -> str:
         # v1 could mix public and authenticated responses. Use only for dedup.
-        identity = ["cache-v1" if legacy else "cache-v2", self.kind, self.subject, self.business_id, media_key]
+        identity = ["cache-v1" if legacy else "cache-v3-quality2", self.kind, self.subject, self.business_id, media_key]
         return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
 
 

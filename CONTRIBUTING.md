@@ -49,10 +49,9 @@ uv run --locked --extra media python main.py --check --no-token
 
 ```sh
 uv run --locked --extra media python main.py --check
-uv run --locked --extra media python main.py
 ```
 
-`--check` проверяет формат токена, но не обращается к Telegram. После
+`--check` проверяет формат токена, но не обращается к Telegram. Для запуска с архивом используйте [Docker](README.md#запуск-в-docker). Образ собирает клиент Vault, проверяет манифест и устанавливает age. После
 `ThreadDock started` отправьте боту `/start` и `/help`. Остановка: `Ctrl+C`.
 В обычном запуске логи идут в терминал и `data/logs/app.log`. При ошибке
 загрузки сопоставьте `job`, `attempt`, `stage` и `code`. Если результат

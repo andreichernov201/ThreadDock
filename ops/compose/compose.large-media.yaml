@@ -1,0 +1,28 @@
+# Opt-in isolated test stack only. Local Bot API must already be running.
+x-large-media: &large-media
+  MAX_DOWNLOAD_MB: "640"
+  MAX_UPLOAD_MB: "600"
+  REQUEST_TIMEOUT_SECONDS: "1800"
+  DOWNLOAD_TIMEOUT_SECONDS: "1200"
+  PROCESS_TIMEOUT_SECONDS: "1200"
+
+services:
+  bot:
+    environment:
+      <<: *large-media
+      BOT_API_BASE_URL: ${TEST_LOCAL_BOT_API_URL:?Set the isolated Local Bot API endpoint}
+      DOWNLOAD_WORKERS: "1"
+      MEDIA_SHARED_SLOTS: "1"
+    mem_limit: 2304m
+    tmpfs: !override ["/tmp:size=1536m,mode=1777,nosuid,nodev,noexec"]
+  media:
+    environment:
+      <<: *large-media
+      MEDIA_SLOTS: "1"
+    mem_limit: 3072m
+    tmpfs: !override ["/tmp:size=2048m,mode=1777,nosuid,nodev"]
+  preview:
+    environment:
+      MAX_DOWNLOAD_MB: "640"
+    mem_limit: 1024m
+    tmpfs: !override ["/tmp:size=768m,mode=1777,nosuid,nodev,noexec"]

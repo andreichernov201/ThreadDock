@@ -3,9 +3,13 @@
 const RU = {
   "VAULT_DATES": "Свои даты",
   "VAULT_SETUP":
-    "Бот шифрует новые сообщения из выбранных чатов. Обычные сообщения хранятся до 72 часов в пределах выбранного срока.",
+    "Бот шифрует новые сообщения из выбранных чатов. Неизменённые сообщения хранятся до 72 часов, но не дольше выбранного срока.",
   "VAULT_READING_MODE": "Режим чтения",
+  "VAULT_MODE_UNCONFIRMED":
+    "Архив включён. Проверьте режим чтения в настройках.",
   "VAULT_STANDARD": "Обычный",
+  "VAULT_ACCOUNT_NOTE":
+    "Для всего аккаунта. Сервер видит текст и данные сообщений до 15 минут. Вложения и ключи остаются в Vault.",
   "VAULT_STANDARD_NOTE": "Текст виден серверу до 15 минут.",
   "VAULT_PRIVATE_NOTE": "История расшифровывается на устройстве.",
   "VAULT_ACTIONS": {
@@ -17,7 +21,7 @@ const RU = {
     "end": "До",
     "exclude": "Слова-исключения",
     "words":
-      "Слова указываются через запятую. Если в сообщении есть слово из списка исключений, бот пропустит совпадение.",
+      "Укажите слова через запятую. Слова-исключения отключают уведомления о совпадениях.",
     "group":
       "Для каждой переписки бот создаст тему и отправит туда новые вложения, кроме временных и защищённых. Шифрование Vault на копии в Telegram не распространяется.",
     "picker": "Перейдите в чат с ботом и выберите группу в течение пяти минут.",
@@ -64,8 +68,9 @@ const RU = {
   "VAULT_ARCHIVE_RESET": "Список изменился. Загрузите его снова.",
   "VAULT_ARCHIVE_LOADING": "Загрузка записей…",
   "VAULT_ARCHIVE_FAILED": "Не удалось загрузить записи.",
-  "VAULT_ARCHIVE_DATES": "Выберите даты по порядку.",
-  "VAULT_ARCHIVE_SAVED_ONLY": "В отчёт входят только данные из Vault.",
+  "VAULT_ARCHIVE_DATES": "Дата начала должна быть не позже даты окончания.",
+  "VAULT_ARCHIVE_SAVED_ONLY":
+    "Учитываются сохранённые события и вложения, а не все сообщения Telegram.",
   "VAULT_ARCHIVE_FAVORITE": "Отмечено в избранном",
   "VAULT_ARCHIVE_UNAVAILABLE": "Сохранённая копия недоступна.",
   "PRIVATE_ARCHIVE_LEGACY_ONLY":
@@ -162,7 +167,7 @@ const RU = {
   "TRY_LATER": "Слишком много попыток. Попробуйте позже.",
   "PIN_INCORRECT": "Неверный PIN.",
   "PIN_LENGTH": "PIN должен содержать 6–12 цифр.",
-  "REMOTE_MEDIA": "Этот файл можно получить в Telegram.",
+  "REMOTE_MEDIA": "Копии нет. Файл может быть доступен в Telegram.",
   "INVALID_DETAILS": "Проверьте введённые данные.",
   "CHECK_TELEGRAM_FIRST":
     "Перед повторной отправкой проверьте личный чат с ботом.",
@@ -176,7 +181,7 @@ const RU = {
   "CANCEL": "Отмена",
   "SENDING_FILE": "Отправка файла…",
   "PREPARING_EXPORT": "Подготовка экспорта…",
-  "PREPARING_GROUP_PICKER": "Отправляем в Telegram кнопку выбора группы…",
+  "PREPARING_GROUP_PICKER": "Отправка кнопки выбора группы в Telegram…",
   "SAVING_FILE": "Сохранение файла…",
   "EXPORT_PARTIAL":
     "Отправлена только часть экспорта. Проверьте личный чат с ботом.",
@@ -188,7 +193,7 @@ const RU = {
   "TASK_STATUS_UNKNOWN":
     "Не удалось узнать результат. Проверьте чат с ботом или обновите экран.",
   "MEDIA_COPY_UNAVAILABLE": "Сохранённая копия файла недоступна.",
-  "MEDIA_LOADING": "Открываем сохранённую копию…",
+  "MEDIA_LOADING": "Открытие сохранённой копии…",
   "MEDIA_TOO_LARGE_TO_VIEW": "Файл слишком большой для просмотра здесь.",
   "MEDIA_FORMAT_UNSUPPORTED": "Этот формат не открывается в Mini App.",
   "MEDIA_DOCUMENT_VIEW": "Для этого файла нет предпросмотра.",
@@ -315,7 +320,7 @@ const RU = {
   "ENABLE_DESCRIPTION":
     "ThreadDock будет сохранять новые сообщения и вложения из разрешённых личных переписок Telegram Business.",
   "ACTIVATION_FAILED": "Не удалось открыть архив. Попробуйте ещё раз.",
-  "OPENING_ARCHIVE": "Открываем архив…",
+  "OPENING_ARCHIVE": "Открытие архива…",
   "RETRY_ACTIVATION": "Попробовать ещё раз",
   "SET_UP": "Настроить",
   "MESSAGES": "Всего сообщений",
@@ -476,7 +481,7 @@ const RU = {
   "CHATSETTINGS_TEMPLATE_2":
     '<button class="button danger" data-action="delete-chat">Удалить историю переписки</button>',
   "MEDIA_UNAVAILABLE": "Медиа недоступно.",
-  "REMOTE_FILE": "<p>Этот файл можно получить в Telegram.</p>",
+  "REMOTE_FILE": "<p>Копии нет. Файл может быть доступен в Telegram.</p>",
   "PREVIEWMEDIA_TEMPLATE":
     '<button class="button primary" data-action="send-media" data-id="{{0}}">{{1}}</button><button class="button" data-action="retry-media" data-id="{{2}}">Повторить сохранение</button>',
   "RETRY_MEDIA_SAVE":
@@ -516,9 +521,13 @@ const RU = {
 const EN = {
   "VAULT_DATES": "Custom dates",
   "VAULT_SETUP":
-    "The bot encrypts new messages from selected chats. Ordinary messages are kept for up to 72 hours within the selected period.",
+    "The bot encrypts new messages from selected chats. Unedited messages are kept for up to 72 hours, within the selected retention period.",
   "VAULT_READING_MODE": "Reading mode",
+  "VAULT_MODE_UNCONFIRMED":
+    "Archive enabled. Check the reading mode in settings.",
   "VAULT_STANDARD": "Standard",
+  "VAULT_ACCOUNT_NOTE":
+    "Applies to all devices. The server can read text and metadata for up to 15 minutes. Attachments and keys stay in Vault.",
   "VAULT_STANDARD_NOTE": "The server can read text for up to 15 minutes.",
   "VAULT_PRIVATE_NOTE": "History is decrypted on this device.",
   "VAULT_ACTIONS": {
@@ -529,7 +538,7 @@ const EN = {
     "end": "Until",
     "exclude": "Excluded words",
     "words":
-      "Separate words with commas. Messages containing excluded words are skipped.",
+      "Separate words with commas. Excluded words suppress keyword-match notifications.",
     "group":
       "The bot creates a topic for each chat and copies new attachments there, except temporary and protected media. Vault encryption does not cover Telegram copies.",
     "picker": "Choose a group in the bot chat within five minutes.",
@@ -577,7 +586,7 @@ const EN = {
   "VAULT_ARCHIVE_RESET": "The list changed. Reload the entries.",
   "VAULT_ARCHIVE_LOADING": "Loading entries…",
   "VAULT_ARCHIVE_FAILED": "Could not load the entries.",
-  "VAULT_ARCHIVE_DATES": "Enter the dates in order.",
+  "VAULT_ARCHIVE_DATES": "The start date must not be later than the end date.",
   "VAULT_ARCHIVE_SAVED_ONLY":
     "Only retained events and attachments are counted, not all Telegram messages.",
   "VAULT_ARCHIVE_FAVORITE": "Saved as a favorite",
@@ -675,7 +684,7 @@ const EN = {
   "TRY_LATER": "Too many attempts. Try again later.",
   "PIN_INCORRECT": "Incorrect PIN.",
   "PIN_LENGTH": "Use a PIN with 6–12 digits.",
-  "REMOTE_MEDIA": "This attachment can be sent to Telegram.",
+  "REMOTE_MEDIA": "No saved copy. Telegram may still have the file.",
   "INVALID_DETAILS": "Check the details and try again.",
   "CHECK_TELEGRAM_FIRST": "Check your private chat with the bot first.",
   "MESSAGE_FORMS": { "one": "message", "other": "messages" },
@@ -1001,7 +1010,7 @@ const EN = {
   "CHATSETTINGS_TEMPLATE_2":
     '<button class="button danger" data-action="delete-chat">Delete conversation history</button>',
   "MEDIA_UNAVAILABLE": "Attachment unavailable.",
-  "REMOTE_FILE": "<p>This attachment can be sent to Telegram.</p>",
+  "REMOTE_FILE": "<p>No saved copy. Telegram may still have the file.</p>",
   "PREVIEWMEDIA_TEMPLATE":
     '<button class="button primary" data-action="send-media" data-id="{{0}}">{{1}}</button><button class="button" data-action="retry-media" data-id="{{2}}">Try saving again</button>',
   "RETRY_MEDIA_SAVE":

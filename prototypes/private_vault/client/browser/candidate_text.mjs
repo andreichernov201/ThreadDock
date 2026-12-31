@@ -8,7 +8,7 @@ const ru = {
   ERASE_FAILED: "Удаление не подтверждено. Откройте архив снова и проверьте состояние.",
   START_CAPTURE: "Включить архив",
   ACCOUNT_RETRY: "Откройте архив снова, чтобы проверить подключение.",
-  ACCOUNT_FAILED: "Не удалось открыть хранилище Telegram. Обновите Telegram и откройте архив снова. Ключи не заменены.",
+  ACCOUNT_FAILED: "Не удалось завершить операцию с архивом. Откройте архив снова, чтобы проверить состояние.",
   SCOPE: "Переписки для архива",
   SCOPE_HELP: "Проверьте ID чатов. Бот видит сообщения до шифрования и временно хранит их в зашифрованном виде на случай правок или удаления. Автор может запретить сохранение через /optout.",
   SCOPE_UNAVAILABLE: "Не удалось подтвердить выбранные переписки.",
@@ -43,11 +43,11 @@ const ru = {
   LOCK: "Закрыть архив",
   VERSIONS: "Версии сообщения",
   CLOSE: "Закрыть",
-  STARTING: "Проверяю вход…",
+  STARTING: "Проверка входа…",
   FROM_TELEGRAM: "Откройте архив заново из Telegram.",
   UNSUPPORTED: "В этом браузере нет доступа к ключам. Откройте приложение на другом устройстве.",
   PIN_NEEDED: "Введите PIN архива.",
-  PIN_FAILED: "PIN не принят. Проверьте его и повторите.",
+  PIN_FAILED: "Неверный PIN. Повторите ввод.",
   READY: "Архив открыт.",
   KEY_SETUP: "Создайте ключи на этом устройстве.",
   KEY_RESTORE: "Выберите зашифрованный файл и введите код.",
@@ -59,7 +59,7 @@ const ru = {
   SIGNED_OUT: "Сеанс завершён. Ключи удалены с этого устройства.",
   FORGET_FAILED: "Не удалось удалить ключи с этого устройства.",
   LOGOUT_FAILED: "Ключи удалены с устройства. Сервер не подтвердил выход.",
-  WORKING: "Проверяю ключи…",
+  WORKING: "Проверка ключей…",
   BACKUP_REQUIRED: "Устройство не сохранило ключи. Скачайте файл, сохраните код и подтвердите копию.",
   PENDING: "Не удалось проверить результат. Сохраните файл и код перед повторным входом.",
   BACKUP_READY: "Ключи готовы. Сохраните файл и код для переноса или восстановления.",
@@ -71,7 +71,7 @@ const ru = {
   RESTORE_FAILED: "Не удалось восстановить ключи. Проверьте файл и код.",
   CAPTURE_FAILED: "Не удалось изменить сохранение сообщений. Проверьте состояние архива.",
   MEDIA: "Вложение",
-  MEDIA_OPENING: "Открываю вложение…",
+  MEDIA_OPENING: "Открытие вложения…",
   MEDIA_FAILED: "Не удалось открыть вложение.",
 };
 
@@ -84,7 +84,7 @@ const en = {
   ERASE_FAILED: "Deletion was not confirmed. Reopen the archive to check its state.",
   START_CAPTURE: "Enable archive",
   ACCOUNT_RETRY: "Reopen your archive to check the connection.",
-  ACCOUNT_FAILED: "Telegram storage unavailable. Update Telegram and reopen the archive. Your keys have not been replaced.",
+  ACCOUNT_FAILED: "The archive operation did not complete. Reopen the archive to check its state.",
   SCOPE: "Chats to archive",
   SCOPE_HELP: "Review the exact chat IDs. The bot receives ordinary messages before encryption and retains encrypted context for edits and deletions. An author may exclude their messages using /optout.",
   SCOPE_UNAVAILABLE: "The selected chats could not be verified.",
@@ -123,7 +123,7 @@ const en = {
   FROM_TELEGRAM: "Reopen the archive from Telegram.",
   UNSUPPORTED: "This browser cannot open the keys. Open the app on another device.",
   PIN_NEEDED: "Enter your archive PIN.",
-  PIN_FAILED: "The PIN was not accepted. Check it and try again.",
+  PIN_FAILED: "Incorrect PIN. Try again.",
   READY: "The archive is open.",
   KEY_SETUP: "Create your keys on this device.",
   KEY_RESTORE: "Choose the encrypted file and enter the recovery code.",
@@ -152,6 +152,8 @@ const en = {
 };
 
 export function candidateText(locale, key) {
+  if (key === "MODE_UNCONFIRMED") return catalogs[locale].VAULT_MODE_UNCONFIRMED;
+  if (key === "MEDIA_RETRY") return catalogs[locale].RETRY;
   if (key === "ACCOUNT_SETUP") return catalogs[locale].VAULT_SETUP;
   return (locale === "en" ? en : ru)[key];
 }

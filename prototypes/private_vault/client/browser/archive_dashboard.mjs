@@ -416,6 +416,12 @@ export function dashboard(root, index, data, filter, apply, c, lang, note) {
     const names = new Map(
         [...chats].map((id) => [id, data.chats.get(id) || String(id)]),
     );
+    if (!current.total && !current.events && !prior.total && !prior.events) {
+        const blank = node("section", "view-state");
+        blank.append(node("h2", "", c.EMPTY_STATS_TITLE), node("p", "", c.EMPTY_STATS_HELP));
+        root.replaceChildren(controls(c, filter, names, apply, lang), node("p", "insight-note", note), blank);
+        return;
+    }
     const general = node("section", "statistics-section dashboard-section");
     general.dataset.statistics = "messages";
     function metric(label, n, before) {

@@ -57,7 +57,8 @@ export function accountSettings({ login, locale, accessLost, confirmOrdinary, mo
       const card = node("form", "panel setting-card");
       card.id = "vault-" + section;
       card.append(node("h2", "", title), node("p", "description", description));
-      const footer = node("div", "setting-footer"), submit = node("button", "button primary", c.SAVE);
+      const footer = node("div", "setting-footer"), submit = node("button", "button", c.SAVE);
+      submit.setAttribute("aria-label", `${c.SAVE}: ${title}`);
       const status = node("p", "setting-result");
       status.setAttribute("role", "status");
       footer.append(submit);
@@ -104,11 +105,11 @@ export function accountSettings({ login, locale, accessLost, confirmOrdinary, mo
     const prompt = node("dialog", "history-confirm");
     const allow = node("button", "button primary", ru ? "Включить обычный режим" : "Enable standard mode");
     const cancel = node("button", "button subtle", c.CANCEL);
-    const warning = ru
-      ? "Сервер сможет читать текст и сведения об обычных сообщениях на всех устройствах аккаунта. Копии хранятся в оперативной памяти до 15 минут. Вложения и ключи остаются в Vault."
-      : "The server can read ordinary message text and metadata across this account. Copies stay in memory for up to 15 minutes. Attachments and keys stay in Vault.";
-    prompt.append(node("h2", "", ru ? "Разрешить доступ к истории?" : "Allow history access?"),
-      node("p", "description", warning), cancel, allow);
+    const warning = c.VAULT_ACCOUNT_NOTE;
+    const promptTitle = node("h2", "", ru ? "Разрешить серверу читать историю?" : "Allow the server to read history?");
+    promptTitle.id = "history-confirm-title";
+    prompt.setAttribute("aria-labelledby", promptTitle.id);
+    prompt.append(promptTitle, node("p", "description", warning), cancel, allow);
     const result = node("p", "setting-result");
     result.setAttribute("role", "status");
     function describe(enabled) {
@@ -186,6 +187,7 @@ export function accountSettings({ login, locale, accessLost, confirmOrdinary, mo
         panel.footer.before(node("p", "description", c.VAULT_CONNECTED + value.group));
         panel.submit.className = "button subtle";
         panel.submit.textContent = t.disconnect;
+        panel.submit.setAttribute("aria-label", t.disconnect);
         return;
       }
       const picker = node("button", "button primary", c.CHOOSE_A_GROUP);
@@ -203,13 +205,14 @@ export function accountSettings({ login, locale, accessLost, confirmOrdinary, mo
         } finally { picker.disabled = false; }
       };
       const manual = node("details");
-      manual.append(node("summary", "description", t.groupId));
+      manual.append(node("summary", "description manual-group-control", ru ? "Ввести ID группы" : "Enter group ID"));
       panel.card.append(picker, panel.status, manual);
       const id = field(manual, t.groupId, "text");
       id.required = true;
       id.pattern = "-[1-9][0-9]{1,15}";
       manual.append(panel.footer);
       panel.submit.textContent = t.connect;
+      panel.submit.setAttribute("aria-label", t.connect);
       panel.submit.className = "button subtle";
     }
     renderGroup(state);

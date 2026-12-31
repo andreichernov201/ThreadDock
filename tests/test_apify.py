@@ -553,6 +553,28 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.calls)
         self.upstream.assert_not_awaited()
 
+    async def test_exhausted_budget_never_caches_partial_fallback(self):
+        edges = [
+            {"node": {"shortcode": code, "is_video": video}} for code, video in [("First", False), ("Second", True)]
+        ]
+        self.responses[EMBED] = _Response(
+            200, "text/html", embed({"shortcode": CODE, "edge_sidecar_to_children": {"count": 2, "edges": edges}})
+        )
+        self.limits.return_value = (200, 0, limits(5))
+        await self.submit(POST)
+        job = self.database.claim()
+
+        async def partial(_media, link, directory, *args, **kwargs):
+            (directory / "one.jpg").write_bytes(b"\xff\xd8\xff" + bytes(64))
+            return MediaBundle(directory, link.url, "Instagram", "", None, (Asset("one.jpg", "photo"),))
+
+        with patch("worker.server.LocalMedia.prepare", new=partial):
+            await self.app.queue._process(job)
+        self.limits.assert_awaited_once()
+        self.assertNotEqual(self.database.get_job(job.id)["status"], "done")
+        self.assertIsNone(self.database.get_cache(job.cache_key))
+        self.upstream.assert_not_awaited()
+
     async def test_failed_limits_or_exhaustion_fall_back(self):
         self.responses[EMBED] = _Response(200, "text/html", embed({"shortcode": CODE, "is_video": True}))
         self.limits.return_value = (200, 0, limits(5))
@@ -562,7 +584,12 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_rate_limit_stays_unpaid(self):
         self.responses[EMBED] = _Response(429, headers={"Retry-After": "120"})
-        await self.fallback()
+        await self.submit(REEL)
+        job = self.database.claim()
+        with patch("worker.server.LocalMedia.prepare", new=AsyncMock()) as normal:
+            await self.app.queue._process(job)
+        normal.assert_not_awaited()
+        self.assertEqual(self.database.get_job(job.id)["status"], "queued")
         self.upstream.assert_not_awaited()
 
     async def test_actor_timeout_is_not_replayed(self):
@@ -580,7 +607,7 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 CDN_VIDEO, 1000, destination=self.root / "bad.mp4", budget=SimpleNamespace(remaining=1000)
             )
         error = caught.exception
-        self.assertEqual((error.code, error.retryable, error.retry_after), ("source_rate_limited", False, 120))
+        self.assertEqual((error.code, error.retryable, error.retry_after), ("source_rate_limited", True, 120))
         self.assertFalse((self.root / "bad.mp4").exists())
         self.assertEqual([url for url, _ in self.calls], [CDN_VIDEO])
 

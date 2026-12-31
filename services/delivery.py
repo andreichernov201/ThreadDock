@@ -1,6 +1,7 @@
 """Telegram transport: scoped file_id cache and durable delivery checkpoints."""
 
 import asyncio
+import hashlib
 import logging
 import time
 from pathlib import Path
@@ -191,6 +192,12 @@ class TelegramDelivery:
         if not items:
             raise MediaError(T.text("SERVICES_DELIVERY_REQUESTED_MEDIA_MISSING"), code="no_asset")
         pieces = [items[index : index + 10] for index in range(0, len(items), 10)]
+        if len(items) > 1 or job.progress:
+            # Cache generations are immutable. Include boundaries, order and all part names.
+            manifest = (bundle.directory.name, job.mode, pieces)
+            digest = hashlib.sha256(repr(manifest).encode()).hexdigest()
+            if not self.database.bind_album(job.id, digest):
+                raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="album_changed")
         # Preflight before the first API request; a stale disk cache can be refetched safely.
         for piece in pieces[job.progress :]:
             for asset in piece:
@@ -222,6 +229,8 @@ class TelegramDelivery:
                         raise MediaError(T.text("SERVICES_DELIVERY_SEND_PERMISSION_REVOKED"), code="permission_revoked")
                     messages = await self._send_piece(job, bundle, piece, use_cache=False, caption=caption)
                 # Save checkpoint before cache writes: a crash must not replay an accepted album.
+                if len(messages) != len(piece):
+                    raise RuntimeError("Incomplete Telegram receipt")
                 self.database.delivered_piece(job.id, index, [message.message_id for message in messages])
                 outcome = "ok"
             except asyncio.CancelledError:

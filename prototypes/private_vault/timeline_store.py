@@ -256,16 +256,34 @@ class SQLiteCiphertextHistory:
         maximum = ACCOUNT_PAGE_RECORDS if erasure_scope is not None else PAGE_RECORDS
         if (after and not OPAQUE_ID.fullmatch(after)) or not 1 <= limit <= maximum:
             raise VaultAccessDenied("Invalid private timeline selection")
+        # Only the managed reader has authenticated live history. Older imports
+        # without an event clock remain stable in the opaque-ID tail.
+        cursor_time, cursor_position = 0, 0
+        managed = erasure_scope is not None
+        if after and managed:
+            anchor = self._db.execute(
+                """SELECT coalesce(h.changed_at,0),coalesce(h.position,0)
+                FROM private_vault_records_v2 r LEFT JOIN private_vault_live_history h
+                ON (h.vault_id,h.record_id)=(r.vault_id,r.record_id)
+                WHERE r.vault_id=? AND r.record_id=? AND r.key_epoch=?""",
+                (scope.vault_id, after, scope.key_epoch),
+            ).fetchone()
+            if anchor is None:
+                raise VaultAccessDenied("Timeline cursor no longer available")
+            cursor_time, cursor_position = anchor
         rows = self._db.execute(
             """SELECT r.record_id,r.consent_epoch,r.expires_at,r.author_tag,h.route_id,
                       CASE WHEN length(r.ciphertext)<=? THEN r.ciphertext END AS ciphertext
                FROM private_vault_records_v2 r JOIN private_vaults v ON v.vault_id=r.vault_id
                LEFT JOIN private_vault_live_history h ON (h.vault_id,h.record_id)=(r.vault_id,r.record_id)
                WHERE v.owner_id=? AND r.vault_id=? AND v.key_epoch=r.key_epoch AND r.key_epoch=?
-               AND r.recipient_fingerprint=? AND r.record_id>? AND r.author_tag IS NOT NULL
+               AND r.recipient_fingerprint=? AND r.author_tag IS NOT NULL
+               AND (?='' OR (CASE WHEN ? THEN -coalesce(h.changed_at,0) ELSE 0 END,
+                             CASE WHEN ? THEN -coalesce(h.position,0) ELSE 0 END,r.record_id) > (?,?,?))
                AND (r.expires_at IS NULL OR r.expires_at>?)
                AND (h.retained IS NULL OR h.retained=1)
-               ORDER BY r.record_id LIMIT ?""",
+               ORDER BY CASE WHEN ? THEN -coalesce(h.changed_at,0) ELSE 0 END,
+                        CASE WHEN ? THEN -coalesce(h.position,0) ELSE 0 END,r.record_id LIMIT ?""",
             (
                 MAX_RECORD_BYTES + HPKE_OVERHEAD,
                 scope.owner_id,
@@ -273,7 +291,14 @@ class SQLiteCiphertextHistory:
                 scope.key_epoch,
                 scope.fingerprint,
                 after,
+                managed,
+                managed,
+                -cursor_time,
+                -cursor_position,
+                after,
                 now,
+                managed,
+                managed,
                 limit + 1,
             ),
         )

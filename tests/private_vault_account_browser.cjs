@@ -124,7 +124,7 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     assert.ok(await audio.evaluate((node) => node.controls && node.paused));
     assert.ok(await other.locator("#vault-media").isHidden());
     await screenshot(other, "inline-audio");
-    assert.equal(await other.locator("#archive-vault-details .attachment-title").textContent(), "synthetic-private-placeholder.wav");
+    assert.equal(await other.locator("#archive-vault-details .attachment-title").textContent(), "Аудио");
     assert.equal(await other.locator("#archive-vault-details .media-attachment").count(), 0);
     await other.locator("#archive-vault-details .record-toolbar button").click();
     assert.ok(await audio.evaluate((node) => node.paused && !node.hasAttribute("src")));
@@ -148,6 +148,10 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     await missing.locator("#vault-status[data-result=failed]").waitFor();
     assert.ok(await missing.locator("#vault-create").isHidden());
     assert.ok(await missing.locator("#privacy-remove").isVisible());
+    await missing.locator("#privacy-remove").click();
+    await missing.locator("#privacy-dialog[open] #privacy-cancel").click();
+    await missing.locator("#privacy-remove").waitFor();
+    assert.ok(await missing.locator("#vault-open").isVisible());
     assert.equal(storage.size, 0);
   } finally {
     await browser.close();
@@ -552,6 +556,11 @@ test("the complete signed feed sorts retained rows by event time, not encrypted 
     await page.getByRole("button", { name: "Поиск", exact: true }).click();
     await page.locator("#global-search").fill("Scoped history");
     const rows = page.locator("#archive-vault-feed .event-text");
+    await rows.first().waitFor({timeout:30000});
+    assert.ok(await rows.count() <= 64);
+    for (let i=64; i<count; i+=64) {
+      await page.locator("#vault-feed-extend").click({timeout:30000});
+    }
     await rows.nth(count - 1).waitFor({ timeout: count === 788 ? 90000 : 30000 });
     assert.equal(await rows.count(), count);
     const expected = Array.from({ length: count }, (_, index) => "Scoped history " + String(count - 1 - index).padStart(3, "0"));

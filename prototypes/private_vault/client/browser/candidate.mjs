@@ -22,7 +22,7 @@ function mountCandidate(root) {
   let locale = (globalThis.navigator.language || "").startsWith("ru") ? "ru" : "en";
   let login, vault, operation, recoveryURL, expiry;
   let confirmation, renderedScope, initialMode;
-  let pin = false, ended = false;
+  let pin = false, ended = false, unavailable = false;
   const text = (key) => candidateText(locale, key);
   const media = candidateMedia(el("vault-media"), text, accessLost);
   const privacy = account ? mountPrivacy(el, {
@@ -178,7 +178,7 @@ function mountCandidate(root) {
     }
     el("vault-erase").hidden = !account || !available || pin || phase !== "ready";
     el("vault-erase").disabled = busy;
-    const unavailable = phase === "closed" && state?.recipients && el("vault-status").dataset.result === "failed";
+    if (phase !== "closed") unavailable = false;
     privacy?.render(available && !pin ? (unavailable ? "unavailable" : phase) : null, busy);
     pinPanel?.render(available && !pin && phase === "ready", busy);
     el("vault-settings").hidden = !available || pin || phase !== "ready";
@@ -264,6 +264,7 @@ function mountCandidate(root) {
       } else if (error instanceof VaultHTTPError && error.status === 429) {
         report("waiting", "WAIT_AND_RETRY");
       } else {
+        unavailable = Boolean(vault?.status().recipients && vault.status().phase === "closed");
         report("failed", failure);
       }
     } finally {
@@ -366,7 +367,16 @@ function mountCandidate(root) {
       }
       await vault.changeCapture(true, Number(el("vault-retention").value), scope);
       signal.throwIfAborted();
-      await saveReadingMode(login.session, ordinary, () => vault.confirmOrdinary(), signal);
+      try {
+        await saveReadingMode(login.session, ordinary, () => vault.confirmOrdinary(), signal);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof VaultHTTPError && [401, 403, 423].includes(error.status)) throw error;
+        await showTimeline(signal);
+        timeline.openSettings();
+        report("failed", "MODE_UNCONFIRMED");
+        return;
+      }
       signal.throwIfAborted();
       await showTimeline(signal);
       report("ready", "READY");

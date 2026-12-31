@@ -89,6 +89,14 @@ class FFmpegIntegrationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         )
         return path
 
+    async def test_public_faststart_copies_packets_without_reencoding(self):
+        source = self.video_fixture("public.mp4", extra=("-movflags", "+faststart"))
+        self.tools.public_original = True
+        self.tools.ffmpeg = AsyncMock(wraps=self.tools.ffmpeg)
+        asset, _ = await self.tools.compatible_video(source, self.root)
+        self.assertIn("copy", self.tools.ffmpeg.call_args.args[0])
+        self.assertEqual(source.read_bytes(), asset.path(self.root).read_bytes())
+
     async def test_faststart_mp4_is_verified_and_passed_through(self):
         source = self.video_fixture("fast.mp4", extra=("-movflags", "+faststart"))
         self.tools.probe = AsyncMock(wraps=self.tools.probe)
@@ -242,6 +250,16 @@ class FFmpegIntegrationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.tools.ffmpeg.assert_awaited_once()
         self.assertIn("null", self.tools.ffmpeg.call_args.args[0])
         self.assertFalse((self.root / "video.mp4").exists())
+
+    async def test_damaged_public_faststart_is_rejected(self):
+        self.tools.public_original = True
+        source = self.video_fixture("broken.mp4", extra=("-movflags", "+faststart"))
+        raw = source.read_bytes()
+        for payload in (raw[:-4000] + bytes(4000), raw[:-2000]):
+            source.write_bytes(payload)
+            with self.assertRaises(MediaError):
+                await self.tools.compatible_video(source, self.root)
+            self.assertFalse((self.root / "video.mp4").exists())
 
     async def test_truncated_mp4_is_rejected_and_partial_output_is_removed(self):
         source = self.video_fixture("truncated.mp4", extra=("-movflags", "+faststart"))

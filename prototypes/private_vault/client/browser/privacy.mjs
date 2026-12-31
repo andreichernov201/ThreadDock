@@ -34,9 +34,11 @@ export function mountPrivacy(el, { run, accessLost, login, state, locale, end, r
   };
   const chats = button("chats"), remove = button("remove"), approve = button("approve"), cancel = button("cancel");
   const list = document.createElement("section"), dialog = document.createElement("dialog");
-  const warning = document.createElement("p");
+  const warning = document.createElement("p"), dialogTitle = document.createElement("h2");
+  dialogTitle.id = "privacy-dialog-title";
   dialog.id = "privacy-dialog";
-  dialog.append(warning, cancel, approve);
+  dialog.setAttribute("aria-labelledby", dialogTitle.id);
+  dialog.append(dialogTitle, warning, cancel, approve);
   const preferences = document.createElement("section");
   preferences.className = "panel setting-card";
   const actions = accountSettings({ login, locale, accessLost, confirmOrdinary, modeChanged });
@@ -72,7 +74,8 @@ export function mountPrivacy(el, { run, accessLost, login, state, locale, end, r
   footer.append(el("vault-erase"), remove);
   panel.append(chats, list);
   el("account-controls").className = "vault-options-grid";
-  el("account-controls").append(actions.fields, actions.group, preferences, management, dialog);
+  el("account-controls").append(actions.fields, actions.group, preferences, management);
+  el("account-controls").after(dialog);
   let token;
   const t = () => words[locale()];
   function request(action, fields, signal) {
@@ -104,7 +107,6 @@ export function mountPrivacy(el, { run, accessLost, login, state, locale, end, r
     const plan = await request("prepare", {}, signal);
     signal.throwIfAborted();
     token = plan.confirmation;
-    report("ready", "READY");
     dialog.showModal();
   }, "ERASE_FAILED");
   cancel.onclick = () => dialog.close();
@@ -167,6 +169,7 @@ export function mountPrivacy(el, { run, accessLost, login, state, locale, end, r
       remove.hidden = !["ready", "empty", "unavailable"].includes(phase);
       el("account-controls").hidden = remove.hidden;
       chats.disabled = remove.disabled = approve.disabled = busy;
+      dialogTitle.textContent = t().remove;
       for (const [node, key] of [[chats,"chats"], [remove,"remove"], [approve,"approve"], [cancel,"cancel"], [warning,"warning"]]) {
         node.textContent = t()[key];
       }

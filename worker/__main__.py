@@ -93,7 +93,7 @@ async def main(args, *, diagnostics=False):
     os.umask(0o077)
     async with AsyncExitStack() as stack:
         if speed := getattr(args, "render_mbps", 0):
-            if args.offline or args.authorized or settings.profile or not settings.apify_enabled:
+            if args.offline or args.authorized or settings.profile:
                 raise ValueError("Nodes require the isolated public source profile")
             from services.render_nodes import RenderNodes
 

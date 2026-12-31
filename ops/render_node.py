@@ -81,6 +81,8 @@ def render(directory, bitrate, bounds, limit):
             "-xerror",
             "-threads",
             "3",
+            "-hwaccel",
+            "cuda",
             "-max_pixels",
             "80000000",
             "-protocol_whitelist",
@@ -120,7 +122,7 @@ def render(directory, bitrate, bounds, limit):
             "-c:a",
             "copy",
             "-fs",
-            str(limit),
+            str(limit + 1),
             "-movflags",
             "+faststart",
             "output.mp4",
@@ -128,7 +130,7 @@ def render(directory, bitrate, bounds, limit):
     )
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as job:
         try:
-            deadline = time.monotonic() + 55
+            deadline = time.monotonic() + 55 + limit / 1_000_000
             sample = time.monotonic() + 3
             while job.poll() is None:
                 if time.monotonic() > deadline:
@@ -144,15 +146,98 @@ def render(directory, bitrate, bounds, limit):
                 job.kill()
 
 
+def fetch(reader, writer, size):
+    # Only the public worker package and dependencies are installed here.
+    root = "/usr/local/lib/threaddock-public"
+    if not 0 < size <= 8192 or not Path(root, "worker/public_node.py").is_file() or not available():
+        writer.write(b"-")
+        writer.flush()
+        return
+    writer.write(b"+")
+    writer.flush()
+    payload = reader.read(size)
+    if len(payload) != size:
+        return
+    args = [
+        "/usr/bin/bwrap",
+        "--unshare-all",
+        "--share-net",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib",
+        "/lib64",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--setenv",
+        "PATH",
+        root + "/venv/bin:/usr/bin",
+        "--chdir",
+        "/tmp",
+    ]
+    for path in (
+        "/etc/resolv.conf",
+        "/etc/ssl/certs",
+        "/etc/ca-certificates",
+        "/sys/module/nvidia",
+        "/sys/module/nvidia_uvm",
+    ):
+        if Path(path).exists():
+            args.extend(["--ro-bind", path, path])
+    for gpu in GPU:
+        args.extend(["--dev-bind", "/dev/" + gpu, "/dev/" + gpu])
+    args.extend(
+        [
+            root + "/venv/bin/python",
+            "-I",
+            "-B",
+            "-c",
+            "import sys; sys.path.insert(0,'/usr/local/lib/threaddock-public'); from worker.public_node import main; main()",
+        ]
+    )
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=writer, stderr=subprocess.DEVNULL) as job:
+        try:
+            job.stdin.write(payload)
+            job.stdin.close()
+            deadline = time.monotonic() + 1800
+            while job.poll() is None:
+                if time.monotonic() >= deadline:
+                    return
+                try:
+                    job.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    if not available(encoding=True):
+                        return
+        finally:
+            if job.poll() is None:
+                job.kill()
+
+
 def serve(reader, writer):
     header = reader.read(HEADER.size)
     if len(header) != HEADER.size:
         return
     magic, size, limit, rate, w, h, fps = HEADER.unpack(header)
+    if magic == b"TDF1":
+        return fetch(reader, writer, size)
     if (
         magic != b"TDR1"
-        or not 0 < size <= 256 * 1024**2
-        or not 0 < limit <= 49_000_000
+        or not 0 < size <= 2_000_000_000
+        or not 0 < limit <= 2_000_000_000
         or not 80000 <= rate <= 12_000_000
         or (w, h, fps) not in BOUNDS
         or not available()

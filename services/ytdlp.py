@@ -58,7 +58,12 @@ def preferred_format(
     # Prefer one compatible download for Reels, but keep YouTube's separate
     # HD video when its progressive rendition is of lower quality.
     preferred = f"{split}/{direct}" if link.platform == "YouTube" else f"{direct}/{split}"
-    return f"{preferred}/{generic}"
+
+    # Select a fitting HD pair before a lower-resolution progressive file.
+    def full(fmt):
+        return fmt.replace(HD, "[width>=?1080][height>=1080][width<=?1920][height<=1920]")
+
+    return f"{full(preferred)}/{preferred}/{generic}"
 
 
 def build_command(

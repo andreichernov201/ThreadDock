@@ -36,12 +36,21 @@ function clock(className, stamp, formatter) {
   return node;
 }
 
-function labeledDate(label) {
+function labeledDate(label, lang, placeholder) {
   const node = element("label", "field", label);
   const input = element("input");
   input.type = "date";
-  node.append(input);
-  return { node, input };
+  const wrap = element("span", "stats-date-field"), display = element("span");
+  display.setAttribute("aria-hidden", "true");
+  input.lang = lang;
+  const sync = () => {
+    display.textContent = input.value ? new Date(input.value + "T00:00:00").toLocaleDateString(lang) : placeholder;
+  };
+  sync();
+  input.addEventListener("input", sync);
+  wrap.append(input, display);
+  node.append(wrap);
+  return { node, input, sync };
 }
 
 function initials(value) {
@@ -178,10 +187,10 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     search.placeholder = c.SEARCH_YOUR_ARCHIVE;
     search.setAttribute("aria-label", c.SEARCH_YOUR_ARCHIVE);
     chats.setAttribute("aria-label", c.CONVERSATION);
-    from = labeledDate(c.STATS_FROM);
-    to = labeledDate(c.STATS_TO);
+    from = labeledDate(c.STATS_FROM, locale(), c.CHOOSE_DATE);
+    to = labeledDate(c.STATS_TO, locale(), c.CHOOSE_DATE);
     const clear = button(c.FEED_CLEAR_DATES, "button subtle");
-    clear.onclick = () => { from.input.value = to.input.value = ""; changedSearch(); };
+    clear.onclick = () => { from.input.value = to.input.value = ""; from.sync(); to.sync(); changedSearch(); };
     dateForm.replaceChildren(from.node, to.node, clear);
     for (const input of [from.input, to.input]) input.addEventListener("input", changedSearch);
     chats.addEventListener("input", changedChat);
@@ -217,6 +226,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   }
 
   function changedSearch() {
+    feedLimit = 64;
     if (request?.kind === "search") stopScan();
     activeSearch = "";
     searchDone = false;
@@ -290,14 +300,36 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     });
   }
 
+  let feedLimit = 64;
+  let feedKey, feedData;
+  const extend = button("", "button subtle");
+  extend.id = "vault-feed-extend";
+  extend.onclick = () => {
+    feedLimit += 64;
+    showFeed(currentData());
+  };
+  const observer = new IntersectionObserver(entries => {
+    if (model && active === "feed" && extend.isConnected && entries.some(e => e.isIntersecting)) extend.click();
+  }, { rootMargin: "320px 0px" });
+
   function showFeed(data) {
+    const keyNow = JSON.stringify([mode, chat, search.value, from.input.value, to.input.value, feedLimit, Boolean(request)]);
+    if (feed.childElementCount && feedData === data && feedKey === keyNow) return;
+    const anchor = feedData && feedKey === keyNow && window.scrollY > 0
+      ? Array.from(feed.querySelectorAll(".event-entry")).find(node => node.getBoundingClientRect().bottom > 0)
+      : null;
+    const before = anchor?.getBoundingClientRect().top;
+    feedKey = keyNow;
+    feedData = data;
+    let replacement;
+    observer.disconnect();
     const c = copy();
     const rows = filtered(data);
     let day, group;
     const list = document.createDocumentFragment();
     const now = Date.now() / 1000;
     const today = calendarKey(now), yesterday = calendarKey(now - 86400);
-    for (const row of rows) {
+    for (const row of rows.slice(0, feedLimit)) {
       const key = calendarKey(row.occurred_at);
       if (key !== day) {
         day = key;
@@ -307,7 +339,10 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
         group = element("div", "feed-day");
         list.append(group);
       }
-      group.append(eventCard(row));
+      const card = eventCard(row);
+      card.eventKey = row.id;
+      if (anchor && anchor.eventKey === row.id) replacement = card;
+      group.append(card);
     }
     if (!rows.length && !request) {
       const blank = empty(search.value && (more || later) && !archiveComplete && !searchDone
@@ -316,7 +351,13 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       blank.dataset.emptyFeed = "";
       list.append(blank);
     }
+    if (rows.length > feedLimit) {
+      extend.textContent = c.LOAD_MORE;
+      list.append(extend);
+    }
     feed.replaceChildren(list);
+    if (replacement) window.scrollBy(0, replacement.getBoundingClientRect().top - before);
+    if (rows.length > feedLimit) observer.observe(extend);
   }
 
   function empty(label, description) {
@@ -328,7 +369,10 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
 
   function play(version, index, filename, inline) {
     const view = model;
-    if (view?.canPlay(version.id, index)) media.open((signal) => view.media(version.id, index, signal), filename, inline);
+    if (view?.canPlay(version.id, index)) media.open((signal) => {
+      const load = () => view.media(version.id, index, signal);
+      return previews ? previews.foreground(load) : load();
+    }, filename, inline);
   }
 
   function showGallery(data) {
@@ -339,6 +383,12 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       const preview = button(filename, "media-preview", mediaIcons[kind] ?? kind);
       preview.setAttribute("aria-label", filename);
       preview.dataset.kind = kind;
+      if (["video", "live_photo", "animation", "video_note"].includes(kind)) {
+        const mark = element("span", "media-preview-play");
+        mark.setAttribute("aria-hidden", "true");
+        mark.append(archiveIcon("play"));
+        preview.append(mark);
+      }
       preview.disabled = !available;
       preview.onclick = () => play(version, index, filename);
       const info = element("div", "media-info");
@@ -353,7 +403,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
         const view = model;
         previews.add(preview, attachment, signal => view.media(version.id, index, signal));
       }
-      if (ephemeral || (available && protectedMedia)) info.append(element("span", "badge media-tag", c.EVENT_NAMES.view_once));
+      if (ephemeral || protectedMedia) info.append(element("span", "badge media-tag", c.EVENT_NAMES.view_once));
       card.append(preview, info);
       return card;
     });
@@ -433,7 +483,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
         if (id && model.canPlay(version.id, index)) shown.add(id);
         const label = c.ATTACHMENT_TYPES[kind] ?? c.ATTACHMENT;
         if (index === inline && version.media.length === 1) {
-          parent.append(element("strong", "attachment-title", filename || label));
+          parent.append(element("strong", "attachment-title", label));
           return;
         }
         const item = button(filename || label, "media-attachment", mediaIcons[kind] ?? kind);
@@ -525,7 +575,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       target.append(action);
     };
     if (active === "feed") {
-      addAction(c.FILTERS, "filter", () => { filtersOpen = !filtersOpen; render(); }, filtersOpen);
+      addAction(c.FILTERS, "filter", () => { filtersOpen = !filtersOpen; render(); actions.firstElementChild?.focus({preventScroll:true}); }, filtersOpen);
       addAction(c.SEARCH, "search", () => { searchOpen = !searchOpen; render(); if (searchOpen) search.focus(); }, searchOpen);
     }
     // Keep the original two feed controls. Extra actions remain available
@@ -573,9 +623,9 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       ? c.VAULT_ARCHIVE_SEARCH_CONTINUE : c.VAULT_ARCHIVE_SEARCH_ALL;
     const invalid = from.input.value && to.input.value && from.input.value > to.input.value;
     if (active === "feed") {
-      if (invalid) feed.replaceChildren(empty(c.VAULT_ARCHIVE_DATES));
+      if (invalid) { feedData = undefined; feed.replaceChildren(empty(c.VAULT_ARCHIVE_DATES)); }
       else showFeed(data);
-    } else feed.replaceChildren();
+    } else { observer.disconnect(); feedData = undefined; feed.replaceChildren(); }
     if (active !== "gallery" || galleryData !== data) {
       previews?.clear();
       previews = galleryData = undefined;
@@ -644,6 +694,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
 
   function advance() {
     if (!model.nextWindow()) return false;
+    feedLimit = 64;
     projection = undefined;
     closeDetails();
     media.close();
@@ -764,6 +815,9 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   });
 
   function hide() {
+    observer.disconnect();
+    feedData = feedKey = undefined;
+    feedLimit = 64;
     previews?.clear();
     previews = undefined;
     stopScan();

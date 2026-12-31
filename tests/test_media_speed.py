@@ -61,6 +61,25 @@ class SpeedTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(a.directory, b.directory)
         self.assertFalse(a.video.path(a.directory).samefile(b.video.path(b.directory)))
 
+    def test_select_fit_at_equal_resolution(self):
+        variants = [
+            {
+                "CodecType": "h264",
+                "FPS": 30,
+                "Bitrate": size // 8,
+                "PlayAddr": {
+                    "Width": 1920,
+                    "Height": 1080,
+                    "DataSize": size,
+                    "UrlList": [f"https://v.tiktokcdn.com/{size}"],
+                },
+            }
+            for size in (60000000, 37500000)
+        ]
+        data = {"id": "123", "video": {"bitrateInfo": variants}}
+        _, urls = parse_video_page('<script id="SIGI_STATE">' + json.dumps(data) + "</script>", "123")
+        self.assertTrue(urls[0].endswith("/37500000"))
+
     async def test_player_only_on_failure_and_preserve_resolution(self):
         def variant(kind, width, rate):
             return {

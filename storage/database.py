@@ -155,6 +155,7 @@ class Database(BusinessDedup, ReplyStore):
                 self.connection.execute("ALTER TABLE jobs ADD COLUMN requested_at REAL NOT NULL DEFAULT 0")
                 self.connection.execute("UPDATE jobs SET requested_at=created_at")
         for name, definition in (
+            ("delivery_manifest", "TEXT NOT NULL DEFAULT ''"),
             ("active_elapsed", "REAL NOT NULL DEFAULT 0"),
             ("active_since", "REAL NOT NULL DEFAULT 0"),
             ("render_options", "TEXT NOT NULL DEFAULT '{}'"),
@@ -640,6 +641,18 @@ class Database(BusinessDedup, ReplyStore):
                 )
                 self._business_transition(identifier, "cancelled")
         return ids
+
+    def bind_album(self, job_id: int, digest: str) -> bool:
+        # Bind before the first send. Never silently resume against a new generation.
+        with self.connection as db:
+            return (
+                db.execute(
+                    """UPDATE jobs SET delivery_manifest=? WHERE id=? AND
+                (delivery_manifest=? OR (delivery_manifest='' AND progress=0))""",
+                    (digest, job_id, digest),
+                ).rowcount
+                == 1
+            )
 
     def delivered_piece(self, job_id: int, piece: int, message_ids: list[int]) -> None:
         with self.connection:

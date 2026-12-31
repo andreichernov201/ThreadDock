@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import io
+import json
 import socket
 import tempfile
 import unittest
@@ -7,10 +9,13 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from core.models import Asset, MediaBundle
 from ops import render_node
+from services.links import normalize_url
 from services.media import MediaTools
 from services.quality import MediaInfo, Strategy, plan_quality
 from services.render_nodes import HEADER, SIZE, RenderNodes
+from worker.public_node import prepare
 from worker.settings import WorkerSettings
 
 
@@ -34,6 +39,36 @@ class NodeTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(writer.close)
         return reader, writer
 
+    async def test_public_node_roundtrip_and_private_exclusion(self):
+        reader, writer = await self.connect()
+        link = normalize_url("https://www.tiktok.com/@sample/video/1234567890123456789")
+        params = dict(url=link.url, photo_seconds=3, live_limit=0, prefer_tiktok_page=False)
+        settings = WorkerSettings()
+        for private, request in [
+            (replace(settings, profile="private"), params),
+            (settings, {**params, "url": link.url + "?share=123"}),
+            (settings, {**params, "secret": True}),
+        ]:
+            self.assertIsNone(await self.pool.fetch(link, self.root, private, request))
+        job = asyncio.create_task(self.pool.fetch(link, self.root, settings, params))
+        magic, size, *_ = HEADER.unpack(await asyncio.wait_for(reader.readexactly(HEADER.size), 2))
+        self.assertEqual(magic, b"TDF1")
+        writer.write(b"+")
+        data = await reader.readexactly(size)
+        node = self.root / "node"
+        node.mkdir()
+        (node / "clip.mp4").write_bytes(self.source.read_bytes())
+        stub = MediaBundle(node, link.url, link.platform, "", Asset("clip.mp4", "video", 3, 1280, 720))
+        with patch("worker.server.LocalMedia.prepare", new=AsyncMock(return_value=stub)):
+            body, paths = await prepare(data, node)
+        header = json.dumps(body).encode()
+        writer.write(SIZE.pack(len(header)) + header)
+        for path in paths:
+            raw = path.read_bytes()
+            writer.write(raw + hashlib.sha256(raw).digest())
+        bundle = await job
+        self.assertEqual(bundle.video.path(self.root).read_bytes(), self.source.read_bytes())
+
     async def test_unavailable_slow_or_compatible_never_offered(self):
         self.assertIsNone(MediaTools(WorkerSettings()).render_nodes)
         self.assertFalse(await self.pool.render(self.source, self.target, self.info, self.plan, 49_000_000))
@@ -43,6 +78,21 @@ class NodeTests(unittest.IsolatedAsyncioTestCase):
                 self.pool.mbps = 1
             self.assertFalse(await self.pool.render(self.source, self.target, self.info, plan, 49_000_000))
         self.assertFalse(self.target.exists())
+
+    async def test_busy_or_silent_peer_does_not_hide_next_worker(self):
+        for busy in (True, False):
+            first, unavailable = await self.connect()
+            second, available = await self.connect()
+            job = asyncio.create_task(self.pool.render(self.source, self.target, self.info, self.plan, 49000000))
+            await first.readexactly(HEADER.size)
+            if busy:
+                unavailable.write(b"-")
+            await asyncio.wait_for(second.readexactly(HEADER.size), 1)
+            available.write(b"+" + SIZE.pack(3) + b"new")
+            self.assertTrue(await job)
+            self.assertEqual(self.target.read_bytes(), b"new")
+            available.close()
+            unavailable.close()
 
     async def test_disconnect_and_invalid_output_fall_back_to_original(self):
         for result in (b"", SIZE.pack(3) + b"bad"):

@@ -121,15 +121,22 @@ def page_records(
 ) -> tuple[list[dict], str | None]:
     if len(rows) > limit + 1:
         raise VaultAccessDenied("Private timeline rows exceed the requested page")
+    seen = {after}
     previous = after
     for row in rows:
         ref = row.ref
-        if (ref.vault_id, ref.key_epoch, ref.recipient_fingerprint) != (
-            scope.vault_id,
-            scope.key_epoch,
-            scope.fingerprint,
-        ) or ref.record_id <= previous:
+        if (
+            (ref.vault_id, ref.key_epoch, ref.recipient_fingerprint)
+            != (
+                scope.vault_id,
+                scope.key_epoch,
+                scope.fingerprint,
+            )
+            or ref.record_id in seen
+            or (scope.witness is None and ref.record_id <= previous)
+        ):
             raise VaultAccessDenied("Private timeline records are outside the current view")
+        seen.add(ref.record_id)
         previous = ref.record_id
 
     encoded = []

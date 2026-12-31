@@ -72,8 +72,9 @@ class RemoteMedia:
         for offset in range(len(self.sockets)):
             path = self.sockets[(start + offset) % len(self.sockets)]
             try:
-                return await connect(path, attempt, self.profile)
-            except (ConnectionRefusedError, FileNotFoundError):
+                async with asyncio.timeout(0.5 if offset + 1 < len(self.sockets) else wire.IDLE):
+                    return await connect(path, attempt, self.profile)
+            except (ConnectionRefusedError, FileNotFoundError, TimeoutError):
                 if offset + 1 == len(self.sockets):
                     raise
         raise ConnectionError
@@ -95,7 +96,7 @@ class RemoteMedia:
         return client
 
     @asynccontextmanager
-    async def _request(self, op: str, request: dict, source: Path | None = None, *, reserve=None):
+    async def _request(self, op: str, request: dict, source: Path | None = None, *, reserve=None, manifest=None):
         if (self.profile == wire.OFFLINE and op != "preview") or (
             (self.profile == wire.OFFLINE_CHAT) != (op in wire.CHAT_OPERATIONS)
         ):
@@ -131,6 +132,14 @@ class RemoteMedia:
                         _, kind, body = await wire.receive(reader, attempt)
                         if kind == "heartbeat":
                             wire.fields(body)
+                            continue
+                        if kind == "manifest":
+                            wire.fields(body, "kinds")
+                            kinds = body["kinds"]
+                            wire.check(reserve is not None and manifest is not None and not manifest)
+                            wire.check(type(kinds) is list and 0 < len(kinds) <= self.limits["max_photos"])
+                            wire.check(all(k in ("Image", "Video") for k in kinds))
+                            manifest.extend("video" if k == "Video" else "photo" for k in kinds)
                             continue
                         if kind == "reserve":
                             wire.check(reserve is not None and request.get("apify") is True)
@@ -202,6 +211,7 @@ class RemoteMedia:
         render: RenderOptions,
         prefer_tiktok_page: bool,
         reserve=None,
+        manifest=None,
     ) -> MediaBundle:
         params = {
             "url": link.url,
@@ -213,7 +223,9 @@ class RemoteMedia:
             params["apify"] = True
         if not self.profile and self.public_prepare_source_bytes > self.limits["max_download_bytes"]:
             params["source_limit_bytes"] = self.public_prepare_source_bytes
-        async with self._request("prepare", params, **({"reserve": reserve} if reserve else {})) as (reader, body):
+        async with self._request(
+            "prepare", params, **({"reserve": reserve, "manifest": manifest} if reserve else {})
+        ) as (reader, body):
             bundle, files = wire.decode_bundle(body, self.limits, link, directory)
             for path, size in files:
                 await wire.receive_file(reader, path, size, output=True)

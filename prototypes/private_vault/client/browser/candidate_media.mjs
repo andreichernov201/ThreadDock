@@ -90,6 +90,12 @@ export function candidateMedia(root, text, accessLost) {
         accessLost();
       } else {
         status.textContent = text("MEDIA_FAILED");
+        const retry = document.createElement("button");
+        retry.className = "button subtle";
+        retry.type = "button";
+        retry.textContent = text("MEDIA_RETRY");
+        retry.onclick = () => open(load, filename, inline);
+        status.append(" ", retry);
       }
     }
   }
@@ -139,7 +145,7 @@ export function galleryPreviews(pace, accessLost, ordinary = false) {
   // Retain only scaled frames from the current gallery. Never cache source files.
   const recent = new Map();
   const maxBytes = (ordinary ? 20 : 10) * 1024 * 1024;
-  let bytes = 0, closed = false;
+  let bytes = 0, closed = false, paused = 0;
   function take(node) {
     const canvas = recent.get(node);
     if (canvas) {
@@ -162,7 +168,7 @@ export function galleryPreviews(pace, accessLost, ordinary = false) {
   const waiting = new Map(), active = new Map(), loaders = new WeakMap();
   const visible = new Set();
   function pump() {
-    while (!closed && active.size < 1 && waiting.size) {
+    while (!paused && !closed && active.size < 1 && waiting.size) {
       const [node, load] = waiting.entries().next().value;
       waiting.delete(node);
       const controller = new AbortController();
@@ -206,6 +212,12 @@ export function galleryPreviews(pace, accessLost, ordinary = false) {
     pump();
   }, { rootMargin: ordinary ? "240px 0px" : "120px 0px" });
   return {
+    async foreground(load) {
+      paused++;
+      for (const controller of active.values()) controller.abort();
+      try { return await load(); }
+      finally { paused--; pump(); }
+    },
     add(node, item, load) {
       if (!["image", "video"].includes(playableAttachmentKind(item.mime_type))) return;
       loaders.set(node, load);

@@ -147,7 +147,6 @@ def parse_entries(
 def reject_source_throttle(response) -> None:
     if response.status in {429, 503}:
         error = response_error(response.status, response.headers)
-        error.retryable = False
         raise error
 
 
@@ -289,14 +288,12 @@ class Apify:
         except (aiohttp.ClientError, TimeoutError):
             raise failure() from None
 
-    async def preflight(self, link):
-        with media_stage("instagram_apify_public_check", "Instagram"):
-            verified = await self.verify_public(link)
+    async def limits(self):
         async with asyncio.timeout(5):
             payload = await self.exchange("LIMITS")
         if len(payload) != LIMITS.size:
             raise failure()
-        return verified, LIMITS.unpack(payload)
+        return LIMITS.unpack(payload)
 
     async def prepare(self, link: VideoLink, directory: Path, render: RenderOptions, verified) -> MediaBundle:
         with media_stage("instagram_apify", "Instagram"):
@@ -309,6 +306,7 @@ class Apify:
             # Only verified public posts enter this branch. Other tools, including
             # archive previews, authenticated downloads and uploads, get no node.
             tools = MediaTools(settings)
+            tools.public_original = True
             tools.render_nodes = getattr(settings, "render_nodes", None)
             gallery = GalleryAdapter(settings, self.http, tools)
             return await gallery.render_entries(link, directory, entries, fetch=self.download)

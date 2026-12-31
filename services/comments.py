@@ -54,7 +54,6 @@ def media_caption(bundle: MediaBundle, mode: DeliveryMode) -> str:
         and bundle.platform == "TikTok"
         and bundle.motion_pending
         and bundle.originals
-        and bundle.audio
         and bundle.video is None
         and not bundle.story
     ):

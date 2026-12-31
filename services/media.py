@@ -245,6 +245,7 @@ def video_estimate(info: MediaInfo, *, transcode: bool) -> Estimate:
 
 class MediaTools:
     def __init__(self, settings: Settings, *, strategy: Strategy = Strategy.BALANCED):
+        self.public_original = False
         self.render_nodes = None
         self.strategy = strategy
         self.settings = settings
@@ -289,7 +290,7 @@ class MediaTools:
     ) -> None:
         stage = "ffmpeg"
         if arguments[-2:] == ["null", "-"]:
-            stage = "decode"
+            stage = "verify_packets" if "-c" in arguments and "copy" in arguments else "decode"
         elif "-c:v" in arguments:
             stage = (
                 "remux"
@@ -538,7 +539,28 @@ class MediaTools:
             and not source.is_symlink()
             and _faststart_mp4(source, source_size)
         ):
-            await self._verify_decode(source, directory, info, video=True, audio=bool(info.audio_codec))
+            if self.public_original and info.duration > 0 and 0 < info.frame_rate <= 120 and not info.hdr:
+                with media_stage("verify_packets", "public"):
+                    await self.ffmpeg(
+                        [
+                            *STRICT_DECODE,
+                            *LOCAL_INPUT,
+                            "-i",
+                            str(source),
+                            *VIDEO_MAP,
+                            "-c",
+                            "copy",
+                            "-bsf:v",
+                            "h264_mp4toannexb",
+                            "-f",
+                            "null",
+                            "-",
+                        ],
+                        directory,
+                        estimate=video_estimate(info, transcode=False),
+                    )
+            else:
+                await self._verify_decode(source, directory, info, video=True, audio=bool(info.audio_codec))
             decoded = True
             try:
                 if source != target:

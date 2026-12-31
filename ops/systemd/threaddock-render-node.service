@@ -11,14 +11,14 @@ User=threaddock-render
 Group=threaddock-render
 ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/threaddock-render-node.py --connect
 Restart=always
-RestartSec=10s
+RestartSec=2s
 TimeoutStopSec=8s
 UMask=0077
 Nice=15
 CPUWeight=10
 CPUQuota=300%
 IOWeight=10
-MemoryMax=1536M
+MemoryMax=2304M
 MemorySwapMax=0
 TasksMax=128
 NoNewPrivileges=yes
@@ -40,7 +40,7 @@ LimitCORE=0
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 InaccessiblePaths=-/opt/threaddock -/var/backups -/run/credentials -/run/user
-TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=512M,mode=1777
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=1280M,mode=1777
 
 [Install]
 WantedBy=multi-user.target
