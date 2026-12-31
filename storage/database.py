@@ -929,6 +929,8 @@ class Database(BusinessDedup, ReplyStore):
             return None
         if (bundle.motion_pending and mode != "audio") or (bundle.slideshow_pending and mode == "video"):
             return None
+        if mode != "audio" and bundle.motion_unverified and bundle.motion_retry_at <= time.time():
+            return None
         items = tuple(part for asset in bundle.items(mode) for part in asset.parts)
         if not items or not all(
             self.file_id(bot_id, key, asset.filename, asset.kind, generation=bundle.directory.name) for asset in items

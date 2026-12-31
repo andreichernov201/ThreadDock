@@ -7,7 +7,7 @@ from core.errors import MediaError
 from services.cookies import local_scope
 from services.links import normalize_url
 from services.processes import ProcessResult
-from services.ytdlp import YtDlpAdapter, build_command, preferred_format, source_error
+from services.ytdlp import IDENTITY_MARKER, YtDlpAdapter, build_command, preferred_format, source_error
 from tests.support import DatabaseFixture
 
 
@@ -109,6 +109,25 @@ class SessionPreservationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase
                     await YtDlpAdapter(self.settings).download(normalize_url("https://youtu.be/abc"), self.root)
                 self.assertEqual(caught.exception.code, "live_unsupported")
                 self.assertFalse(caught.exception.retryable)
+
+    async def test_instagram_exact_post_marker_rejects_another_result(self):
+        link = normalize_url("https://www.instagram.com/reel/example/")
+        path = self.root / "source-001.mp4"
+        path.write_bytes(b"fixture")
+        with (
+            patch("services.ytdlp.SafeProxy") as proxy,
+            patch("services.ytdlp.run_process", new_callable=AsyncMock) as process,
+        ):
+            proxy.return_value.__aenter__.return_value = SimpleNamespace(url="http://guard")
+            process.return_value = ProcessResult(0, f'{IDENTITY_MARKER}"example"'.encode(), b"")
+            result, _ = await YtDlpAdapter(self.settings).download(link, self.root, expected_id="example")
+            self.assertEqual(result, path)
+            command = process.await_args.args[0]
+            self.assertIn("id = 'example'", command[command.index("--match-filter") + 1])
+            process.return_value = ProcessResult(0, f'{IDENTITY_MARKER}"another"'.encode(), b"")
+            with self.assertRaises(MediaError) as caught:
+                await YtDlpAdapter(self.settings).download(link, self.root, expected_id="example")
+            self.assertEqual(caught.exception.code, "incomplete_album")
 
     async def test_failed_extractor_cannot_erase_the_installed_session(self):
         original = self.root / "installed-session.txt"

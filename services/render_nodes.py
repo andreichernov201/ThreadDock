@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from core.errors import MediaError
+from services.instagram_share import public_permalink
 from services.quality import MediaInfo, QualityPlan
 from services.resources import result_space
 
@@ -42,10 +43,9 @@ def public_target(link):
         r"https://www[.]tiktok[.]com/@[a-zA-Z0-9._]+/(video|photo)/[0-9]+/?", link.url
     ):
         return link.url
-    if link.platform == "Instagram" and re.fullmatch(
-        r"https://www[.]instagram[.]com/(reel|p)/[a-zA-Z0-9_-]+/?", link.url
-    ):
-        return link.url
+    if link.platform == "Instagram":
+        target = public_permalink(link.url)
+        return target.url if target else None
     patterns = {
         "Vimeo": r"https://(?:www[.])?vimeo[.]com/[0-9]+/?",
         "Pinterest": r"https://(?:www[.])?pinterest[.]com/pin/[0-9]+/?",
@@ -89,13 +89,14 @@ def output_budget(info, plan, limit):
     return min(limit, max(1, math.ceil(payload * 1.10) + 128 * 1024))
 
 
-def stage(name, platform, outcome, start):
+def stage(name, platform, outcome, start, *, reason=None):
     logger.info(
-        "media_stage stage=%s platform=%s outcome=%s elapsed_ms=%d",
+        "media_stage stage=%s platform=%s outcome=%s elapsed_ms=%d%s",
         name,
         platform,
         outcome,
         round((time.monotonic() - start) * 1000),
+        f" reason={reason}" if reason else "",
     )
 
 
@@ -180,6 +181,7 @@ class RenderNodes:
 
     async def fetch(self, link, directory, settings, params, *, source_lock=None, return_limit=None):
         if self.active_fetches >= self.max_fetches:
+            stage("node_fetch", link.platform, "busy", time.monotonic(), reason="capacity")
             return None
         self.active_fetches += 1
         try:
@@ -190,13 +192,23 @@ class RenderNodes:
     async def _fetch(self, link, directory, settings, params, source_lock, return_limit):
         from services import media_wire as wire
 
-        if not self.idle or not public_target(link) or settings.profile or settings.cookies_file:
+        started = time.monotonic()
+        if settings.profile or settings.cookies_file:
+            stage("node_fetch", link.platform, "fallback", started, reason="authorized")
+            return None
+        target = public_target(link)
+        if not target:
+            stage("node_fetch", link.platform, "fallback", started, reason="noncanonical")
+            return None
+        if not self.idle:
+            stage("node_fetch", link.platform, "no_node", started)
             return None
         keys = {"url", "photo_seconds", "live_limit", "prefer_tiktok_page"}
         if params.keys() not in (keys, keys | {"slideshow"}) or params["url"] != link.url:
+            stage("node_fetch", link.platform, "fallback", started, reason="parameters")
             return None
         limits = {key: getattr(settings, key) for key in wire.LIMITS}
-        payload = json.dumps({"params": params, "limits": limits}, allow_nan=False).encode()
+        payload = json.dumps({"params": {**params, "url": target}, "limits": limits}, allow_nan=False).encode()
         if len(payload) > 8192:
             return None
         route = fetch_class(link, params)
@@ -300,20 +312,32 @@ class RenderNodes:
     async def render(self, source: Path, target: Path, info: MediaInfo, plan: QualityPlan, limit: int) -> bool:
         # TDR1's audio contract is stream copy. Use the local encoder or TDF1 for
         # jobs which need audio transcode rather than quietly overriding the plan.
-        if not self.idle or plan.copy_video or info.hdr or (info.audio_codec and not plan.copy_audio):
+        started = time.monotonic()
+        if not self.idle:
+            stage("remote_render", "media", "no_node", started)
+            return False
+        if plan.copy_video or info.hdr or (info.audio_codec and not plan.copy_audio):
+            reason = "video_copy" if plan.copy_video else "hdr" if info.hdr else "audio_conversion"
+            stage("remote_render", "media", "fallback", started, reason=reason)
             return False
         if not 80000 <= plan.video_bitrate <= MAX_RENDER_RATE or not 1 <= limit <= MAX_SOURCE:
+            stage("remote_render", "media", "budget", started, reason="plan_limits")
             return False
         size = source.stat().st_size
         budget = output_budget(info, plan, limit)
         transfer = (size + budget) * 8 / (self.mbps * 1_000_000)
         work = info.duration * info.width * info.height * (info.frame_rate or 30) / (1280 * 720 * 30)
-        if not 0 < size <= MAX_SOURCE or transfer + 0.35 + work / 18 >= work / 4:
+        if not 0 < size <= MAX_SOURCE:
+            stage("remote_render", "media", "budget", started, reason="source_size")
+            return False
+        if transfer + 0.35 + work / 18 >= work / 4:
+            stage("remote_render", "media", "slower", started, reason="transfer_estimate")
             return False
         route = ("render", plan.bounds)
         retrying = set()
         with source.open("rb") as stream:
             if stream.read(8)[4:] != b"ftyp":
+                stage("remote_render", "media", "fallback", started, reason="source_format")
                 return False
             for _ in range(len(self.idle)):
                 if not self.idle:

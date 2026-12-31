@@ -259,6 +259,8 @@ class MediaPipeline:
     def _usable_cache(cached: MediaBundle | None, audio: bool, render: RenderOptions = RenderOptions()) -> bool:
         if not cached or (not audio and (cached.motion_pending or render.slideshow and cached.slideshow_pending)):
             return False
+        if not audio and cached.motion_unverified and cached.motion_retry_at <= time.time():
+            return False
         # A file ID may survive local eviction, but deriving audio needs disk.
         available = cached.audio or cached.audio_source
         return (
@@ -430,7 +432,12 @@ class MediaPipeline:
                             replace(render, slideshow=not render.slideshow).cache_key(link.cache_key)
                         )
                         prior = cached or self.database.get_cache(alternate_key)
-                        if prior and not prior.motion_pending and prior.originals:
+                        if (
+                            prior
+                            and not prior.motion_pending
+                            and prior.originals
+                            and (not prior.motion_unverified or prior.motion_retry_at > time.time())
+                        ):
                             variant = await self._album_variant(prior, directory, render, executor)
                     if variant is not None:
                         # Reusing a prior generation stays within this authenticated audience.
@@ -455,11 +462,19 @@ class MediaPipeline:
                 target = self.cache / (cache_key + "-" + uuid.uuid4().hex[:16])
                 directory.replace(target)
                 bundle = replace(bundle, directory=target)
+                ttl = min(60, self.settings.cache_ttl) if bundle.motion_pending else self.settings.cache_ttl
+                if bundle.motion_unverified:
+                    now = int(time.time())
+                    # Do not retry the same denied lookup for each request or
+                    # renew the uncertainty deadline when deriving a variant.
+                    retry_at = bundle.motion_retry_at or now + 15 * 60
+                    bundle = replace(bundle, motion_retry_at=retry_at)
+                    ttl = min(ttl, max(1, retry_at - now))
                 try:
                     self.database.put_cache(
                         cache_key,
                         bundle,
-                        min(60, self.settings.cache_ttl) if bundle.motion_pending else self.settings.cache_ttl,
+                        ttl,
                         scope=scope,
                     )
                 except Exception:

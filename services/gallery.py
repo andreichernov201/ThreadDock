@@ -288,7 +288,11 @@ class GalleryAdapter:
                             kind = "photo"
                         else:
                             info = await self.tools.probe(source)
-                            if not info.video_codec or info.duration <= 0:
+                            if (
+                                not info.video_codec
+                                or info.duration <= 0
+                                or (metadata.get("audio_expected") and not info.audio_codec)
+                            ):
                                 raise MediaError(T.SERVICES_MEDIA_INVALID_FILE, code="invalid_media")
                             asset, sound = await self.tools.compatible_video(source, directory, info=info)
                             output = directory / f"media-{index:03}.mp4"

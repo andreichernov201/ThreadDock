@@ -50,6 +50,59 @@ def embed_post(page: str, expected_id: str) -> dict:
     return media
 
 
+def _dimensions(width, height) -> tuple[int, int]:
+    # Width and height are explicit rendition metadata, not guesses from URLs.
+    if type(width) is int and type(height) is int and 0 < width <= 16384 and 0 < height <= 16384:
+        return width, height
+    return 0, 0
+
+
+def _cdn_rendition(url) -> bool:
+    from urllib.parse import urlsplit
+
+    if not isinstance(url, str):
+        return False
+    try:
+        check_https_url(url)
+    except MediaError:
+        return False
+    host = urlsplit(url).hostname or ""
+    return host in {"cdninstagram.com", "fbcdn.net"} or host.endswith((".cdninstagram.com", ".fbcdn.net"))
+
+
+def _best_rendition(node: dict, video: bool) -> tuple[str | None, tuple[int, int], bool]:
+    primary = node.get("video_url" if video else "display_url")
+    dimensions = node.get("dimensions")
+    primary_size = (
+        _dimensions(dimensions.get("width"), dimensions.get("height")) if isinstance(dimensions, dict) else (0, 0)
+    )
+    candidates = []
+    # The pinned Instagram extractors expose video_versions with url,width,height.
+    # GraphQL stills may include display_resources with src/config dimensions.
+    # Only use alternatives attached to this exact verified child, never a cover.
+    variants = node.get("video_versions" if video else "display_resources")
+    if isinstance(variants, list):
+        for variant in variants[:64]:
+            if not isinstance(variant, dict):
+                continue
+            if video and variant.get("has_audio") is False and node.get("has_audio") is not False:
+                continue
+            url = variant.get("url" if video else "src")
+            width, height = _dimensions(
+                variant.get("width" if video else "config_width"), variant.get("height" if video else "config_height")
+            )
+            if width and height and _cdn_rendition(url):
+                candidates.append((url, (width, height)))
+    if candidates:
+        if not video and isinstance(primary, str) and primary and primary_size != (0, 0):
+            candidates.insert(0, (primary, primary_size))
+        url, dimensions = max(candidates, key=lambda candidate: candidate[1][0] * candidate[1][1])
+        return url, dimensions, True
+    # A generic node dimension is not proof of the embed MP4 bitrate or
+    # resolution. A bare video_url is a useful fallback, not a quality ceiling.
+    return primary if isinstance(primary, str) else None, primary_size, False
+
+
 def parse_embed(page: str, expected_id: str, maximum: int) -> list[tuple[str, dict]]:
     """Read the declared post, never a suggested video or its cover image."""
     gallery = False
@@ -94,11 +147,19 @@ def parse_embed(page: str, expected_id: str, maximum: int) -> list[tuple[str, di
                 seen.add(identity)
             # Missing video_url must not silently turn a video into its still cover.
             kind = "video" if node.get("is_video") is True else "image" if node.get("is_video") is False else None
-            url = node.get("video_url") if kind == "video" else node.get("display_url") if kind == "image" else None
+            url, (width, height), explicit = _best_rendition(node, kind == "video") if kind else (None, (0, 0), False)
             if not isinstance(url, str) or not url:
                 raise ValueError
             check_https_url(url)
-            metadata = {"type": kind, "extension": "mp4" if kind == "video" else "jpg"}
+            metadata = {
+                "type": kind,
+                "extension": "mp4" if kind == "video" else "jpg",
+                "width": width,
+                "height": height,
+                "rendition_explicit": explicit,
+            }
+            if kind == "video" and node.get("has_audio") is True:
+                metadata["audio_expected"] = True
             if isinstance(node.get("shortcode"), str):
                 metadata["shortcode"] = node["shortcode"]
             entries.append((url, metadata))

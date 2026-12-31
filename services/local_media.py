@@ -13,6 +13,7 @@ from services.comments import TikTokComments
 from services.gallery import GalleryAdapter
 from services.http import PublicHttp
 from services.instagram import InstagramEmbed, InstagramGalleryError, publication_post_id, video_post_id
+from services.instagram_share import resolve_instagram_share
 from services.links import LinkError, VideoLink
 from services.media import MediaTools
 from services.media_stages import media_stage
@@ -57,6 +58,8 @@ class LocalMedia:
     async def resolve(self, link: VideoLink) -> VideoLink:
         if link.is_short_tiktok:
             return await self.comments.resolve(link)
+        if link.platform == "Instagram" and link.is_short:
+            return await resolve_instagram_share(self.http, self.settings, link)
         try:
             async with asyncio.timeout(4):
                 target = await self.http.resolve(link.url, lambda url: link.short_target(url) is not None)
@@ -102,6 +105,7 @@ class LocalMedia:
         instagram_gallery = False
         expected_count = None
         expected_kinds = expected_ids = ()
+        instagram_embed_fallback = None
         if link.youtube_post_id:
             with media_stage("youtube_post", link.platform):
                 entries = await self.youtube_posts.entries(link)
@@ -115,7 +119,21 @@ class LocalMedia:
                 expected_kinds = tuple("photo" if info.get("type") == "image" else "video" for _, info in entries)
                 if all(info.get("shortcode") for _, info in entries):
                     expected_ids = tuple(info["shortcode"] for _, info in entries)
-                bundle = await gallery.render_entries(link, directory, entries)
+                if (
+                    len(entries) == 1
+                    and entries[0][1].get("type") == "video"
+                    and not (
+                        entries[0][1].get("rendition_explicit")
+                        and min(entries[0][1].get("width", 0), entries[0][1].get("height", 0)) >= 1080
+                    )
+                ):
+                    # Embed pages frequently expose a 720p MP4 even when the
+                    # public video extractor can see better renditions. Try the
+                    # quality-aware extractor before downloading the embed file.
+                    instagram_embed_fallback = entries
+                    instagram_video = True
+                else:
+                    bundle = await gallery.render_entries(link, directory, entries)
             except MediaError as error:
                 preserve_limits(error)
                 instagram_gallery = instagram_gallery or isinstance(error, InstagramGalleryError)
@@ -168,11 +186,47 @@ class LocalMedia:
                         raise
                     photo_error = photo_error or error
         if bundle is None:
+            source_info = None
             try:
                 with media_stage("video_extractor", link.platform):
-                    source, title = await video_adapter.download(link, directory)
+                    if instagram_embed_fallback is not None:
+                        identity = expected_ids[0] if expected_ids else publication_post_id(link.url)
+                        require_audio = bool(instagram_embed_fallback[0][1].get("audio_expected"))
+                        source, title = await video_adapter.download(
+                            link, directory, expected_id=identity, require_audio=require_audio
+                        )
+                        if require_audio:
+                            source_info = await tools.probe(source)
+                            if not source_info.audio_codec:
+                                raise MediaError(T.SERVICES_MEDIA_INVALID_FILE, code="invalid_media")
+                    else:
+                        source, title = await video_adapter.download(link, directory)
             except MediaError as video_error:
-                preserve_limits(video_error)
+                # The optional high-quality rendition may exceed the source
+                # budget while the original verified embed rendition still fits.
+                # Retry only that same post under the unchanged limits; never
+                # bypass duration, rate, processing or permission failures.
+                size_fallback = (
+                    instagram_embed_fallback is not None
+                    and video_error.code == "file_too_large"
+                    and video_error.retry_after is None
+                )
+                if not size_fallback:
+                    preserve_limits(video_error)
+                if instagram_embed_fallback is not None:
+                    # A failed extractor may leave partial files. We already
+                    # have the exact public embed URL; do not resolve it again.
+                    for path in directory.glob("source-*"):
+                        if path.is_file() or path.is_symlink():
+                            path.unlink(missing_ok=True)
+                    try:
+                        with media_stage("instagram_embed_fallback", link.platform):
+                            bundle = await gallery.render_entries(link, directory, instagram_embed_fallback)
+                    except MediaError as error:
+                        preserve_limits(error)
+                        logger.info("instagram_embed_fallback_failed code=%s", error.code)
+                        if size_fallback:
+                            raise video_error from error
                 if not photo_attempted and link.platform == "TikTok" and "/video/" in link.url:
                     # TikTok sometimes serves photo posts at a /video/ route.
                     # Only check after video extraction failed.
@@ -206,8 +260,19 @@ class LocalMedia:
                             media.append(Asset(target.name, "video", asset.duration, asset.width, asset.height))
                         bundle = MediaBundle(directory, link.url, link.platform, title, None, media=tuple(media))
                     else:
-                        video, has_audio = await tools.compatible_video(source, directory)
-                        bundle = MediaBundle(directory, link.url, link.platform, title, video, has_audio=has_audio)
+                        video, has_audio = await tools.compatible_video(
+                            source, directory, **({"info": source_info} if source_info is not None else {})
+                        )
+                        bundle = MediaBundle(
+                            directory,
+                            link.url,
+                            link.platform,
+                            title,
+                            video,
+                            has_audio=has_audio,
+                            publication_kinds=("video",) if instagram_embed_fallback is not None else (),
+                            publication_ids=expected_ids if instagram_embed_fallback is not None else (),
+                        )
         if expected_count is not None:
             kinds = bundle.publication_kinds or tuple(item.kind for item in bundle.items("album"))
             if (

@@ -50,6 +50,7 @@ class PhotoPost:
     identifier: str = ""
     is_public: bool = True
     motion_pending: bool = False
+    motion_unverified: bool = False
 
 
 class _PageState(HTMLParser):
@@ -94,7 +95,9 @@ def _rendition_rank(variant, limit=49_000_000):
     def positive(value):
         return value if type(value) is int and value > 0 else 0
 
-    pixels = positive(address.get("Width")) * positive(address.get("Height")) if isinstance(address, dict) else 0
+    width = positive(address.get("Width")) if isinstance(address, dict) else 0
+    height = positive(address.get("Height")) if isinstance(address, dict) else 0
+    pixels = (width or positive(variant.get("Width"))) * (height or positive(variant.get("Height")))
     fps = positive(variant.get("FPS"))
     size = positive(address.get("DataSize")) if isinstance(address, dict) else 0
     size = size or positive(variant.get("DataSize"))
@@ -181,19 +184,20 @@ def parse_video_page(html: str, expected_id: str | None = None) -> tuple[str, tu
 
 
 async def _sources(http, identifier, urls):
-    # A usable URL is already present on most landing pages. Fetch the
-    # alternate player only if the first candidate failed or is absent.
+    # Try the highest ranked direct alternatives before another metadata
+    # provider call. The direct page usually already has multiple CDN addresses.
     direct = video_candidates(urls)
-    if direct:
-        yield direct[0]
+    tried = direct[:3]
+    for url in tried:
+        yield url
     extra = ()
     if identifier and len(identifier) >= 10:
         with media_stage("tiktok_player", "TikTok"):
             extra = await public_video_urls(http, identifier)
-    ordered = dict.fromkeys((*extra, *direct[1:]))
-    if direct:
-        ordered.pop(direct[0], None)
-    for url in list(ordered)[: 4 if direct else 5]:
+    ordered = dict.fromkeys((*extra, *direct[3:]))
+    for url in tried:
+        ordered.pop(url, None)
+    for url in list(ordered)[: 5 - len(tried)]:
         yield url
 
 
@@ -368,22 +372,31 @@ class TikTokPhotos:
             if len(post.images) > self.settings.max_photos:
                 raise MediaError(T.SERVICES_TIKTOK_TOO_MANY_PHOTOS, code="photo_count")
             motion = post.motion or (SlideMotion(),) * len(post.images)
+            attempted = False
             if (
                 self.settings.tiktok_live_photos
                 and post.is_public
                 and post.identifier
-                and any(not slide.urls for slide in motion)
+                and any(not slide.urls and not slide.static for slide in motion)
             ):
-                extra = await public_live_photos(self.http, post.identifier, post.images)
-                if extra is not None:
-                    motion = tuple(slide.merge(fallback) for slide, fallback in zip(motion, extra, strict=True))
+                attempted = True
+                lookup = await public_live_photos(self.http, post.identifier, post.images)
+                if lookup.slides is not None:
+                    motion = tuple(slide.merge(fallback) for slide, fallback in zip(motion, lookup.slides, strict=True))
             # A partially described carousel cannot establish the remaining
             # positions as static, even when a secondary lookup is disabled.
-            # Posts without any evidence of motion do not get a warning.
-            pending = any(slide.declared or slide.urls for slide in motion) and any(
-                not slide.declared and not slide.urls and not slide.static for slide in motion
+            # A failed public lookup with no known moving slides still leaves
+            # motion unverified. Keep the requested still slideshow available,
+            # but distinguish it from a fully described publication.
+            known_motion = any(slide.declared or slide.urls for slide in motion)
+            unknown = any(not slide.declared and not slide.urls and not slide.static for slide in motion)
+            pending = known_motion and unknown
+            post = replace(
+                post,
+                motion=motion,
+                motion_pending=pending or post.motion_pending,
+                motion_unverified=post.motion_unverified or (attempted and unknown and not known_motion),
             )
-            post = replace(post, motion=motion, motion_pending=pending or post.motion_pending)
             return await self._render_post(link, directory, post)
         except MediaError as error:
             raise PhotoModeError(
@@ -510,6 +523,7 @@ class TikTokPhotos:
             audio_asset,
             has_audio,
             motion_pending=post.motion_pending or incomplete,
+            motion_unverified=post.motion_unverified,
             story=story,
             slideshow_pending=slideshow_pending,
         )

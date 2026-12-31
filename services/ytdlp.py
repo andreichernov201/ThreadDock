@@ -20,10 +20,16 @@ AAC = "[acodec~='^(mp4a|aac)']"
 HD = "[width>=?720][height>=720][width<=?1920][height<=1920]"
 LIVE_MARKER = "THREDDOCK_LIVE:"
 TITLE_MARKER = "THREDDOCK_TITLE:"
+IDENTITY_MARKER = "THREDDOCK_MEDIA_ID:"
 
 
 def preferred_format(
-    settings: Settings, link: VideoLink, *, public: bool = True, split_limit: int | None = None
+    settings: Settings,
+    link: VideoLink,
+    *,
+    public: bool = True,
+    split_limit: int | None = None,
+    require_audio: bool = False,
 ) -> str:
     raw = settings.max_download_bytes
     pair = min(raw, split_limit) if public and split_limit is not None else raw
@@ -43,7 +49,9 @@ def preferred_format(
     avc_video = f"bv{SAFE_PROTOCOL}{HD}{AVC}{size_limit(split_transport * 9 // 10)}"
     aac_audio = f"ba{SAFE_PROTOCOL}{AAC}{size_limit(split_transport // 10)}"
     split = f"{avc_video}+{aac_audio}"
-    generic = f"bv{SAFE_PROTOCOL}{source}+ba{SAFE_PROTOCOL}{source}/b{SAFE_PROTOCOL}{source}/bv{SAFE_PROTOCOL}{source}"
+    generic = f"bv{SAFE_PROTOCOL}{source}+ba{SAFE_PROTOCOL}{source}/b{SAFE_PROTOCOL}{source}"
+    if not require_audio:
+        generic += f"/bv{SAFE_PROTOCOL}{source}"
     if public:
         # yt-dlp filters tracks before merging. Share the source budget, allowing
         # more room for audio on long clips. When merge space is tight, never
@@ -59,32 +67,35 @@ def preferred_format(
     # HD video when its progressive rendition is of lower quality.
     preferred = f"{split}/{direct}" if link.platform == "YouTube" else f"{direct}/{split}"
 
-    # Select a fitting HD pair before a lower-resolution progressive file.
-    def full(fmt):
-        return fmt.replace(HD, "[width>=?1080][height>=1080][width<=?1920][height<=1920]")
+    def fitting_generic(dimensions):
+        direct_other = f"b{SAFE_PROTOCOL}{dimensions}{fit}"
+        pair_other = (
+            f"bv{SAFE_PROTOCOL}{dimensions}{size_limit(split_transport * 9 // 10)}"
+            f"+ba{SAFE_PROTOCOL}{size_limit(split_transport // 10)}"
+        )
+        return f"{pair_other}/{direct_other}" if link.platform == "YouTube" else f"{direct_other}/{pair_other}"
+
+    def known_size_only(selector):
+        # If both size and bitrate-derived estimate are absent, do not claim a
+        # higher rendition fits a small hosted Bot API budget.
+        return [selector.replace(f"[{field}<=?", f"[{field}<=") for field in ("filesize", "filesize_approx")]
 
     higher = []
-    for resolution in (2160, 1440):
-        dimensions = f"[width>=?{resolution}][height>={resolution}]"
-        high_compatible = preferred.replace(HD, dimensions)
-        if transport > 49_000_000:
-            higher.append(high_compatible)
-            # Local Bot API gives a larger output budget even for an original
-            # that needs transcoding. The renderer still chooses its actual
-            # resolution and bitrate using duration and the available bytes.
-            high_direct = f"b{SAFE_PROTOCOL}{dimensions}{fit}"
-            high_pair = (
-                f"bv{SAFE_PROTOCOL}{dimensions}{size_limit(split_transport * 9 // 10)}"
-                f"+ba{SAFE_PROTOCOL}{size_limit(split_transport // 10)}"
-            )
-            higher.extend((high_pair, high_direct) if link.platform == "YouTube" else (high_direct, high_pair))
+    for resolution in (2160, 1440, 1080, 720):
+        dimensions = (
+            f"[width>=?{resolution}][height>={resolution}]" if resolution > 1080 else HD.replace("720", str(resolution))
+        )
+        compatible = preferred.replace(HD, dimensions)
+        other = fitting_generic(dimensions)
+        if transport > 49_000_000 or resolution <= 1080:
+            higher.append(compatible)
         else:
-            # Prefer a fitting higher-resolution COPY when the source reports
-            # its size. Unknown or oversized variants fall through to the
-            # existing HD tiers instead of forcing an expensive downscale.
-            for field in ("filesize", "filesize_approx"):
-                higher.append(high_compatible.replace(f"[{field}<=?", f"[{field}<="))
-    return "/".join((*higher, full(preferred), preferred, generic))
+            higher.extend(known_size_only(compatible))
+        # At a given resolution use copy-compatible tracks first. A fitting
+        # high-resolution HEVC/VP9 original must not lose to a lower 720p
+        # H.264 rendition just because the latter can be copied.
+        higher.extend([other] if transport > 49_000_000 else known_size_only(other))
+    return "/".join((*higher, generic))
 
 
 def build_command(
@@ -95,7 +106,14 @@ def build_command(
     *,
     scope: CacheScope | None = None,
     split_limit: int | None = None,
+    expected_id: str | None = None,
+    require_audio: bool = False,
 ) -> list[str]:
+    match_filter = "!is_live & !is_upcoming & live_status!=?post_live"
+    if expected_id is not None:
+        if link.platform != "Instagram" or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", expected_id):
+            raise ValueError("Invalid Instagram post identity")
+        match_filter += f" & id = '{expected_id}'"
     command = [
         settings.ytdlp,
         "--ignore-config",
@@ -133,14 +151,22 @@ def build_command(
         "--max-filesize",
         str(settings.max_download_bytes),
         "--match-filter",
-        "!is_live & !is_upcoming & live_status!=?post_live",
+        match_filter,
         "--print",
         f"pre_process:{LIVE_MARKER}%(is_live)j:%(is_upcoming)j:%(live_status)j",
         "--print",
         f"after_move:{TITLE_MARKER}%(title)j",
+        "--print",
+        f"after_move:{IDENTITY_MARKER}%(id)j",
         "--no-simulate",
         "--format",
-        preferred_format(settings, link, public=not (scope and scope.cookie_profile), split_limit=split_limit),
+        preferred_format(
+            settings,
+            link,
+            public=not (scope and scope.cookie_profile),
+            split_limit=split_limit,
+            require_audio=require_audio,
+        ),
         "--downloader",
         "native",
         "--merge-output-format",
@@ -227,7 +253,9 @@ class YtDlpAdapter:
         self.scope = scope
         self.settings = settings
 
-    async def download(self, link: VideoLink, directory: Path) -> tuple[Path | list[Path], str]:
+    async def download(
+        self, link: VideoLink, directory: Path, *, expected_id: str | None = None, require_audio: bool = False
+    ) -> tuple[Path | list[Path], str]:
         disk_limit = self.settings.max_download_bytes * 3
         split_limit = None
         if self.settings.public_prepare_source_bytes and not (self.scope and self.scope.cookie_profile):
@@ -240,7 +268,16 @@ class YtDlpAdapter:
             disk_limit = min(disk_limit, usable)
         async with SafeProxy() as proxy:
             result = await run_process(
-                build_command(self.settings, link, directory, proxy.url, scope=self.scope, split_limit=split_limit),
+                build_command(
+                    self.settings,
+                    link,
+                    directory,
+                    proxy.url,
+                    scope=self.scope,
+                    split_limit=split_limit,
+                    expected_id=expected_id,
+                    require_audio=require_audio,
+                ),
                 timeout=self.settings.download_timeout,
                 progress_timeout=min(12, self.settings.extractor_timeout)
                 if link.platform == "TikTok"
@@ -252,6 +289,7 @@ class YtDlpAdapter:
         # Read only our structured status marker, never a title or an upstream
         # diagnostic that might happen to contain the word "live".
         title = link.platform
+        identities = []
         for line in result.stdout.decode("utf-8", errors="replace").splitlines():
             if line.startswith(TITLE_MARKER) and title == link.platform:
                 try:
@@ -260,6 +298,11 @@ class YtDlpAdapter:
                         title = candidate[:500]
                 except ValueError:
                     pass
+            if expected_id is not None and line.startswith(IDENTITY_MARKER):
+                try:
+                    identities.append(json.loads(line[len(IDENTITY_MARKER) :]))
+                except ValueError:
+                    identities.append(None)
             if line.startswith(LIVE_MARKER):
                 values = line[len(LIVE_MARKER) :].split(":")
                 if len(values) == 3 and (
@@ -275,6 +318,8 @@ class YtDlpAdapter:
             for path in sorted(directory.glob("source-*"))
             if path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".flv", ".avi", ".ts"} and not path.is_symlink()
         ]
+        if expected_id is not None and (identities != [expected_id] or len(files) != 1):
+            raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="incomplete_album")
         if not files or any(path.stat().st_size == 0 for path in files):
             raise MediaError(T.SERVICES_YTDLP_NO_VIDEO, code="no_video")
         if (

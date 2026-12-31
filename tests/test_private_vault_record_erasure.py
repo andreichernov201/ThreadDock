@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from importlib.util import find_spec
@@ -192,7 +193,7 @@ class SelectedVaultErasureTests(unittest.IsolatedAsyncioTestCase):
 
     def apply(self, *, witness=None):
         receipt = (witness or self.witness).replay_stopped(
-            self.db, self.objects, author_key=self.fx.author_key, now=self.fx.now + 20
+            self.db, self.objects, author_key=self.fx.author_key, now=int(time.time())
         )
         self.expected = receipt.checkpoint
         return receipt
@@ -244,6 +245,12 @@ class SelectedVaultErasureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((plan["records"], plan["attachments"]), (0, 1))
         await self.post("confirm", status=403, action=ACTION, confirmation=plan["confirmation"])
         await self.attachment_post("confirm", status=202, action=ATTACHMENT_ACTION, confirmation=plan["confirmation"])
+        # The HTTP intent was signed against the real clock. Model a slow
+        # snapshot/confirmation step without making CI sleep for 20 seconds.
+        self.fx.now -= 60
+        with self.assertRaisesRegex(ErasureAuthorityError, "erasure time is not current"):
+            self.witness.replay_stopped(self.db, self.objects, author_key=self.fx.author_key, now=self.fx.now + 20)
+        self.assertTrue(self.redact_file.exists())
         self.apply()
         self.assertEqual(
             self.current_ids(), {self.keep.ref.record_id, self.hidden.ref.record_id, self.visible.ref.record_id}
@@ -460,7 +467,7 @@ with sqlite3.connect(archive / 'synthetic-vault.sqlite3') as db:
                 self.lineage,
                 self.key.hex(),
                 self.fx.author_key.hex(),
-                str(self.fx.now + 20),
+                str(int(time.time())),
             ],
             capture_output=True,
             check=False,
@@ -478,7 +485,7 @@ with sqlite3.connect(archive / 'synthetic-vault.sqlite3') as db:
             self.restore(old, "old_during_replay")
         self.assertEqual(self.apply(witness=restarted).request_id, operation)
         self.assertIsNone(
-            restarted.replay_stopped(self.db, self.objects, author_key=self.fx.author_key, now=self.fx.now + 21)
+            restarted.replay_stopped(self.db, self.objects, author_key=self.fx.author_key, now=int(time.time()))
         )
         self.assertTrue(self.keep_file.exists() and self.other_file.exists())
 

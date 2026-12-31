@@ -80,6 +80,17 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             await client.get("https://site.example/post", 100)
         self.assertEqual(client.session.get.call_count, 1)
 
+    async def test_resolver_rejects_nonpublication_https_redirect_before_request(self):
+        client = self.client([Response(status=302, headers={"Location": "https://site.example/accounts/login/"})])
+        with self.assertRaises(MediaError) as caught:
+            await client.resolve(
+                "https://site.example/share/Fixture",
+                lambda url: "/reel/" in url,
+                allowed=lambda url: "/share/" in url or "/reel/" in url,
+            )
+        self.assertEqual(caught.exception.code, "unsafe_url")
+        client.session.get.assert_called_once()
+
     async def test_unknown_content_length_is_still_bounded(self):
         client = self.client([Response(body=b"x" * 101)])
         with self.assertRaisesRegex(MediaError, "большой"):
@@ -212,6 +223,37 @@ class BrowserHttpTests(unittest.IsolatedAsyncioTestCase):
         factory.assert_called_once_with(proxy="http://guard", impersonate="chrome", trust_env=False)
         session.get.assert_awaited_once()
         response.aclose.assert_awaited_once()
+
+    async def test_browser_share_guard_and_body_type(self):
+        source = "https://site.example/share/Fixture"
+        for status, headers in (
+            (302, {"Location": "https://site.example/accounts/login/"}),
+            (200, {"Content-Type": "video/mp4"}),
+        ):
+            response = SimpleNamespace(
+                status_code=status,
+                headers=headers,
+                aiter_content=Mock(side_effect=AssertionError("Must not read the body")),
+                aclose=AsyncMock(),
+            )
+            session = SimpleNamespace(get=AsyncMock(return_value=response))
+            context = AsyncMock()
+            context.__aenter__.return_value = session
+            client = PublicHttp()
+            client.proxy = SimpleNamespace(url="http://guard")
+            with patch("curl_cffi.requests.AsyncSession", return_value=context):
+                options = dict(
+                    accept=lambda url: "/reel/" in url, allowed=lambda url: url == source, terminal_html=True
+                )
+                if status == 302:
+                    with self.assertRaises(MediaError) as caught:
+                        await client.get_browser(source, 100, **options)
+                    self.assertEqual(caught.exception.code, "unsafe_url")
+                else:
+                    result = await client.get_browser(source, 100, **options)
+                    self.assertEqual(result.body, b"")
+            session.get.assert_awaited_once()
+            response.aclose.assert_awaited_once()
 
     async def test_browser_stream_is_bounded_and_closed(self):
         async def chunks():

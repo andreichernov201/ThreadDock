@@ -1,4 +1,5 @@
 import json
+import time
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
@@ -82,7 +83,9 @@ class ResolverTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lookup_contacts_only_first_party_and_preserves_photos_on_timeout(self):
         http = SimpleNamespace(get_browser=AsyncMock(side_effect=TimeoutError()))
-        self.assertIsNone(await public_live_photos(http, self.identifier, self.images))
+        result = await public_live_photos(http, self.identifier, self.images)
+        self.assertIsNone(result.slides)
+        self.assertEqual(result.outcome, "unavailable")
         self.assertEqual(
             http.get_browser.call_args.args[0],
             f"https://www.tiktok.com/player/api/v1/items?item_ids={self.identifier}&aid=1988",
@@ -90,6 +93,20 @@ class ResolverTests(unittest.IsolatedAsyncioTestCase):
         http.get_browser.reset_mock()
         await public_live_photos(http, "invalid/?private=token", self.images)
         http.get_browser.assert_not_awaited()
+
+    async def test_player_40302_is_a_single_unresolved_lookup_not_a_static_result(self):
+        payload = json.dumps(
+            {"status_code": 40302, "log_pb": {}, "status_msg": "synthetic private source details"}
+        ).encode()
+        http = SimpleNamespace(get_browser=AsyncMock(return_value=SimpleNamespace(body=payload)))
+        with self.assertLogs("services.tiktok_live", level="INFO") as logged:
+            result = await public_live_photos(http, self.identifier, self.images)
+        self.assertIsNone(result.slides)
+        self.assertEqual((result.outcome, result.status), ("provider_status", 40302))
+        http.get_browser.assert_awaited_once()
+        self.assertIn("status=40302", " ".join(logged.output))
+        self.assertNotIn("synthetic private source details", " ".join(logged.output))
+        self.assertNotIn(self.identifier, " ".join(logged.output))
 
     def test_absent_motion_remains_unknown_rather_than_asserting_static(self):
         body = json.loads(self.response())
@@ -358,6 +375,114 @@ class MotionBundleTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(degraded.video)
         self.assertEqual(media.slideshow.await_count, 1)
 
+    async def test_denied_motion_keeps_still_slideshow_and_audio_with_honest_caption(self):
+        from services.links import normalize_url
+
+        identifier = ResolverTests.identifier
+        urls = ResolverTests.images
+        node = {
+            "id": identifier,
+            "imagePost": {
+                "images": [
+                    {"imageURL": {"urlList": list(candidates)}, "imageWidth": 90, "imageHeight": 60}
+                    for candidates in urls
+                ]
+            },
+            "music": {"playUrl": "https://v.tiktokcdn.com/synthetic-audio"},
+        }
+        page = '<script id="SIGI_STATE">' + json.dumps(node) + "</script>"
+        post = parse_photo_page(page, identifier)
+        self.assertEqual(post.motion, (SlideMotion(), SlideMotion()))
+        http = SimpleNamespace(
+            get_browser=AsyncMock(return_value=SimpleNamespace(body=b'{"status_code":40302,"status_msg":"fixture"}'))
+        )
+
+        async def download(urls, target, limit):
+            target.write_bytes(b"synthetic")
+            return "image/jpeg"
+
+        async def audio(source, directory):
+            (directory / "audio.m4a").write_bytes(b"synthetic-audio")
+            return Asset("audio.m4a", "audio", 2)
+
+        async def slideshow(images, audio, directory):
+            self.assertEqual([path.name for path in images], ["original-001.jpg", "original-002.jpg"])
+            self.assertEqual(audio.name, "audio.m4a")
+            (directory / "slideshow.mp4").write_bytes(b"synthetic-still-slideshow")
+            return Asset("slideshow.mp4", "video", 6), True
+
+        media = SimpleNamespace(
+            photo=AsyncMock(side_effect=lambda path, root, **kwargs: Asset(path.name, "photo")),
+            compatible_video=AsyncMock(side_effect=AssertionError("No invented Live clip")),
+            extract_audio=AsyncMock(side_effect=audio),
+            slideshow=AsyncMock(side_effect=slideshow),
+        )
+        adapter = TikTokPhotos(self.settings, http, media)
+        adapter._download_candidates = AsyncMock(side_effect=download)
+        link = normalize_url(f"https://www.tiktok.com/@fixture/photo/{identifier}")
+        result = await adapter.render_post(link, self.root, post)
+        self.assertTrue(result.motion_unverified)
+        self.assertFalse(result.motion_pending)
+        self.assertTrue(result.has_audio)
+        self.assertEqual([a.kind for a in result.originals], ["photo", "photo"])
+        self.assertEqual(result.video.duration, 6)
+        for mode in ("video", "photos", "album"):
+            self.assertIn("TikTok не предоставил данные о движении", media_caption(result, mode))
+        self.assertEqual(media_caption(result, "audio"), "")
+        http.get_browser.assert_awaited_once()
+        media.compatible_video.assert_not_awaited()
+        from services import media_wire
+
+        manifest, _ = media_wire.encode_bundle(result, self.settings)
+        limits = {
+            "max_photos": self.settings.max_photos,
+            "max_upload_bytes": self.settings.max_upload_bytes,
+            "max_download_bytes": self.settings.max_download_bytes,
+            "max_duration": self.settings.max_duration,
+        }
+        restored, _ = media_wire.decode_bundle(manifest, limits, link, self.root)
+        self.assertTrue(restored.motion_unverified)
+        self.assertEqual(restored.motion_retry_at, 0)
+        # An already installed b860 public node sends the old bundle shape.
+        # The new Core accepts it, keeps the slideshow, and does not infer a
+        # confirmed still from an absent motion-verification field.
+        manifest.pop("motion_unverified")
+        legacy, _ = media_wire.decode_bundle(manifest, limits, link, self.root)
+        self.assertTrue(legacy.motion_unverified)
+        self.assertEqual(legacy.video.duration, result.video.duration)
+        manifest["motion_unverified"] = False
+        confirmed, _ = media_wire.decode_bundle(manifest, limits, link, self.root)
+        self.assertFalse(confirmed.motion_unverified)
+        manifest["motion_unverified"] = "false"
+        with self.assertRaises(ValueError):
+            media_wire.decode_bundle(manifest, limits, link, self.root)
+
+    async def test_explicit_static_skips_lookup_and_known_partial_remains_pending(self):
+        from services.links import normalize_url
+
+        identifier = ResolverTests.identifier
+        link = normalize_url(f"https://www.tiktok.com/@fixture/photo/{identifier}")
+        http = SimpleNamespace(get_browser=AsyncMock(return_value=SimpleNamespace(body=b'{"status_code":40302}')))
+        adapter = TikTokPhotos(self.settings, http, None)
+        adapter._render_post = AsyncMock()
+        all_static = PhotoPost(
+            "Fixture",
+            ResolverTests.images,
+            (),
+            (SlideMotion(static=True), SlideMotion(static=True)),
+            identifier=identifier,
+        )
+        await adapter.render_post(link, self.root, all_static)
+        actual = adapter._render_post.call_args.args[2]
+        self.assertFalse(actual.motion_unverified or actual.motion_pending)
+        http.get_browser.assert_not_awaited()
+        mixed = replace(all_static, motion=(SlideMotion(("https://v.tiktokcdn.com/clip",), True), SlideMotion()))
+        await adapter.render_post(link, self.root, mixed)
+        actual = adapter._render_post.call_args.args[2]
+        self.assertTrue(actual.motion_pending)
+        self.assertFalse(actual.motion_unverified)
+        http.get_browser.assert_awaited_once()
+
     async def test_private_or_disabled_lookup_never_contacts_resolver(self):
         from services.links import normalize_url
 
@@ -435,6 +560,39 @@ class MotionDeliveryTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         job = self.job(mode="photos")
         await self.delivery.deliver(job, replace(self.bundle_value, motion_pending=True))
         self.assertIsNone(self.delivery.cached(job))
+
+    def test_unverified_file_ids_expire_and_old_still_recipe_is_invalidated(self):
+        from services.pipeline import MediaPipeline
+
+        url = "https://www.tiktok.com/@fixture/photo/7000000000000000001"
+        job = self.job(mode="photos", url=url)
+        originals = tuple(replace(a, kind="photo") for a in self.bundle(photos=2).originals)
+        now = int(time.time())
+        bundle = replace(
+            self.bundle_value,
+            platform="TikTok",
+            source_url=url,
+            originals=originals,
+            motion_unverified=True,
+            motion_retry_at=now + 60,
+        )
+        self.database.put_cache(job.cache_key, bundle, 600)
+        self.database.remember_delivery(job.cache_key, bundle)
+        for i, asset in enumerate(originals):
+            self.database.save_file_id(
+                123, job.cache_key, asset.filename, asset.kind, f"still-{i}", generation=bundle.directory.name
+            )
+        self.assertIsNotNone(self.database.get_delivery_cache(123, job.cache_key, "photos"))
+        self.assertTrue(MediaPipeline._usable_cache(bundle, False))
+        with patch("storage.database.time.time", return_value=now + 61):
+            self.assertIsNone(self.database.get_delivery_cache(123, job.cache_key, "photos"))
+            self.assertFalse(MediaPipeline._usable_cache(bundle, False))
+        payload = json.loads(bundle.serialize(self.root))
+        payload["album_recipe"] = 1
+        payload.pop("motion_unverified")
+        payload.pop("motion_retry_at")
+        with self.assertRaises(ValueError):
+            MediaBundle.deserialize(json.dumps(payload), self.root)
 
     def test_story_caption_survives_cache_redaction_without_the_source_link(self):
         for route in ("photo", "story", "stories"):

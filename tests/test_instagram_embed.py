@@ -38,6 +38,37 @@ class EmbedParserTests(unittest.TestCase):
         with self.assertRaises(MediaError):
             parse_embed(page(incomplete), "wanted", 100)
 
+    def test_video_rendition_prefers_largest_explicit_safe_version_with_audio(self):
+        media = video()
+        media["dimensions"] = {"width": 1080, "height": 1920}
+        media["has_audio"] = True
+        media["video_versions"] = [
+            {"url": "https://cdninstagram.com/lower.mp4", "width": 720, "height": 1280},
+            {"url": "https://cdninstagram.com/high.mp4", "width": 1080, "height": 1920},
+            {"url": "https://cdninstagram.com/silent.mp4", "width": 1440, "height": 2560, "has_audio": False},
+            {"url": "https://127.0.0.1/unsafe", "width": 2160, "height": 3840},
+        ]
+        url, data = parse_embed(page(media), "wanted", 100)[0]
+        self.assertEqual(url, "https://cdninstagram.com/high.mp4")
+        self.assertEqual((data["width"], data["height"]), (1080, 1920))
+        self.assertTrue(data["rendition_explicit"] and data["audio_expected"])
+        del media["video_versions"]
+        self.assertFalse(parse_embed(page(media), "wanted", 100)[0][1]["rendition_explicit"])
+
+    def test_display_resources_are_ranked_within_the_same_photo(self):
+        still = {
+            "shortcode": "wanted",
+            "is_video": False,
+            "display_url": "https://cdninstagram.com/low.jpg",
+            "display_resources": [
+                {"src": "https://cdninstagram.com/large.jpg", "config_width": 1080, "config_height": 1350},
+                {"src": "https://cdninstagram.com/small.jpg", "config_width": 320, "config_height": 400},
+            ],
+        }
+        url, data = parse_embed(page(still), "wanted", 100)[0]
+        self.assertEqual(url, "https://cdninstagram.com/large.jpg")
+        self.assertEqual(data["type"], "image")
+
     def test_wrong_post_and_empty_embed_are_rejected(self):
         for html in (page(video()), '<script>{"contextJSON": "null"}</script>', "<html>No post</html>"):
             with self.subTest(html=html), self.assertRaises(MediaError):

@@ -274,6 +274,7 @@ SERVICES_TIKTOK_PHOTO_POST_TOO_LARGE = "Фотопубликация превы�
 SERVICES_TIKTOK_MUSIC_UNAVAILABLE = "Не удалось получить музыку фотопубликации."
 SERVICES_TIKTOK_SLIDESHOW_ORIGINALS = "Движение может отсутствовать. Отправляю доступные оригиналы."
 SERVICES_TIKTOK_SLIDESHOW_UNAVAILABLE = "Слайд-шоу недоступно. Отправляю оригиналы."
+SERVICES_TIKTOK_MOTION_UNVERIFIED = "TikTok не предоставил данные о движении. Использованы доступные фото."
 SERVICES_TIKTOK_PHOTO_METADATA_UNAVAILABLE = (
     "Не удалось прочитать данные фотопубликации TikTok. Возможно, сайт изменил формат страницы или ограничил доступ."
 )
@@ -674,6 +675,7 @@ TELEGRAM_EN = {
     "SERVICES_DELIVERY_AUDIO": "Audio",
     "SERVICES_TIKTOK_SLIDESHOW_ORIGINALS": "Some motion may be missing. Sending available originals.",
     "SERVICES_TIKTOK_SLIDESHOW_UNAVAILABLE": "Slideshow unavailable. Sending originals.",
+    "SERVICES_TIKTOK_MOTION_UNVERIFIED": "TikTok did not provide motion information. Using the available photos.",
     "SERVICES_DELIVERY_FILE_TOO_LARGE": "The file exceeds Telegram’s size limit.",
     "SERVICES_DELIVERY_ORIGINAL_PHOTOS": "Photos",
     "SERVICES_DELIVERY_PERMISSION_REVOKED": "Automatic downloads are disabled or access was removed.",

@@ -227,6 +227,8 @@ def encode_bundle(bundle: MediaBundle, settings) -> tuple[dict, list[Path]]:
         data["story"] = True
     if bundle.slideshow_pending:
         data["slideshow_pending"] = True
+    if bundle.platform == "TikTok" and bundle.originals:
+        data["motion_unverified"] = bundle.motion_unverified
     if bundle.publication_kinds:
         data["publication_kinds"] = list(bundle.publication_kinds)
     if bundle.publication_ids:
@@ -238,7 +240,9 @@ def decode_bundle(
     data: dict, limits: dict, link: VideoLink, directory: Path
 ) -> tuple[MediaBundle, list[tuple[Path, int]]]:
     optional = tuple(
-        key for key in ("story", "slideshow_pending", "publication_kinds", "publication_ids") if key in data
+        key
+        for key in ("story", "slideshow_pending", "publication_kinds", "publication_ids", "motion_unverified")
+        if key in data
     )
     fields(
         data,
@@ -299,13 +303,21 @@ def decode_bundle(
     check(type(identities) is list and (not identities or len(identities) == len(kinds)))
     check(all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", string(value, 64)) for value in identities))
     check(len(set(identities)) == len(identities))
+    originals = sequence(data["originals"])
+    # Older photo workers did not distinguish unknown movement from a still.
+    legacy_unknown = (
+        link.platform == "TikTok"
+        and bool(originals)
+        and all(item.kind in {"photo", "document"} for item in originals)
+        and not data["motion_pending"]
+    )
     bundle = MediaBundle(
         directory,
         link.url,
         link.platform,
         string(data["title"], 16384),
         asset(data["video"], {"video"}) if data["video"] is not None else None,
-        sequence(data["originals"]),
+        originals,
         asset(data["audio"], {"audio"}) if data["audio"] is not None else None,
         flag(data["has_audio"]),
         sequence(data["media"]),
@@ -315,6 +327,7 @@ def decode_bundle(
         slideshow_pending=flag(data.get("slideshow_pending", False)),
         publication_kinds=tuple(kinds),
         publication_ids=tuple(identities),
+        motion_unverified=flag(data.get("motion_unverified", legacy_unknown)),
     )
     if kinds:
         check(len(kinds) == len(bundle.items("album")))

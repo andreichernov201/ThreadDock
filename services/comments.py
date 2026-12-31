@@ -52,6 +52,9 @@ def media_caption(bundle: MediaBundle, mode: DeliveryMode) -> str:
     if bundle.platform == "TikTok" and bundle.originals and bundle.motion_pending and not bundle.story:
         note = T.text("SERVICES_TIKTOK_SLIDESHOW_ORIGINALS")
         return _clip_caption(f"{note}\n\n{comment}" if comment else note)
+    if bundle.platform == "TikTok" and bundle.originals and bundle.motion_unverified and not bundle.story:
+        note = T.text("SERVICES_TIKTOK_MOTION_UNVERIFIED")
+        return _clip_caption(f"{note}\n\n{comment}" if comment else note)
     if mode == "video" and bundle.slideshow_pending and bundle.video is None and not bundle.story:
         note = T.text("SERVICES_TIKTOK_SLIDESHOW_UNAVAILABLE")
         return _clip_caption(f"{note}\n\n{comment}" if comment else note)

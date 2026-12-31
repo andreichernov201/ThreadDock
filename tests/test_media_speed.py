@@ -100,6 +100,19 @@ class SpeedTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual([url async for url in items], list(urls[1:]))
             player.assert_awaited_once()
 
+    async def test_tiktok_quality_order_is_not_replaced_by_cdn_hostname_order(self):
+        high = "https://webapp-prime.tiktokcdn.com/1080"
+        lower = "https://v.tiktokcdn.com/720"
+        alternate = "https://v.tiktokcdn.com/another"
+        with patch("services.tiktok.public_video_urls", new=AsyncMock(return_value=())) as player:
+            choices = _sources(None, "7000000000000000001", (high, alternate, lower))
+            self.assertEqual(await anext(choices), high)
+            self.assertEqual(await anext(choices), alternate)
+            player.assert_not_awaited()
+            self.assertEqual(await anext(choices), lower)
+            await choices.aclose()
+            player.assert_not_awaited()
+
     async def test_low_memory_and_disk_keep_large_permit(self):
         lock = asyncio.Lock()
         mib = 1024**2

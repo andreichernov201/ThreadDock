@@ -168,6 +168,8 @@ class MediaBundle:
     slideshow_pending: bool = False
     publication_kinds: tuple[str, ...] = ()
     publication_ids: tuple[str, ...] = ()
+    motion_unverified: bool = False
+    motion_retry_at: int = 0  # assigned by Core when publishing an unresolved generation
 
     def __post_init__(self):
         # The slideshow fallback caption depends on the route even after a
@@ -225,7 +227,7 @@ class MediaBundle:
         data["directory"] = relative
         data["source_url"] = ""
         if self.platform in {"TikTok", "Instagram"} and (self.originals or len(self.media) > 1):
-            data["album_recipe"] = 1
+            data["album_recipe"] = 2 if self.platform == "TikTok" and self.originals else 1
         return json.dumps(data, ensure_ascii=False)
 
     @staticmethod
@@ -243,7 +245,17 @@ class MediaBundle:
         if data.get("platform") in {"TikTok", "Instagram"} and (
             data.get("originals") or len(data.get("media", ())) > 1
         ):
-            if data.get("album_recipe") != 1:
+            recipe = data.get("album_recipe")
+            still_tiktok = (
+                data.get("platform") == "TikTok"
+                and data.get("originals")
+                and not any(
+                    isinstance(item, dict) and item.get("kind") in {"video", "live_photo"} for item in data["originals"]
+                )
+            )
+            # Only invalidate the former still TikTok results: their metadata
+            # could have been unresolved, yet no uncertainty was recorded.
+            if recipe not in {1, 2} or (still_tiktok and recipe != 2):
                 raise ValueError("Obsolete album preparation")
         data.pop("album_recipe", None)
         directory = cls._cache_directory(data_root, data.pop("directory"))
@@ -258,6 +270,12 @@ class MediaBundle:
         data["media"] = tuple(Asset(**item) for item in data.get("media", ()))
         data["publication_kinds"] = tuple(data.get("publication_kinds", ()))
         data["publication_ids"] = tuple(data.get("publication_ids", ()))
+        if (
+            type(data.get("motion_unverified", False)) is not bool
+            or type(data.get("motion_retry_at", 0)) is not int
+            or data.get("motion_retry_at", 0) < 0
+        ):
+            raise ValueError("Invalid motion verification state")
         bundle = cls(directory=directory, **data)
         for asset in bundle.assets:
             asset.path(directory)

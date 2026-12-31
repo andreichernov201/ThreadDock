@@ -245,6 +245,30 @@ def video_estimate(info: MediaInfo, *, transcode: bool) -> Estimate:
     )
 
 
+def _total_bitrate(size: int, duration: float) -> int:
+    return round(size * 8 / duration) if duration > 0 else 0
+
+
+def _log_video_result(path, encoder, source, source_bytes, output, output_bytes, started):
+    logger.info(
+        "media_stage stage=video path=%s encoder=%s outcome=ok elapsed_ms=%d "
+        "source_width=%d source_height=%d source_total_bps=%d source_bytes=%d "
+        "output_width=%d output_height=%d output_total_bps=%d output_bytes=%d duration_ms=%d",
+        path,
+        encoder,
+        round((time.monotonic() - started) * 1000),
+        source.width,
+        source.height,
+        _total_bitrate(source_bytes, source.duration),
+        source_bytes,
+        output.width,
+        output.height,
+        _total_bitrate(output_bytes, output.duration),
+        output_bytes,
+        round(output.duration * 1000),
+    )
+
+
 class MediaTools:
     def __init__(self, settings: Settings, *, strategy: Strategy = Strategy.BALANCED):
         self.public_original = False
@@ -485,6 +509,34 @@ class MediaTools:
                 raise
             await self._verify_decode(path, directory, info, video=True, audio=bool(info.audio_codec))
 
+    async def _verify_copied_video(self, path: Path, directory: Path, info: MediaInfo) -> None:
+        if self.public_original and info.duration > 0 and 0 < info.frame_rate <= 120 and not info.hdr:
+            # Apply the same packet + sparse decode policy to a locally
+            # remuxed public MP4 as to an already clean original. The remux
+            # strips source metadata; neither path needs every pixel decoded.
+            with media_stage("verify_packets", "public"):
+                await self.ffmpeg(
+                    [
+                        *STRICT_DECODE,
+                        *LOCAL_INPUT,
+                        "-i",
+                        str(path),
+                        *VIDEO_MAP,
+                        "-c",
+                        "copy",
+                        "-bsf:v",
+                        "h264_mp4toannexb",
+                        "-f",
+                        "null",
+                        "-",
+                    ],
+                    directory,
+                    estimate=video_estimate(info, transcode=False),
+                )
+            await self._sample_video(path, directory, info)
+        else:
+            await self._verify_decode(path, directory, info, video=True, audio=bool(info.audio_codec))
+
     async def _render_video(
         self, source: Path, target: Path, directory: Path, info: MediaInfo, *, fit: bool, fraction: float
     ) -> str:
@@ -565,6 +617,17 @@ class MediaTools:
         if min(info.width, info.height) <= 0 or info.width * info.height > MAX_FRAME_PIXELS:
             raise MediaError(T.SERVICES_MEDIA_INVALID_FILE, code="invalid_media")
         source_size = source.stat().st_size
+        codec = info.video_codec if info.video_codec in {"h264", "hevc", "vp9", "av1", "mpeg4"} else "other"
+        logger.info(
+            "media_stage stage=video_source width=%d height=%d fps=%.3f total_bps=%d bytes=%d duration_ms=%d codec=%s",
+            info.width,
+            info.height,
+            info.frame_rate,
+            _total_bitrate(source_size, info.duration),
+            source_size,
+            round(info.duration * 1000),
+            codec,
+        )
         target = directory / "video.mp4"
         oversized = source_size > self.settings.max_upload_bytes
         stream_copy = info.copy_video and info.copy_audio
@@ -580,29 +643,7 @@ class MediaTools:
             and not source.is_symlink()
             and _faststart_mp4(source, source_size)
         ):
-            if self.public_original and info.duration > 0 and 0 < info.frame_rate <= 120 and not info.hdr:
-                with media_stage("verify_packets", "public"):
-                    await self.ffmpeg(
-                        [
-                            *STRICT_DECODE,
-                            *LOCAL_INPUT,
-                            "-i",
-                            str(source),
-                            *VIDEO_MAP,
-                            "-c",
-                            "copy",
-                            "-bsf:v",
-                            "h264_mp4toannexb",
-                            "-f",
-                            "null",
-                            "-",
-                        ],
-                        directory,
-                        estimate=video_estimate(info, transcode=False),
-                    )
-                await self._sample_video(source, directory, info)
-            else:
-                await self._verify_decode(source, directory, info, video=True, audio=bool(info.audio_codec))
+            await self._verify_copied_video(source, directory, info)
             decoded = True
             try:
                 if source != target:
@@ -621,10 +662,7 @@ class MediaTools:
                 }:
                     raise
             else:
-                logger.info(
-                    "media_stage stage=video path=fast outcome=ok elapsed_ms=%d",
-                    round((time.monotonic() - started) * 1000),
-                )
+                _log_video_result("fast", "copy", info, source_size, info, source_size, started)
                 return Asset(target.name, "video", info.duration, info.width, info.height), bool(info.audio_codec)
 
         with tempfile.NamedTemporaryFile(prefix=".video-", suffix=".mp4", dir=directory, delete=False) as file:
@@ -649,24 +687,32 @@ class MediaTools:
                 or (verified.audio_duration > 0 and info.audio_duration > verified.audio_duration + 0.5)
             ):
                 raise MediaError(T.SERVICES_MEDIA_COMPATIBLE_VIDEO_FAILED, code="invalid_output")
-            # The strict encode has decoded its streams already. Check every copied stream after muxing.
-            await self._verify_decode(
-                candidate,
-                directory,
-                verified,
-                video=not decoded and not fit and info.copy_video,
-                audio=not decoded
-                and encoder != "remote_nvenc"
-                and plan_quality(info, self.settings.max_upload_bytes, fraction, fit, self.strategy).copy_audio,
-            )
+            # The strict encode has decoded its streams already. A public
+            # stream-copy remux uses the same bounded validation as passthrough.
+            # Private media and remote render validation retain their strict checks.
+            if not decoded and not fit and encoder == "copy" and self.public_original:
+                await self._verify_copied_video(candidate, directory, verified)
+            else:
+                await self._verify_decode(
+                    candidate,
+                    directory,
+                    verified,
+                    video=not decoded and not fit and info.copy_video,
+                    audio=not decoded
+                    and encoder != "remote_nvenc"
+                    and plan_quality(info, self.settings.max_upload_bytes, fraction, fit, self.strategy).copy_audio,
+                )
             candidate.replace(target)
         finally:
             candidate.unlink(missing_ok=True)
-        logger.info(
-            "media_stage stage=video path=%s encoder=%s outcome=ok elapsed_ms=%d",
+        _log_video_result(
             "remux" if not fit and stream_copy else "transcode",
             encoder,
-            round((time.monotonic() - started) * 1000),
+            info,
+            source_size,
+            verified,
+            target.stat().st_size,
+            started,
         )
         return Asset(target.name, "video", verified.duration, verified.width, verified.height), bool(
             verified.audio_codec

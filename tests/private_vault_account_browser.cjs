@@ -150,8 +150,11 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     assert.ok(await missing.locator("#privacy-remove").isVisible());
     await missing.locator("#privacy-remove").click();
     await missing.locator("#privacy-dialog[open] #privacy-cancel").click();
-    await missing.locator("#privacy-remove").waitFor();
-    assert.equal(await missing.locator("#vault-status").getAttribute("data-result"), "failed");
+    // Closing a native dialog dispatches its close event asynchronously.
+    // Wait for that handler to restore the prior failure, not merely for
+    // the already-visible button beneath the dialog.
+    await missing.locator("#privacy-dialog").waitFor({state:"hidden"});
+    await missing.locator("#vault-status[data-result=failed]").waitFor();
     assert.ok(await missing.locator("#vault-open").isVisible());
     assert.equal(storage.size, 0);
   } finally {
@@ -592,10 +595,16 @@ test("the complete signed feed sorts retained rows by event time, not encrypted 
     await page.locator("#global-search").fill("Scoped history 000");
     assert.deepEqual(await rows.allTextContents(), ["Scoped history 000"]);
     await tab(page, "stats").click();
+    // Provisional totals derived from the open feed may already match the
+    // final values. Require the authoritative scan's completion first.
+    await page.waitForFunction(() => {
+      const note = document.querySelector(".vault-stats .insight-note");
+      const scan = document.querySelector("#archive-vault-stats-all");
+      return note?.textContent.includes("по всем доступным") && scan?.hidden;
+    }, undefined, {timeout:60000});
     // The first and last records are two versions of one message.
     assert.equal(await page.locator('[data-statistics="messages"] .dashboard-metric strong').first().innerText(), String(count - 1));
     assert.equal(await page.locator('[data-statistics="archive"] .dashboard-metric strong').first().innerText(), "1");
-    assert.ok(await page.locator(".vault-stats .insight-note").first().innerText().then((text) => text.includes("по всем доступным")));
     await page.clock.fastForward(301000);
     assert.ok(await page.locator(".vault-archive-shell").isHidden());
     assert.equal(await rows.count(), 0);
@@ -883,7 +892,9 @@ test("gallery offers labeled attachment deletion and keeps the remaining archive
       if (new URL(request.url()).pathname.includes("/erase-attachment/")) countRequests.push(request.url());
     });
     await erase(photo).waitFor();
-    assert.equal(await erase(photo).innerText(), "Удалить");
+    assert.equal(await erase(photo).getAttribute("aria-label"), "Удалить вложение");
+    assert.ok(await erase(photo).isEnabled());
+    assert.equal(await erase(photo).locator('svg[aria-hidden="true"]').count(), 1);
     const removal = await erase(photo).boundingBox();
     const cardBox = await photo.boundingBox();
     assert.ok(removal.height >= 44 && cardBox.x + cardBox.width - removal.x - removal.width <= 16);
