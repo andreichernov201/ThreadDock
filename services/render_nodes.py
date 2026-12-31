@@ -38,6 +38,15 @@ def public_target(link):
         r"https://www[.]instagram[.]com/(reel|p)/[a-zA-Z0-9_-]+/?", link.url
     ):
         return link.url
+    patterns = {
+        "Vimeo": r"https://(?:www[.])?vimeo[.]com/[0-9]+/?",
+        "Pinterest": r"https://(?:www[.])?pinterest[.]com/pin/[0-9]+/?",
+        "Reddit": r"https://(?:www[.])?reddit[.]com/r/[A-Za-z0-9_]+/comments/[a-z0-9]+(?:/[A-Za-z0-9_]+)?/?",
+        "VK": r"https://(?:www[.])?(?:vk[.]com|vkvideo[.]ru)/(?:video|clip)-?[0-9]+_[0-9]+/?",
+        "X": r"https://(?:www[.])?(?:x|twitter)[.]com/[a-zA-Z0-9_]{1,15}/status/[0-9]+/?",
+    }
+    if link.platform in patterns and re.fullmatch(patterns[link.platform], link.url):
+        return link.url
     return None
 
 
@@ -132,8 +141,8 @@ class RenderNodes:
         with source.open("rb") as stream:
             if stream.read(8)[4:] != b"ftyp":
                 return False
-            stream.seek(0)
             while self.idle:
+                stream.seek(0)
                 reader, writer = self.idle.popleft()
                 if reader.at_eof() or writer.is_closing():
                     writer.close()

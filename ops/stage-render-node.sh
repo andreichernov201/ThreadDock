@@ -9,6 +9,7 @@ root="$dest/usr/local/lib/threaddock-public"
 mkdir -p "$root"
 uv venv --python /usr/bin/python3 --relocatable "$root/venv"
 UV_PROJECT_ENVIRONMENT="$root/venv" uv sync --locked --extra media --no-dev --no-install-project --python /usr/bin/python3
+install -m755 "$(command -v deno)" "$root/venv/bin/deno"
 git ls-files -z -- core services worker config.py | while IFS= read -r -d '' file; do
     [[ "$file" == *.py ]] || continue
     install -Dm644 "$file" "$root/$file"

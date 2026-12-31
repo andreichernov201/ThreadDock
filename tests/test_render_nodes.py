@@ -11,10 +11,11 @@ from unittest.mock import AsyncMock, patch
 
 from core.models import Asset, MediaBundle
 from ops import render_node
+from services import media_wire as wire
 from services.links import normalize_url
 from services.media import MediaTools
 from services.quality import MediaInfo, Strategy, plan_quality
-from services.render_nodes import HEADER, SIZE, RenderNodes
+from services.render_nodes import HEADER, SIZE, RenderNodes, public_target
 from worker.public_node import prepare
 from worker.settings import WorkerSettings
 
@@ -69,6 +70,56 @@ class NodeTests(unittest.IsolatedAsyncioTestCase):
         bundle = await job
         self.assertEqual(bundle.video.path(self.root).read_bytes(), self.source.read_bytes())
 
+    async def test_only_closed_public_requests_reach_the_worker(self):
+        params = dict(
+            url="https://www.instagram.com/p/Example/", photo_seconds=3, live_limit=0, prefer_tiktok_page=False
+        )
+        settings = WorkerSettings()
+        limits = {key: getattr(settings, key) for key in wire.LIMITS}
+        with patch("worker.public_node.execute", new=AsyncMock()) as execute:
+            for changes in (
+                {"command": "unexpected"},
+                {"path": "file"},
+                {"url": "https://example.invalid/"},
+                {"url": params["url"] + "?token=test"},
+                {"url": "file:///sample"},
+                {"photo_seconds": "3"},
+                {"prefer_tiktok_page": 1},
+                {"live_limit": 11},
+            ):
+                payload = json.dumps({"params": {**params, **changes}, "limits": limits}).encode()
+                with self.assertRaises(ValueError):
+                    await prepare(payload, self.root)
+            execute.assert_not_awaited()
+        for url in (
+            "https://vimeo.com/123456",
+            "https://www.pinterest.com/pin/123456789/",
+            "https://x.com/sample/status/123456789",
+            "https://vk.com/video-1_1",
+            "https://www.reddit.com/r/sample/comments/abc12/example/",
+        ):
+            link = normalize_url(url)
+            self.assertEqual(public_target(link), link.url)
+        command = render_node.public_command(Path("/tmp/example.sock"))
+        self.assertIn("--unshare-all", command)
+        self.assertIn("--clearenv", command)
+        self.assertNotIn("--share-net", command)
+        self.assertNotIn("/etc/threaddock-node", command)
+
+    async def test_second_node_gets_the_whole_input_after_interrupted_reply(self):
+        reader, first = await self.connect()
+        peer, second = await self.connect()
+        job = asyncio.create_task(self.pool.render(self.source, self.target, self.info, self.plan, 49000000))
+        raw = self.source.read_bytes()
+        for source, target in [(reader, first), (peer, second)]:
+            await asyncio.wait_for(source.readexactly(HEADER.size), 2)
+            target.write(b"+")
+            self.assertEqual(await asyncio.wait_for(source.readexactly(len(raw)), 2), raw)
+            target.write(SIZE.pack(3) + (b"x" if target is first else b"new"))
+            target.close()
+        self.assertTrue(await job)
+        self.assertEqual(self.target.read_bytes(), b"new")
+
     async def test_unavailable_slow_or_compatible_never_offered(self):
         self.assertIsNone(MediaTools(WorkerSettings()).render_nodes)
         self.assertFalse(await self.pool.render(self.source, self.target, self.info, self.plan, 49_000_000))
@@ -114,6 +165,21 @@ class NodeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await job, "libx264")
             tools.ffmpeg.assert_awaited_once()
             self.assertFalse(self.target.exists())
+
+    def test_unknown_operation_and_invalid_mp4_do_not_start_a_decoder(self):
+        for magic, expected in [(b"NONE", b"-"), (b"TDF1", b"-"), (b"TDR1", b"+")]:
+            raw = b"not an mp4"
+            stream = io.BytesIO(HEADER.pack(magic, len(raw), 1000, 1_000_000, 1280, 720, 30) + raw)
+            output = io.BytesIO()
+            with (
+                patch.object(render_node, "available", return_value=True),
+                patch.object(render_node, "render") as decoder,
+                patch.object(render_node, "fetch") as fetch,
+            ):
+                render_node.serve(stream, output)
+            self.assertEqual(output.getvalue(), expected)
+            decoder.assert_not_called()
+            fetch.assert_not_called()
 
     def test_wire_rejects_bad_dimensions_or_busy_gpu_before_any_body(self):
         self.assertEqual(HEADER.format, render_node.HEADER.format)

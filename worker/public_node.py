@@ -17,11 +17,17 @@ from worker.settings import WorkerSettings
 
 
 async def prepare(payload: bytes, directory: Path):
+    wire.check(len(payload) <= 8192)
     body = wire.fields(json.loads(payload), "params", "limits")
     params = wire.fields(body["params"], "url", "photo_seconds", "live_limit", "prefer_tiktok_page")
-    link = normalize_url(params["url"])
+    wire.integer(params["photo_seconds"], 10)
+    wire.integer(params["live_limit"], 10)
+    wire.flag(params["prefer_tiktok_page"])
+    link = normalize_url(wire.string(params["url"], 2048))
     wire.check(public_target(link) == params["url"])
     limits = wire.fields(body["limits"], *wire.LIMITS)
+    wire.check(wire.integer(limits["max_download_bytes"], 2_000_000_000, 1))
+    wire.check(wire.integer(limits["max_duration"], 86400, 1))
     settings = WorkerSettings(
         **{key: wire.integer(limits[key], maximum, 1) for key, maximum in wire.LIMITS.items()},
         threads=3,
