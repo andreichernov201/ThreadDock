@@ -163,6 +163,7 @@ LEGACY_COBALT_ACCOUNT_PREDECESSORS = frozenset(
 # Reviewed Account Vault releases without the old Cobalt socket topology.
 ACCOUNT_VAULT_PREDECESSORS = LEGACY_COBALT_ACCOUNT_PREDECESSORS | {
     "b03b075bbc59de120966e82acff62652253e5bbb",
+    "eabb81cb0365aa1f60a999f1adda0c2e3e8641d9",
 }
 
 

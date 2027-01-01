@@ -942,6 +942,32 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         await self.fallback(sender=300, chat_id=300)
         self.upstream.assert_awaited_once_with(REEL, "reel")
 
+    async def test_bqrl_public_identity_without_manifest_uses_clean_native_route_unpaid(self):
+        landing = _Response(
+            200,
+            "text/html",
+            (
+                f'<html><head><link rel="canonical" href="{POST}"><meta property="og:url" '
+                f'content="{POST}"></head><body></body></html>'
+            ).encode(),
+        )
+        landing.url = POST
+        self.responses = {
+            SHARE: _Response(302, headers={"Location": POST + "?bqrl=opaque"}),
+            POST: landing,
+            EMBED: _Response(200, "text/html", b'"contextJSON":null'),
+        }
+        await self.submit(SHARE)
+        job = self.database.claim()
+        with patch("worker.server.LocalMedia.prepare", new=AsyncMock(side_effect=MediaError("fixture"))) as normal:
+            await self.app.queue._process(job)
+        normal.assert_awaited_once()
+        self.assertEqual(normal.await_args.args[0].url, POST)
+        self.assertEqual([url for url, _ in self.calls], [SHARE, POST, EMBED])
+        self.limits.assert_not_awaited()
+        self.upstream.assert_not_awaited()
+        self.send_video.assert_not_awaited()
+
     async def test_login_redirect_stops_before_actor(self):
         self.responses[SHARE] = _Response(302, headers={"Location": "/accounts/login/?opaque=1"})
         await self.fallback(SHARE)

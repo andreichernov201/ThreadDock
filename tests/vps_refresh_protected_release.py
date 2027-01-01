@@ -33,9 +33,10 @@ class ProtectedRefreshTests(unittest.TestCase):
     def test_previous_socket_description_never_mutates_candidate(self):
         model = {"services": {role: {"volumes": []} for role in ("media", "egress")}, "volumes": {}}
         legacy = "0acb8002f09a3a9a3e18e36f497100b2064112b4"
-        rc2 = "b03b075bbc59de120966e82acff62652253e5bbb"
-        self.assertNotIn(rc2, refresh.LEGACY_COBALT_PREDECESSORS)
-        self.assertEqual(refresh.predecessor_mounts(model, rc2), model)
+        for modern in ("b03b075bbc59de120966e82acff62652253e5bbb", "eabb81cb0365aa1f60a999f1adda0c2e3e8641d9"):
+            with self.subTest(modern=modern):
+                self.assertNotIn(modern, refresh.LEGACY_COBALT_PREDECESSORS)
+                self.assertEqual(refresh.predecessor_mounts(model, modern), model)
         previous = refresh.predecessor_mounts(model, legacy)
         self.assertEqual(len(previous["volumes"]), 2)
         self.assertTrue(previous["services"]["media"]["volumes"][0]["read_only"])
@@ -62,13 +63,16 @@ class ProtectedRefreshTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             refresh.require_vault_checkpoint_pin(instagram, None)
         rc2 = "b03b075bbc59de120966e82acff62652253e5bbb"
+        release = "eabb81cb0365aa1f60a999f1adda0c2e3e8641d9"
         self.assertEqual(
             refresh.REVIEWED_PREDECESSORS,
-            {previous, current, hotfix_base, active, deployed, instagram, account_limits, gallery, rc2},
+            {previous, current, hotfix_base, active, deployed, instagram, account_limits, gallery, rc2, release},
         )
-        refresh.require_vault_checkpoint_pin(rc2, "b" * 64)
-        with self.assertRaises(ValueError):
-            refresh.require_vault_checkpoint_pin(rc2, None)
+        for modern in (rc2, release):
+            refresh.require_vault_checkpoint_pin(modern, "b" * 64)
+            for rejected in (None, "b" * 63):
+                with self.subTest(modern=modern, rejected=rejected), self.assertRaises(ValueError):
+                    refresh.require_vault_checkpoint_pin(modern, rejected)
         refresh.require_vault_checkpoint_pin(deployed, "b" * 64)
         with self.assertRaises(ValueError):
             refresh.require_vault_checkpoint_pin(deployed, None)
@@ -135,6 +139,23 @@ class ProtectedRefreshTests(unittest.TestCase):
                 files[previous / "prototypes/private_vault/sqlite_store.py"] = b"unreviewed predecessor"
                 with self.assertRaisesRegex(ValueError, "storage schema differs"):
                     refresh.require_account_vault_compatibility(previous, candidate)
+
+    def test_modern_active_release_requires_unchanged_storage_closure(self):
+        previous = Path("/releases/eabb81cb0365aa1f60a999f1adda0c2e3e8641d9")
+        candidate = Path("/releases/candidate")
+        files = {
+            release / path: b"current storage"
+            for release in (previous, candidate)
+            for path in refresh.ACCOUNT_STORAGE_FILES
+        }
+        with (
+            patch.object(refresh, "_file", side_effect=lambda path, *_a, **_kw: files[path]),
+            patch.object(refresh, "REVIEWED_ACCOUNT_STORAGE_UPGRADES", frozenset()),
+        ):
+            refresh.require_account_vault_compatibility(previous, candidate)
+            files[candidate / "prototypes/private_vault/timeline_index.py"] = b"changed table"
+            with self.assertRaisesRegex(ValueError, "storage dependencies changed"):
+                refresh.require_account_vault_compatibility(previous, candidate)
 
     def test_checked_storage_closure_matches_the_shipped_candidate(self):
         checkout = Path(__file__).resolve().parents[1]
