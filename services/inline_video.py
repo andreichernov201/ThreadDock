@@ -19,7 +19,7 @@ from aiogram.types import (
 )
 
 from core import texts as T
-from core.errors import QueueFull
+from core.errors import MediaError, QueueFull, media_failure_text
 from core.models import Asset, CacheScope, DeliveryMode, RenderOptions
 from core.scheduling import INTERACTIVE_TIMEOUT
 from services.apify_fallback import accepts_fallback
@@ -76,11 +76,20 @@ def _send_failure(error: TelegramAPIError | TimeoutError) -> ReplyOutcome:
     )
 
 
+@dataclass(frozen=True)
+class PrepareFailure:
+    code: str
+    retryable: bool = False
+
+
+PreparedResult = InlineResult | PrepareFailure | None
+
+
 class InlineVideos:
     def __init__(self, settings, database, bot, pipeline):
         self.settings, self.database, self.bot, self.pipeline = settings, database, bot, pipeline
         self.pending: dict[str, tuple[int, str, DeliveryMode, float]] = {}
-        self.task: asyncio.Task[InlineResult | None] | None = None
+        self.task: asyncio.Task[PreparedResult] | None = None
         self.last_attempt: tuple[tuple[str, DeliveryMode, bool] | None, float] = (None, 0)
         self.guest_tasks: dict[str, asyncio.Task] = {}
         self.inline_tasks: dict[str, asyncio.Task] = {}
@@ -322,6 +331,10 @@ class InlineVideos:
                 )
         except TimeoutError:
             return self._timeout_message()
+        if isinstance(result, PrepareFailure):
+            if video_only:
+                return T.text("GUEST_VIDEO_UNAVAILABLE")
+            return media_failure_text(result.code, result.retryable, request_timeout=self._reply_timeout)
         return result or T.text("GUEST_VIDEO_UNAVAILABLE" if video_only else "INLINE_REGULAR_REQUIRED")
 
     async def _prepared_result(
@@ -333,7 +346,7 @@ class InlineVideos:
         video_only: bool = False,
         deadline: float | None = None,
         reply_id: int | None = None,
-    ) -> InlineResult | None:
+    ) -> PreparedResult:
         key = (context.cache_key(link.cache_key, mode, platform=link.platform), mode, video_only)
         result = self.result(link, context, mode, video_only=video_only)
         while result is None and self.task is not None and not self.task.done():
@@ -341,12 +354,16 @@ class InlineVideos:
             prepared = await asyncio.shield(self.task)
             result = self.result(link, context, mode, video_only=video_only)
             if active_key == key:
-                return prepared or result
+                return (result or prepared) if isinstance(prepared, PrepareFailure) else (prepared or result)
+        if result is None and self._failed_recently(key):
+            return self.task.result()
         if result is None and self.prepare(
             link, context, mode, video_only=video_only, deadline=deadline, reply_id=reply_id
         ):
             prepared = await self.task if reply_id is not None else await asyncio.shield(self.task)
-            return prepared or self.result(link, context, mode, video_only=video_only)
+            if prepared is not None and not isinstance(prepared, PrepareFailure):
+                return prepared
+            return self.result(link, context, mode, video_only=video_only) or prepared
         return result
 
     async def _answer_guest(
@@ -402,6 +419,16 @@ class InlineVideos:
             return cached[1], ticket[1]
         return ticket
 
+    def _failed_recently(self, identity) -> bool:
+        return bool(
+            self.task
+            and self.task.done()
+            and not self.task.cancelled()
+            and self.last_attempt[0] == identity
+            and time.monotonic() - self.last_attempt[1] < 60
+            and (self.task.result() is None or isinstance(self.task.result(), PrepareFailure))
+        )
+
     def prepare(
         self,
         link: VideoLink,
@@ -418,13 +445,7 @@ class InlineVideos:
         identity = (key, mode, video_only)
         if self.task and not self.task.done():
             return self.last_attempt[0] == identity
-        if (
-            self.task
-            and not self.task.cancelled()
-            and self.last_attempt[0] == identity
-            and time.monotonic() - self.last_attempt[1] < 60
-            and self.task.result() is None
-        ):
+        if self._failed_recently(identity):
             return False
         self.last_attempt = (identity, time.monotonic())
         self.task = asyncio.create_task(
@@ -443,7 +464,7 @@ class InlineVideos:
         video_only: bool = False,
         deadline: float | None = None,
         reply_id: int | None = None,
-    ) -> InlineResult | None:
+    ) -> PreparedResult:
         try:
             if deadline is None:
                 deadline = asyncio.get_running_loop().time() + self._reply_timeout
@@ -488,11 +509,10 @@ class InlineVideos:
                     files = self._file_ids(key, bundle, assets)
                 with self.pipeline.using(bundle):
                     missing = [(asset, asset.path(bundle.directory)) for asset, file_id in files if not file_id]
-                    if any(
-                        not path.is_file() or path.stat().st_size > self.settings.max_upload_bytes
-                        for _, path in missing
-                    ):
-                        return None
+                    if any(not path.is_file() for _, path in missing):
+                        return PrepareFailure("cache_miss", retryable=True)
+                    if any(path.stat().st_size > self.settings.max_upload_bytes for _, path in missing):
+                        return PrepareFailure("file_too_large")
                     uploaded = {}
                     if missing and reply_id is not None:
                         self.database.mark_reply_io(reply_id, "uploading")
@@ -504,7 +524,7 @@ class InlineVideos:
                             uploaded.update(await self._upload([item], bundle.title))
                     ready = [(asset, file_id or uploaded.get(asset)) for asset, file_id in files]
                     if not all(file_id for _, file_id in ready):
-                        return None
+                        return PrepareFailure("internal_error")
                     if not bundle.motion_pending and not (bundle.slideshow_pending and mode == "video"):
                         for asset, file_id in uploaded.items():
                             self.database.save_file_id(
@@ -512,9 +532,15 @@ class InlineVideos:
                             )
                         self.database.remember_delivery(key, bundle)
                     return inline_result(key, bundle, mode, ready)
+        except MediaError as error:
+            logger.warning("inline_prepare_failed code=%s retryable=%s", error.code, error.retryable)
+            return PrepareFailure(error.code, error.retryable)
+        except TelegramBadRequest as error:
+            logger.warning("inline_prepare_failed type=%s", type(error).__name__)
+            return None  # The Telegram file upload was rejected; offer regular delivery.
         except Exception as error:
             logger.warning("inline_prepare_failed type=%s", type(error).__name__)
-            return None
+            return PrepareFailure("internal_error")
 
     def _file_ids(self, key, bundle, assets):
         return [

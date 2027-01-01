@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from config import Settings
 from core import texts as T
 from core.errors import MediaError
+from core.instagram_apify import child_fingerprint
 from core.models import Asset, MediaBundle, RenderOptions
 from services import media_wire as wire
 from services.apify_requests import apify_link, post_code
@@ -137,6 +138,7 @@ class RemoteMedia:
                     )
                     pending = source
                     saw_manifest = False
+                    late_image_code = None
                     while True:
                         _, kind, body = await wire.receive(reader, attempt)
                         if kind == "heartbeat":
@@ -149,11 +151,21 @@ class RemoteMedia:
                                 type(identity) is str and (not identity or re.fullmatch(r"[a-f0-9]{64}", identity))
                             )
                             kinds = body["kinds"]
-                            wire.check(reserve is not None and manifest is not None and not saw_manifest)
+                            wire.check(manifest is not None and not saw_manifest)
                             wire.check(type(kinds) is list and 0 < len(kinds) <= self.limits["max_photos"])
                             wire.check(all(k in ("Image", "Video") for k in kinds))
+                            if late_image_code is not None:
+                                wire.check(
+                                    reserve is None
+                                    and kinds == ["Image"]
+                                    and identity == child_fingerprint((late_image_code,))
+                                )
+                            else:
+                                wire.check(reserve is not None)
                             manifest.observe(tuple("video" if k == "Video" else "photo" for k in kinds), identity)
                             saw_manifest = True
+                            if late_image_code is not None:
+                                await wire.send(writer, attempt, "manifest_accepted", {})
                             continue
                         if kind == "reserve":
                             if "apify_provider" in request:
@@ -196,13 +208,25 @@ class RemoteMedia:
                                 continue
                             wire.check(reserve is not None and request.get("apify") is True)
                             observation = ("account_usage_microusd", "observed_at") if "observed_at" in body else ()
-                            wire.fields(body, "url", "start", "end", "remaining_cents", *observation)
+                            shell = ("image_shell",) if "image_shell" in body else ()
+                            wire.fields(body, "url", "start", "end", "remaining_cents", *observation, *shell)
                             url = wire.string(body["url"], 256)
                             canonical = apify_link(url, shares=False)
                             original = request["url"]
                             wire.check(
                                 canonical and canonical.url == url and (original == url or "/share/" in original)
                             )
+                            if shell:
+                                wire.check(
+                                    wire.flag(body["image_shell"])
+                                    and not saw_manifest
+                                    and manifest is not None
+                                    and original == url
+                                    and url.startswith("https://www.instagram.com/p/")
+                                )
+                                late_image_code = post_code(url)
+                            else:
+                                wire.check(saw_manifest)
                             reserve(
                                 post_code(url),
                                 body["start"],
@@ -245,6 +269,25 @@ class RemoteMedia:
                                 retry_after=wire.number(delay, maximum) if delay is not None else None,
                             )
                         wire.check(kind == "result" and pending is None and reserve is None and album_files is None)
+                        if op == "prepare" and request.get("apify") is True:
+                            wire.check(saw_manifest)
+                        if late_image_code is not None:
+                            originals = body.get("originals")
+                            wire.check(
+                                body.get("publication_kinds") == ["photo"]
+                                and body.get("publication_ids") == [late_image_code]
+                                and body.get("video") is None
+                                and body.get("audio") is None
+                                and body.get("media") == []
+                                and type(originals) is list
+                                and len(originals) == 1
+                                and isinstance(originals[0], dict)
+                                and originals[0].get("kind") == "photo"
+                                and body.get("has_audio") is False
+                                and body.get("motion_pending") is False
+                                and body.get("story", False) is False
+                                and body.get("slideshow_pending", False) is False
+                            )
                         yield reader, body
                         async with asyncio.timeout(wire.IDLE):
                             wire.check(not await reader.read(1))

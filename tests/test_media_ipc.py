@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from archive.previews import VideoPreviews
 from archive.service import ArchiveService
 from core.errors import MediaError
+from core.instagram_apify import child_fingerprint
 from core.models import Asset, CacheScope, Destination, MediaBundle, RenderOptions
 from services import media_wire as wire
 from services.application import Application
@@ -24,6 +25,7 @@ from services.cookies import private_scope, remote_profile
 from services.links import normalize_url
 from services.media_ipc import RemoteMedia, connect, media_budget
 from services.pipeline import MediaPipeline
+from services.publication_manifest import PublicationManifest
 from services.resources import Pressure
 from tests.support import DatabaseFixture
 from worker.server import Server
@@ -47,6 +49,92 @@ async def synthetic(link, directory, render, prefer, scope):
         Asset("sound.m4a", "audio", 2),
         motion_pending=True,
     )
+
+
+class LateImageManifestTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
+    url = "https://www.instagram.com/p/PhotoFixture/"
+    code = "PhotoFixture"
+
+    def reserve_frame(self, **overrides):
+        return "reserve", {
+            "url": self.url,
+            "start": 1,
+            "end": 100,
+            "remaining_cents": 1,
+            "image_shell": True,
+            **overrides,
+        }
+
+    def manifest_frame(self, **overrides):
+        return "manifest", {"kinds": ["Image"], "identity": child_fingerprint((self.code,)), **overrides}
+
+    def result_frame(self, **overrides):
+        return "result", {
+            "publication_kinds": ["photo"],
+            "publication_ids": [self.code],
+            "video": None,
+            "audio": None,
+            "media": [],
+            "originals": [{"kind": "photo"}],
+            "has_audio": False,
+            "motion_pending": False,
+            **overrides,
+        }
+
+    async def frames(self, messages, *, original=None, accepted=False):
+        client = RemoteMedia(self.settings)
+        reader = Mock(read=AsyncMock(return_value=b""))
+        writer = Mock()
+        reserve = Mock()
+        manifest = PublicationManifest()
+        with (
+            patch("services.media_ipc.connect", new=AsyncMock(return_value=(reader, writer))),
+            patch("services.media_ipc.wire.send", new=AsyncMock()) as send,
+            patch(
+                "services.media_ipc.wire.receive",
+                new=AsyncMock(side_effect=[("attempt", kind, body) for kind, body in messages]),
+            ),
+        ):
+            if accepted:
+                async with client._request(
+                    "prepare", {"url": original or self.url, "apify": True}, reserve=reserve, manifest=manifest
+                ):
+                    pass
+                reserve.assert_called_once()
+                self.assertEqual(manifest.kinds, ("photo",))
+                self.assertEqual(manifest.identity, child_fingerprint((self.code,)))
+                self.assertEqual(
+                    [call.args[2] for call in send.await_args_list], ["prepare", "reserved", "manifest_accepted"]
+                )
+            else:
+                with self.assertRaises(MediaError) as caught:
+                    async with client._request(
+                        "prepare", {"url": original or self.url, "apify": True}, reserve=reserve, manifest=manifest
+                    ):
+                        self.fail("Unverified image result admitted")
+                self.assertEqual(caught.exception.code, "invalid_output")
+
+    async def test_exact_late_manifest_and_one_photo_only(self):
+        await self.frames([self.reserve_frame(), self.manifest_frame(), self.result_frame()], accepted=True)
+
+    async def test_missing_duplicate_wrong_manifest_and_nonphoto_result_refused(self):
+        r, m, o = self.reserve_frame(), self.manifest_frame(), self.result_frame()
+        for frames in (
+            [r, o],
+            [r, self.manifest_frame(kinds=["Image", "Image"]), o],
+            [r, self.manifest_frame(kinds=["Video"]), o],
+            [r, self.manifest_frame(identity=child_fingerprint(("Different",))), o],
+            [r, m, m, o],
+            [m, r, o],
+            [r, m, self.result_frame(publication_ids=[])],
+            [r, m, self.result_frame(originals=[{"kind": "video"}])],
+            [r, m, self.result_frame(audio={"kind": "audio"})],
+            [r, m, self.result_frame(story=True)],
+            [self.reserve_frame(image_shell=False), m, o],
+        ):
+            with self.subTest(frames=frames):
+                await self.frames(frames)
+        await self.frames([r, m, o], original="https://www.instagram.com/share/Synthetic/")
 
 
 class WorkerErrorCodeTests(unittest.TestCase):

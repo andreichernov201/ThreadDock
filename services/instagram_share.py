@@ -90,6 +90,8 @@ class _HeadPermalinks(HTMLParser):
         self.invalid = False
         self.canonical = []
         self.open_graph = []
+        self.images = []
+        self.video = False
 
     def handle_starttag(self, tag, attrs):
         if tag == "head" and not self.closed:
@@ -102,8 +104,17 @@ class _HeadPermalinks(HTMLParser):
             return
         if tag == "link" and "canonical" in (values.get("rel") or "").lower().split():
             self.canonical.append(values.get("href"))
-        if tag == "meta" and (values.get("property") or "").lower() == "og:url":
-            self.open_graph.append(values.get("content"))
+        if tag == "meta":
+            prop = (values.get("property") or "").lower()
+            content = values.get("content")
+            if prop == "og:url":
+                self.open_graph.append(content)
+            elif prop == "og:image":
+                self.images.append(content)
+            elif (prop.startswith("og:video") and content) or (
+                prop == "og:type" and "video" in (content or "").lower()
+            ):
+                self.video = True
 
     def handle_endtag(self, tag):
         if tag == "head" and self.in_head:
@@ -129,8 +140,8 @@ def metadata_permalink(body: bytes) -> VideoLink | None:
         return None
 
 
-async def _prove_post_identity(http, target: VideoLink) -> VideoLink | None:
-    """Clean HTML establishes the native publication identity, not an album manifest."""
+async def _public_post_html(http, target: VideoLink) -> bytes | None:
+    """Clean HTML establishes the exact publication identity, not an album manifest."""
     from services.apify import PUBLIC_TIMEOUT, check_public_status
     from services.http import PublicHttp
 
@@ -152,23 +163,48 @@ async def _prove_post_identity(http, target: VideoLink) -> VideoLink | None:
         ):
             return None
         result = await PublicHttp._read(response, target.url, _METADATA_LIMIT, None, None)
-    if metadata_permalink(result.body) != target:
+    if metadata_permalink(result.body) != target or metadata_denied(result.body.decode("utf-8", errors="replace")):
         return None
-    page = unescape(result.body.decode("utf-8", errors="replace")).replace('\\"', '"')
-    if (
+    return result.body
+
+
+def metadata_denied(page: str) -> bool:
+    page = unescape(page).replace('\\"', '"')
+    return bool(
         re.search(
             r"<title\b[^>]*>[^<]*(?:log[ -]?in|sign[ -]?in|challenge|not available|unavailable|expired)", page, re.I
         )
         or re.search(
-            r'"(?:is_private|isPrivate|requires_login|requiresLogin|is_unavailable|isUnavailable|'
-            r'is_protected|isProtected|is_paid|isPaid|age_restricted|ageRestricted)"\s*:\s*true',
+            r'"(?:is_private|isPrivate|private|requires_login|requiresLogin|is_unavailable|isUnavailable|'
+            r'is_protected|isProtected|is_paid|isPaid|age_restricted|ageRestricted|is_age_restricted)"\s*:\s*true',
             page,
             re.I,
         )
         or re.search(r'"(?:is_public|isPublic|is_embeddable|isEmbeddable)"\s*:\s*false', page, re.I)
-    ):
-        return None
-    return target
+    )
+
+
+async def _prove_post_identity(http, target: VideoLink) -> VideoLink | None:
+    return target if await _public_post_html(http, target) else None
+
+
+async def public_image_shell(http, target: VideoLink) -> bool:
+    """An exact anonymous post with an OG image; it does not prove a single image."""
+    from services.apify import media_url
+
+    body = await _public_post_html(http, target)
+    if body is None:
+        return False
+    parser = _HeadPermalinks()
+    parser.feed(body.decode("utf-8", errors="replace"))
+    parser.close()
+    if parser.invalid or not parser.closed or parser.video or len(parser.images) != 1:
+        return False
+    try:
+        media_url(parser.images[0])
+    except MediaError:
+        return False
+    return True
 
 
 def _throttled(error: MediaError) -> bool:

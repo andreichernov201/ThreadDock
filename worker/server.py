@@ -16,7 +16,7 @@ from core.errors import MediaError
 from core.instagram_apify import child_fingerprint
 from core.models import MediaBundle, RenderOptions
 from services import media_wire as wire
-from services.apify import Apify
+from services.apify import Apify, PublicImageCandidate, PublicItem
 from services.apify_fallback import fallback_request
 from services.apify_video import prepare_video, verify_candidate
 from services.cookies import local_scope
@@ -24,6 +24,7 @@ from services.http import PublicHttp
 from services.links import VideoLink, normalize_url
 from services.local_media import LocalMedia
 from services.media import MediaTools
+from services.media_stages import media_stage
 from services.preview import PREVIEW_BYTES, VIDEO_FORMATS, preview_command
 from services.processes import run_process
 from services.resources import Governor, SourceScratch, source_permit
@@ -35,6 +36,18 @@ def require_chat_worker(settings: WorkerSettings) -> None:
         raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="worker_unavailable")
 
 
+async def send_manifest(writer, attempt, items):
+    await wire.send(
+        writer,
+        attempt,
+        "manifest",
+        {
+            "kinds": [item.kind for item in items],
+            "identity": child_fingerprint(tuple(item.shortcode for item in items)),
+        },
+    )
+
+
 async def execute(
     settings: WorkerSettings,
     op: str,
@@ -42,6 +55,7 @@ async def execute(
     directory: Path,
     *,
     verified=None,
+    apify_entries=None,
     source_lock=None,
     return_limit=None,
     album=None,
@@ -132,7 +146,10 @@ async def execute(
             wire.check(verified is not None)
             async with source_permit(source_lock):
                 return wire.encode_bundle(
-                    await Apify(http, settings).prepare(link, directory, render, verified), settings
+                    await Apify(http, settings).prepare(
+                        link, directory, render, verified, prepared_entries=apify_entries
+                    ),
+                    settings,
                 )
         wire.fields(params, *keys)
         render = RenderOptions(
@@ -420,16 +437,12 @@ class Server:
                     link = normalize_url(wire.string(params.get("url"), 8192))
                     async with PublicHttp(download_timeout=settings.download_timeout) as http:
                         provider = Apify(http, settings)
-                        verified = await _race(provider.verify_public(link), _watch_disconnect(reader))
-                        await wire.send(
-                            writer,
-                            attempt,
-                            "manifest",
-                            {
-                                "kinds": [item.kind for item in verified[1]],
-                                "identity": child_fingerprint(tuple(item.shortcode for item in verified[1])),
-                            },
+                        verified = await _race(
+                            provider.verify_public(link, allow_image_shell=True), _watch_disconnect(reader)
                         )
+                        image_shell = isinstance(verified[1], PublicImageCandidate)
+                        if not image_shell:
+                            await send_manifest(writer, attempt, verified[1])
                         start, end, remaining_cents, *usage = await _race(provider.limits(), _watch_disconnect(reader))
                     measured = dict(zip(("account_usage_microusd", "observed_at"), usage, strict=True)) if usage else {}
                     await wire.send(
@@ -441,11 +454,27 @@ class Server:
                             "start": start,
                             "end": end,
                             "remaining_cents": remaining_cents,
+                            **({"image_shell": True} if image_shell else {}),
                             **measured,
                         },
                     )
                     _, kind, decision = await wire.receive(reader, attempt)
                     wire.check(kind == "reserved" and decision == {})
+                    if image_shell:
+                        # One reserved metadata lookup. A shell alone cannot
+                        # declare a manifest; the exact single Image must be
+                        # confirmed before fetching even its CDN URL.
+                        canonical, candidate = verified
+                        with media_stage("instagram_apify_actor", "Instagram"):
+                            entries = await _race(
+                                Apify(None, settings).entries(canonical, candidate), _watch_disconnect(reader)
+                            )
+                        items = (PublicItem(candidate.shortcode, "Image"),)
+                        await send_manifest(writer, attempt, items)
+                        _, kind, decision = await wire.receive(reader, attempt)
+                        wire.check(kind == "manifest_accepted" and decision == {})
+                        verified = canonical, items
+                        options["apify_entries"] = entries
                     options["verified"] = verified
                 body, files = await _race(
                     execute(extraction, op, params, directory, **options), _watch_disconnect(reader)

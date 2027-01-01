@@ -24,7 +24,7 @@ from core.errors import MediaError
 from core.instagram_apify import APIFY_BODY_LIMIT, APIFY_REPLY, APIFY_SOCKET
 from core.models import Asset, CacheScope, Destination, MediaBundle, RenderOptions
 from handlers import chat_tools, commands, links
-from services.apify import Apify, PublicItem, first_party_items, parse_entries
+from services.apify import Apify, PublicImageCandidate, PublicItem, first_party_items, parse_entries, parse_shell_image
 from services.apify_gateway import ACTOR, HOST, MAX_CLIENTS, ApifyGateway, actor_response, billing
 from services.apify_requests import apify_link
 from services.application import Application
@@ -57,6 +57,25 @@ def photo_row(code: str, url: str) -> dict:
 
 def video_row(code: str, url: str) -> dict:
     return {"type": "Video", "shortCode": code, "videoUrl": url, "url": POST, "childPosts": []}
+
+
+def shell_photo_row():
+    # Sanitized result shape from a logged-out metadata-only Actor run.
+    return {**photo_row(CODE, CDN_PHOTO), "childPosts": [], "images": []}
+
+
+def shell_photo_page(*, extra="", canonical=POST):
+    landing = _Response(
+        200,
+        "text/html",
+        (
+            f'<html><head><link rel="canonical" href="{canonical}">'
+            f'<meta property="og:url" content="{canonical}">'
+            f'<meta property="og:image" content="{CDN_PHOTO}">{extra}</head><body></body></html>'
+        ).encode(),
+    )
+    landing.url = POST
+    return landing
 
 
 def limits(cost=0, cap=5):
@@ -150,6 +169,67 @@ class ApifyPolicyTests(DatabaseFixture, unittest.TestCase):
         duplicate = b'[{"isPrivate":true,"isPrivate":false,' + json.dumps(parent).encode()[1:] + b"]"
         with self.assertRaises(MediaError):
             parse_entries(duplicate, link, expected)
+
+    def test_public_shell_actor_accepts_only_explicit_exact_single_image(self):
+        row = shell_photo_row()
+        link = apify_link(POST)
+        candidate = PublicImageCandidate(CODE)
+        self.assertEqual(
+            parse_shell_image(json.dumps([row]).encode(), link, candidate),
+            [(CDN_PHOTO, {"type": "image", "extension": "jpg", "shortcode": CODE})],
+        )
+        for fields in (
+            {"type": "Sidecar", "childPosts": [photo_row("other", CDN_PHOTO)]},
+            {"type": "Sidecar"},
+            {"type": "Video"},
+            {"type": "Image", "videoUrl": CDN_VIDEO},
+            {"type": "Image", "videoDuration": 1},
+            {"type": "Image", "audioUrl": CDN_VIDEO},
+            {"isVideo": True},
+            {"is_video": True},
+            {"isVideo": 0},
+            {"isCarousel": True},
+            {"is_carousel": True},
+            {"videoUrl": []},
+            {"carouselMedia": []},
+            {"mediaType": "video"},
+            {"media_type": 8},
+            {"media_type": True},
+            {"images": [CDN_PHOTO]},
+            {"childPosts": [photo_row("other", CDN_PHOTO)]},
+            {"childPosts": None},
+            {"childCount": 2},
+            {"carouselMediaCount": 1},
+            {"carousel_media_count": True},
+            {"mediaCount": 2},
+            {"edge_sidecar_to_children": {"edges": []}},
+            {"productType": "carousel"},
+            {"url": POST.replace(CODE, "Wrong")},
+            {"url": POST.replace("/p/", "/reel/")},
+            {"url": POST + "?bqrl=opaque"},
+            {"shortCode": "Wrong"},
+            {"displayUrl": "https://cdninstagram.com.example.org/cover.jpg"},
+            {"displayUrl": "https://127.0.0.1/cover.jpg"},
+            {"displayUrl": None},
+            {"isPrivate": True},
+            {"requires_login": True},
+            {"isPaid": True},
+            {"isPublic": False},
+            {"owner": {"is_private": True}},
+            {"owner": "unexpected"},
+        ):
+            with self.subTest(fields=fields), self.assertRaises(MediaError):
+                parse_shell_image(json.dumps([{**row, **fields}]).encode(), link, candidate)
+        for missing in ("childPosts", "images", "type", "shortCode", "url", "displayUrl"):
+            with self.subTest(missing=missing), self.assertRaises(MediaError):
+                parse_shell_image(
+                    json.dumps([{k: v for k, v in row.items() if k != missing}]).encode(), link, candidate
+                )
+        for payload in (json.dumps([row, row]).encode(), b"[]", b'[{"type":"Image","type":"Sidecar"}]'):
+            with self.assertRaises(MediaError):
+                parse_shell_image(payload, link, candidate)
+        with self.assertRaises(MediaError):
+            parse_shell_image(json.dumps([row]).encode(), apify_link(REEL), candidate)
 
     def test_public_embed_does_not_require_filename_but_rejects_private_or_partial(self):
         media = {"shortcode": CODE, "is_video": True, "owner": {"is_private": False}}
@@ -559,6 +639,9 @@ class ApifyGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["timeout"], ["20"])
         self.assertIn("dimensionsWidth", params["fields"][0].split(","))
         self.assertIn("dimensionsHeight", params["fields"][0].split(","))
+        self.assertIn("images", params["fields"][0].split(","))
+        self.assertIn("owner", params["fields"][0].split(","))
+        self.assertIn("childPostsCount", params["fields"][0].split(","))
         self.assertNotIn(TOKEN, target.query)
         self.assertEqual(json.loads(body), {"directUrls": [REEL], "resultsType": "reels", "resultsLimit": 1})
         gateway._checked = (time.monotonic(), billing(limits()))
@@ -963,10 +1046,129 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             await self.app.queue._process(job)
         normal.assert_awaited_once()
         self.assertEqual(normal.await_args.args[0].url, POST)
-        self.assertEqual([url for url, _ in self.calls], [SHARE, POST, EMBED])
+        self.assertEqual([url for url, _ in self.calls], [SHARE, POST, EMBED, POST])
         self.limits.assert_not_awaited()
         self.upstream.assert_not_awaited()
         self.send_video.assert_not_awaited()
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is not installed")
+    async def test_public_shell_photo_reserves_once_and_records_exact_late_manifest_before_delivery(self):
+        from core.instagram_apify import child_fingerprint
+
+        out = self.root / "single.jpg"
+        await asyncio.to_thread(
+            subprocess.run,
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64",
+                "-frames:v",
+                "1",
+                "-threads",
+                "1",
+                str(out),
+            ],
+            check=True,
+            timeout=10,
+            capture_output=True,
+        )
+        self.responses = {
+            SHARE: _Response(302, headers={"Location": POST + "?bqrl=opaque"}),
+            POST: shell_photo_page(),
+            EMBED: _Response(200, "text/html", b'"contextJSON":null'),
+            CDN_PHOTO: _Response(200, "image/jpeg", out.read_bytes()),
+        }
+        await self.submit(SHARE)
+        job = self.database.claim()
+
+        def observe_cdn(url, **options):
+            if url == CDN_PHOTO:
+                stored = self.database.get_job(job.id)
+                self.assertEqual(stored["source_manifest"], "photo")
+                self.assertEqual(stored["source_identity"], child_fingerprint((CODE,)))
+            return self._get(url, **options)
+
+        with (
+            patch.object(self.http.session, "get", side_effect=observe_cdn),
+            patch.object(self.database, "reserve_apify_run", wraps=self.database.reserve_apify_run) as reserve,
+            patch.object(
+                self.bot,
+                "send_photo",
+                new=AsyncMock(
+                    return_value=SimpleNamespace(message_id=55, photo=[SimpleNamespace(file_id="fixture-photo")])
+                ),
+            ) as send_photo,
+        ):
+
+            async def actor(url, kind):
+                reserve.assert_called_once()
+                self.assertEqual(reserve.call_args.kwargs["code"], CODE)
+                self.assertEqual((url, kind), (POST, "p"))
+                self.assertFalse(self.database.get_job(job.id)["source_manifest"])
+                return 200, 0, json.dumps([shell_photo_row()]).encode()
+
+            self.upstream.side_effect = actor
+            await self.app.queue._process(job)
+            row = self.database.get_job(job.id)
+            self.assertEqual(row["status"], "done")
+            self.assertEqual(row["source_manifest"], "photo")
+            self.assertEqual(row["source_identity"], child_fingerprint((CODE,)))
+            send_photo.assert_awaited_once()
+        self.limits.assert_awaited_once()
+        self.upstream.assert_awaited_once_with(POST, "p")
+        self.send_video.assert_not_awaited()
+        self.assertEqual([url for url, _ in self.calls], [SHARE, POST, EMBED, POST, CDN_PHOTO])
+        for _, options in self.calls:
+            self.assertFalse(options["allow_redirects"])
+            self.assertNotIn("Cookie", options["headers"])
+            self.assertNotIn("Authorization", options["headers"])
+
+    async def test_shell_photo_cannot_admit_video_or_album_and_never_fetches_cover(self):
+        self.responses = {POST: shell_photo_page(), EMBED: _Response(200, "text/html", b'"contextJSON":null')}
+        self.upstream.return_value = (200, 0, json.dumps([{**shell_photo_row(), "type": "Sidecar"}]).encode())
+        job = await self.fallback(POST)
+        self.upstream.assert_awaited_once_with(POST, "p")
+        self.limits.assert_awaited_once()
+        self.assertEqual([url for url, _ in self.calls], [EMBED, POST])
+        self.assertFalse(self.database.get_job(job.id)["source_manifest"])
+        self.assertNotEqual(self.database.get_job(job.id)["status"], "done")
+        self.send_video.assert_not_awaited()
+
+    async def test_shell_photo_respects_budget_and_definitive_source_denial(self):
+        for embed_response in (
+            _Response(403),
+            _Response(302, headers={"Location": "/accounts/login/"}),
+            _Response(200, "text/html", b'"contextJSON":null,"requires_login":true'),
+            _Response(200, "text/html", b'"contextJSON":null,"is_private":true'),
+            _Response(200, "text/html", b'"contextJSON":null,"private":true'),
+            _Response(200, "text/html", b'"contextJSON":null,"is_age_restricted":true'),
+            _Response(200, "text/html", b'"contextJSON":null,"contextJSON":null'),
+            _Response(200, "text/html", embed({"shortcode": CODE, "is_video": True, "is_private": True})),
+        ):
+            self.responses = {EMBED: embed_response}
+            with self.assertRaises(MediaError):
+                await Apify(self.http, WorkerSettings()).verify_public(apify_link(POST), allow_image_shell=True)
+        for landing in (
+            shell_photo_page(canonical=POST.replace(CODE, "Wrong")),
+            shell_photo_page(extra='<meta property="og:video" content="https://unit-test.cdninstagram.com/video.mp4">'),
+            shell_photo_page(extra="<title>Log in</title>"),
+            shell_photo_page(extra='<script>{"is_private":true}</script>'),
+            shell_photo_page(extra='<script>{"private":true}</script>'),
+            shell_photo_page(extra='<script>{"is_age_restricted":true}</script>'),
+        ):
+            self.responses = {EMBED: _Response(200, "text/html", b'"contextJSON":null'), POST: landing}
+            with self.assertRaises(MediaError):
+                await Apify(self.http, WorkerSettings()).verify_public(apify_link(POST), allow_image_shell=True)
+        self.responses = {POST: shell_photo_page(), EMBED: _Response(200, "text/html", b'"contextJSON":null')}
+        self.limits.return_value = (200, 0, limits(5))
+        await self.fallback(POST)
+        self.limits.assert_awaited_once()
+        self.upstream.assert_not_awaited()
 
     async def test_login_redirect_stops_before_actor(self):
         self.responses[SHARE] = _Response(302, headers={"Location": "/accounts/login/?opaque=1"})
