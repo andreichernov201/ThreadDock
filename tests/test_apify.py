@@ -98,6 +98,13 @@ def limits(cost=0, cap=5):
     ).encode()
 
 
+def legacy_observed_ledger(start, end):
+    import hashlib
+
+    posts = {hashlib.sha256(f"{start}:post:older{i}".encode()).hexdigest(): 1 for i in range(3)}
+    return {"start": start, "end": end, "posts": posts, "remaining_cents": 971}
+
+
 def stream(*items: bytes) -> asyncio.StreamReader:
     result = asyncio.StreamReader()
     for item in items:
@@ -322,6 +329,123 @@ class ApifyPolicyTests(DatabaseFixture, unittest.TestCase):
 
         self.assertEqual(LIMITS.unpack(billing(limits(0, 60)))[2], 500)
         self.assertEqual(LIMITS.unpack(billing(limits(4.999, 5)))[2], 0)
+
+    def test_migrate_observed_account_balance_from_053_above_local_cap(self):
+        now = int(time.time())
+        start, end = now - 10, now + 600
+        previous = legacy_observed_ledger(start, end)
+        self.database.set_state("apify-cycle-v2", json.dumps(previous))
+        reserve = self.database.reserve_apify_run
+        cycle = (start, end, 470)
+        with (
+            patch("storage.database.time.time", return_value=now),
+            self.assertLogs("storage.apify_budget", "INFO") as log,
+        ):
+            self.assertTrue(reserve(billing=cycle, code=CODE, measurement=(296_632, now)))
+            self.assertFalse(reserve(billing=cycle, code=CODE, measurement=(296_632, now)))
+        self.assertEqual(log.output, ["INFO:storage.apify_budget:apify_budget outcome=duplicate"])
+        ledger = json.loads(
+            self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0]
+        )
+        self.assertEqual((ledger["start"], ledger["end"]), (start, end))
+        self.assertEqual(
+            (ledger["available_cents"], ledger["available_microusd"], ledger["monthly_cap_cents"]),
+            (469, 4_690_000, 500),
+        )
+        self.assertEqual((ledger["remaining_cents"], ledger["account_usage_peak_microusd"]), (470, 296_632))
+        self.assertEqual(len(ledger["posts"]), 4)
+        self.assertEqual({key: ledger["posts"][key] for key in previous["posts"]}, previous["posts"])
+        # With another observation, neither the old reserves nor the previous
+        # account charge is subtracted twice; no existing credit is restored.
+        with patch("storage.database.time.time", return_value=now + 1):
+            self.assertTrue(reserve(billing=cycle, code="next", measurement=(300_000, now + 1)))
+        after = json.loads(
+            self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0]
+        )
+        self.assertEqual((after["available_cents"], len(after["posts"])), (468, 5))
+
+    def test_observed_ledger_migration_respects_new_cap_and_saved_hashes(self):
+        now = int(time.time())
+        start, end = now - 10, now + 600
+        previous = legacy_observed_ledger(start, end)
+        self.database.set_state("apify-cycle-v2", json.dumps(previous))
+        reserve = self.database.reserve_apify_run
+        with patch("storage.database.time.time", return_value=now):
+            self.assertTrue(
+                reserve(billing=(start, end, 970), code=CODE, measurement=(296_632, now), monthly_cap_cents=1000)
+            )
+            self.assertTrue(
+                reserve(billing=(start, end, 470), code="lower", measurement=(296_632, now), monthly_cap_cents=500)
+            )
+            self.assertTrue(
+                reserve(
+                    billing=(start, end, 970), code="raise-again", measurement=(296_632, now), monthly_cap_cents=1000
+                )
+            )
+        ledger = json.loads(
+            self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0]
+        )
+        self.assertEqual((ledger["available_cents"], ledger["monthly_cap_cents"]), (967, 1000))
+        self.assertEqual(len(ledger["posts"]), 6)
+        self.assertEqual({key: ledger["posts"][key] for key in previous["posts"]}, previous["posts"])
+
+    def test_observed_ledger_migration_is_atomic_and_never_grants_duplicate(self):
+        now = int(time.time())
+        start, end = now - 10, now + 600
+        previous = legacy_observed_ledger(start, end)
+        self.database.set_state("apify-cycle-v2", json.dumps(previous))
+        gate = threading.Barrier(2)
+
+        def run(_):
+            db = Database(self.root / self.database_name, self.root)
+            try:
+                gate.wait(timeout=5)
+                return db.reserve_apify_run(billing=(start, end, 470), code=CODE, measurement=(296_632, now))
+            finally:
+                db.close()
+
+        with ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sum(pool.map(run, range(2))), 1)
+        ledger = json.loads(
+            self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0]
+        )
+        self.assertEqual((ledger["available_cents"], len(ledger["posts"])), (469, 4))
+        self.assertEqual({key: ledger["posts"][key] for key in previous["posts"]}, previous["posts"])
+
+    def test_only_exact_observed_ledger_can_migrate_larger_provider_balance(self):
+        now = int(time.time())
+        start, end = now - 10, now + 600
+        previous = legacy_observed_ledger(start, end)
+        for extra in (
+            {"available_cents": 971},
+            {"available_microusd": 9_710_000},
+            {"monthly_cap_cents": 500},
+            {"available_cents": 971, "monthly_cap_cents": 500},
+            {"observed_at": now},
+            {"remaining_cents": True},
+            {"remaining_cents": -1},
+            {"unknown": True},
+        ):
+            with self.subTest(extra=extra):
+                state = json.dumps({**previous, **extra})
+                self.database.set_state("apify-cycle-v2", state)
+                with self.assertLogs("storage.apify_budget", "INFO") as log:
+                    self.assertFalse(self.database.reserve_apify_run(billing=(start, end, 470), code=CODE))
+                self.assertEqual(log.output, ["INFO:storage.apify_budget:apify_budget outcome=invalid_ledger"])
+                self.assertEqual(
+                    self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[
+                        0
+                    ],
+                    state,
+                )
+        self.database.set_state("apify-cycle-v2", json.dumps(previous))
+        with self.assertLogs("storage.apify_budget", "INFO") as log:
+            self.assertFalse(self.database.reserve_apify_run(billing=(start, end, 0), code=CODE))
+        self.assertEqual(log.output, ["INFO:storage.apify_budget:apify_budget outcome=insufficient_credit"])
+        ledger = json.loads(
+            self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0]
+        )
+        self.assertEqual((ledger["available_cents"], ledger["posts"]), (0, previous["posts"]))
 
     def test_observed_account_usage_updates_even_if_the_actor_is_not_run(self):
         from core.instagram_apify import LIMITS, USAGE
@@ -1053,7 +1177,16 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is not installed")
     async def test_public_shell_photo_reserves_once_and_records_exact_late_manifest_before_delivery(self):
-        from core.instagram_apify import child_fingerprint
+        from core.instagram_apify import LIMITS, child_fingerprint
+
+        # Reproduce the 0.5.3 ledger that previously prevented this route
+        # from reaching its Actor despite sufficient current account credit.
+        observed_limits = limits(0.2966325156, 10)
+        start, end, remaining = LIMITS.unpack(billing(observed_limits))
+        self.assertEqual(remaining, 470)
+        previous = legacy_observed_ledger(start, end)
+        self.database.set_state("apify-cycle-v2", json.dumps(previous))
+        self.limits.return_value = (200, 0, observed_limits)
 
         out = self.root / "single.jpg"
         await asyncio.to_thread(
@@ -1110,6 +1243,11 @@ class ApifyFlowTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reserve.call_args.kwargs["code"], CODE)
                 self.assertEqual((url, kind), (POST, "p"))
                 self.assertFalse(self.database.get_job(job.id)["source_manifest"])
+                ledger = json.loads(
+                    self.database.connection.execute("SELECT value FROM state WHERE key='apify-cycle-v2'").fetchone()[0]
+                )
+                self.assertEqual((ledger["available_cents"], len(ledger["posts"])), (469, 4))
+                self.assertEqual({key: ledger["posts"][key] for key in previous["posts"]}, previous["posts"])
                 return 200, 0, json.dumps([shell_photo_row()]).encode()
 
             self.upstream.side_effect = actor

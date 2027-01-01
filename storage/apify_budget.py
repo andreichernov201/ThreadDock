@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import re
 
 from core.instagram_apify import FREE_CYCLE_CENTS, RUN_CENTS, validate_cycle
@@ -12,6 +13,8 @@ VIDEO_PROVIDERS = frozenset(
     {"instagram", "instagramstory", "threads", "tiktok", "youtube", "vk", "rutube", "twitch", "pinterest", "x"}
 )
 _STATE_LIMIT = 1024 * 1024
+_OBSERVED_LEDGER_FIELDS = {"start", "end", "posts", "remaining_cents"}
+logger = logging.getLogger(__name__)
 
 
 def _positive(value):
@@ -24,6 +27,11 @@ def _nonnegative(value):
 
 def _ceil_cents(micro):
     return (micro + MICRO_PER_CENT - 1) // MICRO_PER_CENT
+
+
+def _denied(reason, ledger=None):
+    logger.info("apify_budget outcome=%s", reason)
+    return False, ledger
 
 
 def _load(saved):
@@ -70,6 +78,10 @@ def _load(saved):
             legacy_spend_delta = (old_spent - pin) * MICRO_PER_CENT
     if old_cents is None:
         old_cents = ledger.get("remaining_cents")
+        # 0.5.3 stored the provider account balance, not a local available
+        # balance. A larger account cap is valid in that exact older schema.
+        if set(ledger) == _OBSERVED_LEDGER_FIELDS and _nonnegative(old_cents):
+            old_cents = min(old_cents, cap)
     if not _nonnegative(old_cents) or old_cents > cap:
         raise ValueError("Invalid available balance")
     precise = ledger.get("available_microusd", old_cents * MICRO_PER_CENT)
@@ -103,7 +115,7 @@ def reserve(
         or (max_charge_cents is not None and not _positive(max_charge_cents))
         or not _positive(monthly_cap_cents)
     ):
-        return False, None
+        return _denied("invalid_request")
     charge = (max_charge_cents or RUN_CENTS) * MICRO_PER_CENT if max_charge_microusd is None else max_charge_microusd
     cap = monthly_cap_cents * MICRO_PER_CENT
     if (
@@ -114,9 +126,13 @@ def reserve(
             max_charge_cents is not None and max_charge_microusd is not None and _ceil_cents(charge) != max_charge_cents
         )
     ):
-        return False, None
+        return _denied("invalid_charge")
     start, end, remaining = billing
-    validate_cycle(start, end, remaining, now)
+    try:
+        validate_cycle(start, end, remaining, now)
+    except ValueError:
+        logger.info("apify_budget outcome=invalid_cycle")
+        raise
     available_observed = min(remaining * MICRO_PER_CENT, cap)
     if measurement:
         usage, observed = measurement
@@ -125,21 +141,23 @@ def reserve(
             or type(observed) is not int
             or not max(start, int(now) - 60) <= observed <= min(end, int(now) + 5)
         ):
+            logger.info("apify_budget outcome=invalid_observation")
             raise ValueError("Invalid billing observation")
         available_observed = min(available_observed, max(0, cap - usage))
     try:
         prior = _load(saved)
     except (ValueError, TypeError, KeyError, RecursionError):
-        return False, None  # Corrupt or uncertain state must not create new credit.
+        # Corrupt or uncertain state must not create new credit.
+        return _denied("invalid_ledger")
     if prior and start != prior[0]["start"] and start < prior[0]["end"]:
-        return False, None
+        return _denied("overlapping_cycle")
     if prior is None or start != prior[0]["start"]:
         ledger = {"start": start, "end": end, "posts": {}}
         previous, exact, previous_cap = cap, {}, monthly_cap_cents
     else:
         ledger, previous, exact, previous_cap = prior
         if ledger["end"] != end:
-            return False, None
+            return _denied("cycle_end_mismatch")
     posts = ledger["posts"]
     usage_peak = ledger.get("account_usage_peak_microusd", ledger.get("account_usage_microusd", 0))
     if measurement:
@@ -156,7 +174,8 @@ def reserve(
     # balance within a cycle; provider observations alone cannot release it.
     previous = max(0, previous + (monthly_cap_cents - previous_cap) * MICRO_PER_CENT)
     available = min(available_observed, max(0, cap - reserved), previous)
-    granted = post not in posts and available >= charge
+    duplicate = post in posts
+    granted = not duplicate and available >= charge
     if granted:
         available -= charge
         posts[post] = _ceil_cents(charge)
@@ -179,5 +198,7 @@ def reserve(
         ledger["legacy_spent_pin"] = ledger["spent"]
     # Bound durable state without dropping or silently resetting reservations.
     if len(json.dumps(ledger, separators=(",", ":"))) > _STATE_LIMIT:
-        return False, None
-    return granted, ledger
+        return _denied("ledger_size")
+    if not granted:
+        return _denied("duplicate" if duplicate else "insufficient_credit", ledger)
+    return True, ledger
