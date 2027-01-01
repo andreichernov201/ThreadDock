@@ -14,7 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 media = [
-    "gallery-dl==1.32.22",
+    "gallery-dl==1.32.23",
     "yt-dlp[default,curl-cffi]==2026.12.12",
 ]
 
@@ -29,7 +29,7 @@ vault-crypto = ["cryptography==51.0.1"]
 dev = ["ruff==0.17.8", { include-group = "vault-crypto" }]
 crypto-lab = [
     { include-group = "vault-crypto" },
-    "sqlcipher3==0.6.5; (python_version == '3.13' or python_version == '3.15') and sys_platform == 'linux'",
+    "sqlcipher3==0.7.0; (python_version == '3.13' or python_version == '3.15') and sys_platform == 'linux'",
 ]
 
 [tool.ruff]
