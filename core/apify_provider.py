@@ -17,6 +17,7 @@ class ActorSpec:
     mode: str
     event_cap_microusd: int | None = None
     memory_mib: int | None = None
+    build: str | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,23 @@ def actor_spec(provider: str) -> ActorSpec | None:
         return _TIKTOK
     if provider in _RECORDED:
         return _RECORDED[provider]
+    if provider == "instagramstory":
+        from core.apify_instagram_story import (
+            STORY_ACTOR_BUILD,
+            STORY_ACTOR_ID,
+            STORY_ACTOR_MEMORY_MIB,
+            STORY_ACTOR_SLUG,
+            STORY_MAX_CHARGE_MICROUSD,
+        )
+
+        return ActorSpec(
+            STORY_ACTOR_ID,
+            STORY_ACTOR_SLUG,
+            STORY_MAX_CHARGE_MICROUSD,
+            "direct",
+            memory_mib=STORY_ACTOR_MEMORY_MIB,
+            build=STORY_ACTOR_BUILD,
+        )
     if provider == "threads":
         from core.apify_threads import (
             THREADS_ACTOR_ID,
@@ -71,6 +89,11 @@ def provider_request(provider: str, raw: str) -> ProviderRequest | None:
     if provider == "tiktok":
         canonical = tiktok_publication(raw)
         publication_id = canonical.rsplit("/", 1)[-1] if canonical else None
+    elif provider == "instagramstory":
+        from core.apify_instagram_story import canonical_story, story_publication_id
+
+        canonical = canonical_story(raw)
+        publication_id = story_publication_id(canonical) if canonical else None
     elif provider == "threads":
         from core.apify_threads import canonical_threads, threads_publication_id
 
@@ -105,6 +128,10 @@ def actor_input(request: ProviderRequest) -> dict:
             "shouldDownloadSlideshowImages": False,
             "downloadSubtitlesOptions": "NEVER_DOWNLOAD_SUBTITLES",
         }
+    if provider == "instagramstory":
+        from core.apify_instagram_story import story_actor_input
+
+        return story_actor_input(canonical)
     if provider == "threads":
         from core.apify_threads import threads_actor_input
 
@@ -136,6 +163,10 @@ def parse_record(request: ProviderRequest, payload: bytes, *, store_id: str):
 
 
 def parse_direct(request: ProviderRequest, payload: bytes):
+    if request.provider == "instagramstory":
+        from core.apify_instagram_story import parse_story_direct
+
+        return parse_story_direct(payload, request.canonical_url)
     if request.provider == "threads":
         from core.apify_threads import parse_threads_direct
 

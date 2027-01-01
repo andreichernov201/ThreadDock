@@ -9,6 +9,7 @@ from http.cookiejar import CookieJar, MozillaCookieJar
 from config import Settings
 from core import texts as T
 from core.errors import MediaError
+from core.instagram_links import post_identity
 from core.models import CacheScope
 from services.cookies import cookie_path
 from services.http import PublicHttp, check_https_url, response_error
@@ -27,15 +28,15 @@ class InstagramGalleryError(MediaError):
 def video_post_id(url: str) -> str | None:
     from urllib.parse import urlsplit
 
-    match = re.fullmatch(r"/(?:[\w.]+/)?(?:reels?|tv)/([A-Za-z0-9_-]{1,64})/?", urlsplit(url).path)
-    return match[1] if match else None
+    post = post_identity(urlsplit(url).path)
+    return post[1] if post and post[0] != "p" else None
 
 
 def publication_post_id(url: str) -> str | None:
     from urllib.parse import urlsplit
 
-    match = re.fullmatch(r"/p/([A-Za-z0-9_-]{1,64})/?", urlsplit(url).path)
-    return match[1] if match else video_post_id(url)
+    post = post_identity(urlsplit(url).path)
+    return post[1] if post else None
 
 
 def embed_post(page: str, expected_id: str) -> dict:

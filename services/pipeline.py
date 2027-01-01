@@ -232,6 +232,11 @@ class MediaPipeline:
                             self.database.remember_cache_alias(cache_key, resolved_key, link.url, scope=scope)
                             if alias := self.database.get_cache_alias(cache_key):
                                 cache_key = alias[0]
+                if requester and not link.is_short and apify_link(link.url, shares=False) is None:
+                    # An ordinary Instagram share may resolve to an exact Story,
+                    # whose eligible typed provider is distinct from the post Actor.
+                    allow_video_fallback = allow_video_fallback or fallback_request(link) is not None
+                    requester = 0
                 await locks.enter_async_context(self.locks.hold(cache_key))
                 cookie_path(self.settings, scope)
                 result = await self._fetch(
@@ -308,42 +313,64 @@ class MediaPipeline:
             manifest.check(fallback)
             return fallback
 
+    async def _paid_public(self, executor, link, directory, render, route):
+        def reserve(code, start, end, remaining_cents, *measurement):
+            if code != route.publication_id or not self.database.reserve_apify_run(
+                billing=(start, end, remaining_cents),
+                code=code,
+                measurement=measurement,
+                provider=route.provider,
+                max_charge_microusd=route.max_charge_microusd,
+                monthly_cap_cents=self.settings.apify_monthly_max_cents,
+            ):
+                raise MediaError(T.text("HANDLERS_APIFY_BUDGET"), code="apify_budget")
+
+        candidate = normalize_url(route.canonical_url)
+        result = await executor.prepare(
+            candidate,
+            directory,
+            render=render,
+            prefer_tiktok_page=False,
+            provider=route.provider,
+            reserve=reserve,
+        )
+        return replace(result, source_url=link.url)
+
+    @staticmethod
+    def _remove_failed_assets(directory, error):
+        for path in directory.iterdir():
+            if path.is_file() and not path.is_symlink():
+                path.unlink()
+            else:
+                raise error
+
     async def _public_with_fallback(self, executor, link, directory, render, prefer_tiktok_page, enabled):
+        route = fallback_request(link) if enabled else None
+        # Instagram Stories share Instagram's Actor-first priority. The worker
+        # checks the exact anonymous URL before reserving; no generic auth error
+        # is reclassified to force a paid request.
+        if route and route.provider == "instagramstory":
+            try:
+                return await self._paid_public(executor, link, directory, render, route)
+            except MediaError as error:
+                if error.retry_after is not None or error.code in {
+                    "source_rate_limited",
+                    "source_http",
+                    "apify_story_unavailable",
+                }:
+                    raise
+                self._remove_failed_assets(directory, error)
+                logger.info("instagram_story_fallback code=%s", error.code)
+                return await executor.prepare(link, directory, render=render, prefer_tiktok_page=prefer_tiktok_page)
         try:
             return await executor.prepare(link, directory, render=render, prefer_tiktok_page=prefer_tiktok_page)
         except MediaError as primary:
-            if not enabled or not can_fallback(primary) or not (route := fallback_request(link)):
+            if not route or not can_fallback(primary):
                 raise
-            # The first attempt's partial files cannot become part of the second result.
-            for path in directory.iterdir():
-                if path.is_file() and not path.is_symlink():
-                    path.unlink()
-                else:
-                    raise primary
-
-            def reserve(code, start, end, remaining_cents, *measurement):
-                if code != route.publication_id or not self.database.reserve_apify_run(
-                    billing=(start, end, remaining_cents),
-                    code=code,
-                    measurement=measurement,
-                    provider=route.provider,
-                    max_charge_microusd=route.max_charge_microusd,
-                    monthly_cap_cents=self.settings.apify_monthly_max_cents,
-                ):
-                    raise MediaError(T.text("HANDLERS_APIFY_BUDGET"), code="apify_budget")
-
+            self._remove_failed_assets(directory, primary)
             logger.info("apify_fallback platform=%s primary=%s", link.platform, primary.code)
             try:
-                candidate = normalize_url(route.canonical_url)
-                result = await executor.prepare(
-                    candidate,
-                    directory,
-                    render=render,
-                    prefer_tiktok_page=False,
-                    provider=route.provider,
-                    reserve=reserve,
-                )
-                return replace(result, source_url=link.url)
+                return await self._paid_public(executor, link, directory, render, route)
             except MediaError as fallback:
                 logger.info("apify_fallback_failed platform=%s code=%s", link.platform, fallback.code)
                 # A failed or settled paid attempt never causes another paid call.

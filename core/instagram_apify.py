@@ -12,7 +12,8 @@ APIFY_BODY_LIMIT = 128 * 1024
 APIFY_ACTOR_SECONDS = 20
 FREE_CYCLE_CENTS = 500
 RUN_CENTS = 1
-APIFY_REPLY = struct.Struct("!HII")  # HTTP status, cooldown seconds, JSON byte length
+APIFY_REPLY = struct.Struct("!HII")  # Status, cooldown seconds, JSON byte length
+APIFY_STORY_UNAVAILABLE = 1001  # Verified negative Story INPUT_STATUS, not an upstream HTTP error.
 APIFY_PUBLIC_POST = re.compile(r"https://www\.instagram\.com/(?P<kind>p|reel)/(?P<code>[A-Za-z0-9_-]{1,64})/")
 APIFY_RESTRICTIONS = (
     "isPrivate",

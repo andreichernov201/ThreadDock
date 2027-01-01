@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 from dataclasses import dataclass, replace
 from html.parser import HTMLParser
 from pathlib import Path
@@ -14,7 +13,7 @@ from core import texts as T
 from core.errors import MediaError
 from core.models import Asset, MediaBundle
 from services.http import DeclaredSizeExceeded, PublicHttp
-from services.links import VideoLink
+from services.links import LinkError, VideoLink, normalize_url
 from services.media import MediaTools
 from services.media_stages import media_stage
 from services.processes import directory_size
@@ -29,6 +28,23 @@ from services.tiktok_live import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def tiktok_media_target(link: VideoLink, url: str) -> VideoLink:
+    """Bind a metadata or share response to one first-party publication."""
+    try:
+        target = normalize_url(url)
+    except LinkError:
+        raise MediaError(T.SERVICES_YTDLP_UNAVAILABLE, code="source_not_found") from None
+    if target.is_live and target.platform == "TikTok":
+        raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
+    if (
+        target.platform != "TikTok"
+        or not target.publication_id
+        or (link.publication_id and target.publication_id != link.publication_id)
+    ):
+        raise MediaError(T.SERVICES_YTDLP_UNAVAILABLE, code="source_not_found")
+    return target
 
 
 def _content_digest(path: Path) -> str:
@@ -294,31 +310,31 @@ class TikTokPhotos:
 
     async def download(self, link: VideoLink, directory: Path) -> MediaBundle | None:
         response = await self.http.get(link.url, 8 * 1024**2)
-        if VideoLink(response.url, "TikTok").is_live:
-            raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
-        match = re.search(r"/(?:photo|video|story|stories)/(\d+)", response.url)
-        confirmed_photo = "/photo/" in link.url or "/photo/" in response.url
+        target = tiktok_media_target(link, response.url)
+        identifier = target.publication_id
+        confirmed_photo = link.tiktok_kind == "photo" or target.tiktok_kind == "photo"
         try:
             with media_stage("classify", "TikTok"):
                 item = _publication(
                     response.body.decode("utf-8", errors="replace"),
-                    match[1] if match else None,
+                    identifier,
                     getattr(self.settings, "max_upload_bytes", 49_000_000),
                 )
                 post = item if isinstance(item, PhotoPost) else None
-            if post is None and match and "/photo/" in response.url:
+            if post is None and target.tiktok_kind == "photo":
                 # The public photo route can omit itemStruct while the canonical
                 # video spelling exposes the same public post's complete state.
-                canonical = re.sub(r"/photo/(\d+)", r"/video/\1", response.url)
+                canonical = target.url.replace("/photo/", "/video/", 1)
                 alternate = await self.http.get(canonical, 8 * 1024**2)
-                post = parse_photo_page(alternate.body.decode("utf-8", errors="replace"), match[1])
+                tiktok_media_target(target, alternate.url)
+                post = parse_photo_page(alternate.body.decode("utf-8", errors="replace"), identifier)
         except MediaError as error:
             raise PhotoModeError(
                 str(error), code=error.code, retryable=error.retryable, retry_after=error.retry_after
             ) from error
         logger.info(
             "tiktok_photo_probe route=%s metadata=%s bytes=%s",
-            "photo" if confirmed_photo else "video" if "/video/" in response.url else "other",
+            "photo" if confirmed_photo else target.tiktok_kind,
             "found" if post is not None else "missing",
             len(response.body),
         )
@@ -334,7 +350,7 @@ class TikTokPhotos:
                 # Candidate URLs are already resolved. Share one download
                 # window across them, including probes and rejected responses.
                 async with asyncio.timeout(self.settings.download_timeout):
-                    async for url in _sources(self.http, match[1] if match else "", urls):
+                    async for url in _sources(self.http, identifier, urls):
                         try:
                             await self._download_candidates((url,), source, self.settings.max_download_bytes)
                             info = await self.media.probe(source)
@@ -364,8 +380,16 @@ class TikTokPhotos:
             # restart downloads/transcodes of every alternate URL of that file.
             source_complete(directory, self.settings)
             asset, has_audio = await self.media.compatible_video(source, directory, info=info)
-            return MediaBundle(directory, link.url, link.platform, title, asset, has_audio=has_audio)
-        return await self.render_post(link, directory, post)
+            return MediaBundle(
+                directory,
+                link.url,
+                link.platform,
+                title,
+                asset,
+                has_audio=has_audio,
+                story="story" in (link.tiktok_kind, target.tiktok_kind),
+            )
+        return await self.render_post(link, directory, replace(post, story=post.story or target.tiktok_kind == "story"))
 
     async def render_post(self, link: VideoLink, directory: Path, post: PhotoPost) -> MediaBundle:
         try:
@@ -489,7 +513,7 @@ class TikTokPhotos:
         if incomplete:
             logger.info("tiktok_photo_motion incomplete=true playable=%s slides=%s", len(motion_paths), len(images))
         slideshow = bool(post.music or (motion_paths and len(images) > 1))
-        story = post.story or bool(re.search(r"/stor(?:y|ies)(?:/|$)", link.url))
+        story = post.story or link.tiktok_kind == "story"
         slideshow_pending = slideshow and not story
         if (
             slideshow_pending

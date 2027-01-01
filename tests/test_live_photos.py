@@ -238,9 +238,23 @@ class MotionBundleTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         from services.links import normalize_url
 
         identifier = "7000000000000000001"
-        metadata = {"id": identifier, "type": "image", "image": {}}
+        urls = ("https://p.tiktokcdn.com/one", "https://p.tiktokcdn.com/two")
+        images = [{"imageURL": {"urlList": [url]}} for url in urls]
         payload = json.dumps(
-            [[3, "https://p.tiktokcdn.com/one", metadata], [3, "https://p.tiktokcdn.com/two", metadata]]
+            [
+                [
+                    3,
+                    url,
+                    {
+                        "id": identifier,
+                        "type": "image",
+                        "image": image,
+                        "imagePost": {"images": images},
+                        "num": position,
+                    },
+                ]
+                for position, (url, image) in enumerate(zip(urls, images, strict=True), 1)
+            ]
         ).encode()
         proxy = AsyncMock()
         proxy.__aenter__.return_value = SimpleNamespace(url="http://guard")

@@ -8,7 +8,9 @@ from core.instagram_apify import FREE_CYCLE_CENTS, RUN_CENTS, validate_cycle
 
 MICRO_PER_CENT = 10_000
 # Internal namespaces only. Accepting a name here does not configure or enable its Actor.
-VIDEO_PROVIDERS = frozenset({"instagram", "threads", "tiktok", "youtube", "vk", "rutube", "twitch", "pinterest", "x"})
+VIDEO_PROVIDERS = frozenset(
+    {"instagram", "instagramstory", "threads", "tiktok", "youtube", "vk", "rutube", "twitch", "pinterest", "x"}
+)
 _STATE_LIMIT = 1024 * 1024
 
 

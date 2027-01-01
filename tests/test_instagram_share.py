@@ -273,6 +273,35 @@ class PaidShareResolutionTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_browser.assert_awaited_once()
         self.assertTrue(self.client.get_browser.await_args.kwargs["accept"](redirect))
 
+    async def test_share_tv_resolves_but_cannot_trigger_actor(self):
+        short = normalize_url("https://www.instagram.com/share/tv/Synthetic1/")
+        tv = normalize_url("https://www.instagram.com/tv/FixtureCode/")
+        self.client.session = SimpleNamespace(get=Mock(return_value=self.response(302, headers={"Location": tv.url})))
+        self.assertEqual(await self.provider.resolve_share(short), tv)
+        self.client.session.get.assert_called_once()
+        with self.assertRaises(MediaError) as caught:
+            await self.provider.verify_public(tv)
+        self.assertEqual(caught.exception.code, "apify_public_unverified")
+        self.client.session.get.assert_called_once()
+        self.assertIsNone(public_target(tv))
+
+    async def test_clean_story_and_highlight_redirects_remain_native_only(self):
+        for path in ("/stories/fixture/123/", "/stories/highlights/456/?story_media_id=123"):
+            with self.subTest(path=path):
+                direct = normalize_url("https://www.instagram.com" + path)
+                separator = "&" if "?" in path else "?"
+                self.client.session = SimpleNamespace(
+                    get=Mock(return_value=self.response(302, headers={"Location": path + separator + "igsh=fixture"}))
+                )
+                target = await self.provider.resolve_share(SHARE)
+                self.assertEqual(target, direct)
+                self.assertEqual(SHARE.short_target(target.url), direct)
+                self.assertIsNone(public_target(target))
+                with self.assertRaises(MediaError) as caught:
+                    await self.provider.verify_public(target)
+                self.assertEqual(caught.exception.code, "apify_public_unverified")
+                self.client.session.get.assert_called_once()
+
     async def test_direct_302_keeps_fast_path_and_never_uses_opaque_token(self):
         self.client.session = SimpleNamespace(
             get=Mock(return_value=self.response(302, headers={"Location": CANONICAL.url}))

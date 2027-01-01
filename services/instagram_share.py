@@ -1,46 +1,25 @@
 """Resolve opaque Instagram share links to an ordinary first-party permalink."""
 
 import asyncio
-import re
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from core.errors import MediaError
-from services.links import PLATFORM_HOSTS, VideoLink
+from core.instagram_links import HOST, SHARE_PATH, WEB_HOSTS, post_identity, story_target
+from services.links import VideoLink, normalize_url
 
-_HOSTS = PLATFORM_HOSTS["Instagram"]
-_POST = re.compile(r"/(?:(?P<owner>[A-Za-z0-9._]+)/)?(?P<kind>p|reels?)/(?P<code>[A-Za-z0-9_-]{1,64})/?")
-_RESERVED = {
-    "accounts",
-    "api",
-    "challenge",
-    "direct",
-    "explore",
-    "graphql",
-    "live",
-    "login",
-    "oauth",
-    "p",
-    "reel",
-    "reels",
-    "share",
-    "stories",
-    "story",
-    "tv",
-}
-_SHARE = re.compile(r"/share/(?:(?:p|reels?)/)?[A-Za-z0-9_-]{1,64}/?")
 _TRACKING = {"igsh", "igshid", "fbclid", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"}
 _METADATA_LIMIT = 1024**2
 
 
-def first_party_parts(url: str, *, tracking=False, terminal_redirect=False):
+def first_party_parts(url: str, *, tracking=False, terminal_redirect=False, story_selector=False):
     if not isinstance(url, str):
         return None
     try:
         parts = urlsplit(url)
         if (
             parts.scheme != "https"
-            or parts.hostname not in _HOSTS
+            or parts.hostname not in WEB_HOSTS
             or parts.netloc.lower() != parts.hostname
             or parts.fragment
             or any(ord(char) < 33 for char in url)
@@ -52,27 +31,42 @@ def first_party_parts(url: str, *, tracking=False, terminal_redirect=False):
             # avpt is opaque, not a tracking key. Recognize it exclusively on
             # terminal redirect candidates, where it is discarded before an
             # independent anonymous public proof. Never follow it.
-            allowed = _TRACKING | {"avpt"} if terminal_redirect else _TRACKING
-            if not tracking or not keys or any(key not in allowed for key in keys) or keys.count("avpt") > 1:
+            allowed = _TRACKING
+            if terminal_redirect:
+                allowed = allowed | {"avpt"}
+            if story_selector:
+                allowed = allowed | {"story_media_id"}
+            if (
+                not tracking
+                or not keys
+                or any(key not in allowed for key in keys)
+                or keys.count("avpt") > 1
+                or keys.count("story_media_id") > 1
+            ):
                 return None
         return parts
     except (ValueError, TypeError):
         return None
 
 
-def public_permalink(url: str, *, tracking=False) -> VideoLink | None:
+def public_permalink(url: str, *, tracking=False, legacy=False) -> VideoLink | None:
     parts = first_party_parts(url, tracking=tracking)
-    if parts is None or _SHARE.fullmatch(parts.path) or not (match := _POST.fullmatch(parts.path)):
+    if parts is None or SHARE_PATH.fullmatch(parts.path) or not (post := post_identity(parts.path)):
         return None
-    if match["owner"] and match["owner"].lower() in _RESERVED:
+    if post[0] == "tv" and not legacy:
         return None
-    kind = "p" if match["kind"] == "p" else "reel"
-    return VideoLink(f"https://www.instagram.com/{kind}/{match['code']}/", "Instagram")
+    return VideoLink(f"https://{HOST}/{post[0]}/{post[1]}/", "Instagram")
 
 
 def _redirect_permalink(url: str) -> tuple[VideoLink, bool] | None:
-    if target := public_permalink(url, tracking=True):
+    if target := public_permalink(url, tracking=True, legacy=True):
         return target, False
+    parts = first_party_parts(url, tracking=True, story_selector=True)
+    if parts is not None and (story := story_target(parts.path)):
+        selected = [value for key, value in parse_qsl(parts.query, keep_blank_values=True) if key == "story_media_id"]
+        if not selected or (story.highlight_id and selected[0] and story_target(parts.path, selected[0])):
+            # This exact first-party location goes to native extractors only.
+            return normalize_url(url), False
     parts = first_party_parts(url, tracking=True, terminal_redirect=True)
     if parts is None or not any(key == "avpt" for key, _ in parse_qsl(parts.query, keep_blank_values=True)):
         return None
@@ -135,7 +129,7 @@ async def resolve_instagram_share(
     http, settings, link: VideoLink, *, browser_only=False, redirect_url=None
 ) -> VideoLink:
     original = first_party_parts(link.url)
-    if link.platform != "Instagram" or original is None or not _SHARE.fullmatch(original.path):
+    if link.platform != "Instagram" or original is None or not SHARE_PATH.fullmatch(original.path):
         return link
 
     def accept(url):
@@ -143,7 +137,7 @@ async def resolve_instagram_share(
 
     def allowed(url):
         # The opaque token stays at Instagram. Do not follow login/challenge,
-        # foreign redirects, stories, a different share token or signed URLs.
+        # foreign redirects, a different share token or signed URLs.
         if accept(url):
             return True
         parts = first_party_parts(url, tracking=True)

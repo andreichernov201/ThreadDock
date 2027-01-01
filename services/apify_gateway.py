@@ -29,6 +29,7 @@ from core.instagram_apify import (
     APIFY_PUBLIC_POST,
     APIFY_REPLY,
     APIFY_RESTRICTIONS,
+    APIFY_STORY_UNAVAILABLE,
     APIFY_VISIBILITY,
     FREE_CYCLE_CENTS,
     LIMITS,
@@ -331,6 +332,8 @@ class ApifyGateway:
         }
         if spec.memory_mib is not None:
             options["memory"] = spec.memory_mib
+        if spec.build is not None:
+            options["build"] = spec.build
         post_pending = False
         accepted_deadline = None
         terminal = False
@@ -372,7 +375,21 @@ class ApifyGateway:
                 if status != 200:
                     return status, delay, b""
                 if spec.mode == "direct":
-                    result = parse_direct(request, payload)
+                    if request.provider == "instagramstory":
+                        from core.apify_instagram_story import StoryUnavailable, verify_story_status
+
+                        state, delay, status_payload = await self._http(
+                            f"GET /v2/key-value-stores/{completed.receipt.store_id}/records/INPUT_STATUS", b""
+                        )
+                        if state != 200:
+                            return state, delay, b""
+                        try:
+                            verify_story_status(status_payload, request.canonical_url)
+                            result = parse_direct(request, payload)
+                        except StoryUnavailable:
+                            return APIFY_STORY_UNAVAILABLE, 0, b""
+                    else:
+                        result = parse_direct(request, payload)
                     if result.publication_id != request.publication_id:
                         raise ValueError
                     entries = [

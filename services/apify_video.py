@@ -1,17 +1,22 @@
 """Public media worker preparation from a verified Egress provider result."""
 
+import json
 import re
 from functools import partial
+from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
 
 from core import texts as T
+from core.apify_instagram_story import story_media_url
 from core.apify_social import pinterest_image_url
 from core.apify_threads import threads_media_kind
 from core.errors import MediaError
 from core.instagram_apify import APIFY_BODY_LIMIT
+from core.instagram_links import story_from_url
 from core.models import MediaBundle
 from services import media_wire as wire
 from services.apify import Apify
@@ -22,8 +27,121 @@ from services.image_formats import image_format
 from services.links import VideoLink, normalize_url
 from services.media import MediaTools
 
+_STORY_DENIAL_TRUE = frozenset(
+    {
+        "is_private",
+        "isPrivate",
+        "requires_login",
+        "requiresLogin",
+        "is_age_restricted",
+        "ageRestricted",
+        "is_close_friends",
+        "isCloseFriends",
+        "isExpired",
+        "expired",
+        "accessDenied",
+        "is_protected",
+        "isProtected",
+        "protected",
+        "isPaid",
+        "is_paywalled",
+        "isPaywalled",
+        "paywalled",
+    }
+)
+_STORY_DENIAL_FALSE = frozenset({"is_public", "isPublic", "viewer_can_see", "viewerCanSee", "isAccessible"})
+
+
+def _story_explicit_denial(body, route):
+    target = story_from_url(route.canonical_url)
+    # Restriction flags on a recommended account are not a denial of the
+    # requested Story. Bind a source object to its exact ID/owner, or accept a
+    # standalone decision object in the response to this exact public URL.
+    for match in re.finditer(r"\{[^{}]{0,4096}\}", body):
+        try:
+            item = json.loads(match[0])
+        except ValueError:
+            continue
+        if not (
+            any(item.get(flag) is True for flag in _STORY_DENIAL_TRUE)
+            or any(item.get(flag) is False for flag in _STORY_DENIAL_FALSE)
+        ):
+            continue
+        identities = (item.get(key) for key in ("id", "pk", "media_id", "story_id", "storyId"))
+        if any(str(value).split("_", 1)[0] == target.media_id for value in identities):
+            return True
+        if (
+            isinstance(item.get("username"), str)
+            and item["username"].lower() == target.owner
+            and any(item.get(key) is True for key in ("is_private", "isPrivate"))
+        ):
+            return True
+        if (
+            set(item) <= _STORY_DENIAL_TRUE | _STORY_DENIAL_FALSE | {"status", "error", "message"}
+            and re.search(r"<script\b[^>]*>\s*$", body[max(0, match.start() - 256) : match.start()], re.I)
+            and re.match(r"\s*</script", body[match.end() : match.end() + 256], re.I)
+        ):
+            return True
+    return False
+
+
+class _StoryPage(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title = ""
+        self.in_title = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "title":
+            self.in_title = True
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.in_title = False
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title += data
+
+
+async def verify_story_candidate(http, route):
+    # A neutral anonymous HTML shell at the exact Story URL does not prove
+    # access. The public-only Actor must subsequently affirm this exact row.
+    # Explicit refusal or a login redirect never triggers a paid call.
+    async with http.session.get(
+        route.canonical_url,
+        proxy=http.proxy.url,
+        allow_redirects=False,
+        auto_decompress=False,
+        headers={"Accept-Encoding": "identity", "Accept": "text/html"},
+        timeout=aiohttp.ClientTimeout(total=7, connect=3, sock_read=4),
+    ) as response:
+        if response.status >= 400:
+            raise response_error(response.status, response.headers)
+        if (
+            response.status != 200
+            or str(response.url) != route.canonical_url
+            or response.content_type != "text/html"
+            or response.headers.get("Content-Encoding", "identity").lower() != "identity"
+        ):
+            raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="apify_public_unverified")
+        page = await PublicHttp._read(response, route.canonical_url, 4 * 1024**2, None, None)
+    body = unescape(page.body.decode("utf-8", errors="replace")).replace('\\"', '"')
+    parser = _StoryPage()
+    parser.feed(body)
+    if re.search(
+        r"\b(log ?in|sign ?in|challenge|not available|unavailable|expired)\b", parser.title, re.I
+    ) or _story_explicit_denial(body, route):
+        raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="apify_public_unverified")
+
 
 async def verify_candidate(http, route) -> None:
+    if route.provider == "instagramstory":
+        try:
+            await verify_story_candidate(http, route)
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="apify_public_unverified") from None
+        return
     if route.provider != "tiktok":
         return
     # TikTok serves photo posts under /video too. Require the exact public
@@ -53,7 +171,8 @@ async def download_direct(http, provider, url, limit, *, destination, budget):
     )
     threads_cdn = provider == "threads" and threads_media_kind(url) == ("video" if is_video else "photo")
     pin_photo = provider == "pinterest" and not is_video and pinterest_image_url(url)
-    if host not in valid_hosts and not threads_cdn and not pin_photo:
+    story_cdn = provider == "instagramstory" and story_media_url(url)
+    if host not in valid_hosts and not threads_cdn and not pin_photo and not story_cdn:
         raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="apify_invalid_response")
     try:
         async with http.session.get(

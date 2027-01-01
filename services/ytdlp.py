@@ -118,9 +118,12 @@ def build_command(
 ) -> list[str]:
     match_filter = "!is_live & !is_upcoming & live_status!=?post_live"
     if expected_id is not None:
-        if link.platform != "Instagram" or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", expected_id):
-            raise ValueError("Invalid Instagram post identity")
+        boundary = {"Instagram": r"[A-Za-z0-9_-]{1,64}", "TikTok": r"[0-9]{1,25}"}.get(link.platform)
+        if boundary is None or not re.fullmatch(boundary, expected_id):
+            raise ValueError("Invalid post identity")
         match_filter += f" & id = '{expected_id}'"
+    if link.platform == "TikTok":
+        match_filter += " & !playlist_id"
     command = [
         settings.ytdlp,
         "--ignore-config",
@@ -296,6 +299,8 @@ class YtDlpAdapter:
         require_audio: bool = False,
         minimum_dimensions: tuple[int, int] | None = None,
     ) -> tuple[Path | list[Path], str]:
+        if link.platform == "TikTok":
+            expected_id = link.publication_id or None
         disk_limit = self.settings.max_download_bytes * 3
         split_limit = None
         if self.settings.public_prepare_source_bytes and not (self.scope and self.scope.cookie_profile):

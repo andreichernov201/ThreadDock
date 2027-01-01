@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from core import texts as T
 from core.errors import MediaError
+from core.instagram_links import story_from_url
 from core.models import Asset, CacheScope, MediaBundle, RenderOptions
 from services.comments import TikTokComments
 from services.gallery import GalleryAdapter
@@ -101,6 +102,7 @@ class LocalMedia:
             video_adapter = YtDlpAdapter(self.settings, scope=scope)
             instagram = InstagramEmbed(self.settings, self.http, scope=scope)
         instagram_video = link.platform == "Instagram" and video_post_id(link.url) is not None
+        instagram_story = story_from_url(link.url) if link.platform == "Instagram" else None
         gallery_attempted = False
         photo_attempted = False
         tiktok_photo = link.platform == "TikTok" and "/photo/" in urlsplit(link.url).path
@@ -200,7 +202,8 @@ class LocalMedia:
                     logger.info("gallery_probe_failed platform=%s code=%s", link.platform, error.code)
                     if isinstance(photo_error, PhotoModeError):
                         raise photo_error from error
-                    if instagram_gallery or tiktok_photo:
+                    if instagram_gallery or tiktok_photo or (instagram_story and not instagram_story.media_id):
+                        # yt-dlp omits non-video slides from whole Highlight albums.
                         raise
                     photo_error = photo_error or error
         if bundle is None:
@@ -223,6 +226,10 @@ class LocalMedia:
                             source_info = await tools.probe(source)
                             if not source_info.audio_codec:
                                 raise MediaError(T.SERVICES_MEDIA_INVALID_FILE, code="invalid_media")
+                    elif instagram_story:
+                        source, title = await video_adapter.download(
+                            link, directory, expected_id=instagram_story.video_shortcode
+                        )
                     else:
                         source, title = await video_adapter.download(link, directory)
             except MediaError as video_error:

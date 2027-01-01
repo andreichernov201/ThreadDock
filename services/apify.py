@@ -17,10 +17,12 @@ from core.instagram_apify import (
     APIFY_REPLY,
     APIFY_RESTRICTIONS,
     APIFY_SOCKET,
+    APIFY_STORY_UNAVAILABLE,
     APIFY_VISIBILITY,
     LIMITS,
     USAGE,
 )
+from core.instagram_links import story_from_url
 from core.models import MediaBundle, RenderOptions
 from services.apify_requests import apify_link, post_code
 from services.gallery import GalleryAdapter
@@ -234,7 +236,12 @@ class Apify:
                     target = await resolve_instagram_share(self.http, self.settings, candidate, browser_only=True)
                 else:
                     raise failure("apify_public_unverified")
-                if target.is_short or apify_link(target.url, shares=False) != target:
+                # Native-only destinations can be resolved without admitting a paid run.
+                if target.is_short or (
+                    apify_link(target.url, shares=False) != target
+                    and not target.url.startswith("https://www.instagram.com/tv/")
+                    and story_from_url(target.url) is None
+                ):
                     raise failure("apify_public_unverified")
                 candidate = target
             return candidate
@@ -292,6 +299,8 @@ class Apify:
                     raise failure("apify_rate_limited")
                 if status == 402:
                     raise failure("apify_budget")
+                if status == APIFY_STORY_UNAVAILABLE and command.startswith("RUN instagramstory "):
+                    raise failure("apify_story_unavailable")
                 if status != 200:
                     raise failure()
                 if not 0 < size <= APIFY_BODY_LIMIT:

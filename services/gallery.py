@@ -17,15 +17,16 @@ from urllib.parse import urlsplit
 from config import Settings
 from core import texts as T
 from core.errors import MediaError
+from core.instagram_links import story_from_url
 from core.models import Asset, CacheScope, MediaBundle
 from services.cookies import cookie_path
 from services.http import DownloadBudget, PublicHttp
 from services.image_formats import image_format
-from services.links import VideoLink, normalize_url
+from services.links import TIKTOK_HOST, VideoLink
 from services.media import MediaTools
 from services.network import SafeProxy
 from services.processes import directory_size, run_process
-from services.tiktok import PhotoPost, TikTokPhotos
+from services.tiktok import PhotoPost, TikTokPhotos, tiktok_media_target
 from services.tiktok_live import NONPUBLIC_FIELDS, slide_motion
 from services.ytdlp import source_error
 
@@ -38,9 +39,9 @@ class FetchEntry(Protocol):
 
 def gallery_target(link: VideoLink) -> tuple[str, str]:
     """Translate individual TikTok Story URLs without returning unrelated stories."""
-    match = re.fullmatch(r"/(@[\w.-]+)/stor(?:y|ies)/(\d+)/?", urlsplit(link.url).path)
-    if link.platform == "TikTok" and match:
-        return f"https://www.tiktok.com/{match[1]}/stories", match[2]
+    if link.tiktok_kind == "story":
+        owner = urlsplit(link.url).path.split("/", 2)[1]
+        return f"https://{TIKTOK_HOST}/{owner}/stories", link.publication_id
     return link.url, ""
 
 
@@ -53,7 +54,7 @@ def _is_audio(metadata: dict) -> bool:
 
 
 def parse_gallery(
-    payload: bytes, maximum: int, story_id: str = "", *, expected_count: int | None = None
+    payload: bytes, maximum: int, story_id: str = "", *, expected_count: int | None = None, tiktok_id: str = ""
 ) -> list[tuple[str, dict]]:
     try:
         messages = json.loads(payload)
@@ -74,6 +75,8 @@ def parse_gallery(
                 raise ValueError
             if story_id and str(metadata.get("id")) != story_id:
                 continue
+            if tiktok_id and str(metadata.get("id")) != tiktok_id:
+                raise ValueError
             # Every download message is a position, not a unique URL.
             items.append((url, metadata))
             if _is_audio(metadata):
@@ -108,9 +111,32 @@ def parse_gallery(
                 raise ValueError
         if not visual_count:
             raise MediaError(T.SERVICES_YTDLP_UNAVAILABLE, code="unavailable")
+        if tiktok_id:
+            _check_tiktok_gallery(items)
         return items
     except (ValueError, TypeError, KeyError) as error:
         raise MediaError(T.SERVICES_YTDLP_DOWNLOAD_FAILED, code="gallery_metadata") from error
+
+
+def _check_tiktok_gallery(items: list[tuple[str, dict]]) -> None:
+    visual = [(url, metadata) for url, metadata in items if not _is_audio(metadata)]
+    if not any(metadata.get("type") == "image" for _, metadata in visual):
+        if len(visual) != 1 or visual[0][1].get("type") != "video":
+            raise ValueError
+        return
+    # gallery-dl's image rows carry their original imagePost and 1-based position.
+    # A CLI result that stops before the last image still exits successfully.
+    post = visual[0][1].get("imagePost")
+    images = post.get("images") if isinstance(post, dict) else None
+    if not isinstance(images, list) or len(images) != len(visual):
+        raise ValueError
+    for position, ((url, metadata), image) in enumerate(zip(visual, images, strict=True), 1):
+        if metadata.get("type") != "image" or type(metadata.get("num")) is not int or metadata["num"] != position:
+            raise ValueError
+        address = image.get("imageURL") if isinstance(image, dict) else None
+        urls = address.get("urlList") if isinstance(address, dict) else None
+        if not isinstance(urls, list) or not urls or url != urls[0]:
+            raise ValueError
 
 
 class GalleryAdapter:
@@ -128,14 +154,13 @@ class GalleryAdapter:
         self.settings, self.http, self.tools = settings, http, tools
 
     async def download(self, link: VideoLink, directory: Path, *, expected_count: int | None = None) -> MediaBundle:
-        if link.platform == "TikTok" and urlsplit(link.url).hostname in {"vm.tiktok.com", "vt.tiktok.com"}:
+        if link.is_short_tiktok:
             response = await self.http.get(link.url, 8 * 1024**2)
-            link = normalize_url(response.url)
-            if link.is_live:
-                raise MediaError(T.DOWNLOAD_LIVE_UNSUPPORTED, code="live_unsupported")
-            if link.platform != "TikTok":
-                raise MediaError(T.SERVICES_YTDLP_UNAVAILABLE, code="unavailable")
+            link = tiktok_media_target(link, response.url)
         target, story_id = gallery_target(link)
+        instagram_story = story_from_url(link.url) if link.platform == "Instagram" else None
+        if instagram_story:
+            target = instagram_story.gallery_url
         async with SafeProxy() as proxy:
             command = [
                 self.settings.gallerydl,
@@ -180,7 +205,32 @@ class GalleryAdapter:
             )
         if result.returncode:
             raise source_error(result.stderr)
-        entries = parse_gallery(result.stdout, self.settings.max_photos, story_id, expected_count=expected_count)
+        if instagram_story and b"Missing media in post" in result.stderr:
+            # gallery-dl can skip a missing slide and still exit successfully.
+            raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="incomplete_album")
+        entries = parse_gallery(
+            result.stdout,
+            self.settings.max_photos,
+            story_id,
+            expected_count=expected_count,
+            tiktok_id=link.publication_id if link.platform == "TikTok" else "",
+        )
+        if instagram_story:
+            if not instagram_story.media_id:
+                counts = [item.get("count") for _, item in entries]
+                positions = [item.get("num") for _, item in entries if not _is_audio(item)]
+                correct_count = all(type(count) is int and count == len(entries) for count in counts)
+                correct_order = positions == list(range(1, len(positions) + 1))
+                if not correct_count or not correct_order:
+                    raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="incomplete_album")
+            entries = [(url, item) for url, item in entries if not _is_audio(item)]
+            ids = {str(item.get("media_id", "")) for _, item in entries}
+            if (
+                len(ids) != len(entries)
+                or (instagram_story.media_id and len(entries) != 1)
+                or not all(instagram_story.matches_gallery(item) for _, item in entries)
+            ):
+                raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="incomplete_album")
         return await self.render_entries(link, directory, entries)
 
     async def _download_entry(
@@ -319,7 +369,9 @@ class GalleryAdapter:
                 await asyncio.gather(*downloads.values(), return_exceptions=True)
         if not assets:
             raise MediaError(T.SERVICES_YTDLP_UNAVAILABLE, code="unavailable")
-        story = any(metadata.get("story") or metadata.get("is_story") for _, metadata in entries)
+        story = link.tiktok_kind == "story" or any(
+            metadata.get("story") or metadata.get("is_story") for _, metadata in entries
+        )
         photos = tuple(asset for asset, kind in zip(assets, kinds, strict=True) if kind == "photo")
         publication_kinds = tuple(kinds)
         publication_ids = tuple(identities) if link.platform == "Instagram" and all(identities) else ()
@@ -329,9 +381,7 @@ class GalleryAdapter:
             video, has_audio = None, False
             # Only TikTok Photo Mode requests soundtrack-based slideshows. Other
             # source albums stay in order as originals, including animations.
-            pending = bool(
-                link.platform == "TikTok" and audio and not story and not re.search(r"/stor(?:y|ies)(?:/|$)", link.url)
-            )
+            pending = bool(link.platform == "TikTok" and audio and not story)
             if pending and self.slideshow and all(asset.kind == "photo" for asset in photos):
                 try:
                     video, has_audio = await self.tools.slideshow(

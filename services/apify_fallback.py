@@ -35,13 +35,15 @@ def accepts_fallback(raw: str) -> bool:
         link = normalize_url(raw)
     except LinkError:
         return False
+    if link.platform == "Instagram":
+        return fallback_request(link) is not None
     return link.platform in PROVIDERS and not link.is_live
 
 
 def fallback_request(link: VideoLink):
     from core.apify_provider import provider_request
 
-    provider = PROVIDERS.get(link.platform)
+    provider = "instagramstory" if link.platform == "Instagram" else PROVIDERS.get(link.platform)
     if not provider or link.is_short or link.is_live or link.comment_id:
         return None
     return provider_request(provider, link.url)
