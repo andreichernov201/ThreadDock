@@ -257,16 +257,17 @@ class StoryGatewayTests(unittest.IsolatedAsyncioTestCase):
             (403, "apify_unavailable"),
             (APIFY_STORY_UNAVAILABLE, "apify_story_unavailable"),
         ):
-            with (
-                self.subTest(response=response),
-                patch(
-                    "services.apify.asyncio.open_unix_connection",
-                    new=AsyncMock(return_value=(stream(APIFY_REPLY.pack(response, 0, 0)), FakeWriter())),
-                ),
-                self.assertRaises(MediaError) as caught,
-            ):
-                await Apify.exchange("RUN instagramstory " + CANONICAL)
-            self.assertEqual(caught.exception.code, code)
+            with self.subTest(response=response):
+                with (
+                    patch(
+                        "services.apify.asyncio.open_unix_connection",
+                        new=AsyncMock(return_value=(stream(APIFY_REPLY.pack(response, 0, 0)), FakeWriter())),
+                        create=True,
+                    ),
+                    self.assertRaises(MediaError) as caught,
+                ):
+                    await Apify.exchange("RUN instagramstory " + CANONICAL)
+                self.assertEqual(caught.exception.code, code)
 
     async def test_exact_receipt_and_status_from_own_run(self):
         for state, dataset, expected in (
