@@ -67,7 +67,7 @@ class LinuxOperatorStorageTest(unittest.TestCase):
                 ["openssl", "pkey", "-in", str(pem), "-pubout", "-outform", "DER"], check=True, capture_output=True
             ).stdout
             pins = RefreshPins(
-                "a7d3c3d5a927b0ce462b6be5e25c1f72b6d03d5d",
+                "b52e26f24de9e54102c12aaf27a3852284277f29",
                 "a" * 40,
                 "b" * 64,
                 "c" * 64,
