@@ -42,6 +42,7 @@ class SharePermalinkTests(unittest.TestCase):
             "https://www.instagram.com/challenge/p/FixtureCode/",
             "https://www.instagram.com/reel/FixtureCode/?access_key=hidden",
             "https://www.instagram.com/reel/FixtureCode/?avpt=opaque",
+            "https://www.instagram.com/reel/FixtureCode/?bqrl=opaque",
             "https://www.instagram.com/reel/FixtureCode/?img_index=2",
             "https://www.instagram.com.evil.example/reel/FixtureCode/",
             "https://a@www.instagram.com/reel/FixtureCode/",
@@ -106,6 +107,7 @@ class ShareResolutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(options["allowed"](redirect))
         for target in (
             redirect + "&avpt=duplicate",
+            redirect + "&bqrl=mixed",
             redirect + "&img_index=2",
             redirect + "&access_key=private",
             SHARE.url + "?avpt=opaque",
@@ -321,6 +323,90 @@ class PaidShareResolutionTests(unittest.IsolatedAsyncioTestCase):
         requests = [item.args[0] for item in self.client.session.get.call_args_list]
         self.assertEqual(requests, [SHARE.url, "https://www.instagram.com/p/FixtureCode/embed/captioned/"])
         self.client.get_browser.assert_not_awaited()
+
+    def _identity_response(self, body, *, status=200, url=CANONICAL.url, headers=None):
+        context = self.response(status, content_type="text/html", body=body, headers=headers)
+        context.__aenter__.return_value.url = url
+        return context
+
+    async def test_bqrl_redirect_only_proves_clean_exact_identity(self):
+        redirect = CANONICAL.url + "?bqrl=SyntheticOpaque"
+        self.client.session = SimpleNamespace(
+            get=Mock(
+                side_effect=[
+                    self.response(302, headers={"Location": redirect}),
+                    self._identity_response(head(CANONICAL.url)),
+                    self.response(200, content_type="text/html", body=b'"contextJSON":null'),
+                ]
+            )
+        )
+        canonical = await self.provider.resolve_share(SHARE)
+        self.assertEqual(canonical, CANONICAL)
+        with self.assertRaises(MediaError) as caught:
+            await self.provider.verify_public(canonical)
+        self.assertEqual(caught.exception.code, "apify_public_unverified")
+        self.assertEqual(
+            [item.args[0] for item in self.client.session.get.call_args_list],
+            [SHARE.url, CANONICAL.url, "https://www.instagram.com/p/FixtureCode/embed/captioned/"],
+        )
+        self.client.get_browser.assert_not_awaited()
+        # Use the same anonymous client identity as the first-party share GET.
+        requests = self.client.session.get.call_args_list
+        self.assertEqual(requests[0].kwargs["headers"], requests[1].kwargs["headers"])
+        self.assertFalse(requests[1].kwargs["allow_redirects"])
+
+    async def test_bqrl_rejects_mixed_duplicate_unknown_and_non_post_targets(self):
+        for target in (
+            CANONICAL.url + "?bqrl=one&bqrl=duplicate",
+            CANONICAL.url + "?bqrl=one&avpt=mixed",
+            CANONICAL.url + "?bqrl=one&img_index=2",
+            CANONICAL.url + "?bqrl=one&access_key=hidden",
+            SHARE.url + "?bqrl=one",
+            "https://www.instagram.com/stories/fixture/123/?bqrl=one",
+            "https://www.instagram.com.evil.example/reel/FixtureCode/?bqrl=one",
+        ):
+            with self.subTest(target=target):
+                self.client.session = SimpleNamespace(
+                    get=Mock(return_value=self.response(302, headers={"Location": target}))
+                )
+                with self.assertRaises(MediaError):
+                    await self.provider.resolve_share(SHARE)
+                self.client.session.get.assert_called_once()
+                self.assertIsNone(public_permalink(target, tracking=True))
+
+    async def test_bqrl_rejects_unproven_clean_landing(self):
+        redirect = CANONICAL.url + "?bqrl=SyntheticOpaque"
+        canonical = head(CANONICAL.url)
+        cases = (
+            self._identity_response(head(CANONICAL.url, "https://www.instagram.com/reel/Other/")),
+            self._identity_response(canonical, url="https://www.instagram.com/reel/Other/"),
+            self._identity_response(canonical.replace(b"</head>", b"<title>Log in</title></head>")),
+            self._identity_response(canonical + b'{"is_private":true}'),
+            self._identity_response(canonical + b'{"is_public":false}'),
+            self._identity_response(canonical, status=403),
+            self._identity_response(canonical, status=302, headers={"Location": "/accounts/login/"}),
+        )
+        for response in cases:
+            self.client.session = SimpleNamespace(
+                get=Mock(side_effect=[self.response(302, headers={"Location": redirect}), response])
+            )
+            with self.assertRaises(MediaError):
+                await self.provider.resolve_share(SHARE)
+            self.assertEqual(
+                [item.args[0] for item in self.client.session.get.call_args_list], [SHARE.url, CANONICAL.url]
+            )
+        self.client.session = SimpleNamespace(
+            get=Mock(
+                side_effect=[
+                    self.response(302, headers={"Location": redirect}),
+                    self._identity_response(canonical, status=429, headers={"Retry-After": "30"}),
+                ]
+            )
+        )
+        with self.assertRaises(MediaError) as caught:
+            await self.provider.resolve_share(SHARE)
+        self.assertEqual(caught.exception.code, "source_rate_limited")
+        self.assertEqual(caught.exception.retry_after, 30)
 
     async def test_login_private_throttle_selector_and_non_html_never_trigger_browser(self):
         cases = [

@@ -1,14 +1,19 @@
 """Resolve opaque Instagram share links to an ordinary first-party permalink."""
 
 import asyncio
+import re
+from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
+
+import aiohttp
 
 from core.errors import MediaError
 from core.instagram_links import HOST, SHARE_PATH, WEB_HOSTS, post_identity, story_target
 from services.links import VideoLink, normalize_url
 
 _TRACKING = {"igsh", "igshid", "fbclid", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"}
+_TERMINAL_OPAQUE = {"avpt", "bqrl"}
 _METADATA_LIMIT = 1024**2
 
 
@@ -28,19 +33,19 @@ def first_party_parts(url: str, *, tracking=False, terminal_redirect=False, stor
         if parts.query:
             pairs = parse_qsl(parts.query, keep_blank_values=True, max_num_fields=16)
             keys = [key for key, _ in pairs]
-            # avpt is opaque, not a tracking key. Recognize it exclusively on
-            # terminal redirect candidates, where it is discarded before an
-            # independent anonymous public proof. Never follow it.
+            # These opaque redirect values are not tracking keys. Recognize
+            # one exclusively on a terminal candidate, then discard it before
+            # an independent clean first-party request. Never follow the value.
             allowed = _TRACKING
             if terminal_redirect:
-                allowed = allowed | {"avpt"}
+                allowed = allowed | _TERMINAL_OPAQUE
             if story_selector:
                 allowed = allowed | {"story_media_id"}
             if (
                 not tracking
                 or not keys
                 or any(key not in allowed for key in keys)
-                or keys.count("avpt") > 1
+                or sum(key in _TERMINAL_OPAQUE for key in keys) > 1
                 or keys.count("story_media_id") > 1
             ):
                 return None
@@ -58,20 +63,23 @@ def public_permalink(url: str, *, tracking=False, legacy=False) -> VideoLink | N
     return VideoLink(f"https://{HOST}/{post[0]}/{post[1]}/", "Instagram")
 
 
-def _redirect_permalink(url: str) -> tuple[VideoLink, bool] | None:
+def _redirect_permalink(url: str) -> tuple[VideoLink, str | None] | None:
     if target := public_permalink(url, tracking=True, legacy=True):
-        return target, False
+        return target, None
     parts = first_party_parts(url, tracking=True, story_selector=True)
     if parts is not None and (story := story_target(parts.path)):
         selected = [value for key, value in parse_qsl(parts.query, keep_blank_values=True) if key == "story_media_id"]
         if not selected or (story.highlight_id and selected[0] and story_target(parts.path, selected[0])):
             # This exact first-party location goes to native extractors only.
-            return normalize_url(url), False
+            return normalize_url(url), None
     parts = first_party_parts(url, tracking=True, terminal_redirect=True)
-    if parts is None or not any(key == "avpt" for key, _ in parse_qsl(parts.query, keep_blank_values=True)):
+    if parts is None:
+        return None
+    opaque = [key for key, _ in parse_qsl(parts.query, keep_blank_values=True) if key in _TERMINAL_OPAQUE]
+    if len(opaque) != 1:
         return None
     target = public_permalink(urlunsplit(parts._replace(query="")))
-    return (target, True) if target else None
+    return (target, opaque[0]) if target else None
 
 
 class _HeadPermalinks(HTMLParser):
@@ -121,6 +129,48 @@ def metadata_permalink(body: bytes) -> VideoLink | None:
         return None
 
 
+async def _prove_post_identity(http, target: VideoLink) -> VideoLink | None:
+    """Clean HTML establishes the native publication identity, not an album manifest."""
+    from services.apify import PUBLIC_TIMEOUT, check_public_status
+    from services.http import PublicHttp
+
+    async with http.session.get(
+        target.url,
+        proxy=http.proxy.url,
+        allow_redirects=False,
+        auto_decompress=False,
+        headers={"Accept-Encoding": "identity", "User-Agent": aiohttp.http.SERVER_SOFTWARE},
+        timeout=PUBLIC_TIMEOUT,
+    ) as response:
+        check_public_status(response)
+        if (
+            response.status != 200
+            or str(response.url) != target.url
+            or response.content_type != "text/html"
+            or response.headers.get("Content-Encoding", "identity").lower() != "identity"
+            or (response.content_length is not None and response.content_length > _METADATA_LIMIT)
+        ):
+            return None
+        result = await PublicHttp._read(response, target.url, _METADATA_LIMIT, None, None)
+    if metadata_permalink(result.body) != target:
+        return None
+    page = unescape(result.body.decode("utf-8", errors="replace")).replace('\\"', '"')
+    if (
+        re.search(
+            r"<title\b[^>]*>[^<]*(?:log[ -]?in|sign[ -]?in|challenge|not available|unavailable|expired)", page, re.I
+        )
+        or re.search(
+            r'"(?:is_private|isPrivate|requires_login|requiresLogin|is_unavailable|isUnavailable|'
+            r'is_protected|isProtected|is_paid|isPaid|age_restricted|ageRestricted)"\s*:\s*true',
+            page,
+            re.I,
+        )
+        or re.search(r'"(?:is_public|isPublic|is_embeddable|isEmbeddable)"\s*:\s*false', page, re.I)
+    ):
+        return None
+    return target
+
+
 def _throttled(error: MediaError) -> bool:
     return error.code == "source_rate_limited" or error.retry_after is not None
 
@@ -157,8 +207,13 @@ async def resolve_instagram_share(
             return None
 
     async def redirect_result(candidate):
-        target, requires_proof = candidate
-        return (await prove_public(target) or link) if requires_proof else target
+        target, opaque = candidate
+        if opaque == "bqrl":
+            # This proves the clean native route only. Paid prepare still
+            # requires an independent complete embed manifest before LIMITS2
+            # or reservation; a neutral HTML shell never admits the Actor.
+            return await _prove_post_identity(http, target) or link
+        return (await prove_public(target) or link) if opaque else target
 
     try:
         async with asyncio.timeout(6):
@@ -193,6 +248,6 @@ async def resolve_instagram_share(
     except MediaError as error:
         if _throttled(error):
             raise
-    except (TimeoutError, ValueError, TypeError):
+    except (aiohttp.ClientError, TimeoutError, ValueError, TypeError):
         pass
     return link
