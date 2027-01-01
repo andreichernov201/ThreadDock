@@ -115,7 +115,7 @@ RUN --network=none PYTHONPATH=/app python -B /usr/share/threaddock-tesseract/che
 
 # Candidate only: the existing bot target remains the default for local mode.
 # Never deploy this target with the single-container backup/deploy scripts.
-FROM node:24-bookworm-slim AS account-client
+FROM node:26-bookworm-slim AS account-client
 WORKDIR /src
 COPY LICENSE ./
 COPY archive/web/texts.js archive/web/texts.js
