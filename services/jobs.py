@@ -20,7 +20,7 @@ from aiohttp import ClientConnectorError
 
 from config import Settings
 from core import texts as T
-from core.errors import MediaError, MissingAsset
+from core.errors import MediaError, MissingAsset, media_failure_text
 from core.logging import log_context
 from core.models import Job, RenderOptions
 from services.access import job_origin_permitted
@@ -228,44 +228,7 @@ class JobQueue:
                 await self._process(job, bundle=bundle)
 
     def _failure_text(self, code: str, retryable: bool) -> str:
-        if code == "apify_public_unverified":
-            return T.text("HANDLERS_APIFY_UNVERIFIED")
-        if code == "apify_budget":
-            return T.text("HANDLERS_APIFY_BUDGET")
-        if code == "apify_rate_limited":
-            return T.text("HANDLERS_APIFY_RATE_LIMITED")
-        if code == "apify_uncertain":
-            return T.text("HANDLERS_APIFY_LOST")
-        if code in {"apify_invalid_response", "apify_unavailable"}:
-            return T.text("HANDLERS_APIFY_FAILED")
-        if code == "no_photos":
-            return T.text("DOWNLOAD_NO_PHOTOS")
-        if code == "no_audio":
-            return T.text("DOWNLOAD_NO_AUDIO")
-        if code == "live_unsupported":
-            return T.text("DOWNLOAD_LIVE_UNSUPPORTED")
-        if code == "request_expired":
-            return T.text("DOWNLOAD_TIME_LIMIT").format(seconds=int(self.settings.request_timeout))
-        if code == "internal_error":
-            return T.text("SERVICES_JOBS_INTERNAL_ERROR")
-        if code == "file_too_large":
-            return T.text("DOWNLOAD_TOO_LARGE")
-        if code == "source_rate_limited":
-            return T.text("DOWNLOAD_SOURCE_RATE_LIMITED")
-        if code == "instagram_share_login_required":
-            return T.text("DOWNLOAD_INSTAGRAM_DIRECT_LINK")
-        if retryable:
-            return T.text("DOWNLOAD_TRY_LATER")
-        if code in {
-            "unavailable",
-            "authentication",
-            "source_blocked",
-            "source_http",
-            "source_not_found",
-            "photo_metadata_missing",
-        }:
-            return T.text("DOWNLOAD_UNAVAILABLE")
-        return T.text("DOWNLOAD_FAILED")
+        return media_failure_text(code, retryable, request_timeout=self.settings.request_timeout)
 
     async def _process(self, job: Job, *, prepare_only: bool = False, bundle=None) -> None:
         with (

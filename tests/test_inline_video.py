@@ -14,10 +14,11 @@ from aiogram.methods import AnswerInlineQuery, EditMessageMedia, EditMessageRepl
 from aiogram.types import InlineQueryResultArticle, InlineQueryResultCachedPhoto, InlineQueryResultCachedVideo, Update
 
 from core import texts as T
+from core.errors import MediaError
 from core.models import Asset, CacheScope, Destination, MediaBundle, RenderOptions
 from handlers import inline_video, start
 from services.application import Application
-from services.inline_video import InlineContext, InlineVideos, inline_link
+from services.inline_video import InlineContext, InlineVideos, PrepareFailure, inline_link
 from services.telegram_setup import localize_update
 from tests.support import DatabaseFixture
 
@@ -183,6 +184,55 @@ class InlineSelectionTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             results = await asyncio.gather(videos._prepared_result(link, CONTEXT), videos._prepared_result(link, other))
         self.assertEqual(results, [first, second])
         self.assertEqual(prepare.await_count, 2)
+
+    async def test_inline_source_failure_reports_source_not_format_and_remains_typed_during_backoff(self):
+        link = inline_link("https://www.instagram.com/share/Synthetic1/")
+        settings = SimpleNamespace(inline_cache_chat_id=-100123, request_timeout=5)
+        pipeline = SimpleNamespace(fetch=AsyncMock(side_effect=MediaError("private detail", code="authentication")))
+        videos = InlineVideos(settings, self.database, SimpleNamespace(id=123), pipeline)
+        self.addAsyncCleanup(videos.close)
+        with T.use_language("en"), self.assertLogs("services.inline_video", level="WARNING") as logs:
+            deadline = asyncio.get_running_loop().time() + 5
+            first = await videos._reply_result(link, 456, deadline)
+            second = await videos._reply_result(link, 456, deadline)
+            third = await videos._reply_result(link, 789, deadline)
+            self.assertEqual((first, second, third), (T.text("DOWNLOAD_UNAVAILABLE"),) * 3)
+            self.assertNotEqual(first, T.text("INLINE_REGULAR_REQUIRED"))
+        self.assertEqual(pipeline.fetch.await_count, 2)
+        self.assertIn("code=authentication", " ".join(logs.output))
+        self.assertNotIn("private detail", " ".join(logs.output))
+
+    async def test_inline_source_rate_limit_and_internal_failure_use_localized_copy(self):
+        link = inline_link("https://www.instagram.com/p/FixtureCode/")
+        settings = SimpleNamespace(inline_cache_chat_id=-100123, request_timeout=5)
+        cases = (
+            (MediaError("fixture", code="source_rate_limited", retryable=True), "DOWNLOAD_SOURCE_RATE_LIMITED"),
+            (MediaError("fixture", code="apify_public_unverified"), "HANDLERS_APIFY_UNVERIFIED"),
+            (MediaError("fixture", code="file_too_large"), "DOWNLOAD_TOO_LARGE"),
+            (MediaError("fixture", code="network", retryable=True), "DOWNLOAD_TRY_LATER"),
+            (RuntimeError("fixture"), "SERVICES_JOBS_INTERNAL_ERROR"),
+        )
+        for error, key in cases:
+            with self.subTest(key=key), T.use_language("ru"):
+                pipeline = SimpleNamespace(fetch=AsyncMock(side_effect=error))
+                videos = InlineVideos(settings, self.database, SimpleNamespace(id=123), pipeline)
+                deadline = asyncio.get_running_loop().time() + 5
+                try:
+                    self.assertEqual(await videos._reply_result(link, 456, deadline), T.text(key))
+                finally:
+                    await videos.close()
+
+    async def test_inline_failed_prepare_does_not_shadow_successful_delivery_cache(self):
+        link = inline_link("https://www.instagram.com/p/FixtureCode/")
+        settings = SimpleNamespace(inline_cache_chat_id=-100123, request_timeout=5)
+        videos = InlineVideos(settings, self.database, SimpleNamespace(id=123), Mock())
+        self.addAsyncCleanup(videos.close)
+        cached = InlineQueryResultCachedVideo(id="cached", video_file_id="mine", title="Test")
+        with (
+            patch.object(videos, "result", side_effect=[None, cached]),
+            patch.object(videos, "_prepare", new=AsyncMock(return_value=PrepareFailure("authentication"))),
+        ):
+            self.assertEqual(await videos._prepared_result(link, CONTEXT), cached)
 
     async def test_cold_single_photo_replaces_the_placeholder_with_a_photo(self):
         link = inline_link("https://www.instagram.com/p/example/")

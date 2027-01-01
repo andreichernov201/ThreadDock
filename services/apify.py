@@ -36,7 +36,7 @@ from services.http import (
 )
 from services.image_formats import image_format
 from services.instagram import best_rendition, embed_post
-from services.instagram_share import resolve_instagram_share
+from services.instagram_share import metadata_denied, public_image_shell, resolve_instagram_share
 from services.links import VideoLink
 from services.media import MediaTools
 from services.media_stages import media_stage
@@ -61,6 +61,21 @@ class PublicItem:
     kind: str
     audio_expected: bool = False
     preferred_video: tuple[str, int] | None = None
+
+
+@dataclass(frozen=True)
+class PublicImageCandidate:
+    """Exact public page with an image hint, not proof of a single-image post."""
+
+    shortcode: str
+
+
+def neutral_embed_shell(page: str) -> bool:
+    return bool(
+        len(re.findall(r'"contextJSON"\s*:', page)) == 1
+        and re.search(r'"contextJSON"\s*:\s*null(?=\s*[,}]|\s*$)', page)
+        and not metadata_denied(page)
+    )
 
 
 def first_party_items(page: str, expected: str, maximum: int) -> tuple[PublicItem, ...]:
@@ -189,6 +204,46 @@ def parse_entries(payload: bytes, canonical: VideoLink, expected: tuple[PublicIt
         raise failure("apify_invalid_response") from None
 
 
+def parse_shell_image(payload: bytes, canonical: VideoLink, candidate: PublicImageCandidate) -> list[tuple[str, dict]]:
+    """Trust only an explicit single Image from the fixed logged-out Actor, never a cover or album."""
+    try:
+        records = json.loads(payload, object_pairs_hook=unique_fields)
+        if (
+            not isinstance(records, list)
+            or len(records) != 1
+            or not isinstance(post := records[0], dict)
+            or candidate.shortcode != post_code(canonical.url)
+            or not canonical.url.startswith("https://www.instagram.com/p/")
+            or post.get("type") != "Image"
+            or post.get("url") != canonical.url
+            or ("owner" in post and (not isinstance(post["owner"], dict) or restricted(post["owner"])))
+            or post.get("childPosts") != []
+            or post.get("images") != []
+            or any(post.get(key) not in (None, "") for key in ("videoUrl", "audioUrl"))
+            or any(
+                post.get(key) is not None and post.get(key) is not False
+                for key in ("isVideo", "is_video", "isCarousel", "is_carousel")
+            )
+            or (
+                post.get("videoDuration") is not None
+                and (type(post["videoDuration"]) not in (int, float) or post["videoDuration"] != 0)
+            )
+            or any(post.get(key) is not None for key in ("carousel_media", "carouselMedia", "edge_sidecar_to_children"))
+            or post.get("productType") not in (None, "", "feed")
+            or ("media_type" in post and (type(post["media_type"]) is not int or post["media_type"] != 1))
+            or ("mediaType" in post and post["mediaType"] not in ("Image", "image"))
+        ):
+            raise ValueError
+        for key in ("childPostsCount", "childCount", "sidecarCount", "carouselMediaCount", "carousel_media_count"):
+            if key in post and (type(post[key]) is not int or post[key] != 0):
+                raise ValueError
+        if "mediaCount" in post and (type(post["mediaCount"]) is not int or post["mediaCount"] != 1):
+            raise ValueError
+        return parse_entries(payload, canonical, (PublicItem(candidate.shortcode, "Image"),))
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise failure("apify_invalid_response") from None
+
+
 def reject_source_throttle(response) -> None:
     if response.status in {429, 503}:
         error = response_error(response.status, response.headers)
@@ -248,7 +303,9 @@ class Apify:
         except (aiohttp.ClientError, TimeoutError, ValueError):
             raise failure("apify_public_unverified") from None
 
-    async def verify_public(self, link: VideoLink) -> tuple[VideoLink, tuple[PublicItem, ...]]:
+    async def verify_public(
+        self, link: VideoLink, *, allow_image_shell=False
+    ) -> tuple[VideoLink, tuple[PublicItem, ...] | PublicImageCandidate]:
         candidate = await self.resolve_share(link)
         options = {
             "proxy": self.http.proxy.url,
@@ -272,7 +329,18 @@ class Apify:
                 ):
                     raise failure("apify_public_unverified")
                 result = await PublicHttp._read(response, "", PUBLIC_METADATA_LIMIT, None, None)
-            expected = first_party_items(result.body.decode("utf-8", errors="replace"), code, self.settings.max_photos)
+            page = result.body.decode("utf-8", errors="replace")
+            if (
+                allow_image_shell
+                and candidate.url.startswith("https://www.instagram.com/p/")
+                and neutral_embed_shell(page)
+                and await public_image_shell(self.http, candidate)
+            ):
+                # The exact page is public, but its OG image can be a cover.
+                # Reserve one metadata lookup; only an explicit single Image
+                # result may produce a late manifest and a downloadable asset.
+                return candidate, PublicImageCandidate(code)
+            expected = first_party_items(page, code, self.settings.max_photos)
             if "/reel/" in candidate.url and (
                 len(expected) != 1 or (expected[0].shortcode, expected[0].kind) != (code, "Video")
             ):
@@ -281,10 +349,15 @@ class Apify:
         except (aiohttp.ClientError, TimeoutError, ValueError):
             raise failure("apify_public_unverified") from None
 
-    async def entries(self, canonical: VideoLink, expected: tuple[PublicItem, ...]) -> list[tuple[str, dict]]:
+    async def entries(
+        self, canonical: VideoLink, expected: tuple[PublicItem, ...] | PublicImageCandidate
+    ) -> list[tuple[str, dict]]:
         if not post_code(canonical.url):
             raise failure("apify_public_unverified")
-        return parse_entries(await self.exchange(canonical.url), canonical, expected)
+        payload = await self.exchange(canonical.url)
+        if isinstance(expected, PublicImageCandidate):
+            return parse_shell_image(payload, canonical, expected)
+        return parse_entries(payload, canonical, expected)
 
     @staticmethod
     async def exchange(command: str, *, seconds: float = APIFY_ACTOR_SECONDS + 8) -> bytes:
@@ -390,11 +463,16 @@ class Apify:
             raise failure()
         return LIMITS.unpack(payload)
 
-    async def prepare(self, link: VideoLink, directory: Path, render: RenderOptions, verified) -> MediaBundle:
+    async def prepare(
+        self, link: VideoLink, directory: Path, render: RenderOptions, verified, *, prepared_entries=None
+    ) -> MediaBundle:
         with media_stage("instagram_apify", "Instagram"):
             canonical, expected = verified
-            with media_stage("instagram_apify_actor", "Instagram"):
-                entries = await self.entries(canonical, expected)
+            if prepared_entries is None:
+                with media_stage("instagram_apify_actor", "Instagram"):
+                    entries = await self.entries(canonical, expected)
+            else:
+                entries = prepared_entries
             settings = replace(
                 self.settings, slideshow_seconds=render.photo_seconds, live_photo_limit=render.live_limit
             )
