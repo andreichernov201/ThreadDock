@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from aiohttp import web
 
 from archive import ordinary_history
+from archive.auth import token_hash
 from archive.private_vault_enrollment import VaultAccessDenied, VerifiedVaultSession
 from archive.request_limits import RequestLimits
 from archive.sessions import current_owner
@@ -43,6 +44,7 @@ class _SessionScopes:
     def get(self, token_hash: str, expires_at: int, now: int) -> str:
         if scope := self._scopes.get(token_hash):
             if scope[1] > now:
+                self._scopes[token_hash] = (scope[0], expires_at)
                 return scope[0]
             self.drop(token_hash)
         if len(self._scopes) >= self._capacity:
@@ -73,7 +75,12 @@ def _not_an_integer(_: str) -> None:
 
 
 async def _read_body(request: web.Request, *, protocol: str, fields: set[str]) -> dict:
-    limit = ordinary_history.MAX_BYTES if protocol == ordinary_history.PROTOCOL else MAX_BODY
+    from archive.private_thumbnail import FORMAT, PREPARE_PATH
+
+    if protocol == FORMAT and request.path == PREPARE_PATH:
+        limit = 48 * 1024  # Bounded sealed preview plus signed Telegram identity.
+    else:
+        limit = ordinary_history.MAX_BYTES if protocol == ordinary_history.PROTOCOL else MAX_BODY
     if request.content_type != "application/json" or request.query_string:
         raise web.HTTPBadRequest()
     if request.content_length is not None and request.content_length > limit:
@@ -120,6 +127,9 @@ class PrivateVaultHTTPAccess:
             raise ValueError("A trusted Telegram bot ID is required")
         self.account_mode = account_mode
         self.ordinary = ordinary_history.OrdinaryHistory(repository) if account_mode else None
+        # A stats refresh verifies both ends of a revision and a tab switch can
+        # concurrently verify the feed. Keep this cheap owner-scoped check responsive.
+        self._activity_requests = RequestLimits(capacity=8, per_minute=24)
         self._cache_requests = RequestLimits(capacity=12, per_minute=24)
         self._repository = repository
         self._bot_id = bot_id
@@ -127,11 +137,33 @@ class PrivateVaultHTTPAccess:
         self._recheck = recheck
         self._all_requests = RequestLimits(capacity=30, per_minute=90, max_keys=1)
         self._owner_requests = RequestLimits(capacity=OWNER_BURST, per_minute=12)
+        # Preview misses must not consume the feed, playback or unlock budget.
+        self._preview_global = RequestLimits(capacity=24, per_minute=120, max_keys=1)
+        self._preview_owner = RequestLimits(capacity=8, per_minute=60)
         self._view_requests = RequestLimits(capacity=16, per_minute=30) if account_mode else None
         self._account_requests = RequestLimits(capacity=6, per_minute=12)
         self._settings_requests = RequestLimits(capacity=8, per_minute=12) if account_mode else None
         self._history_status_requests = RequestLimits(capacity=4, per_minute=12) if account_mode else None
         self._scopes = _SessionScopes()
+        self._launches: dict[str, tuple[int, str, int]] = {}
+
+    def bind_launch(self, token: str, owner: int, assertion: str, deadline: int) -> None:
+        # Only populated after both Telegram checks at login. A process restart
+        # loses the extension, never the underlying archive.
+        if len(self._launches) >= 4096:
+            now = time.time()
+            self._launches = {k: v for k, v in self._launches.items() if v[2] > now}
+        if len(self._launches) < 4096:
+            self._launches[token_hash(token)] = owner, token_hash(assertion), deadline
+
+    def launch_deadline(self, session: dict, assertion: str) -> int:
+        launch = self._launches.get(session["token_hash"])
+        if not launch or not self.account_mode:
+            return 0
+        owner, digest, deadline = launch
+        if owner != session["owner_id"] or not secrets.compare_digest(digest, token_hash(assertion)):
+            raise web.HTTPUnauthorized()
+        return deadline
 
     def admit_owner(self, owner_id: int) -> None:
         if self._admit is not None:
@@ -155,9 +187,12 @@ class PrivateVaultHTTPAccess:
             limits = self._settings_requests
         if self._view_requests and protocol in {
             "threaddock.private-vault.timeline-page.v1",
+            "threaddock.private-vault.timeline-delta.v1",
             "threaddock.private-vault.attachment-stream.v1",
         }:
             limits = self._view_requests
+        if self.account_mode and protocol == "threaddock.account.activity.v1":
+            limits = self._activity_requests
         if self.ordinary and protocol == ordinary_history.PROTOCOL:
             limits = self._cache_requests
         if (
@@ -167,31 +202,39 @@ class PrivateVaultHTTPAccess:
             and not fields
         ):
             limits = self._history_status_requests
-        delay = self._all_requests.retry_after(0) or limits.retry_after(owner_id)
+        if protocol == "threaddock.private-thumbnail.v1":
+            delay = self._preview_global.retry_after(0) or self._preview_owner.retry_after(owner_id)
+        else:
+            delay = self._all_requests.retry_after(0) or limits.retry_after(owner_id)
         if delay:
             raise web.HTTPTooManyRequests(headers={"Retry-After": str(delay)})
         body = await _read_body(request, protocol=protocol, fields=fields)
         owner = current_owner(request, self._repository)
         if owner["owner_id"] != owner_id:
             raise web.HTTPUnauthorized()
-        try:
-            identity = verify_telegram_identity(
-                body.pop("init_data"), bot_id=self._bot_id, environment=TelegramEnvironment.PRODUCTION
-            )
-        except TelegramIdentityError:
-            raise web.HTTPUnauthorized() from None
-        if (
-            identity.owner_id != owner_id
-            or identity.bot_id != self._bot_id
-            or identity.environment is not TelegramEnvironment.PRODUCTION
-        ):
-            raise web.HTTPUnauthorized()
+        assertion = body.pop("init_data")
+        deadline = self.launch_deadline(request["session"], assertion)
+        request["launch_deadline"] = deadline
+        if not deadline:
+            try:
+                identity = verify_telegram_identity(
+                    assertion, bot_id=self._bot_id, environment=TelegramEnvironment.PRODUCTION
+                )
+            except TelegramIdentityError:
+                raise web.HTTPUnauthorized() from None
+            if (
+                identity.owner_id != owner_id
+                or identity.bot_id != self._bot_id
+                or identity.environment is not TelegramEnvironment.PRODUCTION
+            ):
+                raise web.HTTPUnauthorized()
+            deadline = identity.auth_date + TELEGRAM_IDENTITY_MAX_AGE
         owner = current_owner(request, self._repository)
         if owner["owner_id"] != owner_id:
             raise web.HTTPUnauthorized()
         now = int(time.time())
         session = request["session"]
-        expires_at = min(int(session["expires_at"]), identity.auth_date + TELEGRAM_IDENTITY_MAX_AGE)
+        expires_at = min(int(session["expires_at"]), deadline)
         if owner["pin_hash"]:
             expires_at = min(expires_at, int(session["unlocked_until"]))
         if expires_at <= now:
@@ -199,6 +242,11 @@ class PrivateVaultHTTPAccess:
         self.admit_owner(owner_id)
         scope = self._scopes.get(session["token_hash"], int(session["expires_at"]), now)
         return VerifiedVaultSession(owner_id, scope, expires_at), now, body
+
+    def ordinary_mode(self, owner_id):
+        from archive import account_actions
+
+        return account_actions.timeline_mode(self._repository.db, owner_id)
 
     def recheck(self, request: web.Request, actor: VerifiedVaultSession) -> int:
         owner = current_owner(request, self._repository)

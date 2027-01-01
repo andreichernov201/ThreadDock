@@ -11,7 +11,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts import isolated_production_apify as apify
-from scripts.isolated_production_cobalt import cobalt_sockets
 from scripts.isolated_production_edge import PRODUCTION_OVERLAY, check_production_edge
 from scripts.isolated_release import COMPOSE_DIRECTORY
 from scripts.prepare_protected_production import HostPins, prepare_model, public_source_budget
@@ -103,7 +102,7 @@ class ProtectedProductionEdgeTests(unittest.TestCase):
         }
         with patch.dict(os.environ, {"CORE_SHA256": "0" * 64, "COMPOSE_FILE": "/unexpected"}):
             model = prepare_model(ROOT, digests, host)
-            self.assertEqual(model, public_source_budget(cobalt_sockets(self.production)))
+            self.assertEqual(model, public_source_budget(self.production))
         services = model["services"]
         for role in ("bot", "media"):
             self.assertEqual(services[role]["environment"]["MAX_DOWNLOAD_MB"], "64")
@@ -115,7 +114,7 @@ class ProtectedProductionEdgeTests(unittest.TestCase):
             prepare_model(ROOT, {**digests, "DOCKER_HOST": "tcp://unexpected"}, host)
 
     def test_production_apify_delta_roundtrips_with_real_compose(self):
-        base = public_source_budget(cobalt_sockets(self.production))
+        base = public_source_budget(self.production)
         model = apify.runtime_model(base, ROOT / "apify-egress-placeholder")
 
         def render(*args, data):
@@ -175,55 +174,6 @@ class ProtectedProductionEdgeTests(unittest.TestCase):
             {name for name, service in self.production["services"].items() if service.get("ports")}, {"caddy"}
         )
 
-    def test_public_cobalt_is_a_separate_project_with_only_two_socket_volumes(self):
-        consumer = cobalt_sockets(self.production)
-        self.assertEqual(consumer["services"].keys(), self.production["services"].keys())
-        for role in ("bot", "preview", "backup", "caddy"):
-            self.assertEqual(consumer["services"][role], self.production["services"][role])
-        for role, socket, ro in [("media", "/run/cobalt", True), ("egress", "/run/egress-cobalt", False)]:
-            service = consumer["services"][role]
-            self.assertEqual(service.get("depends_on"), self.production["services"][role].get("depends_on"))
-            mount = service["volumes"][-1]
-            self.assertEqual(mount["target"], socket)
-            self.assertEqual(mount.get("read_only", False), ro)
-            self.assertEqual(consumer["volumes"][mount["source"]]["driver_opts"]["type"], "tmpfs")
-        companion = json.loads(
-            subprocess.check_output(
-                [
-                    "docker",
-                    "compose",
-                    "--env-file",
-                    os.devnull,
-                    "-f",
-                    str(COMPOSE_DIRECTORY / "compose.cobalt-production.yaml"),
-                    "config",
-                    "--format",
-                    "json",
-                ],
-                cwd=ROOT,
-                env={"PATH": os.environ["PATH"], "EGRESS_SHA256": "c" * 64, "COBALT_SHA256": "f" * 64},
-                timeout=15,
-            )
-        )
-        self.assertEqual(companion["name"], "threaddock-cobalt")
-        self.assertEqual(companion["services"].keys(), {"cobalt", "cobalt-relay"})
-        self.assertFalse(companion.get("networks"))
-        for name, volume in companion["volumes"].items():
-            self.assertTrue(volume["external"])
-            self.assertEqual(volume["name"], consumer["volumes"][name]["name"])
-        cobalt = companion["services"]["cobalt"]
-        relay = companion["services"]["cobalt-relay"]
-        self.assertEqual(cobalt["network_mode"], "service:cobalt-relay")
-        self.assertEqual(relay["network_mode"], "none")
-        for proxy in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            self.assertEqual(cobalt["environment"][proxy], "http://127.0.0.1:9001")
-        for exception in ("NO_PROXY", "no_proxy"):
-            self.assertEqual(cobalt["environment"][exception], "127.0.0.1")
-        self.assertFalse(cobalt.get("volumes"))
-        self.assertFalse(cobalt.get("ports"))
-        self.assertFalse(relay.get("ports"))
-        self.assertTrue(all(mount["type"] == "volume" for mount in relay["volumes"]))
-
     def test_missing_domain_or_caddy_pin_fails_before_deploy(self):
         for pin in ("ARCHIVE_DOMAIN", "CADDY_SHA256"):
             with self.subTest(pin=pin), self.assertRaises(subprocess.CalledProcessError):
@@ -260,34 +210,3 @@ class ProtectedProductionEdgeTests(unittest.TestCase):
         for path, replacement in changes:
             with self.subTest(path=path), self.assertRaises(ValueError):
                 self.verify(set_value(path, replacement))
-
-    def test_networkless_cobalt_rehearsal_cannot_be_added_to_protected_release(self):
-        repository, digest = "ghcr.io/test/cobalt-candidate", "f" * 64
-        drifted = self.render(
-            PRODUCTION_OVERLAY,
-            "../compose.cobalt-networkless.yaml",
-            COBALT_REHEARSAL_REPO=repository,
-            COBALT_REHEARSAL_SHA256=digest,
-        )
-        services = drifted["services"]
-        relay = services["cobalt-relay"]
-        cobalt = services["cobalt"]
-        self.assertEqual(relay["network_mode"], "none")
-        for proxy in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            self.assertEqual(cobalt["environment"][proxy], "http://127.0.0.1:9001")
-        for exception in ("NO_PROXY", "no_proxy"):
-            self.assertEqual(cobalt["environment"][exception], "127.0.0.1")
-        self.assertEqual(cobalt["network_mode"], "service:cobalt-relay")
-        self.assertFalse(any(cobalt.get(key) for key in ("ports", "volumes", "secrets", "networks")))
-        self.assertEqual(cobalt["image"], repository + "@sha256:" + digest)
-        self.assertEqual(cobalt["pull_policy"], "never")
-        self.assertEqual(services["media"]["network_mode"], "none")
-        for role in ("bot", "preview", "media", "egress"):
-            self.assertFalse({"cobalt", "cobalt-relay"}.intersection(services[role].get("depends_on", {})))
-        self.assertEqual(
-            sum(int(service["mem_limit"]) for name, service in services.items() if name != "backup"),
-            1792 * 1024**2,
-        )
-        # The unmodified, exact production policy never admits this rehearsal.
-        with self.assertRaises(ValueError):
-            self.verify(drifted)

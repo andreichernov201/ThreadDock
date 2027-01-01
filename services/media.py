@@ -16,8 +16,9 @@ from typing import BinaryIO
 from config import Settings
 from core import texts as T
 from core.errors import MediaError
-from core.models import Asset
+from core.models import Asset, MediaBundle, RenderOptions
 from core.scheduling import Estimate
+from services.image_formats import complete_image_container, image_format
 from services.media_stages import media_stage
 from services.processes import run_process
 from services.quality import MediaInfo, Strategy, plan_quality
@@ -137,6 +138,7 @@ def parse_probe(payload: bytes) -> MediaInfo:
             audio_channels=int(audio.get("channels", 0)),
             frame_rate=_frame_rate(video.get("avg_frame_rate", "")),
             stream_count=len(streams),
+            frame_count=int(video.get("nb_frames") or 0) if video.get("nb_frames") != "N/A" else 0,
             audio_bitrate=max(0, int(audio.get("bit_rate") or 0)) if audio.get("bit_rate") != "N/A" else 0,
             transfer=video.get("color_transfer", ""),
             music_tags=_music_tags(tags, audio.get("tags", {})) if audio and not video else (),
@@ -243,8 +245,34 @@ def video_estimate(info: MediaInfo, *, transcode: bool) -> Estimate:
     )
 
 
+def _total_bitrate(size: int, duration: float) -> int:
+    return round(size * 8 / duration) if duration > 0 else 0
+
+
+def _log_video_result(path, encoder, source, source_bytes, output, output_bytes, started):
+    logger.info(
+        "media_stage stage=video path=%s encoder=%s outcome=ok elapsed_ms=%d "
+        "source_width=%d source_height=%d source_total_bps=%d source_bytes=%d "
+        "output_width=%d output_height=%d output_total_bps=%d output_bytes=%d duration_ms=%d",
+        path,
+        encoder,
+        round((time.monotonic() - started) * 1000),
+        source.width,
+        source.height,
+        _total_bitrate(source_bytes, source.duration),
+        source_bytes,
+        output.width,
+        output.height,
+        _total_bitrate(output_bytes, output.duration),
+        output_bytes,
+        round(output.duration * 1000),
+    )
+
+
 class MediaTools:
     def __init__(self, settings: Settings, *, strategy: Strategy = Strategy.BALANCED):
+        self.public_original = False
+        self.render_nodes = None
         self.strategy = strategy
         self.settings = settings
         cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
@@ -267,7 +295,7 @@ class MediaTools:
                 *LOCAL_INPUT,
                 "-show_entries",
                 "format=format_name,duration:format_tags:"
-                "stream=index,codec_type,codec_name,profile,pix_fmt,width,height,duration,channels,avg_frame_rate,bit_rate,color_transfer:"
+                "stream=index,codec_type,codec_name,profile,pix_fmt,width,height,duration,channels,avg_frame_rate,bit_rate,color_transfer,nb_frames:"
                 "stream_tags:"
                 "stream_disposition=attached_pic",
                 "-of",
@@ -288,7 +316,7 @@ class MediaTools:
     ) -> None:
         stage = "ffmpeg"
         if arguments[-2:] == ["null", "-"]:
-            stage = "decode"
+            stage = "verify_packets" if "-c" in arguments and "copy" in arguments else "decode"
         elif "-c:v" in arguments:
             stage = (
                 "remux"
@@ -442,9 +470,102 @@ class MediaTools:
                 estimate=video_estimate(info, transcode=video),
             )
 
+    async def _sample_video(self, path: Path, directory: Path, info: MediaInfo) -> None:
+        """Check decoded frames near the beginning, middle and end of a public MP4.
+
+        Packet scan plus sampled decoding is not full-frame validation. A failed
+        sample triggers strict decode; normal originals do not need that work.
+        """
+        duration = info.video_duration or info.duration
+        points = sorted({0.0, duration / 2, max(0.0, duration - 0.5)})
+        try:
+            with media_stage("verify_samples", "public"):
+                for timestamp in points:
+                    # Sequential decoder instances keep memory bounded on the VPS.
+                    await self.ffmpeg(
+                        [
+                            *STRICT_DECODE,
+                            *LOCAL_INPUT,
+                            "-ss",
+                            str(timestamp),
+                            "-skip_loop_filter",
+                            "all",
+                            "-i",
+                            str(path),
+                            "-map",
+                            "0:V:0",
+                            "-frames:v",
+                            "2",
+                            "-an",
+                            "-f",
+                            "null",
+                            "-",
+                        ],
+                        directory,
+                        estimate=video_estimate(info, transcode=False),
+                    )
+        except MediaError as error:
+            if error.code != "conversion_failed":
+                raise
+            await self._verify_decode(path, directory, info, video=True, audio=bool(info.audio_codec))
+
+    async def _verify_copied_video(self, path: Path, directory: Path, info: MediaInfo) -> None:
+        if self.public_original and info.duration > 0 and 0 < info.frame_rate <= 120 and not info.hdr:
+            # Apply the same packet + sparse decode policy to a locally
+            # remuxed public MP4 as to an already clean original. The remux
+            # strips source metadata; neither path needs every pixel decoded.
+            with media_stage("verify_packets", "public"):
+                await self.ffmpeg(
+                    [
+                        *STRICT_DECODE,
+                        *LOCAL_INPUT,
+                        "-i",
+                        str(path),
+                        *VIDEO_MAP,
+                        "-c",
+                        "copy",
+                        "-bsf:v",
+                        "h264_mp4toannexb",
+                        "-f",
+                        "null",
+                        "-",
+                    ],
+                    directory,
+                    estimate=video_estimate(info, transcode=False),
+                )
+            await self._sample_video(path, directory, info)
+        else:
+            await self._verify_decode(path, directory, info, video=True, audio=bool(info.audio_codec))
+
     async def _render_video(
         self, source: Path, target: Path, directory: Path, info: MediaInfo, *, fit: bool, fraction: float
     ) -> str:
+        if self.render_nodes is not None and (fit or not info.copy_video) and not source.is_symlink():
+            plan = plan_quality(info, self.settings.max_upload_bytes, fraction, fit, self.strategy)
+            if await self.render_nodes.render(source, target, info, plan, self.settings.max_upload_bytes):
+                try:
+                    if _faststart_mp4(target, target.stat().st_size):
+                        result = await self.probe(target)
+                        if (
+                            result.copy_video
+                            and result.copy_audio
+                            and result.stream_count == 1 + bool(info.audio_codec)
+                            and bool(result.audio_codec) == bool(info.audio_codec)
+                            and abs(result.duration - info.duration) <= 0.5
+                            and result.video_duration + 0.5 >= info.video_duration
+                            and result.audio_duration + 0.5 >= info.audio_duration
+                            and 0 < result.width <= info.width
+                            and 0 < result.height <= info.height
+                        ):
+                            await self._verify_decode(
+                                target, directory, result, video=True, audio=bool(info.audio_codec)
+                            )
+                            return "remote_nvenc"
+                except (MediaError, OSError):
+                    pass
+                logger.info("media_stage stage=remote_render outcome=invalid")
+            # An interrupted or rejected transfer cannot become a Telegram result.
+            target.unlink(missing_ok=True)
         hardware = (
             self.settings.video_encoder == "h264_nvenc"
             and (fit or not info.copy_video)
@@ -496,6 +617,17 @@ class MediaTools:
         if min(info.width, info.height) <= 0 or info.width * info.height > MAX_FRAME_PIXELS:
             raise MediaError(T.SERVICES_MEDIA_INVALID_FILE, code="invalid_media")
         source_size = source.stat().st_size
+        codec = info.video_codec if info.video_codec in {"h264", "hevc", "vp9", "av1", "mpeg4"} else "other"
+        logger.info(
+            "media_stage stage=video_source width=%d height=%d fps=%.3f total_bps=%d bytes=%d duration_ms=%d codec=%s",
+            info.width,
+            info.height,
+            info.frame_rate,
+            _total_bitrate(source_size, info.duration),
+            source_size,
+            round(info.duration * 1000),
+            codec,
+        )
         target = directory / "video.mp4"
         oversized = source_size > self.settings.max_upload_bytes
         stream_copy = info.copy_video and info.copy_audio
@@ -511,7 +643,7 @@ class MediaTools:
             and not source.is_symlink()
             and _faststart_mp4(source, source_size)
         ):
-            await self._verify_decode(source, directory, info, video=True, audio=bool(info.audio_codec))
+            await self._verify_copied_video(source, directory, info)
             decoded = True
             try:
                 if source != target:
@@ -530,10 +662,7 @@ class MediaTools:
                 }:
                     raise
             else:
-                logger.info(
-                    "media_stage stage=video path=fast outcome=ok elapsed_ms=%d",
-                    round((time.monotonic() - started) * 1000),
-                )
+                _log_video_result("fast", "copy", info, source_size, info, source_size, started)
                 return Asset(target.name, "video", info.duration, info.width, info.height), bool(info.audio_codec)
 
         with tempfile.NamedTemporaryFile(prefix=".video-", suffix=".mp4", dir=directory, delete=False) as file:
@@ -558,23 +687,32 @@ class MediaTools:
                 or (verified.audio_duration > 0 and info.audio_duration > verified.audio_duration + 0.5)
             ):
                 raise MediaError(T.SERVICES_MEDIA_COMPATIBLE_VIDEO_FAILED, code="invalid_output")
-            # The strict encode has decoded its streams already. Check every copied stream after muxing.
-            await self._verify_decode(
-                candidate,
-                directory,
-                verified,
-                video=not decoded and not fit and info.copy_video,
-                audio=not decoded
-                and plan_quality(info, self.settings.max_upload_bytes, fraction, fit, self.strategy).copy_audio,
-            )
+            # The strict encode has decoded its streams already. A public
+            # stream-copy remux uses the same bounded validation as passthrough.
+            # Private media and remote render validation retain their strict checks.
+            if not decoded and not fit and encoder == "copy" and self.public_original:
+                await self._verify_copied_video(candidate, directory, verified)
+            else:
+                await self._verify_decode(
+                    candidate,
+                    directory,
+                    verified,
+                    video=not decoded and not fit and info.copy_video,
+                    audio=not decoded
+                    and encoder != "remote_nvenc"
+                    and plan_quality(info, self.settings.max_upload_bytes, fraction, fit, self.strategy).copy_audio,
+                )
             candidate.replace(target)
         finally:
             candidate.unlink(missing_ok=True)
-        logger.info(
-            "media_stage stage=video path=%s encoder=%s outcome=ok elapsed_ms=%d",
+        _log_video_result(
             "remux" if not fit and stream_copy else "transcode",
             encoder,
-            round((time.monotonic() - started) * 1000),
+            info,
+            source_size,
+            verified,
+            target.stat().st_size,
+            started,
         )
         return Asset(target.name, "video", verified.duration, verified.width, verified.height), bool(
             verified.audio_codec
@@ -585,36 +723,42 @@ class MediaTools:
         if not info.audio_codec:
             return None
         target = directory / "audio.m4a"
-        # Preserve the old 192k envelope for longer tracks close to the upload limit.
-        bitrate = "256k" if 0 < info.duration * 32_000 <= self.settings.max_upload_bytes * 0.95 else "192k"
-        await self.ffmpeg(
-            [
-                *LOCAL_INPUT,
-                "-i",
-                str(source),
-                "-map",
-                "0:a:0",
-                *(
-                    ["-map", f"0:{info.cover_stream}", "-c:v", "copy", "-disposition:v:0", "attached_pic"]
-                    if info.cover_stream is not None
-                    else []
-                ),
-                "-map_metadata",
-                "-1",
-                "-map_chapters",
-                "-1",
-                *(arg for key, value in info.music_tags for arg in ("-metadata", f"{key}={value}")),
-                "-c:a",
-                "copy" if info.audio_codec == "aac" else "aac",
-                *([] if info.audio_codec == "aac" else ["-b:a", bitrate]),
-                "-movflags",
-                "+faststart",
-                str(target),
-            ],
-            directory,
-        )
+        # Keep a compatible AAC stream and embedded cover when it fits. If the
+        # exact file exceeds the real Telegram transport, fit the ORIGINAL audio
+        # rather than encoding an already converted intermediate a second time.
+        ceiling = int(self.settings.max_upload_bytes * 8 * 0.90 / max(info.duration, 0.001))
+        preferred = 256_000 if ceiling >= 256_000 else 192_000
+        bitrate = min(preferred, ceiling)
+        mapping = [
+            *LOCAL_INPUT,
+            "-i",
+            str(source),
+            "-map",
+            "0:a:0",
+            *(
+                ["-map", f"0:{info.cover_stream}", "-c:v", "copy", "-disposition:v:0", "attached_pic"]
+                if info.cover_stream is not None
+                else []
+            ),
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            *(arg for key, value in info.music_tags for arg in ("-metadata", f"{key}={value}")),
+        ]
+        if info.copy_audio:
+            await self.ffmpeg([*mapping, "-c:a", "copy", "-movflags", "+faststart", str(target)], directory)
+        if not info.copy_audio or target.stat().st_size > self.settings.max_upload_bytes:
+            if bitrate < 32_000:
+                raise MediaError(T.SERVICES_MEDIA_AUDIO_TOO_LARGE, code="file_too_large")
+            await self.ffmpeg(
+                [*mapping, "-c:a", "aac", "-b:a", str(bitrate), "-movflags", "+faststart", str(target)], directory
+            )
         if target.stat().st_size > self.settings.max_upload_bytes:
             raise MediaError(T.SERVICES_MEDIA_AUDIO_TOO_LARGE, code="file_too_large")
+        output = await self.probe(target)
+        if not output.audio_codec or output.audio_duration + 0.5 < info.audio_duration:
+            raise MediaError(T.SERVICES_MEDIA_PREPARATION_FAILED, code="invalid_output")
         tags = dict(info.music_tags)
         return Asset(
             target.name,
@@ -625,39 +769,190 @@ class MediaTools:
         )
 
     async def photo(self, source: Path, directory: Path, *, info: MediaInfo | None = None) -> Asset:
-        info = info if info is not None else await self.probe(source)
-        if not info.video_codec or min(info.width, info.height) <= 0 or info.width * info.height > MAX_FRAME_PIXELS:
+        image = image_format(source)
+        if image is None:
             raise MediaError(T.SERVICES_TIKTOK_INVALID_IMAGE, code="invalid_image")
-        suitable = (
-            source.suffix.lower() in {".jpg", ".jpeg", ".png"}
+        extension, animated = image
+        try:
+            info = info if info is not None else await self.probe(source)
+        except MediaError as error:
+            if error.code == "invalid_media" and (extension in {".avif", ".heic", ".heif"} or animated):
+                return self._image_document(source, directory, extension)
+            raise
+        if min(info.width, info.height) <= 0 or info.width * info.height > MAX_FRAME_PIXELS:
+            if extension in {".avif", ".heic", ".heif"} or animated:
+                return self._image_document(source, directory, extension)
+            raise MediaError(T.SERVICES_TIKTOK_INVALID_IMAGE, code="invalid_image")
+        if animated:
+            try:
+                return await self._animated_image(source, directory, info)
+            except MediaError as error:
+                if error.code in {
+                    "conversion_failed",
+                    "invalid_output",
+                    "invalid_media",
+                    "duration_limit",
+                    "file_too_large",
+                }:
+                    return self._image_document(source, directory, extension)
+                raise
+        limit = min(10_000_000, self.settings.max_upload_bytes)
+        if (
+            extension in {".jpg", ".png"}
             and info.video_codec in {"mjpeg", "png"}
-            and source.stat().st_size <= 10_000_000
+            and self._photo_fits(source, info, limit)
+        ):
+            # Keep original bytes and EXIF if Telegram already accepts this image;
+            # header dimensions alone do not prove that the image decodes.
+            await self._verify_image(source, directory)
+            suffix = ".jpg" if source.suffix.lower() == ".jpeg" else source.suffix.lower()
+            if suffix != extension:
+                target = directory / (source.stem + extension)
+                source.replace(target)
+                source = target
+            return Asset(source.name, "photo", width=info.width, height=info.height)
+        if extension not in {".avif", ".heic", ".heif"}:
+            await self._verify_image(source, directory)
+        alpha = info.pixel_format.startswith(("rgba", "bgra", "argb", "abgr", "yuva", "gbrap", "ya"))
+        # Indexed PNG may contain transparency even if ffprobe reports pal8.
+        alpha = alpha or (extension == ".png" and info.pixel_format == "pal8")
+        target = directory / (source.stem + ("-photo.png" if alpha else "-photo.jpg"))
+        try:
+            for edge, quality in ((4096, 2), (3072, 4), (2048, 5), (1024, 6), (512, 8)):
+                # Fit without upscaling. Even dimensions keep chroma-subsampled
+                # images and the panorama padding within Telegram's 20:1 ratio.
+                filtergraph = (
+                    f"format={'rgba' if alpha else 'rgb24'},"
+                    f"scale=w='max(1,floor(iw*min(1,min({edge}/iw,{edge}/ih))))':"
+                    f"h='max(1,floor(ih*min(1,min({edge}/iw,{edge}/ih))))':flags=lanczos,"
+                    "pad=w='max(ceil(iw/2)*2,ceil(ih/40)*2)':h='max(ceil(ih/2)*2,ceil(iw/40)*2)':"
+                    f"x=(ow-iw)/2:y=(oh-ih)/2:color={'black@0' if alpha else 'black'},setsar=1"
+                )
+                await self.ffmpeg(
+                    [
+                        *STRICT_DECODE,
+                        *LOCAL_INPUT,
+                        "-i",
+                        str(source),
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        filtergraph,
+                        *([] if alpha else ["-q:v", str(quality)]),
+                        str(target),
+                    ],
+                    directory,
+                )
+                verified = await self.probe(target)
+                if self._photo_fits(target, verified, limit):
+                    return Asset(target.name, "photo", width=verified.width, height=verified.height)
+        except MediaError as error:
+            if error.code != "conversion_failed" or extension not in {".avif", ".heic", ".heif"}:
+                target.unlink(missing_ok=True)
+                raise
+        target.unlink(missing_ok=True)
+        # Prefer an intact image document over discarding an unusual original.
+        return self._image_document(source, directory, extension)
+
+    @staticmethod
+    def _photo_fits(path: Path, info: MediaInfo, limit: int) -> bool:
+        return (
+            0 < path.stat().st_size <= limit
+            and min(info.width, info.height) > 0
             and info.width + info.height <= 10000
-            and max(info.width, info.height) / min(info.width, info.height) <= 20
+            and max(info.width, info.height) <= 20 * min(info.width, info.height)
         )
-        target = source
-        if not suitable:
-            target = directory / (source.stem + "-photo.jpg")
+
+    async def _verify_image(self, source: Path, directory: Path) -> None:
+        try:
+            await self.ffmpeg(
+                [*STRICT_DECODE, *LOCAL_INPUT, "-i", str(source), "-frames:v", "1", "-f", "null", "-"], directory
+            )
+        except MediaError as error:
+            if error.code == "conversion_failed":
+                raise MediaError(T.SERVICES_TIKTOK_INVALID_IMAGE, code="invalid_image") from error
+            raise
+
+    def _image_document(self, source: Path, directory: Path, extension: str) -> Asset:
+        if not complete_image_container(source, extension):
+            raise MediaError(T.SERVICES_TIKTOK_INVALID_IMAGE, code="invalid_image")
+        if source.stat().st_size > self.settings.max_upload_bytes:
+            raise MediaError(T.SERVICES_DELIVERY_FILE_TOO_LARGE, code="file_too_large")
+        if source.suffix.lower() != extension:
+            target = directory / (source.stem + extension)
+            source.replace(target)
+            source = target
+        return Asset(source.name, "document")
+
+    async def _animated_image(self, source: Path, directory: Path, info: MediaInfo) -> Asset:
+        raw = directory / (source.stem + "-animation.mp4")
+        try:
             await self.ffmpeg(
                 [
+                    *STRICT_DECODE,
                     *LOCAL_INPUT,
                     "-i",
                     str(source),
-                    "-frames:v",
-                    "1",
+                    "-map",
+                    "0:V:0",
+                    "-an",
                     "-vf",
-                    "scale=4096:4096:force_original_aspect_ratio=decrease,"
-                    "pad=max(iw\\,ceil(ih/20)):max(ih\\,ceil(iw/20)):(ow-iw)/2:(oh-ih)/2,setsar=1",
-                    "-q:v",
-                    "2",
-                    str(target),
+                    "scale=w='min(iw,1920)':h='min(ih,1920)':force_original_aspect_ratio=decrease:"
+                    "force_divisible_by=2:flags=lanczos,setsar=1,format=yuv420p",
+                    "-fps_mode",
+                    "vfr",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "18",
+                    "-threads:v",
+                    str(self.encoder_threads),
+                    "-t",
+                    str(self.settings.max_duration + 1),
+                    "-movflags",
+                    "+faststart",
+                    str(raw),
                 ],
                 directory,
             )
-            info = await self.probe(target)
-        if target.stat().st_size > min(10_000_000, self.settings.max_upload_bytes):
-            raise MediaError(T.SERVICES_DELIVERY_FILE_TOO_LARGE, code="file_too_large")
-        return Asset(target.name, "photo", width=info.width, height=info.height)
+            checked = await self.probe(raw)
+            if checked.frame_count < 2 or not 0 < checked.duration <= self.settings.max_duration:
+                raise MediaError(T.SERVICES_TIKTOK_INVALID_IMAGE, code="invalid_output")
+            asset, _ = await self.compatible_video(raw, directory, info=checked)
+            target = directory / (source.stem + "-motion.mp4")
+            asset.path(directory).replace(target)
+            return replace(asset, filename=target.name)
+        finally:
+            raw.unlink(missing_ok=True)
+
+    async def slideshow_from_originals(
+        self, bundle: MediaBundle, directory: Path, render: RenderOptions
+    ) -> tuple[Asset, bool]:
+        """Render only local, previously prepared originals. No extraction or network."""
+        if bundle.motion_pending or bundle.story or not bundle.originals:
+            raise MediaError(T.SERVICES_MEDIA_INVALID_SLIDESHOW_DURATION, code="invalid_media")
+        images = []
+        motion = {}
+        for index, item in enumerate(bundle.originals):
+            source = item.path(bundle.directory)
+            if item.kind in {"video", "live_photo"}:
+                motion[index] = source
+                poster = Asset(item.photo_filename, "photo").path(bundle.directory) if item.photo_filename else source
+                images.append(poster)
+            elif item.kind == "photo":
+                images.append(source)
+            else:
+                raise MediaError(T.SERVICES_TIKTOK_INVALID_IMAGE, code="invalid_image")
+        audio = bundle.audio.path(bundle.directory) if bundle.audio else None
+        if audio is None and not motion:
+            raise MediaError(T.SERVICES_MEDIA_INVALID_SLIDESHOW_DURATION, code="invalid_media")
+        settings = replace(self.settings, slideshow_seconds=render.photo_seconds, live_photo_limit=render.live_limit)
+        tools = MediaTools(settings, strategy=self.strategy)
+        tools.public_original = self.public_original
+        tools.render_nodes = self.render_nodes
+        return await tools.slideshow(images, audio, directory, motion=motion or None)
 
     async def slideshow(
         self, images: list[Path], audio: Path | None, directory: Path, *, motion: dict[int, Path] | None = None
@@ -742,19 +1037,43 @@ class MediaTools:
         self, images: list[Path], motion: dict[int, Path], audio: Path | None, directory: Path, duration: float
     ) -> tuple[Asset, bool]:
         segments = []
+        audio_by_index = {index: bool((await self.probe(path)).audio_codec) for index, path in motion.items()}
+        local_audio = audio is None and any(audio_by_index.values())
         for index, image in enumerate(images):
             name = f"slide-{index:03}.mp4"
             source = motion.get(index, image)
             loop = ["-stream_loop", "-1"] if index in motion else ["-loop", "1"]
+            args = [*LOCAL_INPUT, *loop, "-i", str(source)]
+            if local_audio:
+                if audio_by_index.get(index):
+                    # Play the clip's own audio once; pad the longer visual slot
+                    # with silence rather than repeating or removing the sound.
+                    args += [*LOCAL_INPUT, "-i", str(source)]
+                else:
+                    args += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+                args += [
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-af",
+                    "apad",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                ]
+            else:
+                args += ["-an"]
             await self.ffmpeg(
                 [
-                    *LOCAL_INPUT,
-                    *loop,
-                    "-i",
-                    str(source),
+                    *args,
                     "-t",
                     str(duration / len(images)),
-                    "-an",
                     "-vf",
                     "scale=1080:1920:force_original_aspect_ratio=decrease,"
                     "pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p",
@@ -790,6 +1109,8 @@ class MediaTools:
                 "-b:a",
                 "192k",
             ]
+        if local_audio:
+            args += ["-c:a", "copy"]
         args += ["-c:v", "copy", "-t", str(duration), "-movflags", "+faststart", str(raw)]
         await self.ffmpeg(args, directory)
         return await self.compatible_video(raw, directory)

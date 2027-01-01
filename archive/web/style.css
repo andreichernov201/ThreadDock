@@ -44,6 +44,7 @@
   --space-5: 24px;
   font: 14px/1.5 Onest, system-ui, sans-serif;
   color-scheme: dark;
+  touch-action: pan-x pan-y;
 }
 * {
   box-sizing: border-box;
@@ -1634,7 +1635,7 @@ dialog::backdrop {
   background: var(--accent-soft);
 }
 .filters {
-  padding: 0 0 14px;
+  padding: 0 0 16px;
   border: 0;
   gap: 8px;
   scrollbar-width: none;
@@ -1643,8 +1644,8 @@ dialog::backdrop {
   display: none;
 }
 .filter {
-  border-radius: 25px;
-  padding: 7px 15px;
+  border-radius: 24px;
+  padding: 8px 16px;
   min-height: 34px;
   font-size: 14px;
   color: var(--ink);
@@ -1652,7 +1653,7 @@ dialog::backdrop {
 }
 .filter span {
   color: var(--muted);
-  margin-left: 7px;
+  margin-left: 8px;
   font-size: 12px;
 }
 .filter.active {
@@ -1665,7 +1666,7 @@ dialog::backdrop {
 .archive-search {
   display: flex;
   gap: 8px;
-  margin: 0 0 14px;
+  margin: 0 0 16px;
 }
 .archive-search .search-wrap {
   margin: 0;
@@ -1680,7 +1681,7 @@ dialog::backdrop {
   min-height: 300px;
 }
 .day-divider {
-  margin: 18px 16px 9px;
+  margin: 16px 16px 8px;
   padding: 0;
   background: transparent;
   color: var(--muted);
@@ -1702,7 +1703,7 @@ dialog::backdrop {
 .event-entry + .event-entry::before {
   content: "";
   position: absolute;
-  left: 75px;
+  left: 72px;
   top: 0;
   right: 0;
   height: 1px;
@@ -1712,11 +1713,11 @@ dialog::backdrop {
   position: relative;
   display: flex;
   width: 100%;
-  gap: 13px;
-  padding: 13px 16px;
+  gap: 12px;
+  padding: 12px 16px;
   text-align: left;
   align-items: center;
-  min-height: 74px;
+  min-height: 72px;
   flex: 1;
   min-width: 0;
 }
@@ -1747,8 +1748,8 @@ dialog::backdrop {
 }
 .event-avatar {
   position: relative;
-  width: 46px;
-  height: 46px;
+  width: 44px;
+  height: 44px;
 }
 .event-mark {
   position: absolute;
@@ -1833,7 +1834,7 @@ dialog::backdrop {
   right: 0;
   z-index: 20;
   justify-content: center;
-  padding: 9px max(12px,calc((100vw - 860px)/2)) calc(9px +
+  padding: 8px max(12px,calc((100vw - 860px)/2)) calc(8px +
     env(safe-area-inset-bottom));
   background: #1d1d20;
   border-top: 1px solid var(--line);
@@ -1844,11 +1845,11 @@ dialog::backdrop {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 3px;
+  gap: 4px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   max-width: 160px;
-  min-height: 46px;
+  min-height: 48px;
 }
 .bottom-nav button .icon {
   width: 24px;
@@ -1915,12 +1916,12 @@ dialog[data-view=record] :is(#modal-content, #archive-vault-details) {
 .record-state {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 9px;
-  border-radius: 7px;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 8px;
   color: #e5b64e;
   background: #493919;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
   font-size: 13px;
 }
 .record-state .icon {
@@ -1945,7 +1946,7 @@ dialog[data-view=record] :is(#modal-content, #archive-vault-details) {
   margin: 0;
 }
 .section-label {
-  margin: 24px 16px 10px;
+  margin: 24px 16px 8px;
   color: var(--muted);
   font-size: 12px;
   font-weight: 400;
@@ -1955,13 +1956,13 @@ dialog[data-view=record] :is(#modal-content, #archive-vault-details) {
 .version {
   background: var(--surface);
   border: 0;
-  border-radius: 13px;
-  padding: 13px 16px;
+  border-radius: 12px;
+  padding: 12px 16px;
   margin: 8px 0;
 }
 .version small {
   display: block;
-  margin-bottom: 5px;
+  margin-bottom: 4px;
   font-size: 13px;
 }
 .version-diff {
@@ -2022,7 +2023,7 @@ dialog[data-view=record] :is(#modal-content, #archive-vault-details) {
 .record-details > div {
   display: flex;
   justify-content: space-between;
-  gap: 15px;
+  gap: 16px;
   padding: 12px 16px;
 }
 .record-details > div + div {
@@ -2044,7 +2045,7 @@ dialog[data-view=record] :is(#modal-content, #archive-vault-details) {
   width: 100%;
   align-items: center;
   gap: 12px;
-  padding: 14px 16px;
+  padding: 16px;
   color: var(--accent);
   text-align: left;
 }
@@ -2065,7 +2066,7 @@ dialog[data-view=record] :is(#modal-content, #archive-vault-details) {
   display: flex;
   width: 100%;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   padding: 12px 0;
   text-align: left;
   color: var(--accent);
@@ -2180,6 +2181,11 @@ a:focus-visible {
 }
 .stats-date-field input {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+.stats-date-field {
+  min-width: 0;
 }
 .stats-date-field input:not(:focus) {
   color: transparent;
@@ -2215,11 +2221,11 @@ a:focus-visible {
 .bottom-nav {
   padding-inline: max(calc(var(--safe-left) + 8px), (100% - 860px) / 2)
     max(calc(var(--safe-right) + 8px), (100% - 860px) / 2);
-  padding-bottom: calc(9px + var(--safe-bottom));
+  padding-bottom: calc(8px + var(--safe-bottom));
 }
 .bottom-nav button {
   min-width: 0;
-  padding-inline: 3px;
+  padding-inline: 4px;
   line-height: 1.15;
   overflow-wrap: anywhere;
 }
@@ -2240,6 +2246,7 @@ dialog[open] {
     var(--safe-top) - var(--safe-bottom));
   overflow: auto;
   overscroll-behavior: contain;
+  touch-action: pan-x pan-y;
   margin: auto;
 }
 .setting-footer,
@@ -2570,7 +2577,7 @@ dialog[open] {
   padding: 3px;
 }
 .calendar-layout {
-  --cell: 18px;
+  --cell: 24px;
   --gap: 4px;
   display: grid;
   grid-template-columns: auto max-content;
@@ -2682,9 +2689,6 @@ dialog[open] {
   .stats-group-field {
     grid-column: 1 / -1;
   }
-  .calendar-layout {
-    --cell: 24px;
-  }
 }
 
 .view-state {
@@ -2792,10 +2796,10 @@ dialog[open] {
   display: block;
   width: 100%;
   min-width: 0;
-  min-height: 46px;
+  min-height: 48px;
   background: var(--soft);
   border: 1px solid var(--line);
-  padding: 10px 12px;
+  padding: 8px 12px;
   color: var(--ink);
   font: inherit;
   font-size: 16px;
@@ -2809,7 +2813,7 @@ dialog[open] {
 }
 [data-account] .button {
   min-height: 44px;
-  padding: 10px 15px;
+  padding: 8px 16px;
   font-size: 14px;
 }
 [data-account] .panel .primary {
@@ -2879,11 +2883,25 @@ dialog[open] {
 [data-account] :is(#vault-approve,#vault-erase) {
   color: var(--red);
 }
+[data-account] #vault-confirm {
+  width: min(92vw,400px);
+  padding: 20px;
+}
 [data-account] #vault-confirm p {
-  margin: 14px 0;
+  margin: 12px 0 16px;
+}
+[data-account] #vault-confirm .button {
+  width: 100%;
+  min-height: 44px;
+  margin: 4px 0;
+}
+[data-account] #vault-approve {
+  background: var(--red-soft);
+}
+[data-account] #vault-media {
+  width: min(94vw,640px);
 }
 [data-account] :is(#vault-media,#vault-confirm) {
-  width: min(94vw,640px);
   max-height: 90dvh;
   background: var(--surface);
   color: var(--ink);
@@ -2904,9 +2922,9 @@ dialog[open] {
 [data-account] #privacy-dialog {
   max-width: min(400px, 90vw);
   border: 1px solid var(--line);
-  background: #18212d;
-  color: #f0f3f6;
-  border-radius: 20px;
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: 16px;
   padding: 20px;
   line-height: 1.5;
 }
@@ -2949,7 +2967,7 @@ dialog[open] {
 .vault-archive-shell .load-more {
   display: grid;
   justify-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 .vault-archive-shell .load-more p:empty {
   display: none;
@@ -2971,11 +2989,11 @@ dialog[open] {
   font-size: 14px;
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
 }
 .vault-archive-shell .event-attachment-type .icon {
-  width: 19px;
-  height: 19px;
+  width: 20px;
+  height: 20px;
   flex: none;
 }
 .vault-archive-shell .event-attachment-type span {
@@ -2983,7 +3001,7 @@ dialog[open] {
   text-overflow: ellipsis;
 }
 .record-preview:not(:empty) {
-  margin-block: 14px;
+  margin-block: 16px;
   min-width: 0;
 }
 .record-preview :is(.archive-media-status, .archive-media-stage):empty {
@@ -2997,6 +3015,33 @@ dialog[open] {
   min-width: 0;
   width: 100%;
 }
+[data-account] .archive-media-stage > :is(img, video, audio) {
+  grid-area: 1 / 1;
+  min-width: 0;
+  max-width: 100%;
+}
+[data-account] .archive-media-stage.archive-media-waiting {
+  background: var(--surface);
+}
+[data-account] .archive-media-video.archive-media-waiting {
+  background: #101113;
+}
+[data-account] .archive-media-waiting > :not(.archive-media-loading-still) {
+  visibility: hidden;
+}
+[data-account] .archive-media-loading-still {
+  display: block;
+  width: 100%;
+  height: auto;
+  object-fit: contain;
+}
+[data-account] .archive-media-circle .archive-av {
+  aspect-ratio: 1;
+  object-fit: contain;
+}
+[data-account] .version-media {
+  margin-block-start: 8px;
+}
 .vault-options-grid:not([hidden]) {
   display: contents;
 }
@@ -3005,11 +3050,11 @@ dialog[open] {
   min-width: 0;
 }
 [data-account] .vault-settings .setting-card h2 {
-  font-size: 15px;
-  margin-bottom: 6px;
+  font-size: 16px;
+  margin-bottom: 8px;
 }
 [data-account] .vault-settings .setting-card .description {
-  margin-bottom: 14px;
+  margin-bottom: 16px;
 }
 [data-account] .vault-settings .setting-row,
 [data-account] .vault-settings .setting-row label {
@@ -3020,8 +3065,8 @@ dialog[open] {
 [data-account] .vault-settings .setting-row select {
   max-width: 60%;
   width: auto;
-  font-size: 14px;
-  min-height: 38px;
+  font-size: 16px;
+  min-height: 44px;
   margin: 0;
 }
 [data-account] .vault-settings .setting-row input[type=checkbox] {
@@ -3096,7 +3141,7 @@ dialog[open] {
   min-width: 0;
 }
 .vault-stats .dashboard-metric {
-  padding: 14px;
+  padding: 16px;
 }
 .vault-stats .dashboard-metric small {
   color: var(--muted);
@@ -3132,18 +3177,18 @@ dialog[open] {
 }
 [data-account] .vault-stats .stats-controls {
   grid-template-columns: repeat(3,minmax(0,1fr));
-  gap: 10px;
+  gap: 12px;
   padding: 12px;
 }
 [data-account] .vault-stats .stats-controls .field {
-  gap: 6px;
+  gap: 8px;
   grid-column: auto;
 }
 [data-account] .vault-stats .stats-controls :is(input,select) {
   margin: 0;
-  padding: 7px;
-  min-height: 38px;
-  font-size: 14px;
+  padding: 8px;
+  min-height: 44px;
+  font-size: 16px;
 }
 [data-account] .vault-stats .stats-controls .field[hidden] {
   display: none;
@@ -3162,7 +3207,7 @@ dialog[open] {
   margin-top: 14px;
 }
 .vault-stats .statistics-section {
-  margin-top: 18px;
+  margin-top: 16px;
 }
 .vault-stats .insight-note {
   font-size: 12px;
@@ -3258,11 +3303,91 @@ dialog[open] {
   text-align: center;
   margin: 6px auto 24px;
 }
+/* Keep the account setup in a single WebView column. */
+.main[data-account]:not(.vault-layout-open):has(#vault-initial-mode) {
+  max-width: 440px;
+  padding: calc(var(--safe-top) + clamp(16px, 6dvh, 60px)) 16px
+    calc(var(--safe-bottom, 0px) + 16px);
+}
+.main[data-account]:not(.vault-layout-open):has(#vault-initial-mode) > .topbar {
+  margin: 0 auto 8px;
+  gap: 8px;
+}
+.main[data-account]:has(#vault-initial-mode) > #vault-status {
+  margin: 0 auto 20px;
+  max-width: 36ch;
+  font-size: 14px;
+  line-height: 1.5;
+  text-wrap: balance;
+}
+[data-account] #vault-access:has(#vault-initial-mode) {
+  padding: 16px;
+  margin: 0;
+  border-radius: 18px;
+}
+[data-account] #vault-options:not(:empty) {
+  display: grid;
+  gap: 8px;
+}
+[data-account] #vault-options :is(label, select) {
+  margin: 0;
+  line-height: 20px;
+}
+[data-account] #vault-options label {
+  font-size: 14px;
+  color: var(--ink);
+  font-weight: 500;
+}
+[data-account] #vault-options select {
+  appearance: none;
+  padding-inline: 16px 36px;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: right 20px center, right 16px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+[data-account] #vault-options select + label {
+  margin-top: 8px;
+}
+[data-account] #vault-mode-note {
+  margin: 0 0 16px;
+  line-height: 1.45;
+  font-size: 13px;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+[data-account] #vault-options:not(:empty) + #vault-create {
+  min-height: 48px;
+  border-radius: 12px;
+  margin: 0;
+}
+[data-account]:has(#vault-initial-mode) #account-controls :is(.danger-card, .setting-footer) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+[data-account]:has(#vault-initial-mode) #account-controls .danger-card {
+  padding: 16px 17px;
+}
+[data-account]:has(#vault-initial-mode) #privacy-remove {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  min-height: 48px;
+  margin: 0;
+  border-radius: 12px;
+  background: var(--soft);
+  border: none;
+}
 [data-account] #vault-media[open] {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 14px;
+  padding: 16px;
   margin: auto;
 }
 [data-account] #vault-media form {
@@ -3278,20 +3403,15 @@ dialog[open] {
   padding: 0 20px;
 }
 [data-account] #vault-media-status:empty,
-.vault-gallery .media-preview > span {
+.vault-gallery .media-preview > span:not(.media-preview-play) {
   display: none;
-}
-.vault-gallery .media-preview canvas {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
 }
 [data-account] .vault-settings .setting-footer {
   display: flex;
   justify-content: flex-start;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 12px;
 }
 [data-account] .vault-settings .setting-footer > .button {
   margin: 0;
@@ -3340,10 +3460,10 @@ dialog[open] {
     grid-column: auto;
   }
 }
-.vault-gallery .media-preview canvas {
-  position: absolute;
-  inset: 0;
+.vault-gallery .gallery > .view-state {
+  grid-column: 1 / -1;
 }
+
 .vault-gallery .gallery {
   grid-template-columns: repeat(auto-fit,minmax(min(100%, 148px),1fr));
   padding: 4px 0 16px;
@@ -3355,15 +3475,33 @@ dialog[open] {
   overflow: hidden;
   container-type: inline-size;
 }
-.vault-gallery .media-preview .icon {
+.vault-gallery .media-preview > .icon {
   width: clamp(24px, 20cqw, 48px);
   height: auto;
   aspect-ratio: 1;
 }
+.vault-gallery .media-preview > img {
+  position: absolute;
+  inset: 0;
+  display: none;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.vault-gallery .media-preview.has-preview > img {
+  display: block;
+}
+.vault-gallery .media-preview.has-preview > .icon {
+  display: none;
+}
+.vault-gallery .media-preview[data-kind=video_note] > img {
+  object-fit: contain;
+  clip-path: circle(closest-side);
+}
 @media (max-width: 430px) {
   .vault-gallery .gallery {
     grid-template-columns: repeat(2,minmax(0,1fr));
-    gap: 10px;
+    gap: 12px;
   }
 }
 @media (min-width: 700px) {
@@ -3393,4 +3531,201 @@ dialog[open] {
 }
 [data-account] .vault-settings .danger-card .setting-footer > .button {
   flex: 1 1 135px;
+}
+
+html.archive-suspended body {
+  visibility: hidden;
+  pointer-events: none;
+}
+.archive-reconnect {
+  display: none;
+}
+html.archive-reconnecting .archive-reconnect {
+  display: grid;
+  visibility: visible;
+  place-items: center;
+  position: fixed;
+  inset: 0;
+  padding: 24px;
+  color: var(--ink);
+  background: var(--bg);
+  text-align: center;
+}
+[data-account] .vault-archive-shell {
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: pan-x pan-y;
+}
+[data-account] .vault-archive-shell :is(pre, input, textarea, .diff-row, .event-text, .attachment-title) {
+  user-select: text;
+  -webkit-user-select: text;
+}
+[data-account] .attachment-title {
+  display: block;
+  overflow-wrap: anywhere;
+  margin-block: 0.5rem;
+}
+[data-account] .vault-archive-shell input[type=date] {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  box-sizing: border-box;
+  font-size: 16px;
+  color-scheme: inherit;
+  padding-inline: 8px;
+}
+[data-account] .feed-period {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+}
+@media (max-width: 520px) {
+  [data-account] .feed-period {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  [data-account] .feed-period button {
+    grid-column: 1 / -1;
+  }
+}
+
+[data-account] .manual-group-control {
+  min-height: 44px;
+  display: list-item;
+  padding-block: 12px;
+  cursor: pointer;
+}
+
+[data-account] .vault-archive-shell .archive-search .search-wrap {
+  min-height: 48px;
+  padding: 8px 12px;
+  gap: 8px;
+}
+[data-account] .vault-archive-shell .archive-search .search-wrap input {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  outline: none;
+}
+[data-account] .vault-archive-shell .archive-search .search-wrap:focus-within {
+  outline: 2px solid var(--accent);
+}
+[data-account] .vault-archive-shell .event-avatar,
+[data-account] .vault-archive-shell .record-header .avatar {
+  color: var(--bg);
+}
+[data-account] #privacy-dialog h2 {
+  margin-bottom: 12px;
+}
+@media (max-width: 430px) {
+  [data-account] .vault-archive-shell .archive-search {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  [data-account] .vault-archive-shell .archive-search select {
+    width: 100%;
+  }
+  [data-account] .vault-settings .danger-card .setting-footer > .button {
+    flex: 1 1 100%;
+  }
+}
+@media (max-width: 360px) {
+  [data-account] .vault-settings .setting-row:has(> select) {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  [data-account] .vault-settings .setting-row select {
+    width: 100%;
+    max-width: 100%;
+  }
+  [data-account] .vault-settings .two-fields:has(input[type=time]) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.vault-gallery .media-info strong {
+  font-size: 13px;
+}
+.vault-gallery .media-info small {
+  font-size: 12px;
+  margin: 4px 0 8px;
+  overflow-wrap: anywhere;
+}
+.vault-gallery .media-info .badge {
+  font-size: 11px;
+  padding: 4px 8px;
+}
+.vault-gallery .media-preview:not(.has-preview) > .media-preview-play {
+  display: none;
+}
+.vault-gallery .media-preview.has-preview > .media-preview-play {
+  display: grid;
+  z-index: 1;
+  inset-block-end: 8px;
+  inline-size: 32px;
+  block-size: 32px;
+}
+
+[data-account] .vault-archive-shell .event-entry {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 80px;
+}
+[data-account] .vault-archive-shell .feed-day {
+  content-visibility: visible;
+}
+[data-account] .vault-archive-shell :is(.record-content,.archive-media-stage,#vault-media) img {
+  touch-action: pan-x pan-y;
+}
+[data-account] .vault-archive-shell :is(.record-header h2,.record-details dd,.version-text,.media-info strong) {
+  user-select: text;
+  -webkit-user-select: text;
+}
+#vault-feed-extend {
+  width: 100%;
+  margin-block: 12px;
+}
+
+#vault-gallery-extend {
+  grid-column: 1 / -1;
+  width: 100%;
+}
+.vault-gallery .media-card {
+  display: flex;
+  flex-direction: column;
+}
+.vault-gallery .media-info {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+.vault-gallery .media-info .badge {
+  align-self: flex-start;
+  margin-inline-end: 0;
+}
+.vault-gallery .gallery-media-actions {
+  margin-block-start: auto;
+  padding-block-start: 8px;
+}
+[data-account] .media-erase {
+  width: auto;
+  min-height: 44px;
+  max-width: 100%;
+}
+[data-account] .media-erase .icon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+}
+[data-account] #vault-media-erase {
+  width: min(92vw,400px);
+  padding: 20px;
+}
+[data-account] #vault-media-erase .button {
+  width: 100%;
+  min-height: 44px;
+  margin: 4px 0;
+}
+html.archive-suspended dialog,
+html.archive-suspended dialog::backdrop {
+  visibility: hidden;
 }

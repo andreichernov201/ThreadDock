@@ -111,7 +111,15 @@ class PublicHttp:
         await self.session.close()
         await self.proxy.__aexit__(*args)
 
-    async def get_browser(self, url: str, limit: int, *, accept: Callable[[str], bool] | None = None) -> HttpResult:
+    async def get_browser(
+        self,
+        url: str,
+        limit: int,
+        *,
+        accept: Callable[[str], bool] | None = None,
+        allowed: Callable[[str], bool] | None = None,
+        terminal_html: bool = False,
+    ) -> HttpResult:
         """Bounded browser-compatible TLS for public metadata behind bot protection.
 
         The proxy and explicit redirect checks remain mandatory. This client has
@@ -120,13 +128,24 @@ class PublicHttp:
         try:
             from curl_cffi.requests import AsyncSession, RequestsError
         except ImportError:
+            if terminal_html:
+                raise MediaError(T.SERVICES_HTTP_SOURCE_UNAVAILABLE, code="network", retryable=True) from None
             if accept is not None:
-                return HttpResult(b"", await self.resolve(url, accept), "")
+                target = (
+                    await self.resolve(url, accept, allowed=allowed)
+                    if allowed is not None
+                    else await self.resolve(url, accept)
+                )
+                return HttpResult(b"", target, "")
+            if allowed is not None:
+                raise MediaError(T.SERVICES_HTTP_UNSAFE_MEDIA_URL, code="unsafe_url")
             return await self.get(url, limit)
         try:
             async with AsyncSession(proxy=self.proxy.url, impersonate="chrome", trust_env=False) as session:
                 for _ in range(8):
                     check_https_url(url)
+                    if allowed is not None and not allowed(url):
+                        raise MediaError(T.SERVICES_HTTP_UNSAFE_MEDIA_URL, code="unsafe_url")
                     if accept is not None and accept(url):
                         return HttpResult(b"", url, "")
                     response = await session.get(url, timeout=8, allow_redirects=False, stream=True)
@@ -140,7 +159,7 @@ class PublicHttp:
                         if response.status_code >= 400:
                             raise response_error(response.status_code, response.headers)
                         content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
-                        if accept is not None:
+                        if accept is not None and not (terminal_html and content_type == "text/html"):
                             return HttpResult(b"", url, content_type)
                         body = bytearray()
                         async for chunk in response.aiter_content():
@@ -156,11 +175,15 @@ class PublicHttp:
         except (RequestsError, TimeoutError) as error:
             raise MediaError(T.SERVICES_HTTP_SOURCE_UNAVAILABLE, code="network", retryable=True) from error
 
-    async def resolve(self, url: str, accept: Callable[[str], bool]) -> str:
+    async def resolve(
+        self, url: str, accept: Callable[[str], bool], *, allowed: Callable[[str], bool] | None = None
+    ) -> str:
         """Resolve a publication without reading the landing page."""
         try:
             for _ in range(8):
                 check_https_url(url)
+                if allowed is not None and not allowed(url):
+                    raise MediaError(T.SERVICES_HTTP_UNSAFE_MEDIA_URL, code="unsafe_url")
                 if accept(url):
                     return url
                 async with self.session.get(url, proxy=self.proxy.url, allow_redirects=False) as response:
@@ -176,7 +199,14 @@ class PublicHttp:
             raise MediaError(T.SERVICES_HTTP_SOURCE_UNAVAILABLE, code="network", retryable=True) from error
 
     async def get(
-        self, url: str, limit: int, *, destination: Path | None = None, budget: DownloadBudget | None = None
+        self,
+        url: str,
+        limit: int,
+        *,
+        destination: Path | None = None,
+        budget: DownloadBudget | None = None,
+        allowed: Callable[[str], bool] | None = None,
+        accept: str | None = None,
     ) -> HttpResult:
         started = time.monotonic()
         outcome = "cancelled"
@@ -184,7 +214,7 @@ class PublicHttp:
             for attempt in range(2):
                 try:
                     async with asyncio.timeout(self.file_timeout.total if destination is not None else None):
-                        result = await self._get(url, limit, destination, budget)
+                        result = await self._get(url, limit, destination, budget, allowed=allowed, accept=accept)
                 except MediaError as error:
                     if (
                         attempt
@@ -213,11 +243,24 @@ class PublicHttp:
                 round((time.monotonic() - started) * 1000),
             )
 
-    async def _get(self, url: str, limit: int, destination: Path | None, budget: DownloadBudget | None) -> HttpResult:
+    async def _get(
+        self,
+        url: str,
+        limit: int,
+        destination: Path | None,
+        budget: DownloadBudget | None,
+        *,
+        allowed: Callable[[str], bool] | None,
+        accept: str | None,
+    ) -> HttpResult:
         options = {"timeout": self.file_timeout} if destination is not None else {}
+        if accept is not None:
+            options["headers"] = {"Accept": accept}
         try:
             for _ in range(8):
                 check_https_url(url)
+                if allowed is not None and not allowed(url):
+                    raise MediaError(T.SERVICES_HTTP_UNSAFE_MEDIA_URL, code="unsafe_url")
                 async with self.session.get(url, proxy=self.proxy.url, allow_redirects=False, **options) as response:
                     if response.status in REDIRECT_STATUS:
                         if not (location := response.headers.get("Location")):

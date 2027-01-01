@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import time
 from contextlib import aclosing
 from dataclasses import asdict
@@ -26,6 +27,7 @@ from archive.intake import ArchiveWriteMode
 from archive.private_vault_candidate import CandidateAssets
 from archive.private_vault_enrollment import VaultAccessDenied
 from archive.private_vault_media import CHUNK_BYTES
+from archive.transfer_budget import download_timeout
 from prototypes.private_vault.attachment_store import CiphertextFiles
 from prototypes.private_vault.author_policy import AuthorLedger
 from prototypes.private_vault.backup import DATABASE, _private_directory
@@ -46,21 +48,50 @@ class TelegramFiles:
     def __init__(self, bot):
         self.bot = bot
 
+    async def file_size(self, file_id):
+        # getFile may include size when the original Business update did not.
+        lookup = getattr(self.bot, "get_file", None)
+        if lookup is None:
+            return None
+        file = await lookup(file_id)
+        return file.file_size if file.file_path else None
+
     async def stream(self, file_id, *, size):
-        file = await self.bot.get_file(file_id)
+        session = self.bot.session
+        # Local Bot API completes the Telegram download before returning the
+        # absolute file path. Its request timeout must cover a large transfer.
+        if session.api.is_local:
+            file = await self.bot.get_file(file_id, request_timeout=max(60, download_timeout(size)))
+        else:
+            file = await self.bot.get_file(file_id)
         if not file.file_path or file.file_size != size:
             raise ValueError("Attachment unavailable")
-        session = self.bot.session
         if session.api.is_local:
             # Local Bot API already owns this file. Never copy it to a scratch file.
-            path = session.api.wrap_local_file.to_local(file.file_path)
-            with Path(path).open("rb") as source:
-                while block := await asyncio.to_thread(source.read, CHUNK_BYTES):
-                    yield block
+            try:
+                path = session.api.wrap_local_file.to_local(file.file_path)
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                with open(os.open(path, flags), "rb") as source:
+                    info = os.fstat(source.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+                        raise ValueError("Attachment unavailable")
+                    remaining = size
+                    while remaining:
+                        block = await asyncio.to_thread(source.read, min(16 * CHUNK_BYTES, remaining))
+                        if not block:
+                            raise ValueError("Attachment unavailable")
+                        remaining -= len(block)
+                        for offset in range(0, len(block), CHUNK_BYTES):
+                            yield block[offset : offset + CHUNK_BYTES]
+            except OSError:
+                # The on-disk filename can contain bot credentials.
+                raise ValueError("Attachment unavailable") from None
             return
         url = session.api.file_url(self.bot.token, file.file_path)
         async with aclosing(
-            session.stream_content(url=url, timeout=30, chunk_size=CHUNK_BYTES, raise_for_status=True)
+            session.stream_content(
+                url=url, timeout=download_timeout(size), chunk_size=CHUNK_BYTES, raise_for_status=True
+            )
         ) as stream:
             async for block in stream:
                 yield block
@@ -115,12 +146,18 @@ class OwnerClear(StoppedOwnerErasureRequests):
         self.runtime = runtime
 
     def confirm(self, actor, confirmation, *, now):
+        return self._apply(actor, confirmation, super().confirm, now=now)
+
+    def confirm_attachment(self, actor, confirmation, *, now):
+        return self._apply(actor, confirmation, super().confirm_attachment, now=now)
+
+    def _apply(self, actor, confirmation, confirm, *, now):
         runtime = self.runtime
         if guard := getattr(runtime, "assert_no_history_stages", None):
             guard()
         if runtime.service._vault_connections_in_flight:
             raise VaultAccessDenied("Wait for capture completion")
-        operation = super().confirm(actor, confirmation, now=now)
+        operation = confirm(actor, confirmation, now=now)
         receipt = runtime.witness.replay_stopped(
             runtime.db, runtime.files, author_key=runtime.author_key, now=now, expected_request_id=operation
         )
@@ -189,6 +226,13 @@ class VaultRuntime:
                 self.db.execute(DUE_SCHEMA)
                 self.db.execute(IMPORT_SCHEMA)
                 self.db.execute(RETIRED_SCHEMA)
+                from prototypes.private_vault.timeline_index import upgrade_order
+
+                upgrade_order(self.db)
+                if service.database is not None:
+                    from archive.import_order import backfill_import_order
+
+                    backfill_import_order(service.database.connection, self.db, self.author_key)
             self.files = CiphertextFiles(root / "objects")
             self.witness = SQLiteErasureWitness(
                 authority, root, lineage=material[96:].hex(), authority_key=material[32:64]
@@ -313,6 +357,15 @@ class VaultRuntime:
     async def expire_batch(self, now):
         with self.db:
             self.db.execute("DELETE FROM private_vault_challenges WHERE expires_at<=?", (now,))
+            self.db.execute(
+                """UPDATE private_vault_media_retries SET descriptor=NULL
+                    WHERE descriptor IS NOT NULL AND valid_until<=?""",
+                (now,),
+            )
+            self.db.execute(
+                "UPDATE private_vault_page_order SET proof=NULL,proof_until=NULL WHERE proof IS NOT NULL AND proof_until<=?",
+                (now,),
+            )
         # Bound each index scan independently. Unlinks are durable before the file
         # operation, and resumed even when the original parent row no longer exists.
         due = self.db.execute(
@@ -332,7 +385,23 @@ class VaultRuntime:
             ).sweep_once(include_retained=True)
         return bool(due)
 
+    async def _retry_attachments(self):
+        while not self.service.stopping.is_set():
+            try:
+                result = await self.stack.resume_media(self.service._vault_authorization)
+                if result is not None:
+                    logging.getLogger(__name__).info("private_archive_retry result=%s", result.value)
+            except (OSError, sqlite3.Error, VaultAccessDenied, ValueError):
+                logging.getLogger(__name__).warning("private_archive_retry result=unavailable")
+                result = None
+            await self.service._idle(0.25 if result is not None else 5)
+
     async def maintain(self):
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self._retry_attachments())
+            group.create_task(self._maintain_expiry())
+
+    async def _maintain_expiry(self):
         try:
             while not self.service.stopping.is_set():
                 if self.history_transfer is not None:

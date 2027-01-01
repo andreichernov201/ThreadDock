@@ -8,8 +8,8 @@ from pathlib import Path
 from config import _boolean, _integer, _public_prepare_source_bytes
 from core.instagram_apify import APIFY_SOCKET
 from core.scheduling import DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT
-from services.cobalt_wire import COBALT_RELAY_SOCKET, COBALT_SOCKET
 from services.cookies import remote_profile
+from services.render_nodes import RenderNodes
 
 
 @dataclass(frozen=True)
@@ -26,7 +26,6 @@ class WorkerSettings:
     tiktok_live_photos: bool = True
     cookies_file: Path | None = None
     profile: str = ""
-    cobalt_socket: Path | None = None
     ytdlp: str = "yt-dlp"
     gallerydl: str = "gallery-dl"
     ffmpeg: str = "ffmpeg"
@@ -41,6 +40,8 @@ class WorkerSettings:
     media_mode: str = "local"
     public_prepare_source_bytes: int = 0
     apify_enabled: bool = False
+    render_nodes: RenderNodes | None = None
+    disk_spool: Path | None = None
 
 
 def load_worker(authorized: bool) -> WorkerSettings:
@@ -67,9 +68,6 @@ def load_worker(authorized: bool) -> WorkerSettings:
             raise ValueError("Missing authorized worker configuration")
     elif path or epoch:
         raise ValueError("Unexpected public worker credentials")
-    cobalt = os.getenv("MEDIA_COBALT_SOCKET", "")
-    if cobalt and (authorized or cobalt not in {str(COBALT_SOCKET), str(COBALT_RELAY_SOCKET)}):
-        raise ValueError("Invalid public Cobalt socket")
     apify = os.getenv("MEDIA_APIFY_SOCKET", "")
     if apify and (authorized or apify != str(APIFY_SOCKET) or not os.getenv("MEDIA_EGRESS_SOCKET")):
         raise ValueError("Invalid public Apify socket")
@@ -97,6 +95,6 @@ def load_worker(authorized: bool) -> WorkerSettings:
         tiktok_live_photos=_boolean("TIKTOK_LIVE_PHOTOS", True),
         cookies_file=Path(path) if path else None,
         profile=remote_profile(epoch),
-        cobalt_socket=Path(cobalt) if cobalt else None,
         apify_enabled=bool(apify),
+        disk_spool=Path(spool) if (spool := os.getenv("MEDIA_WORKER_DISK_SPOOL")) else None,
     )

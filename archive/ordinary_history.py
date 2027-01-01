@@ -26,6 +26,7 @@ class OrdinaryHistory:
         self.secrets = OrderedDict()
         self.entries = OrderedDict()
         self.pending = OrderedDict()
+        self.previews = OrderedDict()
         self.size = 0
 
     def _mode(self, owner):
@@ -36,13 +37,41 @@ class OrdinaryHistory:
         timer.cancel()
         self.size -= len(data)
 
+    def _drop_preview(self, key):
+        previous = self.previews.pop(key, None)
+        if previous:
+            previous[1].cancel()
+
+    def clear_previews(self, owner):
+        for key in list(self.previews):
+            if key[0] == owner:
+                self._drop_preview(key)
+
+    def observe_edit(self, owner, ref, previous, text, now):
+        """Disposable excerpts only while this owner allows visible ordinary-mode notices."""
+        if not (mode := self._mode(owner)):
+            return None
+        before = self.previews.get((owner, mode, previous))
+        key = (owner, mode, ref)
+        ttl = LIFETIME if ref.expires_at is None else min(LIFETIME, ref.expires_at - now)
+        if ttl > 0:
+            while len(self.previews) >= 1024:
+                self._drop_preview(next(iter(self.previews)))
+            self._drop_preview(key)
+            timer = asyncio.get_running_loop().call_later(ttl, self._drop_preview, key)
+            self.previews[key] = (text[:500], timer)
+        return before[0] if before else None
+
     def clear_all(self):
+        for key in list(self.previews):
+            self._drop_preview(key)
         for key in list(self.entries):
             self._discard(key)
         self.secrets.clear()
         self.pending.clear()
 
     def clear(self, owner):
+        self.clear_previews(owner)
         self.secrets.pop(owner, None)
         for key in list(self.entries):
             if key[0] == owner:

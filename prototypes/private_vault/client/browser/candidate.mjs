@@ -1,3 +1,4 @@
+import { initialReadingMode, saveReadingMode } from "./account_settings.mjs";
 import { mountHistoryTransfer } from "./archive_transfer.mjs";
 import { accountArchive } from "./archive_ui.mjs";
 import { mountPrivacy } from "./privacy.mjs";
@@ -11,6 +12,7 @@ import { archiveLogin, telegramLaunch, unlockArchive } from "./candidate_launch.
 import { candidateMedia } from "./candidate_media.mjs";
 import { candidateText } from "./candidate_text.mjs";
 import { timelinePanel } from "./timeline.mjs";
+import { statsFreshness, sameErasure } from "../stats_cache.mjs";
 
 function mountCandidate(root) {
   const elements = new Map(Array.from(root.querySelectorAll("[id]"), (node) => [node.id, node]));
@@ -20,13 +22,14 @@ function mountCandidate(root) {
   const account = root.hasAttribute("data-account");
   let locale = (globalThis.navigator.language || "").startsWith("ru") ? "ru" : "en";
   let login, vault, operation, recoveryURL, expiry;
-  let confirmation, renderedScope;
-  let pin = false, ended = false;
+  let confirmation, renderedScope, initialMode;
+  let pin = false, ended = false, unavailable = false;
   const text = (key) => candidateText(locale, key);
   const media = candidateMedia(el("vault-media"), text, accessLost);
   const privacy = account ? mountPrivacy(el, {
     run, accessLost, login: () => login, state: () => vault.status(), locale: () => locale, end: accessLost, report,
     openSettings: () => timeline.openSettings?.(),
+    purgeStats: async () => { await (await vault?.statisticsCache())?.clear(); },
     confirmOrdinary: () => vault.confirmOrdinary(), modeChanged: () => timeline.refresh(),
     preference(value) {
       run(async (signal) => {
@@ -38,14 +41,34 @@ function mountCandidate(root) {
         if (result?.ok !== true) throw new Error();
         if (login.hasPin && value < login.autoLock) {
           clearTimeout(pinTimer);
-          pinTimer = setTimeout(lockArchive, Math.max(0, lockStarted + value * 1000 - performance.now()));
+          pinTimer = setTimeout(lockArchive, Math.max(0, lockStarted + value * 1000 - Date.now()));
         }
         login.autoLock = value;
         report("ready", "READY");
       });
     },
   }) : null;
-  const timelineOptions = { settings: privacy?.open, hasPin: () => login?.hasPin, exclude: privacy?.exclude, media, locale: () => locale, lock: lockArchive };
+  const timelineOptions = { settings: privacy?.open, hasPin: () => login?.hasPin, exclude: privacy?.exclude, media,
+    locale: () => locale, lock: lockArchive, eraseAttachment, checkFreshness: async (signal, retry = true) => {
+      let fresh;
+      for (let attempt = 0; attempt < (retry ? 3 : 1); attempt++) {
+        signal?.throwIfAborted();
+        fresh = await renew(false);
+        if (fresh || !retry) break;
+        const remaining = activityRetryUntil - Date.now();
+        if (!(remaining > 0 && remaining <= 30000) || attempt === 2) break;
+        await waitForActivity(remaining + 50, signal);
+      }
+      signal?.throwIfAborted();
+      if (fresh && !fresh.authorized) {
+        // A statistics refresh also learns about erasures. Clear the old
+        // feed/player immediately, not on the next general activity ping.
+        if (lastFreshness && !sameErasure(lastFreshness, fresh)) updateFreshness(fresh);
+        else lastFreshness = fresh;
+      }
+      return fresh;
+    }, cache: () => vault?.statisticsCache(),
+  };
   const timeline = account
     ? accountArchive(root, el, accessLost, timelineOptions)
     : timelinePanel(el("timeline"), accessLost, timelineOptions);
@@ -53,9 +76,89 @@ function mountCandidate(root) {
     locale: () => locale, accessLost, changed: () => timeline.refresh(),
   }) : null;
 
-  let pinTimer, lockStarted;
+  let pinTimer, lockStarted, suspended, retryTimer, activity, lastFreshness;
+  const reconnect = document.createElement("div");
+  reconnect.className = "archive-reconnect";
+  reconnect.setAttribute("role", "status");
+  document.body.append(reconnect);
+  let lastPing = 0, activityRetryUntil = 0;
+  let pendingRenew;
+  const localPinExpired = () => Boolean(login?.hasPin && lockStarted && Date.now() >= lockStarted + login.autoLock * 1000);
+  function updateFreshness(fresh) {
+    const revoked = lastFreshness && (!fresh || !sameErasure(lastFreshness, fresh));
+    lastFreshness = fresh;
+    if (revoked && timeline.hasLoadedRecords?.() !== false) timeline.refresh?.();
+    timeline.setFreshness?.(fresh);
+  }
+  function cancelGrace() {
+    clearTimeout(retryTimer);
+    suspended = undefined;
+    document.documentElement.classList.remove("archive-suspended", "archive-reconnecting");
+    media.resumePreviews();
+  }
+
+  function waitForActivity(milliseconds, signal) {
+    return new Promise((resolve, reject) => {
+      signal?.throwIfAborted();
+      const abort = () => { clearTimeout(timer); reject(signal.reason); };
+      const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, milliseconds);
+      signal?.addEventListener("abort", abort, { once: true });
+    });
+  }
+  function renew(activeUse = true) {
+    if (!account || !login || ended || pin || localPinExpired() || Date.now() < activityRetryUntil) return Promise.resolve(null);
+    if (pendingRenew) return pendingRenew;
+    const pending = new AbortController();
+    activity = pending;
+    const session = login.session;
+    lastPing = Date.now();
+    pendingRenew = (async () => {
+      try {
+        const result = await postVaultJSON("/api/private-vault/v2/activity", {
+          session, signal: AbortSignal.any([pending.signal, AbortSignal.timeout(8000)]),
+          data: { protocol: "threaddock.account.activity.v1", init_data: session.init_data },
+        });
+        if (pending.signal.aborted || ended || !Number.isSafeInteger(result.expires)) return null;
+        activityRetryUntil = 0;
+        launch.expires = result.expires * 1000;
+        if (launch.expires <= Date.now()) return null;
+        clearTimeout(expiry);
+        expiry = setTimeout(accessLost, launch.expires - Date.now());
+        if (activeUse && login.hasPin && !document.hidden) scheduleLock();
+        return statsFreshness(result) ?? { authorized: true };
+      } catch (error) {
+        if (!pending.signal.aborted && error instanceof VaultHTTPError) {
+          if (error.status === 429) activityRetryUntil = Date.now() + (error.retryAfter ?? 8) * 1000;
+          else if (error.status === 423 && login?.hasPin) lockArchive();
+          else if ([401, 403, 423].includes(error.status)) accessLost();
+        }
+        return null;
+      } finally {
+        if (activity === pending) {
+          activity = undefined;
+          pendingRenew = undefined;
+        }
+      }
+    })();
+    return pendingRenew;
+  }
+
+  async function interacted(event) {
+    if (event.type === "timeupdate" && event.target.paused) return;
+    if (!event.isTrusted || !account || !login || pin || operation || ended || document.hidden ||
+      suspended || activity || vault?.status().phase !== "ready") return;
+    if (localPinExpired()) return lockArchive();
+    if (Date.now() - lastPing >= Math.min(30000, login.autoLock * 400)) {
+      const fresh = await renew();
+      if (fresh && !ended && !suspended) updateFreshness(fresh.authorized ? null : fresh);
+    }
+  }
+  for (const name of ["pointerdown", "keydown", "wheel", "touchmove", "timeupdate"]) {
+    document.addEventListener(name, interacted, { passive: true, capture: true });
+  }
+
   function scheduleLock() {
-    lockStarted = performance.now();
+    lockStarted = Date.now();
     clearTimeout(pinTimer);
     if (account && login.hasPin) pinTimer = setTimeout(lockArchive, login.autoLock * 1000);
   }
@@ -117,10 +220,14 @@ function mountCandidate(root) {
       const options = el("vault-options");
       const setup = phase === "empty" && !pin;
       if (setup && !options.children.length) {
-        options.append(el("vault-retention-label"), el("vault-retention"));
+        initialMode = initialReadingMode(locale);
+        options.append(el("vault-retention-label"), el("vault-retention"), initialMode.label, initialMode.select, initialMode.note);
       } else if (!setup && options.children.length) {
         privacy.retention.append(el("vault-retention-label"), el("vault-retention"));
+        options.replaceChildren();
+        initialMode = undefined;
       }
+      if (initialMode) initialMode.select.disabled = busy;
       el("vault-retention").disabled = busy;
       el("vault-capture").setAttribute("aria-checked", String(Boolean(state?.capture)));
       el("vault-settings").dataset.active = state?.capture ? "yes" : "no";
@@ -129,7 +236,7 @@ function mountCandidate(root) {
     }
     el("vault-erase").hidden = !account || !available || pin || phase !== "ready";
     el("vault-erase").disabled = busy;
-    const unavailable = phase === "closed" && state?.recipients && el("vault-status").dataset.result === "failed";
+    if (phase !== "closed") unavailable = false;
     privacy?.render(available && !pin ? (unavailable ? "unavailable" : phase) : null, busy);
     pinPanel?.render(available && !pin && phase === "ready", busy);
     el("vault-settings").hidden = !available || pin || phase !== "ready";
@@ -165,6 +272,11 @@ function mountCandidate(root) {
   }
 
   function clearView() {
+    activity?.abort();
+    activity = pendingRenew = undefined;
+    activityRetryUntil = 0;
+    lastFreshness = undefined;
+    cancelGrace();
     historyTransfer?.cancel();
     privacy?.clear();
     pinPanel?.clear();
@@ -213,11 +325,13 @@ function mountCandidate(root) {
       } else if (error instanceof VaultHTTPError && error.status === 429) {
         report("waiting", "WAIT_AND_RETRY");
       } else {
+        unavailable = Boolean(vault?.status().recipients && vault.status().phase === "closed");
         report("failed", failure);
       }
     } finally {
       if (operation === pending) operation = undefined;
       render();
+      if (suspended && !document.hidden) foregrounded();
     }
   }
 
@@ -230,6 +344,11 @@ function mountCandidate(root) {
     if (!view) throw new Error();
     timeline.show(view);
     historyTransfer?.open(login.session);
+    if (account) {
+      const fresh = await renew(false);
+      signal.throwIfAborted();
+      if (fresh) updateFreshness(fresh.authorized ? null : fresh);
+    }
   }
 
   async function openDevice(signal, interactive = false) {
@@ -305,6 +424,7 @@ function mountCandidate(root) {
     "click",
     () => run(async (signal) => {
       const scope = approvedScope();
+      const ordinary = initialMode?.select.value === "ordinary";
       const result = await vault.enroll(scope);
       signal.throwIfAborted();
       if (!account) return enrollment(result, signal);
@@ -313,6 +433,17 @@ function mountCandidate(root) {
         return;
       }
       await vault.changeCapture(true, Number(el("vault-retention").value), scope);
+      signal.throwIfAborted();
+      try {
+        await saveReadingMode(login.session, ordinary, () => vault.confirmOrdinary(), signal);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof VaultHTTPError && [401, 403, 423].includes(error.status)) throw error;
+        await showTimeline(signal);
+        timeline.openSettings();
+        report("failed", "MODE_UNCONFIRMED");
+        return;
+      }
       signal.throwIfAborted();
       await showTimeline(signal);
       report("ready", "READY");
@@ -360,6 +491,34 @@ function mountCandidate(root) {
       signal.throwIfAborted();
       report(state.capture ? "capture-on" : "capture-paused", state.capture ? "CAPTURING" : "PAUSED");
     }, "CAPTURE_FAILED"));
+  async function eraseAttachment({ attachmentId, removeEmpty }, signal) {
+    if (!vault || vault.status().phase !== "ready") throw new Error();
+    const session = login.session, { context, consent } = vault.status();
+    const action = "erase-selected-attachment";
+    function send(step, fields) {
+      return postVaultJSON("/api/private-vault/v2/erase-attachment/" + step, {
+        session, signal, data: { protocol: "threaddock.private-vault.erase-attachment.v1", init_data: session.init_data, ...fields },
+      });
+    }
+    try {
+      const plan = await send("prepare", { vault_id: context.vault_id, key_epoch: context.key_epoch,
+        consent_epoch: consent, attachment_id: attachmentId, remove_empty_record: removeEmpty });
+      signal.throwIfAborted();
+      if (plan.action !== action || typeof plan.confirmation !== "string" ||
+        plan.attachments !== 1 || ![0, 1].includes(plan.records) || (!removeEmpty && plan.records)) throw new Error();
+      const result = await send("confirm", { confirmation: plan.confirmation, action });
+      signal.throwIfAborted();
+      if (result.protocol !== "threaddock.private-vault.erase-attachment.v1" || result.state !== "requested" ||
+        typeof result.operation_id !== "string") throw new Error();
+      const store = await vault.statisticsCache();
+      await store?.clear();
+      lastFreshness = undefined;
+    } catch (error) {
+      if (error instanceof VaultHTTPError && [401, 423].includes(error.status)) accessLost();
+      throw error;
+    }
+  }
+
   function eraseRequest(step, fields, signal) {
     const session = login.session;
     return postVaultJSON("/api/private-vault/v2/clear-entire-vault/" + step, {
@@ -391,6 +550,7 @@ function mountCandidate(root) {
     historyTransfer?.cancel();
     media.close();
     await eraseRequest("confirm", plan, signal);
+    await (await vault.statisticsCache())?.clear();
     signal.throwIfAborted();
     await openDevice(signal, true);
     report("erased", "ERASED");
@@ -412,39 +572,68 @@ function mountCandidate(root) {
     });
   });
 
-  // Only resume a previously visible account. Never replay a consent,
-  // PIN, enrollment, transfer or explicit lock when a WebView returns.
-  let resume = false;
-  function foregrounded() {
-    if (!resume || document.hidden || ended) return;
-    resume = false;
-    if (Date.now() >= launch.expires) return accessLost();
-    if (login && !login.hasPin && !pin && vault?.status().phase === "closed") {
-      run(signal => openDevice(signal), "ACCOUNT_FAILED");
+  // Keep the authorized in-memory view while a WebView is briefly hidden.
+  // Conceal it until the server rechecks the session and erasure state. Do
+  // not restart a pending irreversible operation or extend a PIN idle limit.
+  async function foregrounded() {
+    if (!suspended || suspended.checking || document.hidden || ended || operation) return;
+    const state = suspended;
+    if (!launch || Date.now() >= launch.expires) return accessLost();
+    if (!login || pin || vault?.status().phase !== "ready") return cancelGrace();
+    if (localPinExpired()) return lockArchive();
+    state.checking = true;
+    reconnect.textContent = text("RECONNECT");
+    document.documentElement.classList.add("archive-reconnecting");
+    const fresh = await renew(false);
+    if (suspended !== state || ended) return;
+    state.checking = false;
+    if (localPinExpired()) return lockArchive();
+    if (fresh && !document.hidden) {
+      updateFreshness(fresh.authorized ? null : fresh);
+      cancelGrace();
+      return;
     }
+    if (!document.hidden) retryTimer = setTimeout(foregrounded, Math.max(3000, Math.min(2 ** 31 - 1, activityRetryUntil - Date.now())));
   }
 
   function backgrounded() {
     if (ended) return;
-    if (!vault) {
-      if (operation) accessLost();
-      return;
-    }
-    const binding = ["locking", "signing_out"].includes(vault.status().phase);
-    if (binding) return; // Local views were cleared before the transition.
-    if (account && login.hasPin && !pin) return lockArchive();
-    if (account && !login.hasPin && !pin && !operation && vault.status().phase === "ready") resume = true;
+    if (!vault) { if (operation) accessLost(); return; }
+    if (["locking", "signing_out"].includes(vault.status().phase)) return;
+    if (account && login?.hasPin && !pin) return lockArchive();
     clearView();
     report("closed", "OPEN_DEVICE");
     render();
   }
 
-  globalThis.addEventListener("pagehide", backgrounded);
+  function conceal() {
+    if (suspended || ended) return;
+    if (!account) return backgrounded();
+    // Do not cancel enrollment, mode changes, or a request that has already
+    // been submitted merely because the display went to sleep.
+    if (!operation && (!login || pin || vault?.status().phase !== "ready" || !timeline.canResume())) return;
+    document.documentElement.classList.add("archive-suspended");
+    media.pause();
+    suspended = { checking: false };
+    clearTimeout(retryTimer);
+  }
+  globalThis.addEventListener("pagehide", event => event.persisted ? conceal() : backgrounded());
   globalThis.addEventListener("pageshow", foregrounded);
+  globalThis.addEventListener("online", foregrounded);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) backgrounded();
+    if (document.hidden) conceal();
     else foregrounded();
   });
+  // No-PIN archives can remain open during extended reading without forcing
+  // a new Telegram launch, provided the same server session is still valid.
+  setInterval(async () => {
+    if (!account || !login || pin || operation || ended || document.hidden || suspended || activity ||
+      vault?.status().phase !== "ready") return;
+    if (localPinExpired()) return lockArchive();
+    if (login.hasPin || Date.now() - lastPing < 45000) return;
+    const fresh = await renew(false);
+    if (fresh && !ended && !suspended) updateFreshness(fresh.authorized ? null : fresh);
+  }, 30000);
 
   translate();
   render();
@@ -460,7 +649,7 @@ function mountCandidate(root) {
       locale = login.locale;
       translate();
       pin = login.locked;
-      if (account) startTelegram();
+      if (account) { startTelegram(); if (!pin) scheduleLock(); }
       vault = createPairedVaultSession({
         ...(account ? { account, device: telegramAccount(login.session) } : {}),
         ...login,

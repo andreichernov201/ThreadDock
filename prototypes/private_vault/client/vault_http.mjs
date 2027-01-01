@@ -1,7 +1,8 @@
 export class VaultHTTPError extends Error {
-  constructor(status) {
+  constructor(status, retryAfter) {
     super("Private vault request was not accepted");
     this.status = status;
+    if (typeof retryAfter === "string" && /^\d{1,6}$/.test(retryAfter)) this.retryAfter = Math.max(1, Number(retryAfter));
   }
 }
 
@@ -57,7 +58,39 @@ export async function postVaultJSON(path, { session, data, signal, historyCache 
   });
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
-    throw new VaultHTTPError(response.status);
+    throw new VaultHTTPError(response.status, response.headers.get("Retry-After"));
   }
   return bodyJSON(response, maxBytes);
+}
+
+export function postVaultJSONAfterAdmission(path, options) {
+  return retryVaultAdmission(() => postVaultJSON(path, options), options.signal);
+}
+
+// A 429 with Retry-After denies admission before the request runs.
+// Never repeat an ambiguous transport failure, or wait past the UI's budget.
+export async function retryVaultAdmission(request, signal) {
+  let remaining = 15;
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
+    try {
+      return await request();
+    } catch (error) {
+      if (!(error instanceof VaultHTTPError) || error.status !== 429 || !error.retryAfter
+          || error.retryAfter > remaining || attempt >= 3) throw error;
+      remaining -= error.retryAfter;
+      await new Promise((resolve, reject) => {
+        signal?.throwIfAborted();
+        const abort = () => {
+          clearTimeout(timer);
+          reject(signal.reason);
+        };
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", abort);
+          resolve();
+        }, error.retryAfter * 1000);
+        signal?.addEventListener("abort", abort, { once: true });
+      });
+    }
+  }
 }

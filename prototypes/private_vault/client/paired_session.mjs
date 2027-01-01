@@ -4,10 +4,12 @@ import { generateRecordKey } from "./hpke_vault.mjs";
 import { pairedHttp } from "./paired_http.mjs";
 import { openPairedChallenge } from "./paired_proof.mjs";
 import { historySigner } from "./ordinary_history.mjs";
+import { statisticsCache } from "./stats_cache.mjs";
+import { openPrivateThumbnail, preparePrivateThumbnail } from "./attachment_http.mjs";
 import { accountRecipients, recoveryRecipients } from "./private_keyset.mjs";
 import { exportRecoveryBundle, importRecoveryBundle } from "./recovery_bundle.mjs";
 import { openPrivateTimeline } from "./timeline.mjs";
-import { timelineHttp } from "./timeline_http.mjs";
+import { timelineHttp, deltaHttp } from "./timeline_http.mjs";
 import { isOpaqueId } from "./vault_format.mjs";
 import { hasFields, publicKeyFingerprint, sameFields } from "./vault_wire.mjs";
 
@@ -426,6 +428,13 @@ export function createPairedVaultSession(
       return sign("allow-server-to-read-ordinary-history");
     },
 
+    async statisticsCache() {
+      if (!account || !keys || !state?.context) return undefined;
+      const activeKeys = keys;
+      const cache = await statisticsCache(keys.attachmentIdentity, state.context);
+      return keys === activeKeys ? cache : undefined;
+    },
+
     async timeline() {
       if (!keys || !state?.recipients || !credentials) return null;
       const activeKeys = keys;
@@ -442,9 +451,16 @@ export function createPairedVaultSession(
           context: current.context,
           session: activeSession,
         }),
+        readDelta: account ? deltaHttp({ context: current.context, session: activeSession }) : undefined,
         readMedia: attachment && {
           accepts: attachment.accepts,
           account,
+          thumbnail: ({ parentRef, attachmentId }, signal) => openPrivateThumbnail({ ownerId, keyPair: activeKeys.recordKeyPair,
+            parentRef, attachmentRef: { ...parentRef, record_id: attachmentId, recipient_fingerprint: attachmentFingerprint },
+            session: activeSession, signal }),
+          prepare: ({ parentRef, attachmentId }, file, signal) => preparePrivateThumbnail({ ownerId, keyPair: activeKeys.recordKeyPair,
+            parentRef, attachmentRef: { ...parentRef, record_id: attachmentId, recipient_fingerprint: attachmentFingerprint },
+            session: activeSession, file, signal }),
           open: ({ parentRef, attachmentId, disposition }, signal) =>
             attachment.open({
               ownerId,

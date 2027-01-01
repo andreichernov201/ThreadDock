@@ -1,6 +1,8 @@
 import { recipientFingerprint } from "./envelope.mjs";
 import { readAttachment } from "./read_attachment.mjs";
 import { TimelineAccessLost } from "./timeline_page.mjs";
+import { retryVaultAdmission, VaultHTTPError } from "./vault_http.mjs";
+import { readHpkeThumbnail, sealHpkeThumbnail, THUMBNAIL_BYTES, THUMBNAIL_FORMAT } from "./hpke_vault.mjs";
 
 export const ATTACHMENT_PATH = "/api/private-vault/v2/attachment";
 const protocol = "threaddock.private-vault.attachment-stream.v1";
@@ -45,6 +47,32 @@ function blocks(stream) {
     );
 }
 
+function requestAttachment(path, session, data, signal) {
+    return retryVaultAdmission(async () => {
+        const response = await fetch(path, {
+            method: "POST",
+            credentials: "omit",
+            cache: "no-store",
+            redirect: "error",
+            headers: {
+                Authorization: "Bearer " + session.token,
+                "X-CSRF-Token": session.csrf,
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ ...data, init_data: session.init_data }),
+            signal,
+        });
+        if ([401, 423, 429].includes(response.status)) {
+            await response.body?.cancel().catch(() => {});
+            if (response.status === 429) {
+                throw new VaultHTTPError(response.status, response.headers.get("Retry-After"));
+            }
+            throw new TimelineAccessLost();
+        }
+        return response;
+    }, signal);
+}
+
 // The caller renders the returned Blob locally and revokes its object URL on close.
 // A valid prefix, a partial transfer, or a stale request never returns a Blob.
 export async function openPrivateAttachment({
@@ -64,27 +92,9 @@ export async function openPrivateAttachment({
             attachmentRef.recipient_fingerprint !==
                 await recipientFingerprint(identity)
         ) throw new Error();
-        response = await fetch(ATTACHMENT_PATH, {
-            method: "POST",
-            credentials: "omit",
-            cache: "no-store",
-            redirect: "error",
-            headers: {
-                Authorization: "Bearer " + session.token,
-                "X-CSRF-Token": session.csrf,
-                "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-                protocol,
-                init_data: session.init_data,
-                parent_ref: parentRef,
-                attachment_ref: attachmentRef,
-            }),
-            signal,
-        });
-        if (response.status === 401 || response.status === 423) {
-            throw new TimelineAccessLost();
-        }
+        response = await requestAttachment(ATTACHMENT_PATH, session, {
+            protocol, parent_ref: parentRef, attachment_ref: attachmentRef,
+        }, signal);
         const length = response.headers.get("Content-Length");
         const encoding = response.headers.get("Content-Encoding");
         if (
@@ -125,4 +135,48 @@ export async function openPrivateAttachment({
     } finally {
         for (const chunk of chunks) chunk.fill(0);
     }
+}
+
+export async function openPrivateThumbnail({ ownerId, keyPair, parentRef, attachmentRef, session, signal }) {
+    const response = await requestAttachment("/api/private-vault/v2/attachments/thumbnail", session, {
+        protocol: THUMBNAIL_FORMAT, parent_ref: parentRef, attachment_ref: attachmentRef,
+    }, signal);
+    if (response.status === 204) { await response.body?.cancel(); return null; }
+    const length = response.headers.get("Content-Length");
+    if (response.status !== 200 || !response.body || Number(length) > THUMBNAIL_BYTES ||
+        response.headers.get("Content-Type") !== "application/octet-stream") {
+        await response.body?.cancel().catch(() => {});
+        throw new Error("Cannot open private vault thumbnail");
+    }
+    const reader = response.body.getReader(), data = new Uint8Array(THUMBNAIL_BYTES);
+    let used = 0;
+    try {
+        for (;;) {
+            signal?.throwIfAborted();
+            const part = await reader.read();
+            if (part.done) break;
+            if (used + part.value.length > data.length) throw new Error();
+            data.set(part.value, used);
+            used += part.value.length;
+        }
+        if (length !== null && Number(length) !== used) throw new Error();
+        return await readHpkeThumbnail({ keyPair, ciphertext: data.subarray(0, used), parentRef, attachmentRef, ownerId });
+    } catch (error) {
+        await reader.cancel().catch(() => {});
+        throw error;
+    } finally { reader.releaseLock(); data.fill(0); }
+}
+
+export async function preparePrivateThumbnail({ ownerId, keyPair, parentRef, attachmentRef, session, file, signal }) {
+    signal?.throwIfAborted();
+    const ciphertext = await sealHpkeThumbnail({ ownerId, keyPair, parentRef, attachmentRef, file });
+    try {
+        signal?.throwIfAborted();
+        const response = await requestAttachment("/api/private-vault/v2/attachments/thumbnail/prepare", session, {
+            protocol: THUMBNAIL_FORMAT, parent_ref: parentRef, attachment_ref: attachmentRef,
+            ciphertext: btoa(String.fromCharCode(...ciphertext)),
+        }, signal);
+        await response.body?.cancel().catch(() => {});
+        return response.status === 204;
+    } finally { ciphertext.fill(0); }
 }

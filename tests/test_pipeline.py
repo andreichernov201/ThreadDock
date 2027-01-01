@@ -429,6 +429,31 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured.exception.code, "source_http")
         self.assertTrue(captured.exception.retryable)
 
+    async def test_access_denial_outlasts_generic_misses_without_trying_a_paid_route(self):
+        async def prepare(link, directory, *, render, prefer_tiktok_page, provider=None, **_):
+            self.assertIsNone(provider, "An explicit denial must not trigger Apify")
+            return await self.media.prepare(link, directory, render, prefer_tiktok_page, CacheScope("local"))
+
+        executor = SimpleNamespace(prepare=AsyncMock(side_effect=prepare))
+        for url in ("https://x.com/fixture/status/123", "https://www.pinterest.com/pin/123/"):
+            for code in ("authentication", "source_not_found"):
+                with self.subTest(url=url, denial=code):
+                    self.media.video.download.side_effect = MediaError("Network unavailable", code="source_temporary")
+                    denial = MediaError("Explicit source denial", code=code)
+                    self.media.gallery.download.side_effect = denial
+                    with self.assertRaises(MediaError) as caught:
+                        await self.pipeline._public_with_fallback(
+                            executor, normalize_url(url), self.root, RenderOptions(), False, True
+                        )
+                    self.assertIs(caught.exception, denial)
+        self.assertEqual(executor.prepare.await_count, 4)
+
+    async def test_access_denial_from_gallery_does_not_break_successful_native_video(self):
+        self.media.gallery.download.side_effect = MediaError("Authentication", code="authentication")
+        bundle = await self.pipeline.fetch("https://x.com/fixture/status/123")
+        self.assertIsNotNone(bundle.video)
+        self.media.video.download.assert_awaited_once()
+
     async def test_video_route_can_use_photo_fallback(self):
         from core.errors import MediaError
         from core.models import MediaBundle
@@ -493,13 +518,165 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             return MediaBundle(directory, link.url, link.platform, "Video", Asset("native.mp4", "video"))
 
         self.media.instagram.entries.side_effect = None
-        self.media.instagram.entries.return_value = [("https://cdninstagram.com/video.mp4", {"type": "video"})]
+        self.media.instagram.entries.return_value = [
+            (
+                "https://cdninstagram.com/video.mp4",
+                {"type": "video", "width": 1080, "height": 1920, "rendition_explicit": True},
+            )
+        ]
         self.media.gallery.render_entries = AsyncMock(side_effect=render)
         await self.pipeline.fetch("https://www.instagram.com/reel/example/")
         self.media.video.download.assert_not_awaited()
         self.media.gallery.download.assert_not_awaited()
         self.assertEqual(self.media.gallery.render_entries.call_args.kwargs, {})
         self.media.tools.extract_audio.assert_not_awaited()
+
+    async def test_instagram_unverified_embed_uses_exact_quality_extractor_without_duplicate_download(self):
+        entries = [
+            (
+                "https://cdninstagram.com/video.mp4",
+                {"type": "video", "shortcode": "example", "width": 720, "height": 1280},
+            )
+        ]
+        self.media.instagram.entries = AsyncMock(return_value=entries)
+        self.media.gallery.render_entries = AsyncMock(
+            side_effect=AssertionError("Do not fetch a second successful source")
+        )
+
+        async def quality_download(link, directory, **kwargs):
+            self.assertEqual(kwargs, {"expected_id": "example", "require_audio": False})
+            return await self.download(link, directory)
+
+        self.media.video.download = AsyncMock(side_effect=quality_download)
+        result = await self.pipeline.fetch("https://www.instagram.com/reel/example/")
+        self.assertEqual(result.publication_ids, ("example",))
+        self.assertEqual(result.publication_kinds, ("video",))
+        self.media.video.download.assert_awaited_once()
+        self.media.gallery.render_entries.assert_not_awaited()
+        self.media.gallery.download.assert_not_awaited()
+
+    async def test_instagram_quality_extraction_failure_uses_already_verified_embed(self):
+        from core.models import MediaBundle
+
+        entries = [("https://cdninstagram.com/video.mp4", {"type": "video", "shortcode": "example"})]
+        self.media.instagram.entries = AsyncMock(return_value=entries)
+
+        async def failed(link, directory, **kwargs):
+            (directory / "source-001.mp4.part").write_bytes(b"partial")
+            raise MediaError("failed", code="extractor_failed")
+
+        self.media.video.download = AsyncMock(side_effect=failed)
+
+        async def render(link, directory, actual):
+            self.assertEqual(actual, entries)
+            self.assertFalse((directory / "source-001.mp4.part").exists())
+            (directory / "native.mp4").write_bytes(b"fixture")
+            return MediaBundle(
+                directory,
+                link.url,
+                link.platform,
+                "Video",
+                Asset("native.mp4", "video"),
+                publication_kinds=("video",),
+                publication_ids=("example",),
+            )
+
+        self.media.gallery.render_entries = AsyncMock(side_effect=render)
+        result = await self.pipeline.fetch("https://www.instagram.com/reel/example/")
+        self.assertEqual(result.video.filename, "native.mp4")
+        self.media.video.download.assert_awaited_once()
+        self.media.gallery.render_entries.assert_awaited_once()
+        self.media.gallery.download.assert_not_awaited()
+
+    async def test_instagram_verified_embed_prevents_an_optional_low_quality_download(self):
+        from core.models import MediaBundle
+
+        entries = [
+            (
+                "https://cdninstagram.com/video.mp4",
+                {"type": "video", "shortcode": "example", "width": 720, "height": 1280, "rendition_explicit": True},
+            )
+        ]
+        self.media.instagram.entries = AsyncMock(return_value=entries)
+
+        async def quality_download(link, directory, **kwargs):
+            self.assertEqual(kwargs["expected_id"], "example")
+            self.assertEqual(kwargs["minimum_dimensions"], (720, 1280))
+            raise MediaError("No matching rendition", code="format_unavailable")
+
+        async def render(link, directory, actual):
+            self.assertEqual(actual, entries)
+            (directory / "native.mp4").write_bytes(b"fixture")
+            return MediaBundle(
+                directory,
+                link.url,
+                link.platform,
+                "Reel",
+                Asset("native.mp4", "video", width=720, height=1280),
+                publication_kinds=("video",),
+                publication_ids=("example",),
+            )
+
+        self.media.video.download = AsyncMock(side_effect=quality_download)
+        self.media.gallery.render_entries = AsyncMock(side_effect=render)
+        result = await self.pipeline.fetch("https://www.instagram.com/reel/example/")
+        self.assertEqual((result.video.width, result.video.height), (720, 1280))
+        self.media.video.download.assert_awaited_once()
+        self.media.gallery.render_entries.assert_awaited_once()
+
+    async def test_oversized_optional_instagram_rendition_keeps_verified_embed_under_same_limit(self):
+        from core.models import MediaBundle
+
+        entries = [("https://cdninstagram.com/video.mp4", {"type": "video", "shortcode": "example"})]
+        self.media.instagram.entries = AsyncMock(return_value=entries)
+
+        async def oversized(link, directory, **kwargs):
+            (directory / "source-001.mp4.part").write_bytes(b"partial")
+            raise MediaError("source too large", code="file_too_large")
+
+        self.media.video.download = AsyncMock(side_effect=oversized)
+
+        async def render(link, directory, actual):
+            self.assertEqual(actual, entries)
+            self.assertFalse((directory / "source-001.mp4.part").exists())
+            (directory / "native.mp4").write_bytes(b"fixture")
+            return MediaBundle(
+                directory,
+                link.url,
+                link.platform,
+                "Video",
+                Asset("native.mp4", "video"),
+                publication_kinds=("video",),
+                publication_ids=("example",),
+            )
+
+        self.media.gallery.render_entries = AsyncMock(side_effect=render)
+        url = "https://www.instagram.com/reel/example/"
+        result = await self.pipeline.fetch(url)
+        self.assertEqual(result.video.filename, "native.mp4")
+        self.media.gallery.download.assert_not_awaited()
+        self.media.gallery.render_entries.side_effect = MediaError("embed also too large", code="file_too_large")
+        with self.assertRaises(MediaError) as caught:
+            await self.pipeline.fetch(url, force=True)
+        self.assertEqual(caught.exception.code, "file_too_large")
+        self.media.gallery.download.assert_not_awaited()
+
+    async def test_optional_instagram_quality_does_not_bypass_duration_or_source_cooldown(self):
+        entries = [("https://cdninstagram.com/video.mp4", {"type": "video", "shortcode": "example"})]
+        self.media.instagram.entries = AsyncMock(return_value=entries)
+        self.media.gallery.render_entries = AsyncMock(side_effect=AssertionError("Must honor real limit"))
+        self.media.video.download.side_effect = MediaError("duration limit", code="duration_limit")
+        with self.assertRaises(MediaError) as caught:
+            await self.pipeline.fetch("https://www.instagram.com/reel/example/")
+        self.assertEqual(caught.exception.code, "duration_limit")
+        self.media.video.download.side_effect = MediaError(
+            "source cooldown", code="source_rate_limited", retryable=True, retry_after=60
+        )
+        with self.assertRaises(MediaError) as caught:
+            await self.pipeline.fetch("https://www.instagram.com/reel/example/")
+        self.assertEqual(caught.exception.code, "source_rate_limited")
+        self.media.gallery.render_entries.assert_not_awaited()
+        self.media.gallery.download.assert_not_awaited()
 
     async def test_known_instagram_carousel_cannot_fall_back_to_partial_video(self):
         from services.instagram import InstagramGalleryError
@@ -542,6 +719,17 @@ class PipelineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         second = await self.pipeline.fetch("https://youtu.be/abc?si=two")
         self.assertEqual(first, second)
         self.media.video.download.assert_awaited_once()
+
+    async def test_non_tiktok_album_and_video_share_one_generation(self):
+        url = "https://www.instagram.com/reel/Fixture/"
+        first = await self.pipeline.fetch(url, render=RenderOptions(slideshow=False))
+        second = await self.pipeline.fetch(url, render=RenderOptions())
+        self.assertEqual(first.directory, second.directory)
+        self.media.video.download.assert_awaited_once()
+        for prefs in (RenderOptions(), RenderOptions(5, 10)):
+            photo = replace(prefs, slideshow=False)
+            self.assertEqual(prefs.cache_key("post"), photo.cache_key("post", platform="Instagram"))
+            self.assertNotEqual(prefs.cache_key("post"), photo.cache_key("post", platform="TikTok"))
 
     async def test_custom_render_has_own_cache_and_does_not_change_shared_tools(self):
         url = "https://youtu.be/abc"

@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.instagram_apify import APIFY_SOCKET
+from core.instagram_apify import APIFY_SOCKET, FREE_CYCLE_CENTS
 from scripts.begin_protected_release import _file, _unique
 from scripts.isolated_production_auth import check_authorized_roundtrip
 
@@ -21,6 +21,7 @@ EGRESS_USER = "10003:10001"
 GATEWAY_PATH = str(APIFY_SOCKET.parent)
 ROLE_ENV = (
     "APIFY_ENABLED",
+    "APIFY_MONTHLY_MAX_CENTS",
     "APIFY_ALLOWED_USER_IDS",
     "MEDIA_APIFY_SOCKET",
     "APIFY_API_TOKEN_FILE",
@@ -80,6 +81,43 @@ class RuntimeConfig:
     enabled: bool = False
     core: bytes = b""
     egress: bytes = b""
+    monthly_cap_cents: int = FREE_CYCLE_CENTS
+
+
+# Inspect only the non-secret budget variable, never the container's other environment.
+CAP_ENV = "APIFY_MONTHLY_MAX_CENTS"
+CAP_FORMAT = (
+    '{{range .Config.Env}}{{if eq (index (split . "=") 0) "APIFY_MONTHLY_MAX_CENTS"}}{{println .}}{{end}}{{end}}'
+)
+
+
+def parse_cap(value: bytes) -> int:
+    if not re.fullmatch(rb"[0-9]{1,10}", value) or int(value) > 10**9:
+        raise ValueError("Invalid Apify monthly cap")
+    return int(value)
+
+
+def live_monthly_cap(docker):
+    output = docker("container", "inspect", "--format", CAP_FORMAT, "threaddock-protected-egress-1")
+    if not output or re.fullmatch(rb"\n+", output):
+        return FREE_CYCLE_CENTS
+    match = re.fullmatch(rb"APIFY_MONTHLY_MAX_CENTS=([0-9]{1,10})\n+", output)
+    if not match:
+        raise ValueError("Unexpected Apify Egress cap")
+    return parse_cap(match[1])
+
+
+def core_config_output(output):
+    status, separator, residual = output.partition(b"\n")
+    if not separator or status not in (b"protected-apify-config-active", b"protected-dormant-config-ok"):
+        raise ValueError("Protected configuration probe failed")
+    enabled = status == b"protected-apify-config-active"
+    if not residual:
+        return enabled, FREE_CYCLE_CENTS
+    match = re.fullmatch(rb"apify-monthly-max-cents=([0-9]{1,10})\n", residual)
+    if not match:
+        raise ValueError("Protected configuration probe failed")
+    return enabled, parse_cap(match[1])
 
 
 def mount_stamp(path: Path) -> bytes:
@@ -137,8 +175,8 @@ def gateway_mount(service: dict, *, read_only: bool) -> bool:
     )
 
 
-def runtime_model(base: dict, directory: Path | None) -> dict:
-    """Apply only two non-secret settings and one read-only egress directory bind."""
+def runtime_model(base: dict, directory: Path | None, *, monthly_cap_cents: int = FREE_CYCLE_CENTS) -> dict:
+    """Apply only scoped non-secret settings and one read-only egress directory bind."""
     if directory is None:
         return base
     result = deepcopy(base)
@@ -170,6 +208,11 @@ def runtime_model(base: dict, directory: Path | None) -> dict:
         raise ValueError("Unexpected Apify socket or credential boundary")
     media["environment"]["MEDIA_APIFY_SOCKET"] = str(APIFY_SOCKET)
     egress.setdefault("environment", {})["APIFY_API_TOKEN_FILE"] = TOKEN_MOUNT
+    if type(monthly_cap_cents) is not int or not 0 <= monthly_cap_cents <= 10**9:
+        raise ValueError("Invalid Apify monthly cap")
+    # Omit the historic default so existing release labels still match.
+    if monthly_cap_cents != FREE_CYCLE_CENTS:
+        egress["environment"][CAP_ENV] = str(monthly_cap_cents)
     egress["volumes"].append(
         {
             "type": "bind",
@@ -245,5 +288,10 @@ def validate_roundtrip(release: Path, model: dict, docker) -> None:
     for mount in observed.get("services", {}).get("egress", {}).get("volumes", []):
         # Older Compose omits this false option on a long-syntax bind.
         if mount.get("target") == SECRET_MOUNT and mount.get("bind") == {}:
+            mount["bind"] = {"create_host_path": False}
+    from scripts.isolated_production_render import TARGET
+
+    for mount in observed.get("services", {}).get("media", {}).get("volumes", []):
+        if mount.get("target") == TARGET and mount.get("bind") == {}:
             mount["bind"] = {"create_host_path": False}
     check_authorized_roundtrip(observed, model)

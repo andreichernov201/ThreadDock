@@ -61,6 +61,25 @@ class SpeedTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(a.directory, b.directory)
         self.assertFalse(a.video.path(a.directory).samefile(b.video.path(b.directory)))
 
+    def test_select_fit_at_equal_resolution(self):
+        variants = [
+            {
+                "CodecType": "h264",
+                "FPS": 30,
+                "Bitrate": size // 8,
+                "PlayAddr": {
+                    "Width": 1920,
+                    "Height": 1080,
+                    "DataSize": size,
+                    "UrlList": [f"https://v.tiktokcdn.com/{size}"],
+                },
+            }
+            for size in (60000000, 37500000)
+        ]
+        data = {"id": "123", "video": {"bitrateInfo": variants}}
+        _, urls = parse_video_page('<script id="SIGI_STATE">' + json.dumps(data) + "</script>", "123")
+        self.assertTrue(urls[0].endswith("/37500000"))
+
     async def test_player_only_on_failure_and_preserve_resolution(self):
         def variant(kind, width, rate):
             return {
@@ -80,6 +99,19 @@ class SpeedTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
             player.assert_not_awaited()
             self.assertEqual([url async for url in items], list(urls[1:]))
             player.assert_awaited_once()
+
+    async def test_tiktok_quality_order_is_not_replaced_by_cdn_hostname_order(self):
+        high = "https://webapp-prime.tiktokcdn.com/1080"
+        lower = "https://v.tiktokcdn.com/720"
+        alternate = "https://v.tiktokcdn.com/another"
+        with patch("services.tiktok.public_video_urls", new=AsyncMock(return_value=())) as player:
+            choices = _sources(None, "7000000000000000001", (high, alternate, lower))
+            self.assertEqual(await anext(choices), high)
+            self.assertEqual(await anext(choices), alternate)
+            player.assert_not_awaited()
+            self.assertEqual(await anext(choices), lower)
+            await choices.aclose()
+            player.assert_not_awaited()
 
     async def test_low_memory_and_disk_keep_large_permit(self):
         lock = asyncio.Lock()

@@ -79,6 +79,64 @@ def metrics(directory: Path, root: Path = Path("/sys/fs/cgroup")) -> list[str]:
 _source_release = ContextVar("source_release", default=None)
 
 
+class SourceScratch(asyncio.Lock):
+    """Serialize large sources, but let a known-size result use spare space."""
+
+    def __init__(self, directory: Path, local_bytes: int):
+        super().__init__()
+        self.directory = directory
+        self.local_bytes = local_bytes
+        self.reserved = 0
+        self.changed = asyncio.Event()
+
+    def fits(self, need):
+        return shutil.disk_usage(self.directory).free >= need + self.reserved + 16 * 1024**2
+
+    async def wait_change(self):
+        self.changed.clear()
+        await self.changed.wait()
+
+    async def acquire(self):
+        await super().acquire()
+        try:
+            # Existing local extractors still check actual file sizes/free space.
+            # Do not let a new source consume a remote result already admitted.
+            while self.reserved and not self.fits(self.local_bytes):
+                await self.wait_change()
+        except BaseException:
+            self.release()
+            raise
+        return True
+
+    def release(self):
+        super().release()
+        self.changed.set()
+
+    @asynccontextmanager
+    async def result(self, size):
+        while self.locked() and not self.fits(size + self.local_bytes):
+            await self.wait_change()
+        if not self.fits(size):
+            yield False
+            return
+        self.reserved += size
+        try:
+            yield True
+        finally:
+            self.reserved -= size
+            self.changed.set()
+
+
+@asynccontextmanager
+async def result_space(lock, directory, size):
+    if isinstance(lock, SourceScratch):
+        async with lock.result(size) as admitted:
+            yield admitted
+    else:
+        async with source_permit(lock):
+            yield shutil.disk_usage(directory).free >= size + 16 * 1024**2
+
+
 @asynccontextmanager
 async def source_permit(lock):
     if lock is None:

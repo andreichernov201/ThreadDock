@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport"
-      content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+      content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
     <meta name="color-scheme" content="dark">
     <title>ThreadDock · Архив</title>
     <link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
@@ -23,7 +23,7 @@
         <h1>Архив</h1>
       </header>
       <p id="vault-status" role="status" aria-live="polite"
-        data-result="starting" data-copy="STARTING">Проверяю вход…</p>
+        data-result="starting" data-copy="STARTING">Проверка входа…</p>
       <section class="panel" id="vault-history-transfer" hidden></section>
       <section class="panel" id="vault-scope" hidden>
         <h2 data-copy="SCOPE">Переписки для архива</h2>
@@ -111,8 +111,8 @@
         <button id="vault-erase" type="button" class="button subtle"
           data-copy="ERASE" hidden>Очистить историю</button>
       </section>
-      <dialog id="vault-confirm">
-        <h2 data-copy="ERASE">Очистить историю</h2>
+      <dialog id="vault-confirm" aria-labelledby="vault-confirm-title">
+        <h2 id="vault-confirm-title" data-copy="ERASE">Очистить историю</h2>
         <p
           data-copy="ERASE_WARNING">Все записи и вложения архива будут удалены. Сохранение остановится.</p>
         <button type="button" id="vault-cancel" class="button"
@@ -120,7 +120,7 @@
         <button type="button" id="vault-approve" class="button"
           data-copy="APPROVE">Удалить всё</button>
       </dialog>
-      <dialog id="vault-media">
+      <dialog id="vault-media" data-label="MEDIA" aria-label="Вложение">
         <form
           method="dialog"><button class="button" type="submit" data-copy="CLOSE">Закрыть</button></form>
         <p id="vault-media-status" class="archive-media-status" role="status"

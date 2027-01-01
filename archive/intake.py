@@ -45,6 +45,7 @@ class CapturedMessage(TypedDict):
     update_id: int | None
     deleted_update: NotRequired[bool]
     original_missing: NotRequired[bool]
+    _thumbnail_source: NotRequired[dict]
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -65,6 +66,8 @@ class ArchiveWriteMode(Enum):
 
 class VaultCaptureResult(Enum):
     STORED = "stored"
+    PENDING = "attachment_pending"
+    METADATA_ONLY = "attachment_unavailable"
     REPEATED = "repeated"
     UNCHANGED = "unchanged"
     UNRESOLVED = "unresolved"
@@ -74,6 +77,10 @@ class VaultCaptureResult(Enum):
     DENIED = "denied"
     TIMEOUT = "timeout"
     FAILED = "failed"
+
+
+class ArchiveCaptureInterrupted(RuntimeError):
+    """Retry this unacknowledged Business update; no payload belongs in logs."""
 
 
 class VaultCaptureDenied(RuntimeError):

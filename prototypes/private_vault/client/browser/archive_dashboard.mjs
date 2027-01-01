@@ -416,6 +416,12 @@ export function dashboard(root, index, data, filter, apply, c, lang, note) {
     const names = new Map(
         [...chats].map((id) => [id, data.chats.get(id) || String(id)]),
     );
+    if (!current.total && !current.events && !prior.total && !prior.events) {
+        const blank = node("section", "view-state");
+        blank.append(node("h2", "", c.EMPTY_STATS_TITLE), node("p", "", c.EMPTY_STATS_HELP));
+        root.replaceChildren(controls(c, filter, names, apply, lang), node("p", "insight-note", note), blank);
+        return;
+    }
     const general = node("section", "statistics-section dashboard-section");
     general.dataset.statistics = "messages";
     function metric(label, n, before) {
@@ -473,10 +479,11 @@ export function dashboard(root, index, data, filter, apply, c, lang, note) {
     totals.append(metric(c.STATS_ARCHIVE_TOTAL, current.events, prior.events));
     const kinds = node("ul", "dashboard-event-counts");
     for (const [key, title] of Object.entries(c.EVENT_NAMES)) {
+        if (key === "attachment" || key === "disappearing") continue;
         const n = current.kinds.get(key) ?? 0;
         const li = node("li"), label = node("span");
         label.append(
-            node("strong", "", title),
+            node("strong", "", key === "view_once" ? c.VAULT_SENSITIVE_MEDIA : title),
             node("small", "", compare(n, prior.kinds.get(key) ?? 0)),
         );
         li.append(label, node("b", "", fmt(n)));

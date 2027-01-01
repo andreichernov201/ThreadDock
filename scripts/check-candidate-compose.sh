@@ -129,12 +129,14 @@ async def check():
             await writer.wait_closed()
     # Synthetic local input only. This exercises the two exact worker images
     # and shared IPC admission, not a 2 GiB aggregate acceptance test.
-    with tempfile.TemporaryDirectory(prefix="mixed-offline-") as work:
-        root = Path(work)
-        normal, chat = root / "normal", root / "chat"
-        normal.mkdir()
-        chat.mkdir()
-        source = root / "silent.wav"
+    # Match the sqlite candidate's actual media work volume. Its free-space
+    # floor applies to the data volume, not the small offline /tmp mount.
+    with (
+        tempfile.TemporaryDirectory(prefix="mixed-public-", dir=settings.data_dir) as work,
+        tempfile.TemporaryDirectory(prefix="mixed-offline-") as private_work,
+    ):
+        normal, chat = Path(work), Path(private_work)
+        source = chat / "silent.wav"
         with wave.open(str(source), "wb") as stream:
             stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
             stream.writeframes(bytes(32000))

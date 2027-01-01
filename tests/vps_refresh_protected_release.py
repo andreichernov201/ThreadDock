@@ -30,6 +30,19 @@ class ProtectedRefreshTests(unittest.TestCase):
             "x-worker": {"image": image},
         }
 
+    def test_previous_socket_description_never_mutates_candidate(self):
+        model = {"services": {role: {"volumes": []} for role in ("media", "egress")}, "volumes": {}}
+        legacy = "0acb8002f09a3a9a3e18e36f497100b2064112b4"
+        rc2 = "b03b075bbc59de120966e82acff62652253e5bbb"
+        self.assertNotIn(rc2, refresh.LEGACY_COBALT_PREDECESSORS)
+        self.assertEqual(refresh.predecessor_mounts(model, rc2), model)
+        previous = refresh.predecessor_mounts(model, legacy)
+        self.assertEqual(len(previous["volumes"]), 2)
+        self.assertTrue(previous["services"]["media"]["volumes"][0]["read_only"])
+        self.assertFalse(model["volumes"])
+        with self.assertRaises(ValueError):
+            refresh.predecessor_mounts(previous, legacy)
+
     def test_account_vault_requires_independent_pin_from_exact_reviewed_predecessor(self):
         current = "28ad580a4e5b5a9cd4ffbccd1990adeb1cffc56a"
         previous = "2f99f4fa79a8b1c7b449608da7549879d8faf217"
@@ -37,6 +50,10 @@ class ProtectedRefreshTests(unittest.TestCase):
         active = "21a72983c15d83f6a551d708db47a2982583a0ba"
         deployed = "0acb8002f09a3a9a3e18e36f497100b2064112b4"
         instagram = "5c9746d09d7b12172954a076ce988f6dca3e4b6e"
+        gallery = "5dff12465abd16873d367a94ba86f74509eaabe8"
+        refresh.require_vault_checkpoint_pin(gallery, "b" * 64)
+        with self.assertRaises(ValueError):
+            refresh.require_vault_checkpoint_pin(gallery, None)
         account_limits = "94b6487a032f318ac3dd8402bfc552b40476eb8a"
         refresh.require_vault_checkpoint_pin(account_limits, "b" * 64)
         with self.assertRaises(ValueError):
@@ -44,9 +61,14 @@ class ProtectedRefreshTests(unittest.TestCase):
         refresh.require_vault_checkpoint_pin(instagram, "b" * 64)
         with self.assertRaises(ValueError):
             refresh.require_vault_checkpoint_pin(instagram, None)
+        rc2 = "b03b075bbc59de120966e82acff62652253e5bbb"
         self.assertEqual(
-            refresh.REVIEWED_PREDECESSORS, {previous, current, hotfix_base, active, deployed, instagram, account_limits}
+            refresh.REVIEWED_PREDECESSORS,
+            {previous, current, hotfix_base, active, deployed, instagram, account_limits, gallery, rc2},
         )
+        refresh.require_vault_checkpoint_pin(rc2, "b" * 64)
+        with self.assertRaises(ValueError):
+            refresh.require_vault_checkpoint_pin(rc2, None)
         refresh.require_vault_checkpoint_pin(deployed, "b" * 64)
         with self.assertRaises(ValueError):
             refresh.require_vault_checkpoint_pin(deployed, None)
@@ -84,6 +106,40 @@ class ProtectedRefreshTests(unittest.TestCase):
             files[new / "prototypes/private_vault/sqlite_store.py"] = b"different-store"
             with self.assertRaises(ValueError):
                 refresh.require_account_vault_compatibility(old, new)
+
+    def test_additive_account_vault_upgrade_requires_exact_legacy_store_and_new_closure(self):
+        previous = Path("/releases/0acb8002f09a3a9a3e18e36f497100b2064112b4")
+        candidate = Path("/releases/candidate")
+        files = {
+            previous / "archive/vault_runtime.py": b"old-runtime",
+            previous / "prototypes/private_vault/sqlite_store.py": b"reviewed legacy",
+        }
+        files.update({candidate / path: b"synthetic reviewed storage" for path in refresh.ACCOUNT_STORAGE_FILES})
+        with (
+            patch.object(refresh, "_file", side_effect=lambda path, *_a, **_kw: files[path]),
+            patch.object(
+                refresh,
+                "LEGACY_ACCOUNT_STORE_SHA256",
+                refresh.hashlib.sha256(files[previous / "prototypes/private_vault/sqlite_store.py"]).hexdigest(),
+            ),
+            patch.object(refresh, "REVIEWED_ACCOUNT_STORAGE_UPGRADES", {""}),
+        ):
+            pin = refresh.account_storage_digest(candidate)
+            with patch.object(refresh, "REVIEWED_ACCOUNT_STORAGE_UPGRADES", {pin}):
+                refresh.require_account_vault_compatibility(previous, candidate)
+                dependency = candidate / "prototypes/private_vault/timeline_index.py"
+                files[dependency] = b"unreviewed table change"
+                with self.assertRaisesRegex(ValueError, "storage schema differs"):
+                    refresh.require_account_vault_compatibility(previous, candidate)
+                files[dependency] = b"synthetic reviewed storage"
+                files[previous / "prototypes/private_vault/sqlite_store.py"] = b"unreviewed predecessor"
+                with self.assertRaisesRegex(ValueError, "storage schema differs"):
+                    refresh.require_account_vault_compatibility(previous, candidate)
+
+    def test_checked_storage_closure_matches_the_shipped_candidate(self):
+        checkout = Path(__file__).resolve().parents[1]
+        with patch.object(refresh, "_file", side_effect=lambda path, *_a, **_kw: Path(path).read_bytes()):
+            self.assertIn(refresh.account_storage_digest(checkout), refresh.REVIEWED_ACCOUNT_STORAGE_UPGRADES)
 
     def test_compare_ignores_only_pinned_image_and_release_specific_caddy_path(self):
         old = Path("/releases/old")
@@ -237,6 +293,7 @@ class ProtectedRefreshPublicationTests(unittest.TestCase):
                 manifest=self.manifest,
                 _authorization=lambda *args: (None, None),
                 prepare_model=self.model,
+                predecessor_mounts=lambda model, previous: model,
                 require_reviewed_upgrade=lambda *_: None,
                 _paths=lambda *_: None,
                 wait_for_offsite=self.offsite,
@@ -433,7 +490,7 @@ class ProtectedRefreshPublicationTests(unittest.TestCase):
         directory = self.protected / "apify-egress"
         with (
             patch.object(refresh.apify, "profile_directory", side_effect=[None, directory]),
-            patch.object(refresh.apify, "runtime_model", side_effect=lambda model, _: model),
+            patch.object(refresh.apify, "runtime_model", side_effect=lambda model, _, **kwargs: model),
             patch.object(refresh.apify, "validate_roundtrip"),
             patch.object(refresh, "verify_runtime_config", side_effect=ValueError("Invalid token metadata")),
         ):
@@ -448,7 +505,7 @@ class ProtectedRefreshPublicationTests(unittest.TestCase):
         directory = self.protected / "apify-egress"
         with (
             patch.object(refresh.apify, "profile_directory", side_effect=[None, directory]),
-            patch.object(refresh.apify, "runtime_model", side_effect=lambda model, _: model),
+            patch.object(refresh.apify, "runtime_model", side_effect=lambda model, _, **kwargs: model),
             patch.object(refresh.apify, "validate_roundtrip"),
             patch.object(
                 refresh,
@@ -572,6 +629,10 @@ class DormantConfigurationTests(unittest.TestCase):
             {"PRIVATE_VAULT_PROFILE": " "},
             {"PRIVATE_VAULT_PROFILE_SHA256": "not-a-hash"},
             {"PRIVATE_VAULT_PROFILE_SHA256": "${ACTIVATE}"},
+            {"BOT_API_BASE_URL": "http://telegram-api:8081"},
+            {"BOT_API_FILES_DIRECTORY": "/mnt/local-bot-api"},
+            {"BOT_API_SERVER_FILES_DIRECTORY": "/var/lib/telegram-bot-api"},
+            {"MEDIA_DISK_SPOOL": "/mnt/spool"},
         ):
             with (
                 self.subTest(values=tuple(values)),
@@ -593,7 +654,7 @@ class DormantConfigurationTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "protected-dormant-config-ok\n")
 
     def test_actual_vault_settings_are_never_admitted_by_dormant_compose_preflight(self):
-        for key in ("PRIVATE_VAULT_PROFILE", "PRIVATE_VAULT_PROFILE_SHA256"):
+        for key in refresh.DORMANT_VAULT + refresh.DORMANT_LOCAL_API:
             for value in ("/run/vault/profile.json", "a" * 64, "not-a-hash", "0", " ", "${ACTIVATE}"):
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                     refresh.require_dormant({"services": {"bot": {"environment": {key: value}}}})

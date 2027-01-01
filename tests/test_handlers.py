@@ -158,11 +158,21 @@ class HandlerTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.bot.send_message.assert_not_awaited()
 
     async def test_unsupported_services_are_silent_in_private_chat(self):
-        for value in ("https://example.org/post/123", "https://www.twitch.tv/videos/123"):
+        for value in ("https://example.org/post/123", "https://www.soundcloud.com/artist/track"):
             with self.subTest(value=value):
                 await handle_links(incoming(value), self.app)
                 self.assertIsNone(self.database.claim())
                 self.bot.send_message.assert_not_awaited()
+
+    async def test_recorded_rutube_and_twitch_queue_downloads(self):
+        for index, value in enumerate(
+            ("https://www.twitch.tv/videos/123", "https://rutube.ru/video/0123456789abcdef0123456789abcdef/")
+        ):
+            await handle_links(incoming(value, chat_id=20 + index, sender=20 + index), self.app)
+            job = self.database.claim()
+            self.assertIsNotNone(job)
+            self.assertEqual(job.url, value)
+        self.bot.send_message.assert_not_awaited()
 
     async def test_unsupported_link_does_not_block_supported_link(self):
         await handle_links(incoming("https://example.org/post/1 https://youtu.be/abc"), self.app)

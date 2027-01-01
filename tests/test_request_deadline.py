@@ -116,6 +116,7 @@ class RequestDeadlineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_accepted_media_stays_done_if_optional_keyboard_runs_out_of_time(self):
         async def upload(job, bundle):
+            self.database.bind_album(job.id, "test-generation", 1)
             self.database.delivered_piece(job.id, 0, [1])
             await asyncio.sleep(10)
 
@@ -144,3 +145,13 @@ class RequestDeadlineTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         await self.queue._process(job)
         bot.send_video.assert_not_awaited()
         self.assertEqual(self.database.get_job(job.id)["error_code"], "request_expired")
+
+    async def test_timeout_checks_receipts_from_bound_generation_not_shorter_replacement(self):
+        job = self.job(mode="photos")
+        self.database.bind_album(job.id, "eleven", 2)
+        self.database.delivered_piece(job.id, 0, list(range(10)))
+        await self.queue._expire(job, self.bundle(photos=9))
+        row = self.database.get_job(job.id)
+        self.assertEqual((row["status"], row["progress"], row["delivery_pieces"]), ("failed", 1, 2))
+        self.assertFalse(self.database.delivery_confirmed(job.id))
+        self.assertIn("1 из 2", self.delivery.text.await_args.args[1])

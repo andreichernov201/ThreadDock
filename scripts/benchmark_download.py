@@ -32,7 +32,7 @@ async def measure(rounds: int, delay: float) -> dict:
     canonical = normalize_url("https://www.tiktok.com/@fixture/video/123")
     short = "https://vt.tiktok.com/fixture/"
     post = normalize_url("https://www.reddit.com/comments/abc/")
-    entries = [(f"https://cdn.example/image/{index}", {"extension": "jpg"}) for index in range(8)]
+    entries = [(f"https://cdn.example/image/{index}", {"extension": "jpg", "type": "image"}) for index in range(8)]
     gallery_samples = []
     alias_samples = []
     video_downloads = 0

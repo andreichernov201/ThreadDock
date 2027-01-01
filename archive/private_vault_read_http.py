@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 from aiohttp import web
 
 from archive import ordinary_history
-from archive.private_vault import OPAQUE_ID, positive_integer
+from archive.private_vault import KEY_FINGERPRINT, OPAQUE_ID, positive_integer
 from archive.private_vault_enrollment import VaultAccessDenied
 from archive.private_vault_http_access import vault_operation
 from archive.private_vault_read import (
@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from archive.private_vault_http_access import PrivateVaultHTTPAccess
 
 TIMELINE_PATH = "/api/private-vault/v2/timeline/page"
+DELTA_PATH = "/api/private-vault/v2/timeline/delta"
+DELTA_FORMAT = "threaddock.private-vault.timeline-delta.v1"
 
 
 def private_vault_timeline_routes(
@@ -74,6 +76,16 @@ def _timeline_routes(
                     raise VaultAccessDenied("Private timeline view has changed")
                 records, continuation = page_records(rows, scope, after=after, limit=limit, now=now)
                 next_cursor = cursors.issue(continuation, actor, scope, now=now) if continuation is not None else None
+                available = (
+                    history.available_attachments(scope, [row["ref"]["record_id"] for row in records], now=now)
+                    if access.account_mode and hasattr(history, "available_attachments")
+                    else None
+                )
+                erased = (
+                    history.erased_attachments([row["ref"]["record_id"] for row in records])
+                    if access.account_mode and hasattr(history, "erased_attachments")
+                    else []
+                )
         except InvalidReadCursor:
             raise web.HTTPBadRequest() from None
         return web.json_response(
@@ -85,6 +97,8 @@ def _timeline_routes(
                 "cursor": cursor,
                 "next_cursor": next_cursor,
                 "records": records,
+                **({"erased_attachments": erased} if erased else {}),
+                **({"available_attachments": available} if available is not None else {}),
                 **(
                     access.ordinary.page(actor, scope, records, now)
                     if access.ordinary and request.headers.get("X-ThreadDock-Cache") == "v1"
@@ -96,6 +110,81 @@ def _timeline_routes(
 
     routes = [web.post(TIMELINE_PATH, page)]
     if access.ordinary:
+        delta_cursors = ReadCursors()
+
+        async def delta(request):
+            from prototypes.private_vault.timeline_index import DeltaUnavailable
+
+            actor, now, body = await access.authorize(
+                request,
+                protocol=DELTA_FORMAT,
+                fields={"vault_id", "key_epoch", "base_revision", "target_revision", "cursor", "limit"},
+            )
+            base, target, cursor, limit = (body[k] for k in ("base_revision", "target_revision", "cursor", "limit"))
+            if (
+                not all(isinstance(v, str) and KEY_FINGERPRINT.fullmatch(v) for v in (base, target))
+                or type(limit) is not int
+                or not 1 <= limit <= ACCOUNT_PAGE_RECORDS
+                or not isinstance(cursor, str)
+            ):
+                raise web.HTTPBadRequest()
+            try:
+                with vault_operation(), open_view(actor.owner_id) as history:
+                    scope = history.scope(actor.owner_id)
+                    if (scope.owner_id, scope.vault_id, scope.key_epoch) != (
+                        actor.owner_id,
+                        body["vault_id"],
+                        body["key_epoch"],
+                    ):
+                        raise VaultAccessDenied("Wrong private timeline scope")
+                    if not hasattr(history, "delta"):
+                        raise DeltaUnavailable()
+                    mode = access.ordinary_mode(actor.owner_id)
+                    bounds = history.delta_bounds(scope, mode, base, target, now=now)
+                    binding = base + target
+                    after = delta_cursors.after(cursor or None, actor, scope, now=now)
+                    if after and not after.startswith(binding):
+                        raise InvalidReadCursor()
+                    after = after[len(binding) :]
+                    rows = history.delta(scope, bounds, after=after, limit=limit, now=now)
+                    now = access.recheck(request, actor)
+                    if history.scope(actor.owner_id) != scope:
+                        raise VaultAccessDenied("Private timeline scope changed")
+                    # Re-evaluate the exact revision, including expiry crossed during a page.
+                    history.delta_bounds(scope, access.ordinary_mode(actor.owner_id), base, target, now=now)
+                    records, continuation = page_records(rows, scope, after=after, limit=limit, now=now)
+                    next_cursor = (
+                        delta_cursors.issue(binding + continuation, actor, scope, now=now) if continuation else None
+                    )
+                    erased = history.erased_attachments([row["ref"]["record_id"] for row in records])
+                    available = history.available_attachments(
+                        scope, [row["ref"]["record_id"] for row in records], now=now
+                    )
+            except (DeltaUnavailable, InvalidReadCursor):
+                raise web.HTTPConflict() from None
+            return web.json_response(
+                {
+                    "format": TIMELINE_FORMAT,
+                    "owner_id": scope.owner_id,
+                    "vault_id": scope.vault_id,
+                    "key_epoch": scope.key_epoch,
+                    "cursor": cursor,
+                    "next_cursor": next_cursor,
+                    "records": records,
+                    "base_revision": base,
+                    "target_revision": target,
+                    "available_attachments": available,
+                    **({"erased_attachments": erased} if erased else {}),
+                    **(
+                        access.ordinary.page(actor, scope, records, now)
+                        if request.headers.get("X-ThreadDock-Cache") == "v1"
+                        else {}
+                    ),
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+
+        routes.append(web.post(DELTA_PATH, delta))
 
         async def cache(request):
             actor, _, body = await access.authorize(

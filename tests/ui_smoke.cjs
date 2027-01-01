@@ -200,7 +200,7 @@ const { mediaDeletionSmoke } = require("./archive_media_delete_ui.cjs");
         );
         await page.locator('[data-action="filter"][data-mode="view_once"]').click();
         await page.locator(".event-row").first().click();
-        await page.locator('dialog[open] .record-state').getByText("Одноразовые", { exact: true }).waitFor();
+        await page.locator('dialog[open] .record-state').getByText("Однократный просмотр", { exact: true }).waitFor();
         await page.locator('.record-toolbar [data-action="close-modal"]').click();
         await page.locator('[data-action="filter"][data-mode="edited"]')
             .click();

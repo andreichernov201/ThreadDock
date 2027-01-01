@@ -1,4 +1,3 @@
-import { galleryPreviews } from "./candidate_media.mjs";
 import { versionText } from "./archive_diff.mjs";
 import { catalogs } from "../archive_texts.js";
 import { ACCOUNT_TIMELINE_WINDOW_PAGES } from "../timeline_page.mjs";
@@ -7,6 +6,7 @@ import { archiveIcon } from "./archive_icons.mjs";
 import { dashboard, defaultFilters } from "./archive_dashboard.mjs";
 import { metricIndex } from "./archive_metrics.mjs";
 import { archivePage, archivePacer, scanArchive } from "./archive_scan.mjs";
+import { sameErasure, sameFreshness } from "../stats_cache.mjs";
 
 const tabs = Object.freeze({ feed: "ACTIVITY", gallery: "MEDIA", stats: "STATISTICS", settings: "SETTINGS" });
 const eventIcons = Object.freeze({
@@ -36,12 +36,31 @@ function clock(className, stamp, formatter) {
   return node;
 }
 
-function labeledDate(label) {
+function labeledDate(label, lang, placeholder) {
   const node = element("label", "field", label);
   const input = element("input");
   input.type = "date";
-  node.append(input);
-  return { node, input };
+  const wrap = element("span", "stats-date-field"), display = element("span");
+  display.setAttribute("aria-hidden", "true");
+  input.lang = lang;
+  const sync = () => {
+    display.textContent = input.value ? new Date(input.value + "T00:00:00").toLocaleDateString(lang) : placeholder;
+  };
+  sync();
+  input.addEventListener("input", sync);
+  wrap.append(input, display);
+  node.append(wrap);
+  return { node, input, sync };
+}
+
+// Compare visible media, not per-capture encrypted IDs. A stable source
+// key disambiguates replacements with identical names when both sides have it.
+function sameVisibleMedia(before, after) {
+  return before.length === after.length && before.every((file, index) => {
+    const next = after[index];
+    if (file.source_media_key && next.source_media_key) return file.source_media_key === next.source_media_key;
+    return ["kind", "filename", "mime_type", "size"].every(key => file[key] === next[key]);
+  });
 }
 
 function initials(value) {
@@ -54,7 +73,7 @@ function profile(value) {
 
 // Uses the old archive's tab/carousel/card classes. All displayed data comes
 // from the owner-bound, in-memory Vault timeline. No legacy transport is used.
-export function accountArchive(root, el, accessLost, { media, exclude, locale, lock, hasPin, settings }) {
+export function accountArchive(root, el, accessLost, { media, exclude, locale, lock, hasPin, settings, checkFreshness, cache, eraseAttachment }) {
   const frame = element("div", "shell vault-archive-shell");
   const main = element("main", "main");
   const top = element("header", "topbar");
@@ -99,6 +118,18 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   const dialog = element("dialog", "vault-archive-record");
   dialog.id = "modal";
   dialog.dataset.view = "record";
+  const eraseDialog = element("dialog", "vault-archive-record");
+  eraseDialog.id = "vault-media-erase";
+  const eraseTitle = element("h2"), eraseHelp = element("p"), eraseStatus = element("p", "setting-result");
+  eraseTitle.id = "vault-media-erase-title";
+  eraseDialog.setAttribute("aria-labelledby", eraseTitle.id);
+  eraseStatus.setAttribute("role", "status");
+  const eraseCancel = button("", "button subtle"), eraseConfirm = button("", "button danger");
+  eraseDialog.append(eraseTitle, eraseHelp, eraseStatus, eraseCancel, eraseConfirm);
+  eraseCancel.onclick = () => eraseDialog.close();
+  let eraseSelection, eraseOperation;
+  eraseDialog.addEventListener("close", () => { eraseSelection = undefined; eraseOperation?.abort(); });
+  eraseDialog.addEventListener("cancel", event => { if (eraseOperation) event.preventDefault(); });
   const details = element("div");
   details.id = "archive-vault-details";
   dialog.append(details);
@@ -107,7 +138,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   pages.stats.append(scanStats, stats);
   pagination.append(pageStatus, next);
   main.append(top, banners, ...Object.values(pages), pagination);
-  frame.append(main, nav, dialog);
+  frame.append(main, nav, dialog, eraseDialog);
   root.append(frame);
   frame.hidden = true;
 
@@ -116,12 +147,26 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   let more = true, full = false, later = false, selected, status = "", captureState;
   let statsFilter = defaultFilters();
   let summary, activeSearch = "", archiveComplete = false, omitted = false, searchDone = false;
-  let chat = "";
+  let statsScan, statsFreshness, statsBase, feedFreshness, cacheController, lastFreshness, renderedStats;
+  let chat = "", searchProcessed = 0;
   const pace = archivePacer();
-  let previews;
+  let projection;
+  const galleryCards = new Map();
+  function currentData() {
+    if (!projection || projection.expires <= Date.now() / 1000) {
+      const data = archiveData(model);
+      projection = { data, expires: model.expiresSoonest() };
+    }
+    return projection.data;
+  }
   const origins = new Map();
   const copy = () => catalogs[locale()];
-  const format = (options) => new Intl.DateTimeFormat(locale(), options);
+  const formats = new Map();
+  function format(options) {
+    const key = locale() + JSON.stringify(options);
+    if (!formats.has(key)) formats.set(key, new Intl.DateTimeFormat(locale(), options));
+    return formats.get(key);
+  }
 
   function place(id, target) {
     const node = el(id);
@@ -151,7 +196,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     controls.setAttribute("role", "group");
     controls.setAttribute("aria-label", c.FILTERS);
     controls.replaceChildren(...["all", ...archiveCategories, "favorites"].map((key) => {
-      const control = button(key === "all" ? c.ALL_EVENTS : key === "favorites" ? c.FAVORITES : c.EVENT_NAMES[key], "filter");
+      const control = button(key === "all" ? c.ALL_EVENTS : key === "favorites" ? c.FAVORITES : (key === "view_once" ? c.VAULT_SENSITIVE_MEDIA : c.EVENT_NAMES[key]), "filter");
       // The old filter bar styles only the count as a muted span.
       control.replaceChildren(control.textContent);
       control.dataset.mode = key;
@@ -162,23 +207,23 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     search.placeholder = c.SEARCH_YOUR_ARCHIVE;
     search.setAttribute("aria-label", c.SEARCH_YOUR_ARCHIVE);
     chats.setAttribute("aria-label", c.CONVERSATION);
-    from = labeledDate(c.STATS_FROM);
-    to = labeledDate(c.STATS_TO);
+    from = labeledDate(c.STATS_FROM, locale(), c.CHOOSE_DATE);
+    to = labeledDate(c.STATS_TO, locale(), c.CHOOSE_DATE);
     const clear = button(c.FEED_CLEAR_DATES, "button subtle");
-    clear.onclick = () => { from.input.value = to.input.value = ""; changedSearch(); };
+    clear.onclick = () => { from.input.value = to.input.value = ""; from.sync(); to.sync(); changedSearch(); };
     dateForm.replaceChildren(from.node, to.node, clear);
     for (const input of [from.input, to.input]) input.addEventListener("input", changedSearch);
-    chats.addEventListener("input", changedChat);
-    search.addEventListener("input", changedSearch);
+    chats.oninput = changedChat;
+    search.oninput = changedSearch;
   }
 
   function messageLabel(event) {
     const c = copy();
     const label = {
       unknown_deleted: c.MESSAGE_DELETED, profile: c.PROFILE_CHANGED,
-      reply_media: c.REPLY_MEDIA, protected_media: c.PROTECTED_ATTACHMENT,
     };
-    return Object.hasOwn(label, event.kind) ? label[event.kind] : c.EVENT_NAMES[event.category] ?? c.SERVICE_MESSAGE;
+    return Object.hasOwn(label, event.kind) ? label[event.kind] : event.category === "view_once" ?
+      c.VAULT_SENSITIVE_MEDIA : c.EVENT_NAMES[event.category] ?? c.SERVICE_MESSAGE;
   }
 
   function closeDetails() {
@@ -192,7 +237,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     const running = request;
     request = undefined;
     running?.controller.abort();
-    model?.interrupt();
+    running?.view?.interrupt();
     if (status === "loading") status = "";
   }
 
@@ -202,8 +247,10 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   }
 
   function changedSearch() {
+    feedLimit = 64;
     if (request?.kind === "search") stopScan();
     activeSearch = "";
+    searchProcessed = 0;
     searchDone = false;
     render();
   }
@@ -213,17 +260,10 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     if (active !== tab && request?.kind !== "feed") stopScan();
     closeDetails();
     media.close();
-    const leaveStats = active === "stats" && tab !== "stats";
     active = tab;
-    if (active === "settings") settings(archiveData(model).chats);
-    if (leaveStats && later) {
-      const completed = summary;
-      reset();
-      summary = completed;
-      return opening();
-    }
+    if (active === "settings") settings(currentData().chats);
     render();
-    if (tab === "stats" && !request && !summary?.complete && !archiveComplete) scan("stats");
+    if (tab === "stats" && !request) collectStatistics();
   }
 
   function eventCard(event) {
@@ -240,7 +280,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     const label = searching ? c.SEARCH_RESULTS : messageLabel(event);
     const glyph = element("span", "event-mark " + event.kind);
     glyph.title = label;
-    glyph.append(element("span", "sr-only", label), archiveIcon(event.kind === "reply_media" ? "file" : eventIcons[event.category]));
+    glyph.append(element("span", "sr-only", label), archiveIcon(eventIcons[event.category]));
     avatar.append(letters);
     if (event.category !== "new") avatar.append(glyph);
     const body = element("span", "event-main");
@@ -275,33 +315,107 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     });
   }
 
-  function showFeed(data) {
-    const c = copy();
-    const rows = filtered(data);
-    let day, group;
-    const list = document.createDocumentFragment();
-    const now = Date.now() / 1000;
-    const today = calendarKey(now), yesterday = calendarKey(now - 86400);
-    for (const row of rows) {
-      const key = calendarKey(row.occurred_at);
-      if (key !== day) {
-        day = key;
-        const date = key === today ? c.TODAY : key === yesterday ? c.YESTERDAY :
-          format({ dateStyle: "long" }).format(row.occurred_at * 1000);
-        list.append(element("div", "day-divider", date));
-        group = element("div", "feed-day");
-        list.append(group);
-      }
-      group.append(eventCard(row));
+  let feedLimit = 64;
+  let feedKey, feedData;
+  const feedDays = new Map(), feedCards = new Map();
+  const extend = button("", "button subtle");
+  extend.id = "vault-feed-extend";
+  extend.onclick = () => {
+    feedLimit += 64;
+    showFeed(currentData());
+  };
+  const observer = new IntersectionObserver(entries => {
+    if (model && active === "feed" && extend.isConnected && entries.some(e => e.isIntersecting)) extend.click();
+  }, { rootMargin: "320px 0px" });
+
+  // Keep the existing DOM and focused controls when older rows are appended.
+  // Reorder keyed nodes only when the authenticated projection changes.
+  function reconcile(parent, children) {
+    const wanted = new Set(children);
+    for (const child of Array.from(parent.children)) if (!wanted.has(child)) child.remove();
+    let next = parent.firstElementChild;
+    for (const child of children) {
+      if (next === child) next = next.nextElementSibling;
+      else parent.insertBefore(child, next);
     }
+  }
+
+  function clearFeed() {
+    observer.disconnect();
+    feedCards.clear();
+    feedDays.clear();
+    feedData = feedKey = undefined;
+    feed.replaceChildren();
+  }
+
+  function showFeed(data) {
+    const keyNow = JSON.stringify([mode, chat, search.value, from.input.value, to.input.value]);
+    if (feedData === data && feedKey === keyNow && feed.childElementCount &&
+      feedCards.size === Math.min(filtered(data).length, feedLimit) && !feed.querySelector("[data-empty-feed]")) {
+      if (extend.isConnected) observer.observe(extend);
+      return;
+    }
+    const anchor = feedKey === keyNow && window.scrollY > 0
+      ? Array.from(feed.querySelectorAll(".event-entry")).find(node => {
+        const box = node.getBoundingClientRect();
+        return box.bottom > 0 && box.top < window.innerHeight;
+      }) : null;
+    const before = anchor?.getBoundingClientRect().top;
+    const focused = document.activeElement?.closest?.(".event-entry")?.eventKey;
+    feedKey = keyNow;
+    feedData = data;
+    observer.disconnect();
+    const c = copy(), rows = filtered(data);
+    const now = new Date(), previousDay = new Date(now);
+    previousDay.setDate(now.getDate() - 1);
+    const today = calendarKey(+now / 1000), yesterday = calendarKey(+previousDay / 1000);
+    const visibleDays = new Map(), visibleCards = new Set();
+    for (const row of rows.slice(0, feedLimit)) {
+      const day = calendarKey(row.occurred_at);
+      if (!visibleDays.has(day)) visibleDays.set(day, []);
+      const signature = [row.title, row.chat, row.kind, row.version, row.favorite, row.occurred_at, Boolean(search.value.trim())];
+      let card = feedCards.get(row.id);
+      if (!card || !signature.every((value, i) => value === card.signature[i])) {
+        const node = eventCard(row);
+        node.eventKey = row.id;
+        card = { node, signature };
+        feedCards.set(row.id, card);
+      }
+      visibleCards.add(row.id);
+      visibleDays.get(day).push(card.node);
+    }
+    const children = [];
+    for (const [day, cards] of visibleDays) {
+      let pair = feedDays.get(day);
+      const stamp = new Date(day + "T00:00:00");
+      const label = day === today ? c.TODAY : day === yesterday ? c.YESTERDAY : format({ dateStyle: "long" }).format(stamp);
+      if (!pair) {
+        pair = { divider: element("div", "day-divider", label), group: element("div", "feed-day") };
+        feedDays.set(day, pair);
+      } else if (pair.divider.textContent !== label) pair.divider.textContent = label;
+      reconcile(pair.group, cards);
+      children.push(pair.divider, pair.group);
+    }
+    for (const id of feedCards.keys()) if (!visibleCards.has(id)) feedCards.delete(id);
+    for (const day of feedDays.keys()) if (!visibleDays.has(day)) feedDays.delete(day);
     if (!rows.length && !request) {
       const blank = empty(search.value && (more || later) && !archiveComplete && !searchDone
         ? c.VAULT_ARCHIVE_NO_MATCHES_PART
         : search.value ? c.NO_RESULTS : c.NOTHING_HERE_YET);
       blank.dataset.emptyFeed = "";
-      list.append(blank);
+      children.push(blank);
     }
-    feed.replaceChildren(list);
+    if (rows.length > feedLimit) {
+      extend.textContent = c.LOAD_MORE;
+      children.push(extend);
+    }
+    reconcile(feed, children);
+    const replacement = feedCards.get(anchor?.eventKey)?.node;
+    if (replacement && replacement.getBoundingClientRect().top !== before) {
+      window.scrollBy(0, replacement.getBoundingClientRect().top - before);
+    }
+    if (focused && document.activeElement === document.body) feedCards.get(focused)?.node.firstElementChild.focus({ preventScroll: true });
+    if (rows.length > feedLimit) observer.observe(extend);
   }
 
   function empty(label, description) {
@@ -311,39 +425,145 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     return section;
   }
 
-  function play(version, index, filename, inline) {
-    const view = model;
-    if (view?.canPlay(version.id, index)) media.open((signal) => view.media(version.id, index, signal), filename, inline);
+  function attachmentKey(version, index) {
+    const file = version.media[index];
+    return file?.attachment_id ?? file?.id ?? version.id + ":" + index;
   }
+
+  function play(version, index, filename, inline) {
+    const view = model, file = version.media[index];
+    const previewKey = file && (file.protected ?? version.protected) === false &&
+      (file.ephemeral ?? version.ephemeral) === false ? attachmentKey(version, index) : undefined;
+    if (view?.canPlay(version.id, index)) media.open(
+      signal => view.media(version.id, index, signal), filename, inline, previewKey,
+      previewKey ? (file, signal) => view.prepareThumbnail(version.id, index, file, signal) : undefined, file.kind,
+    );
+  }
+
+  let galleryLimit = 96;
+  const galleryExtend = button("", "button subtle");
+  galleryExtend.id = "vault-gallery-extend";
+  galleryExtend.onclick = () => { galleryLimit += 96; showGallery(currentData()); };
+  const galleryObserver = new IntersectionObserver(entries => {
+    if (model && active === "gallery" && galleryExtend.isConnected && entries.some(e => e.isIntersecting)) galleryExtend.click();
+  }, { rootMargin: "200px 0px" });
+
+  function clearGallery() {
+    galleryObserver.disconnect();
+    for (const card of galleryCards.values()) media.detachPreview(card.preview);
+    galleryCards.clear();
+    galleryLimit = 96;
+    gallery.replaceChildren();
+  }
+
+  function confirmRemoval(version, attachment) {
+    if (!eraseAttachment) return;
+    const id = attachment.attachment_id ?? attachment.id;
+    if (!id) return;
+    const c = copy();
+    const removeEmpty = !version.body?.trim() && version.media.length === 1;
+    eraseSelection = { attachmentId: id, removeEmpty };
+    eraseTitle.textContent = c.VAULT_ATTACHMENT_ERASE;
+    eraseHelp.textContent = removeEmpty ? c.VAULT_ATTACHMENT_ERASE_EMPTY : c.VAULT_ATTACHMENT_ERASE_HELP;
+    eraseStatus.textContent = "";
+    eraseCancel.textContent = c.CANCEL;
+    eraseConfirm.textContent = c.VAULT_ATTACHMENT_ERASE_APPROVE;
+    eraseConfirm.disabled = false;
+    eraseDialog.showModal();
+  }
+  eraseConfirm.onclick = async () => {
+    if (!eraseSelection || eraseConfirm.disabled) return;
+    const pending = new AbortController();
+    eraseOperation = pending;
+    eraseConfirm.disabled = true;
+    eraseCancel.disabled = true;
+    eraseStatus.textContent = "";
+    try {
+      await eraseAttachment(eraseSelection, pending.signal);
+      if (pending.signal.aborted || eraseOperation !== pending) return;
+      eraseDialog.close();
+      // Do not retain decrypted copies or previous aggregate counts.
+      media.close();
+      media.clearPreviews();
+      refresh();
+    } catch {
+      if (!pending.signal.aborted) eraseStatus.textContent = copy().VAULT_ATTACHMENT_ERASE_FAILED;
+    } finally {
+      if (eraseOperation === pending) eraseOperation = undefined;
+      eraseConfirm.disabled = eraseCancel.disabled = false;
+    }
+  };
 
   function showGallery(data) {
     const c = copy();
-    const cards = data.gallery.map(({ version, attachment, index, available }) => {
+    galleryObserver.disconnect();
+    const keys = new Set();
+    const cards = data.gallery.slice(0, galleryLimit).map(({ version, attachment, index, available, saved = available }) => {
+      const key = attachmentKey(version, index);
+      keys.add(key);
+      const signature = JSON.stringify([version.id, version.title, version.protected, version.ephemeral, attachment, available, saved]);
+      const previous = galleryCards.get(key);
+      if (previous?.signature === signature) {
+        media.showPreview(previous.preview, key);
+        return previous.node;
+      }
+      if (previous) media.detachPreview(previous.preview);
       const { kind, filename, size } = attachment;
       const card = element("article", "media-card");
       const preview = button(filename, "media-preview", mediaIcons[kind] ?? kind);
       preview.setAttribute("aria-label", filename);
       preview.dataset.kind = kind;
+      if (["video", "live_photo", "animation", "video_note"].includes(kind)) {
+        const mark = element("span", "media-preview-play");
+        mark.setAttribute("aria-hidden", "true");
+        mark.append(archiveIcon("play"));
+        preview.append(mark);
+      }
       preview.disabled = !available;
       preview.onclick = () => play(version, index, filename);
       const info = element("div", "media-info");
       const units = size >= 1e6 ? [size / 1e6, "megabyte"] : [Math.ceil(size / 1000), "kilobyte"];
       const measure = formatNumber(units[0], units[1]);
       info.append(element("strong", "", filename), element("small", "", (c.ATTACHMENT_TYPES[kind] ?? c.ATTACHMENT) + " · " + measure),
-        element("small", "", version.title),
-        element("span", "badge" + (available ? " green" : ""), available ? c.SAVED : c.MEDIA_UNAVAILABLE));
+        element("small", "", version.title));
+      if (!available) info.append(element("span", "badge", c.MEDIA_UNAVAILABLE));
       const protectedMedia = attachment.protected ?? version.protected;
       const ephemeral = attachment.ephemeral ?? version.ephemeral;
-      if (available && protectedMedia === false && ephemeral === false) {
+      if (available && protectedMedia === false && ephemeral === false && ["photo", "live_photo", "animation", "video", "video_note"].includes(kind)) {
         const view = model;
-        previews.add(preview, attachment, signal => view.media(version.id, index, signal));
+        media.showPreview(preview, key, async signal => {
+          await pace(signal);
+          return view.thumbnail(version.id, index, signal);
+        }, kind === "photo" ? {
+          mime: attachment.mime_type, size,
+          load: async signal => { await pace(signal); return view.media(version.id, index, signal); },
+          persist: (file, signal) => view.prepareThumbnail(version.id, index, file, signal),
+        } : undefined);
       }
-      if (available && protectedMedia) info.append(element("span", "badge media-tag", c.PROTECTED_ATTACHMENT));
-      if (ephemeral) info.append(element("span", "badge media-tag", c.MEDIA_EPHEMERAL));
+      if (protectedMedia || ephemeral) info.append(element("span", "badge media-tag", c.VAULT_SENSITIVE_MEDIA));
+      if (eraseAttachment && (attachment.attachment_id ?? attachment.id)) {
+        const remove = button(c.VAULT_ATTACHMENT_ERASE_APPROVE, "button subtle small media-erase", "trash");
+        remove.setAttribute("aria-label", c.VAULT_ATTACHMENT_ERASE);
+        remove.onclick = () => confirmRemoval(version, attachment);
+        const actions = element("div", "gallery-media-actions");
+        actions.append(remove);
+        info.append(actions);
+      }
       card.append(preview, info);
+      galleryCards.set(key, { node: card, preview, signature });
       return card;
     });
-    gallery.replaceChildren(...(cards.length ? cards : [empty(c.EMPTY_MEDIA_TITLE)]));
+    for (const [key, card] of galleryCards) if (!keys.has(key)) {
+      media.detachPreview(card.preview);
+      galleryCards.delete(key);
+    }
+    if (!cards.length) cards.push(empty(c.EMPTY_MEDIA_TITLE));
+    if (data.gallery.length > galleryLimit) {
+      galleryExtend.textContent = c.LOAD_MORE;
+      cards.push(galleryExtend);
+    }
+    reconcile(gallery, cards);
+    if (galleryExtend.isConnected) galleryObserver.observe(galleryExtend);
   }
 
   function formatNumber(value, unit) {
@@ -353,15 +573,24 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   function showStats(data) {
     if (summary?.expires <= Date.now() / 1000) summary = undefined;
     const c = copy();
-    const totals = metricIndex();
-    const complete = !summary && totals.collect(data, model.expiresSoonest()) && archiveComplete;
-    const index = summary ?? totals.result(complete);
-    if (complete) summary = index;
+    let index = summary;
+    if (!index) {
+      const totals = metricIndex();
+      totals.collect(data, model.expiresSoonest());
+      index = totals.result(false);
+    }
     scanStats.textContent = c.VAULT_ARCHIVE_STATS_ALL;
     scanStats.hidden = index.complete;
     scanStats.disabled = Boolean(request);
-    const scope = request?.kind === "stats" ? c.VAULT_ARCHIVE_SCANNING :
+    const scope = request?.kind === "stats" ? c.VAULT_ARCHIVE_SCANNING + " " +
+      c.VAULT_SCAN_PROGRESS.replace("{{0}}", formatNumber(statsScan?.processed ?? 0)) :
       index.complete ? c.VAULT_ARCHIVE_STATS_COMPLETE : c.VAULT_ARCHIVE_STATS_PART;
+    if (renderedStats?.index === index && renderedStats.data === data && renderedStats.filter === statsFilter) {
+      const note = stats.querySelector(":scope > .insight-note");
+      if (note) note.textContent = scope + " " + c.VAULT_ARCHIVE_SAVED_ONLY;
+      return;
+    }
+    renderedStats = { index, data, filter: statsFilter };
     dashboard(stats, index, data, statsFilter, next => {
       statsFilter = next;
       render();
@@ -370,7 +599,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
 
   function showDetails(id) {
     if (request?.kind !== "feed") stopScan();
-    const data = archiveData(model);
+    const data = currentData();
     const event = data.events.find((item) => item.id === id);
     if (!event) return closeDetails();
     selected = id;
@@ -410,9 +639,18 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     else if (!event.version?.media?.length) content.append(element("p", "muted", c.UNKNOWN_MESSAGE));
     details.append(content);
     const preview = element("div", "record-preview");
-    function attachments(parent, version) {
+    const shown = new Set();
+    function attachments(parent, version, inline = -1, playableOnly = false) {
       version.media.forEach(({ filename, kind }, index) => {
+        const file = version.media[index];
+        if (playableOnly && !model.canPlay(version.id, index)) return;
+        const id = file.source_media_key ?? file.attachment_id ?? file.id;
+        if (id && shown.has(id)) return;
+        if (id && model.canPlay(version.id, index)) shown.add(id);
         const label = c.ATTACHMENT_TYPES[kind] ?? c.ATTACHMENT;
+        if (index === inline && version.media.length === 1) {
+          return;
+        }
         const item = button(filename || label, "media-attachment", mediaIcons[kind] ?? kind);
         item.disabled = !model.canPlay(version.id, index);
         item.lastChild.append(element("small", "", label + " · " + (item.disabled ? c.MEDIA_UNAVAILABLE : c.SAVED)));
@@ -426,9 +664,9 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       });
     }
     if (current) {
-      attachments(content, current);
       // Never substitute a different revision for an unavailable attachment.
       const first = current.media.findIndex((_, i) => model.canPlay(current.id, i));
+      attachments(content, current, first);
       if (first >= 0) {
         content.append(preview);
         play(current, first, current.media[first].filename, preview);
@@ -436,22 +674,51 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     }
     const versions = data.groups.get(event.group_id)?.versions ?? [];
     const edits = versions.filter(version => version.kind === "edit");
-    if (edits.length) {
-      details.append(element("h3", "section-label", c.EDIT_HISTORY + " · " + edits.length));
-      for (const [position, version] of edits.entries()) {
-        const prior = versions[versions.indexOf(version) + 1];
-        const previous = version.original_missing || (version.legacy_source &&
-          prior?.legacy_source?.position !== version.legacy_source.position + 1) ? null : prior;
+    const comparisons = edits.map(version => {
+      const prior = versions[versions.indexOf(version) + 1];
+      const previous = version.original_missing || (version.legacy_source &&
+        prior?.legacy_source?.position !== version.legacy_source.position + 1) ? null : prior;
+      return { version, previous };
+    });
+    const visibleEdits = comparisons.filter(({ version, previous }) => previous &&
+      (previous.body !== version.body || !sameVisibleMedia(previous.media, version.media)));
+    const selectedEdit = comparisons.find(({ version }) => version.id === current?.id);
+    if (selectedEdit && !selectedEdit.previous && (current.body || current.media.length)) {
+      const missing = current.original_missing ? c.ORIGINAL_NOT_SAVED :
+        archiveComplete ? c.PREVIOUS_UNAVAILABLE : c.PREVIOUS_NOT_LOADED;
+      content.append(element("p", "muted", missing));
+    }
+    if (visibleEdits.length) {
+      details.append(element("h3", "section-label", c.EDIT_HISTORY + " · " + visibleEdits.length));
+      for (const [position, { version, previous }] of visibleEdits.entries()) {
         const card = element("section", "version");
         const label = element("small", "", c.VERSION_PREFIX + (position + 1) + " · ");
         label.append(clock("", version.changed_at, stamp));
         card.append(label);
-        if (!previous) card.append(element("p", "muted", c.PREVIOUS_UNAVAILABLE));
-        card.append(versionText(previous?.body, version.body, c, element));
-        if (version.id !== current?.id) attachments(card, version);
-        if (previous?.kind === "new" && previous.id !== current?.id) attachments(card, previous);
+        if (previous.body !== version.body) card.append(versionText(previous.body, version.body, c, element));
+        if (!sameVisibleMedia(previous.media, version.media)) {
+          function side(label, item) {
+            const section = element("div", "version-media");
+            section.append(element("small", "", label));
+            if (item.media.length) attachments(section, item);
+            else section.append(element("p", "muted", c.VAULT_NO_ATTACHMENTS));
+            // An attachment already shown in the current record need not
+            // appear twice, but its side of the comparison stays explicit.
+            if (item.media.length && section.childElementCount === 1) {
+              section.append(element("p", "muted", item.media.map(file => file.filename).join(", ")));
+            }
+            card.append(section);
+          }
+          side(c.BEFORE, previous);
+          side(c.AFTER, version);
+        }
         details.append(card);
       }
+    }
+    const earlier = element("div", "record-content");
+    for (const version of versions) if (version.id !== current?.id) attachments(earlier, version, -1, true);
+    if (earlier.childElementCount) {
+      details.append(element("h3", "section-label", c.VAULT_EARLIER_MEDIA), earlier);
     }
     if (current?.sent_at) {
       const info = element("dl", "record-details");
@@ -491,7 +758,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
 
   function render() {
     if (!model) return;
-    const c = copy(), data = archiveData(model);
+    const c = copy(), data = currentData();
     title.textContent = c[tabs[active]];
     actions.replaceChildren();
     feedActions.replaceChildren();
@@ -502,7 +769,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       target.append(action);
     };
     if (active === "feed") {
-      addAction(c.FILTERS, "filter", () => { filtersOpen = !filtersOpen; render(); }, filtersOpen);
+      addAction(c.FILTERS, "filter", () => { filtersOpen = !filtersOpen; render(); actions.firstElementChild?.focus({preventScroll:true}); }, filtersOpen);
       addAction(c.SEARCH, "search", () => { searchOpen = !searchOpen; render(); if (searchOpen) search.focus(); }, searchOpen);
     }
     // Keep the original two feed controls. Extra actions remain available
@@ -540,9 +807,10 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     searchForm.hidden = searchWrap.hidden && chats.hidden;
     dateForm.hidden = !filtersOpen && !from.input.value && !to.input.value;
     hint.textContent = request?.kind === "search" || request?.kind === "feed"
-      ? c.VAULT_ARCHIVE_SCANNING
+      ? c.VAULT_ARCHIVE_SCANNING + " " + c.VAULT_SCAN_PROGRESS.replace("{{0}}", formatNumber(request.processed ?? 0))
       : archiveComplete ? c.VAULT_ARCHIVE_FEED_COMPLETE : c.VAULT_ARCHIVE_FEED_PART;
     hint.hidden = active !== "feed" || (!searchOpen && archiveComplete);
+    if (!hint.hidden && lastFreshness?.orderComplete === false && !archiveComplete) hint.textContent += " " + c.VAULT_ARCHIVE_ORDER_PART;
     const query = search.value.trim();
     searchAll.hidden = !query || archiveComplete || (!more && !later);
     searchAll.disabled = Boolean(request);
@@ -550,17 +818,14 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       ? c.VAULT_ARCHIVE_SEARCH_CONTINUE : c.VAULT_ARCHIVE_SEARCH_ALL;
     const invalid = from.input.value && to.input.value && from.input.value > to.input.value;
     if (active === "feed") {
-      if (invalid) feed.replaceChildren(empty(c.VAULT_ARCHIVE_DATES));
+      if (invalid) { clearFeed(); feed.append(empty(c.VAULT_ARCHIVE_DATES)); }
       else showFeed(data);
-    } else feed.replaceChildren();
-    previews?.clear();
-    previews = undefined;
+    } else observer.disconnect();
     if (active === "gallery") {
-      previews = galleryPreviews(pace, accessLost, model.ordinaryMode);
       showGallery(data);
-    } else gallery.replaceChildren();
+    } else galleryObserver.disconnect();
     if (active === "stats") showStats(data);
-    else stats.replaceChildren();
+    else { renderedStats = undefined; stats.replaceChildren(); }
     if (selected && !data.events.some((event) => event.id === selected)) closeDetails();
     renderState(captureState);
     pagination.hidden = active === "settings" || (!more && !later && !status);
@@ -575,12 +840,17 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     if (Number.isFinite(expires)) expiry = setTimeout(() => {
       closeDetails();
       media.close();
-      if (summary?.expires <= Date.now() / 1000) summary = undefined;
+      media.clearPreviews();
+      clearFeed();
+      clearGallery();
+      if (summary?.expires <= Date.now() / 1000) invalidateStatistics();
       render();
+      if (active === "stats" && !request) collectStatistics();
     }, Math.min(Math.max(0, expires * 1000 - Date.now()), 2 ** 31 - 1));
   }
 
   function updatePage(page) {
+    projection = undefined;
     if (page.status === "loaded") {
       more = page.more;
       full = page.windowFull;
@@ -593,7 +863,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       status = "reset";
       later = full = archiveComplete = omitted = searchDone = false;
       more = true;
-      summary = undefined;
+      invalidateStatistics();
       closeDetails();
       media.close();
     } else status = "failed";
@@ -601,7 +871,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
 
   function start(kind) {
     const controller = new AbortController();
-    const running = { kind, controller, view: model };
+    const running = { kind, controller, view: model, processed: 0 };
     request = running;
     status = "loading";
     render();
@@ -617,6 +887,11 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
 
   function advance() {
     if (!model.nextWindow()) return false;
+    feedLimit = 64;
+    clearFeed();
+    clearGallery();
+    media.clearPreviews();
+    projection = undefined;
     closeDetails();
     media.close();
     later = true;
@@ -644,17 +919,23 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     if (!model || request) return;
     const running = start("feed");
     try {
+      // Capture the revision before reading the first page. Otherwise a
+      // later full statistics scan could miss insertions ahead of its cursor.
+      const checked = await checkFreshness?.(running.controller.signal, false);
+      running.controller.signal.throwIfAborted();
+      feedFreshness = checked?.authorized ? undefined : checked;
       const result = await scanArchive(running.view, {
         pace, signal: running.controller.signal, mode: "feed", budget: ACCOUNT_TIMELINE_WINDOW_PAGES,
         step(page, index) {
           updatePage(page);
+          running.processed += page.opened ?? 0;
           if (!index || (page.more && index % 4 === 3 && active !== "gallery")) render();
         },
       });
       if (request === running && result.page?.status !== "loaded" && result.page) updatePage(result.page);
-      if (request === running && active === "stats" && full && !summary?.complete) {
+      if (request === running && active === "stats") {
         done(running);
-        return scan("stats");
+        return collectStatistics();
       }
     } catch {
       if (request === running) status = "failed";
@@ -664,49 +945,217 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
   function reset() {
     stopScan();
     model.cancel();
+    feedFreshness = undefined;
+    clearFeed();
+    clearGallery();
+    media.clearPreviews();
+    projection = undefined;
     closeDetails();
     media.close();
     more = true;
     full = later = archiveComplete = omitted = searchDone = false;
-    summary = undefined;
   }
 
   function refresh() {
     if (!model) return;
+    retainStatisticsBase(lastFreshness);
+    invalidateStatistics(true);
     reset();
     return opening();
   }
 
-  async function scan(kind) {
+  function retainStatisticsBase(target) {
+    if (summary?.complete && summary.expires > Date.now() / 1000 && sameErasure(statsFreshness, target)) {
+      statsBase = { index: summary, freshness: statsFreshness };
+    }
+    if (!sameErasure(statsBase?.freshness, target) || statsBase?.index.expires <= Date.now() / 1000) statsBase = undefined;
+  }
+
+  function invalidateStatistics(keepBase = false) {
+    cacheController?.abort();
+    cacheController = undefined;
+    if (request?.kind === "stats") stopScan();
+    statsScan?.release();
+    statsScan = summary = statsFreshness = undefined;
+    if (!keepBase) statsBase = undefined;
+  }
+
+  function setFreshness(fresh) {
+    if (sameFreshness(lastFreshness, fresh)) return;
+    if (!sameFreshness(feedFreshness, fresh)) feedFreshness = undefined;
+    if (lastFreshness && (summary || statsScan || statsBase) && !sameFreshness(statsFreshness, fresh)) {
+      retainStatisticsBase(fresh);
+      invalidateStatistics(true);
+      if (model && active === "stats") {
+        render();
+        if (!request) queueMicrotask(() => { if (model && active === "stats" && !request) collectStatistics(); });
+      }
+    }
+    lastFreshness = fresh;
+  }
+
+  async function freshStatistics(signal) {
+    const authorized = await checkFreshness?.(signal);
+    return { authorized: !checkFreshness || Boolean(authorized), freshness: authorized?.authorized ? null : authorized };
+  }
+
+  // A complete result is reused only at the same revision, or advanced by
+  // an authenticated additive delta. Erasure, a changed mode, expired data,
+  // or an unavailable revision chain always falls back to a full scan.
+  async function collectStatistics() {
     if (!model || request) return;
+    const running = start("stats"), signal = running.controller.signal;
+    let current;
+    try {
+      const initial = await freshStatistics(signal);
+      signal.throwIfAborted();
+      if (!initial.authorized) { status = "failed"; return; }
+      current = initial.freshness;
+      if (!current && lastFreshness) { status = "failed"; return; }
+      if (summary?.complete && summary.expires > Date.now() / 1000 && sameFreshness(statsFreshness, current)) return;
+      retainStatisticsBase(current);
+      lastFreshness = current;
+      if (statsScan && !sameFreshness(statsFreshness, current)) {
+        statsScan.release();
+        statsScan = undefined;
+      }
+      if (!statsScan) summary = statsBase && { ...statsBase.index, complete: false };
+      statsFreshness = current;
+      const store = await cache?.();
+      signal.throwIfAborted();
+      if (!statsScan && store && current) {
+        const saved = await store.get(current);
+        signal.throwIfAborted();
+        if (saved) {
+          const checked = await freshStatistics(signal);
+          signal.throwIfAborted();
+          if (sameFreshness(current, checked.freshness)) { summary = saved; statsBase = undefined; return; }
+          if (!checked.authorized || !checked.freshness) { status = "failed"; return; }
+          // Data changed while decrypting the saved index. It can still be
+          // the base of an additive update, never a current complete result.
+          if (sameErasure(current, checked.freshness)) statsBase = { index: saved, freshness: current };
+          else statsBase = undefined;
+          current = statsFreshness = lastFreshness = checked.freshness;
+        } else if (!statsBase) statsBase = await store.getBase(current);
+        signal.throwIfAborted();
+      }
+      let allowDelta = true;
+      for (;;) {
+        signal.throwIfAborted();
+        if (!statsScan) {
+          let fork, delta = false;
+          if (allowDelta && statsBase && sameErasure(statsBase.freshness, current) &&
+            !sameFreshness(statsBase.freshness, current)) {
+            fork = await model.fork(true, { base: statsBase.freshness.revision, target: current.revision });
+            delta = Boolean(fork);
+          }
+          const seedFeed = !delta && !later && !omitted && sameFreshness(feedFreshness, current);
+          if (!fork) fork = await model.fork(!seedFeed);
+          if (signal.aborted || request !== running) { fork?.release(); signal.throwIfAborted(); return; }
+          if (!fork) { status = "failed"; return; }
+          const totals = metricIndex(delta ? statsBase.index : undefined);
+          if (seedFeed) totals.collect(currentData(), model.expiresSoonest());
+          statsScan = { ...fork, totals, delta, more: !seedFeed || more, full: seedFeed && full,
+            omitted: false, processed: seedFeed ? [...currentData().groups.values()].reduce((n, group) => n + group.versions.length, 0) : 0 };
+        }
+        const job = statsScan;
+        running.view = job.view;
+        function publish(complete = false) { summary = job.totals.result(complete); }
+        if (job.more && job.full) {
+          if (!job.view.nextWindow()) { status = "failed"; return; }
+          job.full = false;
+        }
+        if (job.more) {
+          const result = await scanArchive(job.view, {
+            pace, signal, mode: "stats",
+            step(page, index) {
+              job.more = page.more;
+              job.full = page.windowFull;
+              job.omitted ||= Boolean(page.omitted);
+              job.processed += page.opened ?? 0;
+              if (page.windowFull || !page.more) {
+                job.totals.collect(archiveData(job.view), job.view.expiresSoonest());
+                publish();
+                job.full = false;
+              }
+              if (!index || index % 8 === 7) render();
+            },
+          });
+          signal.throwIfAborted();
+          if (result.page?.status === "locked") return accessLost();
+          if (result.page?.status === "reset" && job.delta) {
+            // The server rejected old revision/cursor or no longer has the
+            // complete chain. Do not mix its partial additions into a scan.
+            job.release();
+            statsScan = summary = statsBase = undefined;
+            allowDelta = false;
+            const checked = await freshStatistics(signal);
+            signal.throwIfAborted();
+            if (!checked.authorized || !checked.freshness) { status = "failed"; return; }
+            current = statsFreshness = lastFreshness = checked.freshness;
+            continue;
+          }
+          if (result.page?.status === "reset") {
+            job.release();
+            statsScan = summary = undefined;
+            status = "reset";
+            return;
+          }
+          if (result.incomplete) {
+            job.totals.collect(archiveData(job.view), job.view.expiresSoonest());
+            publish();
+            status = "failed";
+            return;
+          }
+        }
+        const confirmed = await freshStatistics(signal);
+        signal.throwIfAborted();
+        const complete = !job.omitted && confirmed.authorized &&
+          (!current && !confirmed.freshness || sameFreshness(current, confirmed.freshness)) &&
+          job.totals.result(false).expires > Date.now() / 1000;
+        publish(complete);
+        job.release();
+        statsScan = undefined;
+        if (!complete) { status = "omitted"; return; }
+        statsBase = undefined;
+        statsFreshness = lastFreshness = confirmed.freshness;
+        if (store && confirmed.freshness) {
+          cacheController?.abort();
+          cacheController = new AbortController();
+          store.save(summary, confirmed.freshness, cacheController.signal);
+        }
+        return;
+      }
+    } catch {
+      if (request === running) status = "failed";
+    } finally { done(running); }
+  }
+
+  async function scan(kind) {
+    if (!model || request || kind !== "search") return;
     const query = search.value.trim();
-    const continuing = kind === "search" && activeSearch === query && full;
-    if (kind === "search" && !query) return;
+    const continuing = activeSearch === query && full;
+    if (!query) return;
     if (continuing) {
       if (!advance()) return;
     } else reset();
     const running = start(kind);
-    const totals = kind === "stats" ? metricIndex() : null;
-    let bound = false;
-    if (kind === "search") activeSearch = query;
+    if (!continuing) searchProcessed = 0;
+    running.processed = searchProcessed;
+    activeSearch = query;
     try {
       const result = await scanArchive(running.view, {
         pace, signal: running.controller.signal, mode: kind,
         step(page, index) {
+          running.processed += page.opened ?? 0;
+          searchProcessed = running.processed;
           updatePage(page);
-          if (page.windowFull || !page.more) {
-            const data = archiveData(model);
-            if (totals && !totals.collect(data, model.expiresSoonest())) {
-              bound = true;
-              return true;
-            }
-            if (page.windowFull && kind === "search" && filtered(data).length) return true;
-            if (page.windowFull) {
-              closeDetails();
-              media.close();
-              later = true;
-              full = archiveComplete = false;
-            }
+          if (page.windowFull && filtered(currentData()).length) return true;
+          if (page.windowFull) {
+            closeDetails();
+            media.close();
+            later = true;
+            full = archiveComplete = false;
           }
           if (index % 4 === 0) render();
         },
@@ -714,11 +1163,7 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
       if (request !== running) return;
       if (result.page && result.page.status !== "loaded") updatePage(result.page);
       if (request !== running) return;
-      if (totals && status !== "reset") {
-        if (result.incomplete && !bound) totals.collect(archiveData(model), model.expiresSoonest());
-        summary = totals.result(!result.incomplete && !bound && !omitted);
-      }
-      if (kind === "search") searchDone = !result.incomplete && !omitted;
+      searchDone = !result.incomplete && !omitted;
     } catch {
       if (request === running) status = "failed";
     } finally { done(running); }
@@ -726,18 +1171,26 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
 
   next.onclick = load;
   searchAll.onclick = () => scan("search");
-  scanStats.onclick = () => scan("stats");
+  scanStats.onclick = collectStatistics;
   dialog.addEventListener("close", () => {
     if (!dialog.open) closeDetails();
   });
 
   function hide() {
-    previews?.clear();
-    previews = undefined;
+    eraseOperation?.abort();
+    eraseDialog.close();
+    clearFeed();
+    feedLimit = 64;
+    clearGallery();
+    media.clearPreviews();
     stopScan();
+    invalidateStatistics();
+    lastFreshness = feedFreshness = undefined;
     model?.lock();
-    model = summary = undefined;
+    model = summary = projection = undefined;
     statsFilter = defaultFilters();
+    renderedStats = undefined;
+    searchProcessed = 0;
     clearTimeout(expiry);
     closeDetails();
     media.close();
@@ -773,6 +1226,9 @@ export function accountArchive(root, el, accessLost, { media, exclude, locale, l
     hide,
     refresh,
     updateState(state) { captureState = state; renderState(state); },
+    canResume: () => Boolean(model),
+    hasLoadedRecords: () => Boolean(model && currentData().groups.size),
+    setFreshness,
     updateLock: render,
     openSettings: () => navigate("settings"),
   };

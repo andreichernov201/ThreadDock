@@ -5,11 +5,13 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
 from core import image_policy
 from core import texts as T
+from core.instagram_apify import FREE_CYCLE_CENTS
 from core.scheduling import DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT
 from services.chat_tools.commands import PREFIXES
 
@@ -91,6 +93,9 @@ class Settings:
     business_enabled: bool = True
     business_chats: frozenset[int] = frozenset()
     api_base: str = ""
+    api_files_directory: Path | None = None
+    api_server_files_directory: Path | None = None
+    media_disk_spool: Path | None = None
     inline_cache_chat_id: int = 0
     network_processes: int = 2
     compute_processes: int = 1
@@ -112,6 +117,7 @@ class Settings:
     attachment_key_version: int | None = None
     public_prepare_source_bytes: int = 0
     apify_enabled: bool = False
+    apify_monthly_max_cents: int = FREE_CYCLE_CENTS
     apify_allowed_user_ids: frozenset[int] = frozenset()
     chat_tools_enabled: bool = False
     chat_tools_owner_ids: frozenset[int] = frozenset()
@@ -180,6 +186,8 @@ class Settings:
             or versions != (None, None)
         ):
             raise ValueError("Key settings require explicit STORAGE_MODE=sqlcipher")
+        if type(self.apify_monthly_max_cents) is not int or not 0 <= self.apify_monthly_max_cents <= 10**9:
+            raise ValueError("Invalid APIFY_MONTHLY_MAX_CENTS")
         if any(user_id <= 0 for user_id in self.apify_allowed_user_ids) or (
             (self.apify_enabled or self.apify_allowed_user_ids) and self.media_mode != "isolated"
         ):
@@ -243,6 +251,33 @@ class Settings:
             raise ValueError(
                 T.CONFIG_INTEGER_RANGE.format(name="REQUEST_TIMEOUT_SECONDS", minimum=1, maximum=MAX_REQUEST_TIMEOUT)
             )
+        if self.api_base:
+            endpoint = urlsplit(self.api_base)
+            if (
+                endpoint.scheme not in {"http", "https"}
+                or not endpoint.hostname
+                or endpoint.username is not None
+                or endpoint.password is not None
+                or endpoint.query
+                or endpoint.fragment
+                or any(char.isspace() or char in "{}" for char in self.api_base)
+            ):
+                raise ValueError("BOT_API_BASE_URL requires a private HTTP(S) endpoint without credentials")
+        for path in (self.api_files_directory, self.api_server_files_directory, self.media_disk_spool):
+            if path is not None and (not path.is_absolute() or path == path.parent or ".." in path.parts):
+                raise ValueError("Expected an absolute local path for the Bot API file directory or media spool")
+        if (self.api_files_directory is not None and not self.api_base) or (
+            self.api_server_files_directory is not None and self.api_files_directory is None
+        ):
+            raise ValueError("A shared file directory requires BOT_API_BASE_URL and BOT_API_FILES_DIRECTORY")
+        if self.media_disk_spool is not None and (
+            self.media_mode != "isolated" or self.media_auth_socket or self.api_files_directory is None
+        ):
+            raise ValueError(
+                "MEDIA_DISK_SPOOL requires isolated public media and a shared Local Bot API file directory"
+            )
+        if self.api_base and self.max_upload_bytes > 2_000_000_000:
+            raise ValueError("Local Bot API uploads cannot exceed 2000 MB")
         if not self.api_base and self.max_upload_bytes > 50_000_000:
             raise ValueError(T.CONFIG_LOCAL_API_REQUIRED)
         if self.video_encoder not in {"libx264", "h264_nvenc"}:
@@ -250,7 +285,9 @@ class Settings:
 
     @property
     def effective_media_min_free_bytes(self) -> int:
-        return self.min_free_bytes if self.media_scratch_min_free_bytes is None else self.media_scratch_min_free_bytes
+        if self.media_disk_spool is None and self.media_scratch_min_free_bytes is not None:
+            return self.media_scratch_min_free_bytes
+        return self.min_free_bytes
 
 
 def load_settings(*, require_token: bool = True) -> Settings:
@@ -311,6 +348,7 @@ def load_settings(*, require_token: bool = True) -> Settings:
         cookies_file=(PROJECT_ROOT / cookies).resolve() if cookies else None,
         cookies_allowed_user_ids=_ids("COOKIES_ALLOWED_USER_IDS"),
         apify_enabled=_boolean("APIFY_ENABLED", bool(_ids("APIFY_ALLOWED_USER_IDS"))),
+        apify_monthly_max_cents=_integer("APIFY_MONTHLY_MAX_CENTS", FREE_CYCLE_CENTS, minimum=0),
         apify_allowed_user_ids=_ids("APIFY_ALLOWED_USER_IDS"),
         tiktok_live_photos=_boolean("TIKTOK_LIVE_PHOTOS", True),
         groups_enabled=_ids("ALLOWED_GROUP_IDS"),
@@ -323,6 +361,9 @@ def load_settings(*, require_token: bool = True) -> Settings:
         chat_tools_socket=os.getenv("MEDIA_CHAT_TOOLS_SOCKET", "/run/chat-tools/offline.sock"),
         expected_bot_username=os.getenv("BOT_EXPECTED_USERNAME", "").strip().removeprefix("@"),
         api_base=os.getenv("BOT_API_BASE_URL", "").strip().rstrip("/"),
+        api_files_directory=Path(value) if (value := os.getenv("BOT_API_FILES_DIRECTORY")) else None,
+        api_server_files_directory=Path(value) if (value := os.getenv("BOT_API_SERVER_FILES_DIRECTORY")) else None,
+        media_disk_spool=Path(value) if (value := os.getenv("MEDIA_DISK_SPOOL")) else None,
         inline_cache_chat_id=_integer("INLINE_CACHE_CHAT_ID", 0, minimum=-(10**15), maximum=0),
         network_processes=_integer("DOWNLOAD_NETWORK_PROCESSES", 2, maximum=16),
         compute_processes=_integer("MEDIA_COMPUTE_PROCESSES", 1, maximum=16),

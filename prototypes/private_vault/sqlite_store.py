@@ -59,6 +59,7 @@ from prototypes.private_vault.erasure_types import (
     RECORD_ERASED,
     RECORD_ERASURE_SCHEMA,
 )
+from prototypes.private_vault.timeline_index import TIMELINE_SCHEMA
 
 DUE_SCHEMA = """CREATE INDEX IF NOT EXISTS private_vault_due_context
  ON private_vault_live_history(context_until,vault_id) WHERE retained=0;"""
@@ -77,7 +78,7 @@ CREATE TABLE IF NOT EXISTS private_vault_imports (
 ) STRICT, WITHOUT ROWID;
 """
 
-EXPERIMENT_SCHEMA = (
+LEGACY_SCHEMA = (
     f"""
 CREATE TABLE private_vaults (
  owner_id INTEGER PRIMARY KEY,
@@ -181,6 +182,9 @@ CREATE TABLE private_vault_ordinary_captures (
     + OWNER_CLEAR_SCHEMA
     + RECORD_ERASURE_SCHEMA
 )
+
+
+EXPERIMENT_SCHEMA = LEGACY_SCHEMA + TIMELINE_SCHEMA
 
 
 class RecordConflict(ValueError):
@@ -724,7 +728,9 @@ class SQLiteVaultStore:
             raise VaultAccessDenied("Private attachment parent no longer authorized")
         return state
 
-    def _insert_attachment(self, staged: StagedAttachment, files: CiphertextFiles, *, paired: bool) -> None:
+    def _insert_attachment(
+        self, staged: StagedAttachment, files: CiphertextFiles, *, paired: bool, reserved_hidden: bool = False
+    ) -> None:
         attachment = staged.attachment
         ref = attachment.ref
         if self._db.execute(
@@ -732,10 +738,13 @@ class SQLiteVaultStore:
             (ref.vault_id, ref.record_id),
         ).fetchone():
             raise RecordConflict("Private attachment expiry is still pending")
-        if self._db.execute(
-            "SELECT 1 FROM private_vault_live_history WHERE vault_id=? AND record_id=? AND retained=0",
-            (ref.vault_id, attachment.parent_id),
-        ).fetchone():
+        if (
+            not reserved_hidden
+            and self._db.execute(
+                "SELECT 1 FROM private_vault_live_history WHERE vault_id=? AND record_id=? AND retained=0",
+                (ref.vault_id, attachment.parent_id),
+            ).fetchone()
+        ):
             raise VaultAccessDenied("An unretained attachment must be published with its parent")
         # A crash before the index commit can leave an unindexed ciphertext link, never plaintext.
         if paired:
@@ -841,7 +850,11 @@ class SQLiteVaultStore:
     ) -> None:
         if change.kind != "initial" or change.retain_initial:
             return
-        vault_id = record.ref.vault_id
+        self._check_hidden_growth(
+            record.ref.vault_id, objects=1 + bool(attachment_bytes), size=len(record.ciphertext) + attachment_bytes
+        )
+
+    def _check_hidden_growth(self, vault_id: str, *, objects: int, size: int):
         usage = self._db.execute(
             """SELECT coalesce(sum(objects),0),coalesce(sum(bytes),0),
                coalesce(sum(CASE WHEN vault_id=? THEN objects ELSE 0 END),0),
@@ -855,8 +868,6 @@ class SQLiteVaultStore:
         ).fetchone()
         all_objects, all_bytes, owner_objects, owner_bytes = usage
         budget = self._hidden_budget
-        objects = 1 + bool(attachment_bytes)
-        size = len(record.ciphertext) + attachment_bytes
         if (
             owner_objects + objects > budget.per_vault_objects
             or owner_bytes + size > budget.per_vault_bytes
@@ -908,6 +919,24 @@ class SQLiteVaultStore:
                 len(record.ciphertext) + attachment_bytes,
             ),
         )
+        # Replace evidence only after the history insert succeeds, in the same
+        # transaction. A deleted or superseded version no longer needs it.
+        if change.previous:
+            self._db.execute(
+                "UPDATE private_vault_page_order SET proof=NULL,proof_until=NULL WHERE vault_id=? AND record_id=?",
+                (ref.vault_id, change.previous.ref.record_id),
+            )
+        if change.proof is not None or change.sequence is not None:
+            self._db.execute(
+                "UPDATE private_vault_page_order SET proof=?,proof_until=?,sequence_key=? WHERE vault_id=? AND record_id=?",
+                (
+                    change.proof,
+                    change.context_until if change.proof else None,
+                    -(change.sequence or change.position),
+                    ref.vault_id,
+                    ref.record_id,
+                ),
+            )
         if retained:
             self._db.execute(
                 """UPDATE private_vault_live_history SET retained=1 WHERE vault_id=? AND route_id=?
@@ -925,7 +954,7 @@ class SQLiteVaultStore:
             )
 
     def _append_history(
-        self, record: SealedRecord, change: CaptureHistoryChange, *, now: int, author: AuthorWritePermit
+        self, record: SealedRecord, change: CaptureHistoryChange, *, now: int, author: AuthorWritePermit, job=None
     ) -> bool:
         ref = record.ref
         with self._write():
@@ -937,7 +966,20 @@ class SQLiteVaultStore:
             inserted = self._insert_record(record, state.owner_id, tag, now=now)
             if inserted:
                 self._publish_history(record, change, tag)
+                if job is not None:
+                    if job.parent != ref or job.valid_until > change.context_until:
+                        raise ValueError("Invalid pending attachment binding")
+                    self._db.execute(
+                        """INSERT INTO private_vault_media_retries
+                        (vault_id,parent_id,child_id,due_at,valid_until,attempts,descriptor)
+                        VALUES (?,?,?,?,?,0,?)""",
+                        (*job.key, now, job.valid_until, job.descriptor),
+                    )
             return inserted
+
+    def media_bytes(self, vault_id: str) -> int:
+        row = self._db.execute("SELECT bytes FROM private_vault_media_usage WHERE vault_id=?", (vault_id,)).fetchone()
+        return row[0] if row else 0
 
     def _append_capture(
         self,
@@ -965,10 +1007,7 @@ class SQLiteVaultStore:
             author_tag = self._record_author(ref, state, author, now=now)
             if self._stored_capture(ref, state, now=now, author_tag=author_tag) is not None:
                 raise RecordConflict("Private capture already exists")
-            used = self._db.execute(
-                "SELECT coalesce(sum(ciphertext_size), 0) FROM private_vault_attachments WHERE vault_id=?",
-                (ref.vault_id,),
-            ).fetchone()[0]
+            used = self.media_bytes(ref.vault_id)
             if used + child.receipt.size > quota_bytes:
                 raise VaultAccessDenied("Private capture exceeds the ciphertext quota")
             if history is not None:
@@ -1097,6 +1136,9 @@ class SQLiteVaultStore:
             if self._db.execute("SELECT 1 FROM private_vault_erasure_applied LIMIT 1").fetchone():
                 raise VaultAccessDenied("Use the managed private vault expiry authority")
             self._purge_challenges(now)
+            from prototypes.private_vault.timeline_index import before_attachment_erasure
+
+            before_attachment_erasure(self._db, expires_through=now)
             self._db.execute("DELETE FROM private_vault_attachments WHERE expires_at<=?", (now,))
             return self._db.execute(
                 """DELETE FROM private_vault_records_v2 AS r WHERE expires_at<=? OR EXISTS (
@@ -1122,13 +1164,58 @@ class PairedVaultWrites:
         """Read an authorized immutable receipt, not a verification of the bytes."""
         return self._store._capture_attachment(ref, now=now, author=author)
 
+    def proof(self, ref: RecordRef, *, now: int) -> bytes | None:
+        row = self._store._db.execute(
+            "SELECT proof FROM private_vault_page_order WHERE vault_id=? AND record_id=? AND proof_until>?",
+            (ref.vault_id, ref.record_id, now),
+        ).fetchone()
+        return row[0] if row else None
+
+    def advance_proof(self, ref: RecordRef, previous: bytes, next_proof: bytes) -> bool:
+        with self._store._write():
+            return bool(
+                self._store._db.execute(
+                    "UPDATE private_vault_page_order SET proof=? WHERE vault_id=? AND record_id=? AND proof=?",
+                    (next_proof, ref.vault_id, ref.record_id, previous),
+                ).rowcount
+            )
+
+    def forget_proofs(self, *, owner: int | None = None, author: int | None = None) -> None:
+        db = self._store._db
+        with self._store._write():
+            if author is not None:
+                for vault, tag in self._store._authors.exclusion(author).targets:
+                    db.execute(
+                        """UPDATE private_vault_page_order SET proof=NULL,proof_until=NULL
+                        WHERE vault_id=? AND record_id IN
+                        (SELECT record_id FROM private_vault_records_v2 WHERE vault_id=? AND author_tag=?)""",
+                        (vault, vault, tag),
+                    )
+                    db.execute(
+                        """UPDATE private_vault_media_retries SET descriptor=NULL WHERE vault_id=? AND descriptor IS NOT NULL
+                        AND parent_id IN (SELECT record_id FROM private_vault_records_v2 WHERE vault_id=? AND author_tag=?)""",
+                        (vault, vault, tag),
+                    )
+            elif owner is not None:
+                db.execute(
+                    """UPDATE private_vault_page_order SET proof=NULL,proof_until=NULL
+                    WHERE vault_id=(SELECT vault_id FROM private_vaults WHERE owner_id=?) AND proof IS NOT NULL""",
+                    (owner,),
+                )
+
+                db.execute(
+                    """UPDATE private_vault_media_retries SET descriptor=NULL WHERE descriptor IS NOT NULL
+                       AND vault_id=(SELECT vault_id FROM private_vaults WHERE owner_id=?)""",
+                    (owner,),
+                )
+
     def history_head(self, ref: RecordRef, route_id: str, *, now: int) -> CaptureHistoryHead | None:
         return self._store._history_head(ref, route_id, now=now)
 
     def append_history(
-        self, record: SealedRecord, change: CaptureHistoryChange, *, now: int, author: AuthorWritePermit
+        self, record: SealedRecord, change: CaptureHistoryChange, *, now: int, author: AuthorWritePermit, job=None
     ) -> bool:
-        return self._store._append_history(record, change, now=now, author=author)
+        return self._store._append_history(record, change, now=now, author=author, job=job)
 
     def check_hidden_media_room(
         self,

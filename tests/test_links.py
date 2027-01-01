@@ -135,6 +135,79 @@ class NormalizeUrlTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertEqual(normalize_url(url).platform, platform)
 
+    def test_recorded_rutube_and_twitch_links_are_canonical_without_access_parameters(self):
+        identity = "abcdef0123456789abcdef0123456789"
+        cases = (
+            (
+                f"http://www.rutube.ru/video/{identity.upper()}?token=fake#fragment",
+                "Rutube",
+                f"https://rutube.ru/video/{identity}/",
+                identity,
+            ),
+            (
+                f"https://rutube.ru/shorts/{identity}/?utm_source=sample",
+                "Rutube",
+                f"https://rutube.ru/shorts/{identity}/",
+                identity,
+            ),
+            (
+                "https://m.twitch.tv/videos/123456789?t=5m&token=fake#fragment",
+                "Twitch",
+                "https://www.twitch.tv/videos/123456789",
+                "123456789",
+            ),
+            (
+                "https://www.twitch.tv/sample_user/clip/SyntheticClip-Ab_12?tt_content=sample",
+                "Twitch",
+                "https://clips.twitch.tv/SyntheticClip-Ab_12",
+                "SyntheticClip-Ab_12",
+            ),
+            (
+                "https://clips.twitch.tv/SyntheticClip-Ab_12/",
+                "Twitch",
+                "https://clips.twitch.tv/SyntheticClip-Ab_12",
+                "SyntheticClip-Ab_12",
+            ),
+        )
+        for raw, platform, canonical, publication in cases:
+            with self.subTest(raw=raw):
+                link = normalize_url(raw)
+                self.assertEqual((link.platform, link.url, link.publication_id), (platform, canonical, publication))
+                self.assertFalse(link.is_short)
+                self.assertFalse(link.is_live)
+                self.assertEqual(link.cache_key, normalize_url(canonical).cache_key)
+
+    def test_recorded_routes_reject_channels_livestreams_playlists_and_nonpublication_paths(self):
+        identity = "abcdef0123456789abcdef0123456789"
+        cases = (
+            "https://rutube.ru/channel/1234/",
+            "https://rutube.ru/live/1234/",
+            "https://rutube.ru/playlist/1234/",
+            "https://rutube.ru/video/not-a-publication/",
+            f"https://rutube.ru/video/{identity}/more",
+            f"https://rutube.ru.invalid/video/{identity}/",
+            "https://www.twitch.tv/sample_user",
+            "https://www.twitch.tv/sample_user/live",
+            "https://www.twitch.tv/sample_user/videos",
+            "https://www.twitch.tv/collections/Example",
+            "https://www.twitch.tv/videos/0",
+            "https://www.twitch.tv/videos/0001",
+            "https://www.twitch.tv/videos/123456789012345678901",
+            "https://www.twitch.tv/videos/123/more",
+            "https://clips.twitch.tv/embed?clip=SyntheticClip",
+            "https://clips.twitch.tv/Create",
+            "https://www.twitch.tv/sample_user/clip/embed",
+            "https://www.twitch.tv/sample_user/clip/SyntheticClip/more",
+            "https://clips.twitch.tv/" + "a" * 129,
+            "https://clips.twitch.tv.invalid/SyntheticClip",
+            "https://clips.twitch.tv/Synthetic%2FClip",
+            "https://name:password@www.twitch.tv/videos/123",
+            "https://www.twitch.tv:444/videos/123",
+        )
+        for url in cases:
+            with self.subTest(url=url), self.assertRaises(LinkError):
+                normalize_url(url)
+
     def test_unsafe_and_unsupported_urls_are_rejected(self):
         cases = [
             "file:///etc/passwd",

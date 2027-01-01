@@ -1,0 +1,56 @@
+[Unit]
+Description=ThreadDock public video render node
+StartLimitIntervalSec=0
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/threaddock-node/ssh_config
+ConditionPathExists=/dev/nvidia0
+
+[Service]
+Type=simple
+User=threaddock-render
+Group=threaddock-render
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/threaddock-node/current/node.py --connect
+Restart=always
+RestartSec=2s
+TimeoutStopSec=8s
+UMask=0077
+Nice=15
+CPUWeight=10
+CPUQuota=300%
+IOWeight=10
+MemoryMax=2304M
+MemorySwapMax=0
+TasksMax=128
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateIPC=yes
+# Read-only/masked children of /proc prevent an unprivileged user namespace
+# from mounting its own procfs. Keep the outer proc mount unmasked; the jobs
+# get a fresh procfs inside a private PID namespace. The service is non-root
+# with an empty capability set. Preserve non-proc kernel protections here.
+ProtectKernelTunables=no
+ProtectKernelModules=yes
+ProtectKernelLogs=no
+ProtectControlGroups=yes
+ReadOnlyPaths=/sys
+SystemCallFilter=~syslog:EPERM
+# systemd 263 blocks openat2 with this filter; bubblewrap 0.13 uses it
+# for safe bind source resolution. NoNewPrivileges, nosuid scratch and the
+# empty capability set still prevent privilege elevation.
+RestrictSUIDSGID=no
+LockPersonality=yes
+DevicePolicy=closed
+DeviceAllow=/dev/nvidia0 rw
+DeviceAllow=/dev/nvidiactl rw
+DeviceAllow=/dev/nvidia-uvm rw
+LimitCORE=0
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+InaccessiblePaths=-/opt/threaddock -/var/backups -/run/credentials -/run/user -/run/docker.sock -/run/podman -/run/containerd -/var/lib/docker -/var/lib/containers -/dev/kmsg
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,size=1280M,mode=1777
+
+[Install]
+WantedBy=multi-user.target

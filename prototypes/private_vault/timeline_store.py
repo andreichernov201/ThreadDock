@@ -169,6 +169,84 @@ class SQLiteCiphertextHistory:
         with self._snapshot():
             return self._managed_scope(owner_id, erasure)
 
+    def available_attachments(self, scope, parent_ids, *, now, erasure_scope):
+        if not parent_ids:
+            return []
+        slots = ",".join("?" for _ in parent_ids)
+        with self._snapshot():
+            if self._managed_scope(scope.owner_id, erasure_scope.head) != scope:
+                raise VaultAccessDenied("Private attachment view changed")
+            rows = self._db.execute(
+                f"""SELECT a.parent_id,a.record_id,a.expires_at,a.consent_epoch,
+                r.expires_at AS parent_expiry,r.author_tag,h.route_id
+                FROM private_vault_attachments a
+                JOIN private_vault_records_v2 r ON (r.vault_id,r.record_id)=(a.vault_id,a.parent_id)
+                JOIN private_vault_ordinary_captures c ON (c.vault_id,c.record_id)=(a.vault_id,a.record_id)
+                LEFT JOIN private_vault_live_history h ON (h.vault_id,h.record_id)=(r.vault_id,r.record_id)
+                WHERE a.vault_id=? AND a.parent_id IN ({slots})
+                  AND a.key_epoch=r.key_epoch AND a.consent_epoch=r.consent_epoch AND a.key_epoch=?
+                  AND a.recipient_fingerprint=? AND r.recipient_fingerprint=?
+                  AND (a.expires_at IS NULL OR a.expires_at>?) AND (r.expires_at IS NULL OR r.expires_at>?)
+                  AND (h.retained IS NULL OR h.retained=1) AND r.author_tag IS NOT NULL""",
+                (
+                    scope.vault_id,
+                    *parent_ids,
+                    scope.key_epoch,
+                    scope.attachment_fingerprint,
+                    scope.fingerprint,
+                    now,
+                    now,
+                ),
+            )
+            result = []
+            for row in rows:
+                erasure_scope.require_row(
+                    row["author_tag"], row["parent_expiry"], row["consent_epoch"], row["parent_id"], row["route_id"]
+                )
+                erasure_scope.require_row(
+                    row["author_tag"],
+                    row["expires_at"],
+                    row["consent_epoch"],
+                    row["record_id"],
+                    row["route_id"],
+                    kind="attachment",
+                )
+                result.append([row["parent_id"], row["record_id"]])
+            return result
+
+    def publish_thumbnail(self, selection, ciphertext, quota):
+        from archive.private_thumbnail import MAX_SEALED
+
+        if not (
+            isinstance(ciphertext, bytes)
+            and HPKE_OVERHEAD < len(ciphertext) <= MAX_SEALED
+            and ciphertext.startswith(HPKE_MAGIC)
+        ):
+            raise VaultAccessDenied("Invalid private thumbnail")
+        with self._vault._write():
+            if self.thumbnail(selection) is not None:
+                return
+            if self._vault.media_bytes(selection.parent.vault_id) + len(ciphertext) > quota:
+                raise VaultAccessDenied("Private thumbnail quota reached")
+            self._db.execute(
+                "INSERT INTO private_vault_media_thumbs VALUES(?,?,?)",
+                (selection.parent.vault_id, selection.attachment.record_id, ciphertext),
+            )
+            self._db.execute(
+                """UPDATE private_vault_live_history SET ciphertext_bytes=ciphertext_bytes+?
+                WHERE (vault_id,record_id)=(?,?)""",
+                (len(ciphertext), selection.parent.vault_id, selection.parent.record_id),
+            )
+
+    def thumbnail(self, selection: AttachmentSelection) -> bytes | None:
+        row = self._db.execute(
+            """SELECT t.ciphertext FROM private_vault_media_thumbs t
+            JOIN private_vault_attachments a ON (a.vault_id,a.record_id)=(t.vault_id,t.child_id)
+            WHERE t.vault_id=? AND t.child_id=? AND a.parent_id=?""",
+            (selection.parent.vault_id, selection.attachment.record_id, selection.parent.record_id),
+        ).fetchone()
+        return row[0] if row is not None else None
+
     def attachment(
         self, owner_id: int, selection: AttachmentSelection, *, now: int, erasure_scope: ReadErasureScope
     ) -> AttachmentReadPermit:
@@ -244,6 +322,17 @@ class SQLiteCiphertextHistory:
                 raise VaultAccessDenied("Invalid managed private timeline selection")
             return self._records(scope, after=after, limit=limit, now=now, erasure_scope=erasure_scope)
 
+    def delta_bounds(self, scope, mode, base, target, *, now):
+        from prototypes.private_vault.timeline_index import delta_bounds
+
+        return delta_bounds(self._db, scope.owner_id, mode, now, base, target, scope.vault_id)
+
+    def delta_managed(self, scope, bounds, *, after, limit, now, erasure_scope):
+        with self._snapshot():
+            if self._managed_scope(scope.owner_id, erasure_scope.head) != scope:
+                raise VaultAccessDenied("Invalid private delta selection")
+            return self._records(scope, after=after, limit=limit, now=now, erasure_scope=erasure_scope, delta=bounds)
+
     def _records(
         self,
         scope: PairedHpkeReadScope,
@@ -252,30 +341,49 @@ class SQLiteCiphertextHistory:
         limit: int,
         now: int,
         erasure_scope: ReadErasureScope | None = None,
+        delta: tuple[int, int] | None = None,
     ) -> tuple[SealedRecord, ...]:
         maximum = ACCOUNT_PAGE_RECORDS if erasure_scope is not None else PAGE_RECORDS
         if (after and not OPAQUE_ID.fullmatch(after)) or not 1 <= limit <= maximum:
             raise VaultAccessDenied("Invalid private timeline selection")
+        # Seek the covering time index first. Joining the whole ciphertext table
+        # and sorting all retained history would make every page cost O(history).
+        if delta is not None:
+            stream = """(SELECT DISTINCT record_id FROM temp.td_delta_rows
+                       WHERE vault_id=? AND seq>? AND seq<=? AND record_id>?) d
+                CROSS JOIN private_vault_page_order o ON o.record_id=d.record_id
+                CROSS JOIN private_vault_records_v2 r ON (r.vault_id,r.record_id)=(o.vault_id,o.record_id)"""
+            order = "o.record_id"
+            where, parameters = "o.vault_id=? AND o.visible=1", [scope.vault_id, *delta, after, scope.vault_id]
+        elif erasure_scope is not None:
+            stream = """private_vault_page_order o INDEXED BY private_vault_page_seek
+                CROSS JOIN private_vault_records_v2 r ON (r.vault_id,r.record_id)=(o.vault_id,o.record_id)"""
+            order = "o.event_key,o.sequence_key,o.record_id"
+            where, parameters = "o.vault_id=? AND o.visible=1", [scope.vault_id]
+            if after:
+                anchor = self._db.execute(
+                    """SELECT event_key,sequence_key FROM private_vault_page_order
+                    WHERE vault_id=? AND record_id=? AND visible=1""",
+                    (scope.vault_id, after),
+                ).fetchone()
+                if anchor is None:
+                    raise VaultAccessDenied("Timeline cursor no longer available")
+                where += " AND (o.event_key,o.sequence_key,o.record_id)>(?,?,?)"
+                parameters.extend((*anchor, after))
+        else:
+            stream, order = "private_vault_records_v2 r", "r.record_id"
+            where, parameters = (
+                "r.vault_id=? AND r.record_id>? AND (h.retained IS NULL OR h.retained=1)",
+                [scope.vault_id, after],
+            )
         rows = self._db.execute(
-            """SELECT r.record_id,r.consent_epoch,r.expires_at,r.author_tag,h.route_id,
-                      CASE WHEN length(r.ciphertext)<=? THEN r.ciphertext END AS ciphertext
-               FROM private_vault_records_v2 r JOIN private_vaults v ON v.vault_id=r.vault_id
-               LEFT JOIN private_vault_live_history h ON (h.vault_id,h.record_id)=(r.vault_id,r.record_id)
-               WHERE v.owner_id=? AND r.vault_id=? AND v.key_epoch=r.key_epoch AND r.key_epoch=?
-               AND r.recipient_fingerprint=? AND r.record_id>? AND r.author_tag IS NOT NULL
-               AND (r.expires_at IS NULL OR r.expires_at>?)
-               AND (h.retained IS NULL OR h.retained=1)
-               ORDER BY r.record_id LIMIT ?""",
-            (
-                MAX_RECORD_BYTES + HPKE_OVERHEAD,
-                scope.owner_id,
-                scope.vault_id,
-                scope.key_epoch,
-                scope.fingerprint,
-                after,
-                now,
-                limit + 1,
-            ),
+            f"""SELECT r.record_id,r.consent_epoch,r.expires_at,r.author_tag,h.route_id,
+                       CASE WHEN length(r.ciphertext)<=? THEN r.ciphertext END AS ciphertext
+                FROM {stream} LEFT JOIN private_vault_live_history h
+                ON (h.vault_id,h.record_id)=(r.vault_id,r.record_id)
+                WHERE {where} AND (h.retained IS NULL OR h.retained=1) AND r.key_epoch=? AND r.recipient_fingerprint=? AND r.author_tag IS NOT NULL
+                AND (r.expires_at IS NULL OR r.expires_at>?) ORDER BY {order} LIMIT ?""",
+            (MAX_RECORD_BYTES + HPKE_OVERHEAD, *parameters, scope.key_epoch, scope.fingerprint, now, limit + 1),
         )
         records = []
         encoded_size = 0

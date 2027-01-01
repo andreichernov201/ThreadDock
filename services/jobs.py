@@ -24,6 +24,8 @@ from core.errors import MediaError, MissingAsset
 from core.logging import log_context
 from core.models import Job, RenderOptions
 from services.access import job_origin_permitted
+from services.apify_fallback import FALLBACK_PREFIX
+from services.apify_requests import apify_link
 from services.cookies import job_permitted
 from services.delivery import TelegramDelivery
 from services.links import LinkError, normalize_url
@@ -32,6 +34,7 @@ from services.media_ipc import media_budget
 from services.phase_metrics import KEY, PhaseMetrics
 from services.pipeline import KeyedLocks, MediaPipeline
 from services.ports import JobQueueStore, JobState
+from services.publication_manifest import PublicationManifest, incomplete_album
 
 logger = logging.getLogger(__name__)
 
@@ -112,9 +115,17 @@ class JobQueue:
     async def _worker(self) -> None:
         while not self.stopping.is_set():
             self.changed.clear()
-            job = self.database.claim(parallel=True)
+            # A small protected tmpfs cannot pin multiple lookahead generations
+            # while the oldest item is waiting for a source cooldown.
+            parallel = self.settings.storage_mode != "sqlcipher" or self.settings.media_disk_spool is not None
+            if not parallel and len(self.prepared) >= self.settings.workers:
+                # The send workers already have their next generation. Do not
+                # fill protected tmpfs with work waiting for slow Telegram sends.
+                await self._wait_for_work()
+                continue
+            job = self.database.claim(parallel=parallel)
             if job is None:
-                await self._wait_for_work(self.database.retry_poll_interval())
+                await self._wait_for_work(self.database.retry_poll_interval(parallel=parallel))
                 continue
             task = asyncio.create_task(self._process(job, prepare_only=True))
             self.processing[job.id] = task
@@ -245,7 +256,14 @@ class JobQueue:
             return T.text("DOWNLOAD_INSTAGRAM_DIRECT_LINK")
         if retryable:
             return T.text("DOWNLOAD_TRY_LATER")
-        if code in {"unavailable", "authentication", "source_blocked", "source_http", "photo_metadata_missing"}:
+        if code in {
+            "unavailable",
+            "authentication",
+            "source_blocked",
+            "source_http",
+            "source_not_found",
+            "photo_metadata_missing",
+        }:
             return T.text("DOWNLOAD_UNAVAILABLE")
         return T.text("DOWNLOAD_FAILED")
 
@@ -282,7 +300,10 @@ class JobQueue:
                     or not self.delivery.permitted(job.destination)
                 ):
                     raise MediaError(T.text("SERVICES_JOBS_CHAT_DISABLED"), code="permission_revoked")
+                manifest = self._source_manifest(job)
                 bundle = bundle or self.delivery.cached(job)
+                if bundle is not None and manifest is not None and not manifest.matches(bundle):
+                    bundle = None
                 if prepare_only:
                     self.metrics.counts["prepared"] += 1
                     self.metrics.counts["telegram_hits"] += int(bool(bundle))
@@ -290,7 +311,7 @@ class JobQueue:
                 logger.info("download_start cache=%s progress=%s", "telegram" if bundle else "miss", job.progress)
                 if bundle is None:
                     stage = "download"
-                    bundle = await self._fetch(job)
+                    bundle = await self._fetch(job, manifest=manifest)
                 if self._active_job(job.id)["status"] == "cancelled":
                     return
                 if not job_origin_permitted(self.settings, self.database, job):
@@ -312,7 +333,7 @@ class JobQueue:
                         self.database.delete_cache(job.cache_key)
                         self.database.status(job.id, "queued", "cache_miss")
                         return
-                    bundle = await self._fetch(job, force=True)
+                    bundle = await self._fetch(job, force=True, manifest=manifest)
                     row = self._active_job(job.id)
                     with self.pipeline.using(bundle):
                         await self.delivery.deliver(replace(job, progress=row["progress"]), bundle)
@@ -423,8 +444,24 @@ class JobQueue:
                     if row and row["status"] == "cancelled":
                         task.cancel()
 
-    async def _fetch(self, job: Job, *, force=False):
+    def _source_manifest(self, job: Job) -> PublicationManifest | None:
+        row = self._active_job(job.id)
+        recorded = row["source_manifest"]
+        if not recorded and not (row["request_key"].startswith(("apify:", "instagram:")) and apify_link(job.url)):
+            return None
+
+        def persist(kinds, identity):
+            if not self.database.bind_source_manifest(job.id, kinds, identity):
+                raise incomplete_album()
+
+        return PublicationManifest(
+            tuple(recorded.split(",")) if recorded else (), persist, identity=row["source_identity"]
+        )
+
+    async def _fetch(self, job: Job, *, force=False, manifest=None):
         options = {"force": True} if force else {}
+        if manifest is not None:
+            options["source_manifest"] = manifest
         if job.cache_scope.apify:
             options["allow_apify_source"] = (
                 not force and job.attempts == 1 and self._active_job(job.id)["request_key"].startswith("apify:")
@@ -436,6 +473,16 @@ class JobQueue:
             and self._active_job(job.id)["request_key"].startswith("instagram:")
         ):
             options["requester"] = job.destination.requester_id
+        if (
+            getattr(self.settings, "apify_enabled", False)
+            and not force
+            and job.attempts == 1
+            and job.mode != "audio"
+            and not job.cache_scope.cookie_profile
+            and not job.cache_scope.apify
+            and self._active_job(job.id)["request_key"].startswith(FALLBACK_PREFIX)
+        ):
+            options["allow_video_fallback"] = True
         if job.mode == "audio":
             options["audio"] = True
         if job.render != RenderOptions():
@@ -445,6 +492,8 @@ class JobQueue:
         try:
             with self.prepare_activity(job):
                 bundle = await self.pipeline.fetch(job.url, scope=job.cache_scope, **options)
+                if manifest is not None:
+                    manifest.check(bundle)
             outcome = "ok"
             return bundle
         except asyncio.CancelledError:
@@ -459,10 +508,12 @@ class JobQueue:
 
     async def _expire(self, job: Job, bundle=None, *, defer: bool = False) -> None:
         row = self._active_job(job.id)
-        pieces = (len(bundle.items(job.mode)) + 9) // 10 if bundle else 0
-        if pieces and row["progress"] >= pieces:
-            # All media has accepted receipts; an optional keyboard edit timed out.
-            self._complete(job, bundle)
+        if self.database.delivery_confirmed(job.id):
+            # The optional controls may have timed out after all Telegram receipts.
+            if bundle is not None:
+                self._complete(job, bundle)
+            else:
+                self.database.complete_job(job.id)
             return
         if row["status"] == "sending":
             # A cancelled upload may already have been accepted by Telegram.
@@ -487,6 +538,13 @@ class JobQueue:
             return
         if not self.delivery.permitted(job.destination) or not self.database.business_notify(job.id):
             return
+        row = self._active_job(job.id)
+        if 0 < row["progress"] < row["delivery_pieces"]:
+            message = (
+                T.text("SERVICES_JOBS_PARTIAL").format(sent=row["progress"], total=row["delivery_pieces"])
+                + " "
+                + message
+            )
         markup = None
         if retry:
             markup = InlineKeyboardMarkup(

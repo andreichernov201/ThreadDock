@@ -214,7 +214,7 @@ class InlineSelectionTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         media = bot.edit_message_media.await_args.kwargs["media"]
         self.assertEqual((media.type, media.media), ("photo", "large"))
         database.save_file_id.assert_called_once_with(
-            123, CONTEXT.cache_key(link.cache_key), "photo.jpg", "photo", "large"
+            123, CONTEXT.cache_key(link.cache_key), "photo.jpg", "photo", "large", generation=root.name
         )
 
     async def test_cold_mixed_album_keeps_order_across_cache_and_new_uploads(self):
@@ -222,7 +222,9 @@ class InlineSelectionTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         settings = SimpleNamespace(inline_cache_chat_id=-100123, request_timeout=5, max_upload_bytes=1000)
         database = Mock()
         database.get_delivery_cache.return_value = None
-        database.file_id.side_effect = lambda _, key, filename, kind: "cached-video" if kind == "video" else None
+        database.file_id.side_effect = lambda _, key, filename, kind, *, generation: (
+            "cached-video" if kind == "video" else None
+        )
         bot = SimpleNamespace(
             id=123,
             send_media_group=AsyncMock(
@@ -476,7 +478,7 @@ class InlineVideosTests(unittest.TestCase):
             audio = Asset("track.mp3", "audio")
             bundle = MediaBundle(Path(directory), link.url, link.platform, "Test", None, audio=audio, media=(document,))
             self.database.get_delivery_cache.return_value = bundle
-            self.database.file_id.side_effect = lambda _, key, filename, kind: filename
+            self.database.file_id.side_effect = lambda _, key, filename, kind, *, generation: filename
             video_mode = self.inline.result(link, CONTEXT)
             audio_mode = self.inline.result(link, CONTEXT, "audio")
         self.assertEqual(video_mode.document_file_id, "file.pdf")

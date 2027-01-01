@@ -1,4 +1,4 @@
-import { postVaultJSON } from "./vault_http.mjs";
+import { postVaultJSON, postVaultJSONAfterAdmission } from "./vault_http.mjs";
 
 const prefix = "/api/private-vault/v2";
 export const PAIRED_PROTOCOL = "threaddock.private-vault.enrollment.paired.v1";
@@ -6,7 +6,8 @@ export const PAIRED_PROTOCOL = "threaddock.private-vault.enrollment.paired.v1";
 export function pairedHttp(session) {
   const current = { ...session };
   async function send(path, fields, signal) {
-    const data = await postVaultJSON(prefix + path, {
+    const post = path === "/status" ? postVaultJSONAfterAdmission : postVaultJSON;
+    const data = await post(prefix + path, {
       session: current,
       data: { protocol: PAIRED_PROTOCOL, init_data: current.init_data, ...fields },
       signal,

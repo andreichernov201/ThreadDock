@@ -347,8 +347,7 @@ def create_web_app(
         user = validate_init_data(body.get("init_data", ""), service.settings.token, max_age=config.init_data_ttl)
         ttl = config.session_ttl
         if runtime is not None:
-            # Account sessions must not outlive the signed Telegram assertion,
-            # even on /unlock or /lock where the assertion is not retransmitted.
+            # Login always requires fresh initData. Only authenticated activity can renew it.
             try:
                 identity = verify_telegram_identity(body["init_data"], bot_id=service.bot.id)
             except TelegramIdentityError:
@@ -382,6 +381,7 @@ def create_web_app(
         if runtime is not None:
             result["language"] = T.normalize_language(user.get("language_code") or owner["language"])
             result["auto_lock"] = owner["auto_lock"]
+            vault_access.bind_launch(token, user["id"], body["init_data"], int(time.time() + config.session_ttl))
         elif body.get("include_session") is True:
             result["session"] = session_payload(owner, result["locked"])
         return web.json_response(result)
@@ -953,6 +953,9 @@ def create_web_app(
         from archive.private_vault_owner_erasure_http import private_vault_clear_routes
 
         app.add_routes(private_vault_clear_routes(vault_access, runtime.clear))
+        from archive.private_vault_record_erasure_http import private_vault_attachment_erasure_routes
+
+        app.add_routes(private_vault_attachment_erasure_routes(vault_access, runtime.clear))
         from archive.account_actions import routes as action_routes
         from archive.account_privacy import privacy_routes
 
@@ -988,6 +991,28 @@ def create_web_app(
                 request, protocol="threaddock.account.pin.v1", fields={"current_pin", "new_pin"}
             )
             return await update_pin(request, body, actor)
+
+        @routes.post("/api/private-vault/v2/activity")
+        async def account_activity(request):
+            actor, _, _ = await vault_access.authorize(request, protocol="threaddock.account.activity.v1", fields=set())
+            now = vault_access.recheck(request, actor)
+            session = request["session"]
+            owner = request["owner"]
+            deadline = session["expires_at"]
+            if request["launch_deadline"]:
+                deadline = min(request["launch_deadline"], now + TELEGRAM_IDENTITY_MAX_AGE)
+            with repository.db:
+                repository.db.execute(
+                    "UPDATE archive_sessions SET unlocked_until=?,expires_at=? WHERE token_hash=? AND owner_id=?",
+                    (min(deadline, now + owner["auto_lock"]), deadline, session["token_hash"], actor.owner_id),
+                )
+            from archive import account_actions
+            from prototypes.private_vault.timeline_index import account_revision
+
+            mode = account_actions.timeline_mode(repository.db, actor.owner_id)
+            return web.json_response(
+                {"expires": int(deadline), **account_revision(runtime.db, actor.owner_id, mode, now)}
+            )
 
         @routes.post("/api/private-vault/v2/account")
         async def account(request):

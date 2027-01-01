@@ -41,7 +41,7 @@ from prototypes.private_vault.record_erasure import (
     OWNER_RECORD_ERASURE,
     OwnerRecordErasure,
     apply_record_erasure,
-    resolve_records,
+    resolve_selection,
 )
 
 FORMAT = "threaddock.private-vault.erasure-intent.v1"
@@ -674,7 +674,7 @@ class SQLiteErasureWitness:
                 ):
                     raise ErasureAuthorityError("The confirmed vault no longer belongs to this owner and generation")
                 if selected := intent.owner_records:
-                    if resolve_records(source, selected.scope, selected.requested) != selected:
+                    if resolve_selection(source, selected) != selected:
                         raise ErasureAuthorityError("The confirmed private erasure selection has changed")
                 reservation.install(source)
             sync_directory(self.archive_root)
@@ -939,6 +939,9 @@ class SQLiteErasureWitness:
                     if intent.kind == "expiry-through":
                         if intent.effective_at < state.head.expiry_through:
                             raise ErasureAuthorityError("The expiry cutoff cannot move backward")
+                        from prototypes.private_vault.timeline_index import before_attachment_erasure
+
+                        before_attachment_erasure(source, expires_through=intent.effective_at)
                         source.execute(
                             "DELETE FROM private_vault_attachments WHERE expires_at<=?", (intent.effective_at,)
                         )

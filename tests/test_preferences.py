@@ -63,7 +63,7 @@ class PreferenceTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         destination = await self.app.destination(incoming(business="conn"))
         self.app.submit(destination, "https://youtu.be/abc")
         job = self.database.claim()
-        self.assertEqual(job.render, RenderOptions(5, 10))
+        self.assertEqual(job.render, RenderOptions(5, 10, slideshow=False))
         self.assertEqual(job.mode, "album")
         self.assertEqual(self.database.preferences("user", 20)["photo_seconds"], 3)
         self.assertEqual(self.database.preferences("group", -123)["live_limit"], 0)
@@ -72,7 +72,7 @@ class PreferenceTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job.render.photo_seconds, 5)
         self.database.complete_job(job.id)
         self.database.request_media(job.id, "photos", 100)
-        self.assertEqual(self.database.claim().render, RenderOptions(5, 10))
+        self.assertEqual(self.database.claim().render, RenderOptions(5, 10, slideshow=False))
 
     async def test_business_always_accepts_both_sides_and_keeps_incoming_window(self):
         self.database.save_connection("conn", 99, True, True)

@@ -17,10 +17,10 @@ class HiddenContextFull(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class HiddenContextBudget:
-    per_vault_objects: int = 1024
-    per_vault_bytes: int = 64 * MIB
-    all_vaults_objects: int = 8192
-    all_vaults_bytes: int = 256 * MIB
+    per_vault_objects: int = 8192
+    per_vault_bytes: int = 256 * MIB
+    all_vaults_objects: int = 32768
+    all_vaults_bytes: int = 1024 * MIB
 
     def __post_init__(self) -> None:
         if (
@@ -53,6 +53,8 @@ class CaptureHistoryChange:
     kind: HistoryKind
     previous: CaptureHistoryHead | None
     retain_initial: bool = False
+    proof: bytes | None = field(default=None, repr=False)
+    sequence: int | None = None
 
     @property
     def position(self) -> int:
@@ -64,7 +66,12 @@ class CaptureHistoryChange:
             or not OPAQUE_ID.fullmatch(self.route_id)
             or not all(positive_integer(n) for n in (self.sent_at, self.changed_at, self.context_until))
             or not self.sent_at <= self.changed_at
-            or not self.sent_at < self.context_until <= self.sent_at + CONTEXT_SECONDS
+            or self.context_until <= self.sent_at
+            or (self.kind == "initial" and self.context_until > self.sent_at + CONTEXT_SECONDS)
+            or (
+                (self.kind == "deleted" or self.retain_initial)
+                and self.context_until > self.changed_at + CONTEXT_SECONDS
+            )
             or self.kind not in ("initial", "edit", "deleted")
             or not 1 <= self.position <= MAX_HISTORY_POSITION
         ):

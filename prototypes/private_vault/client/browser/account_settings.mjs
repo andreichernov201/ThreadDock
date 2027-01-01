@@ -1,5 +1,5 @@
 import { catalogs } from "../archive_texts.js";
-import { postVaultJSON, VaultHTTPError } from "../vault_http.mjs";
+import { postVaultJSON, postVaultJSONAfterAdmission, VaultHTTPError } from "../vault_http.mjs";
 
 function node(tag, className = "", text = "") {
   const part = document.createElement(tag);
@@ -12,13 +12,41 @@ const timeValue = (minutes) => minutes < 0 ? "" : [Math.floor(minutes / 60), min
 const minutes = (input) => input.value ? input.valueAsNumber / 60000 : -1;
 const split = (field) => field.value.split(",").map(word => word.trim()).filter(Boolean);
 
+export function initialReadingMode(locale) {
+  const c = catalogs[locale];
+  const label = node("label", "", c.VAULT_READING_MODE);
+  const select = node("select");
+  label.htmlFor = select.id = "vault-initial-mode";
+  const note = node("p", "description");
+  note.id = "vault-mode-note";
+  select.setAttribute("aria-describedby", note.id);
+  select.add(new Option(c.VAULT_STANDARD, "ordinary"));
+  select.add(new Option("Private Vault", "vault"));
+  select.onchange = () => {
+    note.textContent = select.value === "ordinary" ? c.VAULT_STANDARD_NOTE : c.VAULT_PRIVATE_NOTE;
+  };
+  select.onchange();
+  return { label, select, note };
+}
+
+export async function saveReadingMode(session, enable, confirmOrdinary, signal) {
+  const values = { mode: enable ? "ordinary" : "vault", confirmation: enable ? await confirmOrdinary() : null };
+  signal.throwIfAborted();
+  const saved = await postVaultJSONAfterAdmission("/api/private-vault/v2/actions", {
+    session, signal, data: { protocol: "threaddock.account.actions.v1", init_data: session.init_data, section: "history-mode", values },
+  });
+  signal.throwIfAborted();
+  if (saved.ordinary !== enable) throw new Error();
+}
+
 export function accountSettings({ login, locale, accessLost, confirmOrdinary, modeChanged }) {
   const fields = node("div", "vault-options-grid"), group = node("div", "vault-options-grid");
   let controller;
 
   async function send(section, values, signal) {
     const session = login().session;
-    return postVaultJSON("/api/private-vault/v2/actions", {
+    const post = section === "load" ? postVaultJSONAfterAdmission : postVaultJSON;
+    return post("/api/private-vault/v2/actions", {
       session, signal, data: { protocol: "threaddock.account.actions.v1", init_data: session.init_data, section, values },
     });
   }
@@ -30,7 +58,8 @@ export function accountSettings({ login, locale, accessLost, confirmOrdinary, mo
       const card = node("form", "panel setting-card");
       card.id = "vault-" + section;
       card.append(node("h2", "", title), node("p", "description", description));
-      const footer = node("div", "setting-footer"), submit = node("button", "button primary", c.SAVE);
+      const footer = node("div", "setting-footer"), submit = node("button", "button", c.SAVE);
+      submit.setAttribute("aria-label", `${c.SAVE}: ${title}`);
       const status = node("p", "setting-result");
       status.setAttribute("role", "status");
       footer.append(submit);
@@ -77,11 +106,11 @@ export function accountSettings({ login, locale, accessLost, confirmOrdinary, mo
     const prompt = node("dialog", "history-confirm");
     const allow = node("button", "button primary", ru ? "Включить обычный режим" : "Enable standard mode");
     const cancel = node("button", "button subtle", c.CANCEL);
-    const warning = ru
-      ? "Сервер сможет читать текст и сведения об обычных сообщениях на всех устройствах аккаунта. Копии хранятся в оперативной памяти до 15 минут. Вложения и ключи остаются в Vault."
-      : "The server can read ordinary message text and metadata across this account. Copies stay in memory for up to 15 minutes. Attachments and keys stay in Vault.";
-    prompt.append(node("h2", "", ru ? "Разрешить доступ к истории?" : "Allow history access?"),
-      node("p", "description", warning), cancel, allow);
+    const warning = c.VAULT_ACCOUNT_NOTE;
+    const promptTitle = node("h2", "", ru ? "Разрешить серверу читать историю?" : "Allow the server to read history?");
+    promptTitle.id = "history-confirm-title";
+    prompt.setAttribute("aria-labelledby", promptTitle.id);
+    prompt.append(promptTitle, node("p", "description", warning), cancel, allow);
     const result = node("p", "setting-result");
     result.setAttribute("role", "status");
     function describe(enabled) {
@@ -99,12 +128,7 @@ export function accountSettings({ login, locale, accessLost, confirmOrdinary, mo
       change.disabled = true;
       result.textContent = "";
       try {
-        const saved = await send("history-mode", {
-          mode: enable ? "ordinary" : "vault",
-          confirmation: enable ? await confirmOrdinary() : null,
-        }, signal);
-        if (signal.aborted) return;
-        if (saved.ordinary !== enable) throw new Error();
+        await saveReadingMode(login().session, enable, confirmOrdinary, signal);
         describe(enable);
         modeChanged();
       } catch (error) {
@@ -141,9 +165,9 @@ export function accountSettings({ login, locale, accessLost, confirmOrdinary, mo
       ...Object.fromEntries(toggles.map(([key, box]) => [key, box.checked])),
       quiet_start: minutes(start), quiet_end: minutes(end), timezone_name: (start.value || end.value) ? Intl.DateTimeFormat().resolvedOptions().timeZone || state.timezone_name : state.timezone_name,
     }));
-    const toggles = [["notify_enabled", c.NOTIFICATIONS], ["notify_edits", c.NOTIFY_EDITS],
+    const toggles = [["notify_enabled", c.NOTIFICATIONS], ["notify_edits", c.NOTIFY_EDITS], ["notify_comparison", c.NOTIFY_COMPARISON],
       ["notify_deletes", c.NOTIFY_DELETIONS], ["notify_keywords", c.NOTIFY_KEYWORDS],
-      ["hide_content", c.HIDE_MESSAGE_TEXT_IN_NOTIFICATIONS]].map(([key, label]) => [key, field(notices, label, "checkbox", state[key])]);
+      ["hide_content", c.HIDE_MESSAGE_TEXT_IN_NOTIFICATIONS]].map(([key, label]) => [key, field(notices, label, "checkbox", key === "notify_comparison" ? state[key] !== false : state[key])]);
     const hours = node("div", "two-fields");
     notices.footer.before(hours);
     const start = field(hours, t.start, "time", timeValue(state.quiet_start));
@@ -164,6 +188,7 @@ export function accountSettings({ login, locale, accessLost, confirmOrdinary, mo
         panel.footer.before(node("p", "description", c.VAULT_CONNECTED + value.group));
         panel.submit.className = "button subtle";
         panel.submit.textContent = t.disconnect;
+        panel.submit.setAttribute("aria-label", t.disconnect);
         return;
       }
       const picker = node("button", "button primary", c.CHOOSE_A_GROUP);
@@ -181,13 +206,14 @@ export function accountSettings({ login, locale, accessLost, confirmOrdinary, mo
         } finally { picker.disabled = false; }
       };
       const manual = node("details");
-      manual.append(node("summary", "description", t.groupId));
+      manual.append(node("summary", "description manual-group-control", ru ? "Ввести ID группы" : "Enter group ID"));
       panel.card.append(picker, panel.status, manual);
       const id = field(manual, t.groupId, "text");
       id.required = true;
       id.pattern = "-[1-9][0-9]{1,15}";
       manual.append(panel.footer);
       panel.submit.textContent = t.connect;
+      panel.submit.setAttribute("aria-label", t.connect);
       panel.submit.className = "button subtle";
     }
     renderGroup(state);

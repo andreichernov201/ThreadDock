@@ -22,6 +22,7 @@ from services.access import (
     sender_permitted,
     strict_business_owner,
 )
+from services.apify_fallback import FALLBACK_PREFIX, accepts_fallback
 from services.chat_tools.runtime import ChatTools
 from services.cookies import private_scope
 from services.delivery import TelegramDelivery
@@ -56,7 +57,7 @@ class Application:
         if settings.storage_mode == "sqlcipher":
             from archive.encrypted_blobs import EncryptedBlobs
 
-            if not isinstance(blob_store, EncryptedBlobs) or media_root != blob_store.scratch:
+            if not isinstance(blob_store, EncryptedBlobs) or blob_store.scratch != settings.storage_media_scratch:
                 raise ValueError("Encrypted storage requires a protected attachment store and scratch")
         self.settings, self.database, self.bot = settings, database, bot
         self.pipeline = MediaPipeline(settings, database, http, executor=executor, media_root=media_root)
@@ -108,8 +109,14 @@ class Application:
                 return None
             info = self.database.connection_info(identifier)
             if info is None:
-                self.connection_changed(await self.bot.get_business_connection(identifier))
-                info = self.database.connection_info(identifier)
+                current = await self.bot.get_business_connection(identifier)
+                if current.id != identifier:
+                    return None
+                info, _ = self.database.discover_connection(
+                    identifier, current.user.id, current.is_enabled, bool(current.rights and current.rights.can_reply)
+                )
+                if info is None or info["owner_id"] != current.user.id:
+                    return None
             if not info or not info["enabled"] or not info["can_reply"]:
                 return None
             owner = info["owner_id"]
@@ -161,6 +168,7 @@ class Application:
         inline_ticket: str | None = None,
         from_chat_tool: bool = False,
         instagram: bool = False,
+        apify_fallback: bool = False,
     ) -> tuple[int, list[str]]:
         if from_chat_tool:
             if direct or inline_ticket:
@@ -186,7 +194,8 @@ class Application:
             else ("user", connection["owner_id"] if connection else destination.requester_id)
         )
         prefs = self.database.preferences(scope, subject)
-        render = RenderOptions(prefs["photo_seconds"], prefs["live_limit"])
+        mode = mode or ("album" if prefs["mode"] == "photos" else "video")
+        render = RenderOptions(prefs["photo_seconds"], prefs["live_limit"], slideshow=mode not in {"photos", "album"})
         cache_scope = (
             private_scope(self.settings, destination)
             if direct
@@ -202,13 +211,26 @@ class Application:
                 continue
             if link.cache_key not in seen:
                 seen.add(link.cache_key)
+                route = prefix
+                if (
+                    (apify_fallback or inline_ticket)
+                    and not from_chat_tool
+                    and mode != "audio"
+                    and accepts_fallback(link.url)
+                ):
+                    route = FALLBACK_PREFIX
                 request_key = (
-                    f"{prefix}{destination.business_id}:{destination.chat_id}:{destination.message_id}:{link.cache_key}"
+                    f"{route}{destination.business_id}:{destination.chat_id}:{destination.message_id}:{link.cache_key}"
                 )
-                requests.append((request_key, link.url, cache_scope.media_key(render.cache_key(link.cache_key))))
+                requests.append(
+                    (
+                        request_key,
+                        link.url,
+                        cache_scope.media_key(render.cache_key(link.cache_key, platform=link.platform)),
+                    )
+                )
         if not self.accepting:
             return 0, [T.text("SERVICES_APPLICATION_RESTARTING")]
-        mode = mode or ("album" if prefs["mode"] == "photos" else "video")
         event = ""
         if connection and destination.sent_at:
             # The two Business accounts have different message IDs. Match the

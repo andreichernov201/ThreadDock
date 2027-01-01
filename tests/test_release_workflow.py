@@ -162,31 +162,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("scripts/dispatch_protected_host.sh finish", finish)
         self.assertNotIn("scripts/deploy.sh", finish)
 
-    def test_optional_cobalt_uses_the_verified_transfer_and_never_deploys_with_the_legacy_job(self):
-        workflow = WORKFLOW.read_text(encoding="utf-8")
-        cobalt = workflow.split("\n  cobalt-build:\n", 1)[1].split("\n  release:\n", 1)[0]
-        publish = workflow.split("\n  cobalt-publish:\n", 1)[1].split("\n  development:\n", 1)[0]
-        release_guard = owner_condition(workflow, "release")
-        for job in ("cobalt-build", "cobalt-publish"):
-            self.assertEqual(
-                [part.strip() for part in owner_condition(workflow, job).split("&&")],
-                [part.strip() for part in release_guard.split("&&")] + ["inputs.release_profile == 'isolated'"],
-            )
-        self.assertIn("bash scripts/check-cobalt-image.sh --export", cobalt)
-        self.assertNotRegex(cobalt, r"id-token:|packages: write|secrets\.")
-        self.assertIn("needs: [release, cobalt-build]", publish)
-        self.assertIn(
-            "!cancelled() && needs.release.result == 'success' && needs.cobalt-build.result == 'success' &&",
-            publish.split("permissions:", 1)[0],
-        )
-        self.assertLess(publish.index("sha256sum --strict --check SHA256SUMS"), publish.index("docker/login-action"))
-        self.assertLess(publish.index("docker load -i cobalt.tar"), publish.index("docker push"))
-        self.assertIn("cosign verify-attestation", publish)
-        self.assertIn('--source-digest "$GITHUB_SHA"', publish)
-        self.assertNotIn("VPS_HOST", publish)
-
     def test_push_checks_protected_images_and_never_exports_a_legacy_release_artifact(self):
-        image = WORKFLOW.read_text(encoding="utf-8").split("\n  image:\n", 1)[1].split("\n  cobalt-build:\n", 1)[0]
+        image = WORKFLOW.read_text(encoding="utf-8").split("\n  image:\n", 1)[1].split("\n  release:\n", 1)[0]
         strict = image.split("Block publication on any critical or fixable high finding", 1)[1]
         self.assertIn("github.event_name == 'push' && 'isolated'", strict)
         self.assertIn('scripts/release-trivy.sh" strict "$RELEASE_PROFILE"', strict)
@@ -199,8 +176,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_isolated_ci_promotes_only_after_read_only_selection_and_digest_validation(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
-        selector = workflow.split("\n  accept-iso-ci:\n", 1)[1].split("\n  cobalt-build:\n", 1)[0]
-        release = workflow.split("\n  release:\n", 1)[1].split("\n  cobalt-publish:\n", 1)[0]
+        selector = workflow.split("\n  accept-iso-ci:\n", 1)[1].split("\n  release:\n", 1)[0]
+        release = workflow.split("\n  release:\n", 1)[1].split("\n  development:\n", 1)[0]
         guard = condition(workflow, "release")
         modes = guard[: guard.index("github.event_name")]
         self.assertTrue(modes.startswith("!cancelled() && ("))

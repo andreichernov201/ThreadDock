@@ -2,6 +2,17 @@
 // {{0}}, {{1}}, ... are already escaped values supplied by the rendering code.
 const RU = {
   "VAULT_DATES": "Свои даты",
+  "VAULT_SETUP":
+    "Бот шифрует новые сообщения из выбранных чатов. Неизменённые сообщения хранятся до 72 часов, но не дольше выбранного срока.",
+  "VAULT_READING_MODE": "Режим чтения",
+  "VAULT_MODE_UNCONFIRMED":
+    "Архив включён. Проверьте режим чтения в настройках.",
+  "VAULT_STANDARD": "Обычный",
+  "VAULT_ACCOUNT_NOTE":
+    "Для всего аккаунта. Сервер видит текст и данные сообщений до 15 минут. Вложения и ключи остаются в Vault.",
+  "VAULT_STANDARD_NOTE":
+    "Сервер видит текст и данные сообщений до 15 минут. Настройка действует на всех устройствах.",
+  "VAULT_PRIVATE_NOTE": "История расшифровывается на устройстве.",
   "VAULT_ACTIONS": {
     "read":
       "Бот отметит новые входящие сообщения как прочитанные, если у него есть право на чтение в Telegram Business.",
@@ -11,7 +22,7 @@ const RU = {
     "end": "До",
     "exclude": "Слова-исключения",
     "words":
-      "Слова указываются через запятую. Если в сообщении есть слово из списка исключений, бот пропустит совпадение.",
+      "Укажите слова через запятую. Слова-исключения отключают уведомления о совпадениях.",
     "group":
       "Для каждой переписки бот создаст тему и отправит туда новые вложения, кроме временных и защищённых. Шифрование Vault на копии в Telegram не распространяется.",
     "picker": "Перейдите в чат с ботом и выберите группу в течение пяти минут.",
@@ -33,11 +44,30 @@ const RU = {
   "VAULT_ARCHIVE_SELECTED_CHAT": "Выбранный чат",
   "VAULT_ARCHIVE_SEARCH_CONTINUE": "Продолжить поиск",
   "VAULT_ARCHIVE_SEARCH_ALL": "Искать по всему архиву",
-  "VAULT_ARCHIVE_SCANNING": "Проверка записей…",
+  "VAULT_ARCHIVE_SCANNING": "Загрузка записей…",
+  "VAULT_SCAN_PROGRESS": "Обработано записей: {{0}}",
+  "VAULT_ARCHIVE_ORDER_PART":
+    "Для части старых записей порядок уточняется при загрузке.",
+  "VAULT_RECONNECT": "Нет подключения. Проверяем доступ к архиву…",
+  "NOTIFY_COMPARISON": "До и после правки",
+  "VAULT_VIEW_ONCE": "Одноразовое",
+  "VAULT_SENSITIVE_MEDIA": "View-once",
+  "VAULT_NO_ATTACHMENTS": "Нет вложений",
+  "VAULT_EARLIER_MEDIA": "Ранее сохранённые вложения",
+  "VAULT_ATTACHMENT_ERASE": "Удалить вложение",
+  "VAULT_ATTACHMENT_ERASE_EMPTY":
+    "Вложение и его пустая запись будут удалены из архива.",
+  "VAULT_ATTACHMENT_ERASE_HELP":
+    "Вложение будет удалено из архива. Текст и остальные записи сохранятся.",
+  "VAULT_ATTACHMENT_ERASE_APPROVE": "Удалить",
+  "VAULT_ATTACHMENT_ERASE_FAILED":
+    "Не удалось подтвердить удаление. Обновите архив и проверьте результат.",
+  "VAULT_DISAPPEARING": "Исчезающее",
+  "VAULT_PROTECTED": "Защищённое",
   "VAULT_ARCHIVE_NO_MATCHES_PART": "В этой части совпадений нет.",
   "VAULT_ARCHIVE_FEED_PART":
     "Загружена часть архива. События в ней отсортированы по времени.",
-  "VAULT_ARCHIVE_FEED_COMPLETE": "Показаны все доступные события.",
+  "VAULT_ARCHIVE_FEED_COMPLETE": "Загружены все доступные события.",
   "VAULT_ARCHIVE_FIRST": "Вернуться к первой части",
   "VAULT_ARCHIVE_OTHER_PART": "Загрузить следующую часть",
   "VAULT_ARCHIVE_WINDOW": "Показана другая часть архива.",
@@ -58,8 +88,9 @@ const RU = {
   "VAULT_ARCHIVE_RESET": "Список изменился. Загрузите его снова.",
   "VAULT_ARCHIVE_LOADING": "Загрузка записей…",
   "VAULT_ARCHIVE_FAILED": "Не удалось загрузить записи.",
-  "VAULT_ARCHIVE_DATES": "Выберите даты по порядку.",
-  "VAULT_ARCHIVE_SAVED_ONLY": "В отчёт входят только данные из Vault.",
+  "VAULT_ARCHIVE_DATES": "Дата начала должна быть не позже даты окончания.",
+  "VAULT_ARCHIVE_SAVED_ONLY":
+    "Учитываются сохранённые события и вложения, а не все сообщения Telegram.",
   "VAULT_ARCHIVE_FAVORITE": "Отмечено в избранном",
   "VAULT_ARCHIVE_UNAVAILABLE": "Сохранённая копия недоступна.",
   "PRIVATE_ARCHIVE_LEGACY_ONLY":
@@ -156,7 +187,7 @@ const RU = {
   "TRY_LATER": "Слишком много попыток. Попробуйте позже.",
   "PIN_INCORRECT": "Неверный PIN.",
   "PIN_LENGTH": "PIN должен содержать 6–12 цифр.",
-  "REMOTE_MEDIA": "Этот файл можно получить в Telegram.",
+  "REMOTE_MEDIA": "Копии нет. Файл может быть доступен в Telegram.",
   "INVALID_DETAILS": "Проверьте введённые данные.",
   "CHECK_TELEGRAM_FIRST":
     "Перед повторной отправкой проверьте личный чат с ботом.",
@@ -170,7 +201,7 @@ const RU = {
   "CANCEL": "Отмена",
   "SENDING_FILE": "Отправка файла…",
   "PREPARING_EXPORT": "Подготовка экспорта…",
-  "PREPARING_GROUP_PICKER": "Отправляем в Telegram кнопку выбора группы…",
+  "PREPARING_GROUP_PICKER": "Отправка кнопки выбора группы в Telegram…",
   "SAVING_FILE": "Сохранение файла…",
   "EXPORT_PARTIAL":
     "Отправлена только часть экспорта. Проверьте личный чат с ботом.",
@@ -182,7 +213,7 @@ const RU = {
   "TASK_STATUS_UNKNOWN":
     "Не удалось узнать результат. Проверьте чат с ботом или обновите экран.",
   "MEDIA_COPY_UNAVAILABLE": "Сохранённая копия файла недоступна.",
-  "MEDIA_LOADING": "Открываем сохранённую копию…",
+  "MEDIA_LOADING": "Открытие сохранённой копии…",
   "MEDIA_TOO_LARGE_TO_VIEW": "Файл слишком большой для просмотра здесь.",
   "MEDIA_FORMAT_UNSUPPORTED": "Этот формат не открывается в Mini App.",
   "MEDIA_DOCUMENT_VIEW": "Для этого файла нет предпросмотра.",
@@ -205,7 +236,7 @@ const RU = {
     "deleted": "Удаления",
     "keyword": "Ключевые слова",
     "profile": "Изменения профиля",
-    "view_once": "Одноразовые",
+    "view_once": "Однократный просмотр",
     "disappearing": "Исчезающие",
     "attachment": "События с вложениями",
   },
@@ -247,7 +278,9 @@ const RU = {
     "Удаление записи не затрагивает исходное сообщение у собеседника.",
   "PROTECTED_ATTACHMENTS": "Защищённые",
   "PROTECTED_ATTACHMENT": "Защищённое вложение",
-  "PREVIOUS_UNAVAILABLE": "Исходная версия недоступна",
+  "PREVIOUS_UNAVAILABLE": "Предыдущая версия не найдена в архиве",
+  "PREVIOUS_NOT_LOADED": "Предыдущая версия ещё не загружена",
+  "ORIGINAL_NOT_SAVED": "Исходная версия не сохранена",
   "VAULT_DELETION_STATUS":
     "Копий в очереди на удаление: {{0}}. Нужно удалить вручную: {{1}}.",
   "OPERATOR_QUEUE": "Очередь",
@@ -309,7 +342,7 @@ const RU = {
   "ENABLE_DESCRIPTION":
     "ThreadDock будет сохранять новые сообщения и вложения из разрешённых личных переписок Telegram Business.",
   "ACTIVATION_FAILED": "Не удалось открыть архив. Попробуйте ещё раз.",
-  "OPENING_ARCHIVE": "Открываем архив…",
+  "OPENING_ARCHIVE": "Открытие архива…",
   "RETRY_ACTIVATION": "Попробовать ещё раз",
   "SET_UP": "Настроить",
   "MESSAGES": "Всего сообщений",
@@ -470,7 +503,7 @@ const RU = {
   "CHATSETTINGS_TEMPLATE_2":
     '<button class="button danger" data-action="delete-chat">Удалить историю переписки</button>',
   "MEDIA_UNAVAILABLE": "Медиа недоступно.",
-  "REMOTE_FILE": "<p>Этот файл можно получить в Telegram.</p>",
+  "REMOTE_FILE": "<p>Копии нет. Файл может быть доступен в Telegram.</p>",
   "PREVIEWMEDIA_TEMPLATE":
     '<button class="button primary" data-action="send-media" data-id="{{0}}">{{1}}</button><button class="button" data-action="retry-media" data-id="{{2}}">Повторить сохранение</button>',
   "RETRY_MEDIA_SAVE":
@@ -509,6 +542,17 @@ const RU = {
 
 const EN = {
   "VAULT_DATES": "Custom dates",
+  "VAULT_SETUP":
+    "The bot encrypts new messages from selected chats. Unedited messages are kept for up to 72 hours, within the selected retention period.",
+  "VAULT_READING_MODE": "Reading mode",
+  "VAULT_MODE_UNCONFIRMED":
+    "Archive enabled. Check the reading mode in settings.",
+  "VAULT_STANDARD": "Standard",
+  "VAULT_ACCOUNT_NOTE":
+    "Applies to all devices. The server can read text and metadata for up to 15 minutes. Attachments and keys stay in Vault.",
+  "VAULT_STANDARD_NOTE":
+    "The server can read text and metadata for up to 15 minutes. Applies to all devices.",
+  "VAULT_PRIVATE_NOTE": "History is decrypted on this device.",
   "VAULT_ACTIONS": {
     "read":
       "Requires permission to read messages in Telegram Business. Applies only to new incoming messages.",
@@ -517,7 +561,7 @@ const EN = {
     "end": "Until",
     "exclude": "Excluded words",
     "words":
-      "Separate words with commas. Messages containing excluded words are skipped.",
+      "Separate words with commas. Excluded words suppress keyword-match notifications.",
     "group":
       "The bot creates a topic for each chat and copies new attachments there, except temporary and protected media. Vault encryption does not cover Telegram copies.",
     "picker": "Choose a group in the bot chat within five minutes.",
@@ -539,11 +583,29 @@ const EN = {
   "VAULT_ARCHIVE_SELECTED_CHAT": "Selected conversation",
   "VAULT_ARCHIVE_SEARCH_CONTINUE": "Continue searching",
   "VAULT_ARCHIVE_SEARCH_ALL": "Search the whole archive",
-  "VAULT_ARCHIVE_SCANNING": "Loading and checking entries…",
+  "VAULT_ARCHIVE_SCANNING": "Loading entries…",
+  "VAULT_SCAN_PROGRESS": "Records processed: {{0}}",
+  "VAULT_ARCHIVE_ORDER_PART": "Some older entries are ordered as they load.",
+  "VAULT_RECONNECT": "Connection unavailable. Checking archive access…",
+  "NOTIFY_COMPARISON": "Before and after edits",
+  "VAULT_VIEW_ONCE": "View once",
+  "VAULT_SENSITIVE_MEDIA": "View-once",
+  "VAULT_NO_ATTACHMENTS": "No attachments",
+  "VAULT_EARLIER_MEDIA": "Previously saved attachments",
+  "VAULT_ATTACHMENT_ERASE": "Delete attachment",
+  "VAULT_ATTACHMENT_ERASE_EMPTY":
+    "The attachment and its empty record will be deleted from the archive.",
+  "VAULT_ATTACHMENT_ERASE_HELP":
+    "The attachment will be deleted from the archive. Text and other entries will remain.",
+  "VAULT_ATTACHMENT_ERASE_APPROVE": "Delete",
+  "VAULT_ATTACHMENT_ERASE_FAILED":
+    "Deletion was not confirmed. Refresh the archive to check the result.",
+  "VAULT_DISAPPEARING": "Disappearing",
+  "VAULT_PROTECTED": "Protected",
   "VAULT_ARCHIVE_NO_MATCHES_PART": "No matches in this part.",
   "VAULT_ARCHIVE_FEED_PART":
     "Part of the archive is loaded. Events in this part are sorted by time.",
-  "VAULT_ARCHIVE_FEED_COMPLETE": "All available events are shown.",
+  "VAULT_ARCHIVE_FEED_COMPLETE": "All available events are loaded.",
   "VAULT_ARCHIVE_FIRST": "Return to the first part",
   "VAULT_ARCHIVE_OTHER_PART": "Load the next part",
   "VAULT_ARCHIVE_WINDOW": "Showing another part of the archive.",
@@ -565,7 +627,7 @@ const EN = {
   "VAULT_ARCHIVE_RESET": "The list changed. Reload the entries.",
   "VAULT_ARCHIVE_LOADING": "Loading entries…",
   "VAULT_ARCHIVE_FAILED": "Could not load the entries.",
-  "VAULT_ARCHIVE_DATES": "Enter the dates in order.",
+  "VAULT_ARCHIVE_DATES": "The start date must not be later than the end date.",
   "VAULT_ARCHIVE_SAVED_ONLY":
     "Only retained events and attachments are counted, not all Telegram messages.",
   "VAULT_ARCHIVE_FAVORITE": "Saved as a favorite",
@@ -663,7 +725,7 @@ const EN = {
   "TRY_LATER": "Too many attempts. Try again later.",
   "PIN_INCORRECT": "Incorrect PIN.",
   "PIN_LENGTH": "Use a PIN with 6–12 digits.",
-  "REMOTE_MEDIA": "This attachment can be sent to Telegram.",
+  "REMOTE_MEDIA": "No saved copy. Telegram may still have the file.",
   "INVALID_DETAILS": "Check the details and try again.",
   "CHECK_TELEGRAM_FIRST": "Check your private chat with the bot first.",
   "MESSAGE_FORMS": { "one": "message", "other": "messages" },
@@ -714,7 +776,7 @@ const EN = {
     "deleted": "Deletions",
     "keyword": "Keyword matches",
     "profile": "Profile changes",
-    "view_once": "View-once",
+    "view_once": "View Once",
     "disappearing": "Disappearing",
     "attachment": "Attachment events",
   },
@@ -756,7 +818,9 @@ const EN = {
     "Deleting the archive record leaves the original Telegram message in place.",
   "PROTECTED_ATTACHMENTS": "Protected",
   "PROTECTED_ATTACHMENT": "Protected attachment",
-  "PREVIOUS_UNAVAILABLE": "Previous version unavailable",
+  "PREVIOUS_UNAVAILABLE": "Previous version not found in the archive",
+  "PREVIOUS_NOT_LOADED": "Previous version not loaded yet",
+  "ORIGINAL_NOT_SAVED": "Original version not saved",
   "VAULT_DELETION_STATUS":
     "Telegram copies awaiting deletion: {{0}}. Copies to remove manually: {{1}}.",
   "OPERATOR_QUEUE": "Queue",
@@ -989,7 +1053,7 @@ const EN = {
   "CHATSETTINGS_TEMPLATE_2":
     '<button class="button danger" data-action="delete-chat">Delete conversation history</button>',
   "MEDIA_UNAVAILABLE": "Attachment unavailable.",
-  "REMOTE_FILE": "<p>This attachment can be sent to Telegram.</p>",
+  "REMOTE_FILE": "<p>No saved copy. Telegram may still have the file.</p>",
   "PREVIEWMEDIA_TEMPLATE":
     '<button class="button primary" data-action="send-media" data-id="{{0}}">{{1}}</button><button class="button" data-action="retry-media" data-id="{{2}}">Try saving again</button>',
   "RETRY_MEDIA_SAVE":

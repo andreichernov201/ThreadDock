@@ -1,0 +1,72 @@
+# Opt-in test bot. Layer on compose.yaml and compose.isolated.yaml only.
+name: threaddock-large-media-test
+
+x-large-media: &large-media
+  MAX_DOWNLOAD_MB: ${TEST_MEDIA_DOWNLOAD_MIB:-640}
+  MAX_UPLOAD_MB: ${TEST_MEDIA_UPLOAD_MB:-600}
+  REQUEST_TIMEOUT_SECONDS: "1800"
+  DOWNLOAD_TIMEOUT_SECONDS: "1200"
+  PROCESS_TIMEOUT_SECONDS: "1200"
+
+services:
+  bot:
+    env_file: !override ["${TEST_LOCAL_BOT_ENV:?Use the test bot environment file}"]
+    environment:
+      <<: *large-media
+      BOT_API_BASE_URL: ${TEST_LOCAL_BOT_API_URL:?Use the private Local Bot API endpoint}
+      BOT_API_FILES_DIRECTORY: /mnt/local-bot-api
+      BOT_API_SERVER_FILES_DIRECTORY: ${TEST_LOCAL_BOT_API_SERVER_FILES_DIR:?Set the API server data path}
+      BOT_EXPECTED_USERNAME: ${TEST_LOCAL_BOT_USERNAME:?Use the test bot username}
+      MEDIA_DISK_SPOOL: /mnt/media-spool
+      STORAGE_MODE: sqlite
+      DOWNLOAD_WORKERS: "2"
+      MEDIA_SHARED_SLOTS: "2"
+      ENABLE_CHAT_TOOLS: "false"
+      APIFY_ENABLED: "false"
+      APIFY_ALLOWED_USER_IDS: ""
+      MIN_FREE_DISK_MB: "256"
+      CACHE_MAX_MB: "1536"
+    ports: !override ["127.0.0.1:18082:8080"]
+    networks: [default, local-bot-api]
+    mem_limit: 384m
+    memswap_limit: 384m
+    tmpfs: !override ["/tmp:size=64m,mode=1777,nosuid,nodev,noexec"]
+    volumes:
+      - type: bind
+        source: ${TEST_LOCAL_BOT_API_FILES_DIR:?Set the API data directory on the Docker host}
+        target: /mnt/local-bot-api
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TEST_CORE_MEDIA_SPOOL:?Set the dedicated Core media spool}
+        target: /mnt/media-spool
+        bind: {create_host_path: false}
+
+  media:
+    command: ["--socket", "/run/media/public.sock", "--diagnostics"]
+    environment:
+      <<: *large-media
+      MEDIA_WORKER_DISK_SPOOL: /mnt/media-spool
+      MEDIA_SLOTS: "2"
+      DOWNLOAD_NETWORK_PROCESSES: "2"
+      MEDIA_COMPUTE_PROCESSES: "1"
+      MEDIA_THREADS: "1"
+    mem_limit: 576m
+    memswap_limit: 576m
+    tmpfs: !override ["/tmp:size=96m,mode=1777,nosuid,nodev"]
+    volumes:
+      - type: bind
+        source: ${TEST_WORKER_MEDIA_SPOOL:?Set the dedicated Worker media spool}
+        target: /mnt/media-spool
+        bind: {create_host_path: false}
+
+  preview:
+    memswap_limit: 192m
+
+  egress:
+    memswap_limit: 64m
+
+networks:
+  local-bot-api:
+    external: true
+    name: ${TEST_LOCAL_BOT_API_NETWORK:?Use a dedicated API network}

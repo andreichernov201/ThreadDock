@@ -7,7 +7,7 @@ ThreadDock скачивает видео, фотографии и аудио п�
 
 [Команды и источники](docs/usage.md) · [Запуск в Docker](#запуск-в-docker) · [Разработка](CONTRIBUTING.md) · [Обновление на VPS](docs/deployment.md) · [Все документы](docs/README.md)
 
-Для архива Telegram Business отправьте `/archive on` в чат с ботом. В Mini App выберите срок хранения и нажмите «Включить архив». Бот шифрует сообщения перед записью. При следующем входе с того же аккаунта архив открывается автоматически, если не установлен PIN. [Как перенести старую историю](docs/vault-account.md#обновление-и-перенос).
+Для архива Telegram Business отправьте `/archive on` в чат с ботом. В Mini App выберите срок хранения и нажмите «Включить архив». Бот шифрует сообщения перед записью. По умолчанию выбран обычный режим. Сервер может хранить текст и сведения о сообщении в памяти до 15 минут. В защищённом режиме история расшифровывается на устройстве. При следующем входе с того же аккаунта архив открывается автоматически, если не установлен PIN. [Как перенести старую историю](docs/vault-account.md#обновление-и-перенос).
 
 ## Запуск в Docker
 
@@ -30,12 +30,14 @@ uv sync --locked --extra media
 uv run --locked --extra media python main.py --check --no-token
 ```
 
-Для запуска заполните `.env`, как выше, и выполните `uv run --locked --extra media python main.py`. Данные остаются в `data/`, отдельно от тома Docker.
+Эта проверка не собирает Mini App. Для запуска с архивом используйте Docker. Образ включает age, клиент Vault и проверенный манифест.
 
 [Тесты без токена](CONTRIBUTING.md#проверка-без-токена) · [Пошаговая отладка](CONTRIBUTING.md#отладка) · [Карта кода](CONTRIBUTING.md#карта-проекта) · [Настройки](docs/usage.md#конфигурация)
 
 ## Рабочий сервер
 
-Оба примера запускают локальный режим с обычной SQLite. Для публичной Mini App нужен [HTTPS](docs/vps.md). Перед [обновлением](docs/deployment.md) проверьте восстановление копии: [обычная SQLite](docs/backups.md) или [защищённое хранилище](docs/modernization/protected-backup.md). Для обновления защищённого тома с Private Vault действует [отдельный порядок](docs/modernization/protected-refresh.md).
+Локальный профиль Docker использует SQLite. Для публичной Mini App нужен [HTTPS](docs/vps.md). Перед [обновлением](docs/deployment.md) проверьте восстановление копии: [обычная SQLite](docs/backups.md) или [защищённое хранилище](docs/modernization/protected-backup.md). Для обновления защищённого тома с Private Vault действует [отдельный порядок](docs/modernization/protected-refresh.md).
+
+[Стенд для больших файлов](docs/large-files.md) · [Мониторинг](docs/monitoring.md)
 
 [Изменения](CHANGELOG.md) · [Архитектура](docs/architecture.md) · [Проверка в Telegram](docs/release-checklist.md) · [Сообщить об уязвимости](SECURITY.md)

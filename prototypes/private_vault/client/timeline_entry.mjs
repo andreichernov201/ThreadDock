@@ -18,7 +18,8 @@ function attachment(item) {
     throw new Error("Invalid private timeline attachment");
   }
   return Object.freeze({ kind: item.kind, filename: item.filename, mime_type: item.mime_type, size: item.size,
-    ...(isOpaqueId(item.attachment_id) && { attachment_id: item.attachment_id }) });
+    ...(isOpaqueId(item.attachment_id) && { attachment_id: item.attachment_id }),
+    ...(/^[0-9a-f]{64}$/.test(item.source_media_key ?? "") && { source_media_key: item.source_media_key }) });
 }
 
 const legacyFormat = "threaddock.private-vault.legacy-metadata.v1";
@@ -223,7 +224,8 @@ export function timelineVersion(ref, capture) {
   });
   sourceChats.set(view, source_chat_id);
   const message = JSON.stringify([ref.vault_id, connection_id, source_chat_id, telegram_id, sent_at]);
-  reporting.set(view, { message, reply: positive(payload.reply_to), order: update_id ?? 0 });
+  reporting.set(view, { message, reply: positive(payload.reply_to), order: update_id ?? 0,
+    position: history?.position ?? null, fromReply: captured_from_reply });
   return {
     message,
     expires: ref.expires_at,

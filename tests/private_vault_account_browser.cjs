@@ -12,8 +12,8 @@ async function accountFixture() {
     ? { executablePath: process.env.VAULT_CHROMIUM }
     : { channel: "chromium" });
   const storage = new Map(), sent = [];
-  async function open(width, beforeLaunch) {
-    const page = await browser.newPage({ viewport: { width, height: 812 }, locale: "ru" });
+  async function open(width, beforeLaunch, extra = {}) {
+    const page = await browser.newPage({ viewport: { width, height: 812 }, locale: "ru", ...extra });
     page.setDefaultTimeout(7500);
     page.on("request", (req) => sent.push(req.postData() || ""));
     await page.exposeFunction("bridge", ({ method, params }) => {
@@ -61,6 +61,20 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     const first = await open(375);
     await first.locator("#vault-create").waitFor();
     await screenshot(first, "create");
+    for (const width of [320, 375, 420, 1080]) {
+      await first.setViewportSize({width, height: 812});
+      await screenshot(first, "create-" + width);
+      const box = id => first.locator("#" + id).boundingBox();
+      const primary = await box("vault-create"), remove = await box("privacy-remove");
+      const card = await box("vault-access");
+      assert.equal(remove.y - card.y - card.height, 16);
+      for (const item of [remove, await box("vault-initial-mode"), await box("vault-retention")]) {
+        assert.equal(item.x, primary.x);
+        assert.equal(item.width, primary.width);
+        assert.equal(item.height, primary.height);
+      }
+    }
+    await first.setViewportSize({width: 375, height: 812});
     const statusBox = await first.locator("#vault-status").boundingBox();
     const headingBox = await first.locator(".topbar h1").first().boundingBox();
     const shield = await first.locator(".vault-symbol").boundingBox();
@@ -110,7 +124,8 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     assert.ok(await audio.evaluate((node) => node.controls && node.paused));
     assert.ok(await other.locator("#vault-media").isHidden());
     await screenshot(other, "inline-audio");
-    await other.locator("#archive-vault-details").getByRole("button", { name: /synthetic-private-placeholder\.wav/ }).waitFor();
+    assert.equal(await other.locator("#archive-vault-details .attachment-title").count(), 0);
+    assert.equal(await other.locator("#archive-vault-details .media-attachment").count(), 0);
     await other.locator("#archive-vault-details .record-toolbar button").click();
     assert.ok(await audio.evaluate((node) => node.paused && !node.hasAttribute("src")));
     await tab(other, "settings").click();
@@ -133,6 +148,14 @@ test("Telegram account restores on a clean WebView with no file, prompt or share
     await missing.locator("#vault-status[data-result=failed]").waitFor();
     assert.ok(await missing.locator("#vault-create").isHidden());
     assert.ok(await missing.locator("#privacy-remove").isVisible());
+    await missing.locator("#privacy-remove").click();
+    await missing.locator("#privacy-dialog[open] #privacy-cancel").click();
+    // Closing a native dialog dispatches its close event asynchronously.
+    // Wait for that handler to restore the prior failure, not merely for
+    // the already-visible button beneath the dialog.
+    await missing.locator("#privacy-dialog").waitFor({state:"hidden"});
+    await missing.locator("#vault-status[data-result=failed]").waitFor();
+    assert.ok(await missing.locator("#vault-open").isVisible());
     assert.equal(storage.size, 0);
   } finally {
     await browser.close();
@@ -155,11 +178,26 @@ test("returning to Telegram reopens an unlocked archive within the original sign
     });
     const row = page.getByRole("button", {name: /Synthetic candidate visible history/});
     await row.waitFor();
-    const transition = type => page.evaluate(type => window.dispatchEvent(new Event(type)), type);
+    const visibility = hidden => page.evaluate(hidden => {
+      Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+    await page.getByRole("button", { name: "Поиск", exact: true }).click();
+    await page.locator("#global-search").fill("Synthetic");
+    const original = await row.elementHandle();
+    await visibility(true);
+    await row.waitFor({state: "hidden"});
+    await page.clock.fastForward(60000);
+    await visibility(false);
+    await row.waitFor();
+    assert.equal(await page.locator("#global-search").inputValue(), "Synthetic");
+    assert.ok(await original.evaluate(node => node.isConnected));
+    const transition = type => page.evaluate(type => window.dispatchEvent(new PageTransitionEvent(type, { persisted: true })), type);
     await transition("pagehide");
-    await row.waitFor({state: "detached"});
+    await row.waitFor({state: "hidden"});
     await transition("pageshow");
     await row.waitFor();
+    assert.ok(await original.evaluate(node => node.isConnected));
     await transition("pagehide");
     await page.clock.fastForward(301000);
     await transition("pageshow");
@@ -251,6 +289,12 @@ test("Vault authorization binds Telegram, CSRF, revocation and concurrent PIN at
       assert.equal((await post("auth", { init_data: await assertion(41, opt) })).status(), 401);
     }
     const owner = await session(a), stale = await session(a), other = await session(b);
+    const activity = "private-vault/v2/activity";
+    const ping = { protocol: "threaddock.account.activity.v1", init_data: a };
+    assert.equal((await post(activity, ping, owner)).status(), 200);
+    assert.equal((await post(activity, {...ping, init_data: b}, owner)).status(), 401);
+    assert.equal((await post(activity, ping, other)).status(), 423);
+    assert.equal((await post(activity, ping, {...owner, "X-CSRF-Token": ""})).status(), 403);
     const actions = "private-vault/v2/actions";
     const load = {protocol: "threaddock.account.actions.v1", init_data: a, section: "load", values: {}};
     assert.equal((await post(actions, load, {...owner, "X-CSRF-Token": ""})).status(), 403);
@@ -371,14 +415,14 @@ test("history transfer uses the signed account session and leaves new entries vi
 });
 
 async function checkReturningPreview(page) {
-  const still = page.locator('.media-preview[aria-label="sample.png"] canvas');
+  const still = page.locator('.media-preview[aria-label="sample.png"] img');
   await page.locator('.media-preview[aria-label="sample.png"]').scrollIntoViewIfNeeded();
   await still.waitFor();
   await still.evaluate(canvas => { window.originalStill = canvas; canvas.parentElement.style.transform = "translateY(2000px)"; });
   await page.waitForFunction(() => window.originalStill.getBoundingClientRect().top > innerHeight);
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await page.evaluate(() => { window.originalStill.parentElement.style.transform = ""; });
-  assert.ok(await still.evaluate(canvas => canvas === window.originalStill && canvas.width > 0));
+  assert.ok(await still.evaluate(canvas => canvas === window.originalStill && canvas.naturalWidth > 0));
 }
 
 test("encrypted photos, videos and voice notes open in the feed detail and release their URLs on close", async () => {
@@ -423,7 +467,7 @@ test("encrypted photos, videos and voice notes open in the feed detail and relea
       assert.ok(await page.evaluate((url) => window.revoked.has(url), url));
     }
     await tab(page, "gallery").click();
-    await page.locator(".media-preview canvas").nth(1).waitFor({timeout:10000});
+    await page.locator('.media-preview[aria-label="sample.png"] img').waitFor({timeout:10000});
     await screenshot(page, "previews");
     await checkReturningPreview(page);
     for (const [width, height] of [[390,812], [812,390], [1080,812], [320,812]]) {
@@ -431,7 +475,7 @@ test("encrypted photos, videos and voice notes open in the feed detail and relea
       const tile = page.locator('.media-preview[aria-label="sample.png"]');
       await tile.scrollIntoViewIfNeeded();
       const frame = await tile.boundingBox();
-      const preview = await tile.locator("canvas").boundingBox();
+      const preview = await tile.locator("img").boundingBox();
       assert.ok(Math.abs(frame.width - preview.width) <= 1 && Math.abs(frame.height - preview.height) <= 1);
       await screenshot(page, "previews-" + width);
     }
@@ -443,7 +487,7 @@ test("encrypted photos, videos and voice notes open in the feed detail and relea
     assert.ok(close.y >= photo.y + photo.height && Math.abs(close.x + close.width - photo.x - photo.width) <= 2);
     await page.locator("#vault-media button").click();
     await tab(page, "feed").click();
-    assert.equal(await page.locator(".media-preview canvas").count(), 0);
+    assert.equal(await page.locator(".media-preview img:visible").count(), 0);
   } finally {
     await browser.close();
     await server.close();
@@ -463,7 +507,7 @@ test("the old feed projects real encrypted legacy events, order, chat filters an
     await rows.nth(1).waitFor();
     assert.equal(await rows.count(), 2);
     await rows.first().getByText("Бот не получил содержимое сообщения.", { exact: true }).waitFor();
-    assert.ok((await rows.first().innerText()).includes("Бот не получил содержимое сообщения."));
+    assert.equal(await rows.first().locator(".event-text").innerText(), "Бот не получил содержимое сообщения.");
     assert.ok((await rows.first().innerText()).includes("After · @after"));
     await screenshot(page, "history-events");
     await page.setViewportSize({ width: 1080, height: 812 });
@@ -519,6 +563,15 @@ test("the complete signed feed sorts retained rows by event time, not encrypted 
     await page.getByRole("button", { name: "Поиск", exact: true }).click();
     await page.locator("#global-search").fill("Scoped history");
     const rows = page.locator("#archive-vault-feed .event-text");
+    await rows.first().waitFor({timeout:30000});
+    assert.ok(await rows.count() <= 64);
+    const existing = await rows.first().elementHandle();
+    for (let i=64; i<count; i+=64) {
+      await page.waitForFunction(i => document.getElementById("vault-feed-extend") ||
+        document.querySelectorAll("#archive-vault-feed .event-text").length > i, i);
+      if (await rows.count() <= i) await page.evaluate(() => document.getElementById("vault-feed-extend")?.click());
+      assert.ok(await existing.evaluate(node => node.isConnected));
+    }
     await rows.nth(count - 1).waitFor({ timeout: count === 788 ? 90000 : 30000 });
     assert.equal(await rows.count(), count);
     const expected = Array.from({ length: count }, (_, index) => "Scoped history " + String(count - 1 - index).padStart(3, "0"));
@@ -528,6 +581,11 @@ test("the complete signed feed sorts retained rows by event time, not encrypted 
       const elapsed = dataRequests.at(-1).at - dataRequests[0].at;
       assert.ok(elapsed >= (dataRequests.length - 11) * 2600 - 750, "respects the owner read pacing budget");
     }
+    await page.setViewportSize({ width: 320, height: 812 });
+    await page.getByRole("button", { name: "Фильтры", exact: true }).click();
+    await screenshot(page, "history-filters-320");
+    await page.getByRole("button", { name: "Фильтры", exact: true }).click();
+    await page.setViewportSize({ width: 375, height: 812 });
     await screenshot(page, "history-complete-" + count);
     await page.locator("#archive-vault-feed .event-row").first().click();
     const details = page.locator("#archive-vault-details");
@@ -537,10 +595,16 @@ test("the complete signed feed sorts retained rows by event time, not encrypted 
     await page.locator("#global-search").fill("Scoped history 000");
     assert.deepEqual(await rows.allTextContents(), ["Scoped history 000"]);
     await tab(page, "stats").click();
+    // Provisional totals derived from the open feed may already match the
+    // final values. Require the authoritative scan's completion first.
+    await page.waitForFunction(() => {
+      const note = document.querySelector(".vault-stats .insight-note");
+      const scan = document.querySelector("#archive-vault-stats-all");
+      return note?.textContent.includes("по всем доступным") && scan?.hidden;
+    }, undefined, {timeout:60000});
     // The first and last records are two versions of one message.
     assert.equal(await page.locator('[data-statistics="messages"] .dashboard-metric strong').first().innerText(), String(count - 1));
     assert.equal(await page.locator('[data-statistics="archive"] .dashboard-metric strong').first().innerText(), "1");
-    assert.ok(await page.locator(".vault-stats .insight-note").first().innerText().then((text) => text.includes("по всем доступным")));
     await page.clock.fastForward(301000);
     assert.ok(await page.locator(".vault-archive-shell").isHidden());
     assert.equal(await rows.count(), 0);
@@ -625,6 +689,8 @@ test("standard mode requires confirmation, warms only ordinary rows and clears o
   const { server, browser, sent, open, screenshot } = await accountFixture();
   try {
     const first = await open(375);
+    await first.locator("#vault-initial-mode").selectOption("vault");
+    assert.match(await first.locator("#vault-mode-note").innerText(), /на устройстве/);
     await first.locator("#vault-create").click();
     await tab(first, "feed").waitFor();
     await first.close();
@@ -643,14 +709,39 @@ test("standard mode requires confirmation, warms only ordinary rows and clears o
     assert.equal((await cached).status(), 200);
     assert.ok(!sent.some(body => body.includes("Synthetic candidate visible history")));
     await page.getByText("Вернуться в Vault", {exact:true}).waitFor();
+    // The following visits are distinct WebView sessions. Do not retain a
+    // previous page's polling/refresh jobs after its assertions are complete.
+    await page.close();
     const responses = [];
-    async function reopen() {
-      const view = await open(390, async p => p.route("**/timeline/page", async route => {
-        const response = await route.fetch();
-        responses.push(await response.json());
-        await route.fulfill({response});
-      }));
-      await view.getByRole("button", {name:/Synthetic candidate visible history/}).waitFor();
+    async function reopen(denyStartup = false) {
+      const paths = ["/api/auth", "/api/private-vault/v2/status", "/api/private-vault/v2/account", "/api/private-vault/v2/timeline/page"];
+      const denied = new Set(), accepted = new Set();
+      function denyFirst(route, path) {
+        if (!denyStartup || denied.has(path)) return false;
+        denied.add(path);
+        return route.fulfill({ status: 429, headers: { "Retry-After": "1" }, body: "" });
+      }
+      const view = await open(390, async p => {
+        p.on("response", response => {
+          const path = new URL(response.url()).pathname;
+          if (paths.includes(path) && response.status() === 200) accepted.add(path);
+        });
+        if (denyStartup) for (const path of paths.slice(0, -1)) {
+          await p.route("**" + path, route => denyFirst(route, path) || route.continue());
+        }
+        await p.route("**/timeline/page", async route => {
+          const rejection = denyFirst(route, paths.at(-1));
+          if (rejection) return rejection;
+          const response = await route.fetch();
+          if (response.status() === 200) responses.push(await response.json());
+          await route.fulfill({response});
+        });
+      });
+      await view.getByRole("button", {name:/Synthetic candidate visible history/}).waitFor({timeout:30000});
+      if (denyStartup) {
+        assert.deepEqual(denied, new Set(paths));
+        assert.deepEqual(accepted, new Set(paths));
+      }
       return view;
     }
     const warm = await reopen();
@@ -666,21 +757,59 @@ test("standard mode requires confirmation, warms only ordinary rows and clears o
     }));
     await damaged.getByRole("button", {name:/Synthetic candidate visible history/}).waitFor();
     assert.equal(attempts,2);
+    await damaged.unrouteAll({ behavior: "wait" });
+    await damaged.close();
+    await warm.bringToFront();
     await tab(warm, "settings").click();
-    await warm.locator("#history-mode .setting-footer button").click();
-    await warm.getByText("Перейти в обычный режим", {exact:true}).waitFor();
-    await reopen();
+    const returnToVault = warm.getByRole("button", {name:"Вернуться в Vault", exact:true});
+    const isReturn = request => {
+      if (new URL(request.url()).pathname !== "/api/private-vault/v2/actions") return false;
+      const data = request.postDataJSON();
+      return data.section === "history-mode" && data.values.mode === "vault";
+    };
+    let modeAttempts = 0, releaseRetry;
+    const retryReady = new Promise(resolve => { releaseRetry = resolve; });
+    await warm.route("**/api/private-vault/v2/actions", async route => {
+      if (isReturn(route.request())) {
+        if (++modeAttempts === 1) {
+          return route.fulfill({ status: 429, headers: { "Retry-After": "1" }, body: "" });
+        }
+        await retryReady;
+      }
+      return route.continue();
+    });
+    const denied = warm.waitForResponse(response => isReturn(response.request()) && response.status() === 429);
+    const changed = warm.waitForResponse(response => isReturn(response.request()) && response.status() !== 429, { timeout: 20000 });
+    await returnToVault.click();
+    await denied;
+    try {
+      assert.equal(await returnToVault.isDisabled(), true);
+    } finally { releaseRetry(); }
+    const result = await changed;
+    assert.ok(modeAttempts >= 2);
+    assert.equal(result.status(), 200, "the server must accept returning to Vault");
+    assert.equal((await result.json()).ordinary, false);
+    await warm.getByRole("button", {name:"Перейти в обычный режим", exact:true}).waitFor();
+    // Let intercepted requests finish before disposing their APIResponse with
+    // the WebView; background refreshes may already be fetching another page.
+    await warm.unrouteAll({ behavior: "wait" });
+    await warm.close();
+    const reopened = await reopen(true);
+    await reopened.unrouteAll({ behavior: "wait" });
     assert.equal((await responses.at(-1)).ordinary, undefined);
+    await reopened.close();
   } finally {
     await browser.close();
     await server.close();
   }
 });
 
-test("ordinary mode keeps a thumbnail when scrolling back", async () => {
+test("historical photo preview is prepared once and reused by a new WebView", async () => {
   const { server, browser, open } = await accountFixture();
   try {
     const first = await open(375);
+    assert.equal(await first.locator("#vault-initial-mode").inputValue(), "ordinary");
+    assert.match(await first.locator("#vault-mode-note").innerText(), /15 минут/);
     await first.locator("#vault-create").click();
     await tab(first, "feed").waitFor();
     await first.close();
@@ -688,15 +817,294 @@ test("ordinary mode keeps a thumbnail when scrolling back", async () => {
     const page = await open(390);
     await page.locator("#archive-vault-feed .event-row").nth(2).waitFor();
     await tab(page, "settings").click();
-    await page.locator("#history-mode .setting-footer button").click();
-    await page.locator(".history-confirm .primary").click();
     await page.getByText("Вернуться в Vault", {exact:true}).waitFor();
     const warm = await open(390);
     await warm.locator("#archive-vault-feed .event-row").nth(2).waitFor();
+    // The existing photo has no thumbnail. A denied read is not that
+    // absence, and a denied prepare has not persisted a thumbnail yet.
+    const photoId = "00000000007940008000000000000079";
+    const previewPath = "/api/private-vault/v2/attachments/thumbnail";
+    const denied = new Set(), previewStatuses = new Map();
+    const photoPreview = request => request.postDataJSON()?.attachment_ref?.record_id === photoId;
+    await warm.route(new RegExp(previewPath + "(?:/prepare)?$"), async route => {
+      const request = route.request(), path = new URL(request.url()).pathname;
+      if (photoPreview(request) && !denied.has(path)) {
+        denied.add(path);
+        await route.fulfill({ status: 429, headers: { "Retry-After": "1" } });
+      } else await route.continue();
+    });
+    warm.on("response", response => {
+      const path = new URL(response.url()).pathname;
+      if (!path.startsWith(previewPath) || !photoPreview(response.request())) return;
+      if (!previewStatuses.has(path)) previewStatuses.set(path, []);
+      previewStatuses.get(path).push(response.status());
+    });
+    let transfers = 0, originalsAtFirstThumbnail;
+    warm.on("request", r => {
+      const path = new URL(r.url()).pathname;
+      if (path === "/api/private-vault/v2/attachment") transfers++;
+      if (path === "/api/private-vault/v2/attachments/thumbnail" && originalsAtFirstThumbnail === undefined) originalsAtFirstThumbnail = transfers;
+    });
+    const thumbnail = warm.waitForRequest(r => new URL(r.url()).pathname === "/api/private-vault/v2/attachments/thumbnail");
+    const prepared = warm.waitForResponse(r => new URL(r.url()).pathname === previewPath + "/prepare" && r.status() === 204,
+      { timeout: 15000 });
     await tab(warm, "gallery").click();
+    await thumbnail;
+    assert.equal(originalsAtFirstThumbnail, 0);
+    await prepared;
+    assert.deepEqual(previewStatuses.get(previewPath), [429, 204]);
+    assert.deepEqual(previewStatuses.get(previewPath + "/prepare"), [429, 204]);
     await checkReturningPreview(warm);
+    assert.equal(transfers, 1, "only the confirmed-missing small photo is fetched in background");
+    assert.equal(await warm.locator('.media-preview[aria-label="sample.webm"] img').count(), 0);
+    const reopened = await open(390);
+    await reopened.locator("#archive-vault-feed .event-row").nth(2).waitFor();
+    let coldOriginals = 0;
+    reopened.on("request", r => { if (new URL(r.url()).pathname === "/api/private-vault/v2/attachment") coldOriginals++; });
+    await tab(reopened, "gallery").click();
+    await checkReturningPreview(reopened);
+    assert.equal(coldOriginals, 0, "stored client-sealed preview works in a clean WebView");
   } finally {
     await browser.close();
     await server.close();
   }
+});
+
+
+test("prepared thumbnail does not fetch the original until opened", async () => {
+  const { server, browser, open } = await accountFixture();
+  try {
+    const first = await open(375);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    const fixture = await server.send({ op: "prepared-thumbnail", owner: 41 });
+    const page = await open(375);
+    await tab(page, "feed").waitFor();
+    await page.locator("#archive-vault-feed .event-row").first().waitFor();
+    let originals = 0;
+    page.on("request", r => { if (new URL(r.url()).pathname === "/api/private-vault/v2/attachment") originals++; });
+    const responsePromise = page.waitForResponse(r => new URL(r.url()).pathname === "/api/private-vault/v2/attachments/thumbnail" && r.status() === 200);
+    await tab(page, "gallery").click();
+    const taken = await responsePromise;
+    const ciphertext = await taken.body();
+    assert.equal(ciphertext.length, fixture.sealed_bytes);
+    assert.ok(ciphertext.length <= 16 * 1024);
+    assert.equal(taken.headers()["content-type"], "application/octet-stream");
+    assert.ok(ciphertext.subarray(0, 7).equals(Buffer.from("TDHPKE\x01")));
+    await page.waitForFunction(() => document.querySelector('.media-preview[aria-label="prepared.png"] img')?.naturalWidth === 16);
+    assert.equal(originals, 0);
+    let attempts = 0;
+    await page.route("**/api/private-vault/v2/attachment", async route => {
+      if (++attempts === 1) await route.fulfill({ status: 429, headers: { "Retry-After": "1" } });
+      else await route.continue();
+    });
+    const admitted = page.waitForResponse(r => new URL(r.url()).pathname === "/api/private-vault/v2/attachment" && r.status() === 200,
+      { timeout: 15000 });
+    await page.locator('.media-preview[aria-label="prepared.png"]').click();
+    await admitted;
+    await page.waitForFunction(() => document.querySelector("#vault-media img")?.naturalWidth === 320);
+    assert.equal(originals, 2, "one denied request and one successful original transfer");
+    await page.locator("#vault-media button").click();
+    assert.equal(await page.locator('.media-preview[aria-label="prepared.png"] img').evaluate(img=>img.naturalWidth), 16);
+    console.info(JSON.stringify({ sealedThumbnailBytes: fixture.sealed_bytes, originalBytes: fixture.original_bytes,
+      thumbnailWidth:16, originalWidth:320, originalRequests:originals }));
+  } finally { await browser.close(); await server.close(); }
+});
+
+
+test("statistics merge a late addition via delta and rescan after erasure", async () => {
+  const { server, browser, open } = await accountFixture();
+  try {
+    const first = await open(375);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    await server.send({ op: "multi-page-history", owner: 41, records: 275 });
+    const page = await open(375);
+    let pages = 0, deltas = 0;
+    page.on("request", request => {
+      const path = new URL(request.url()).pathname;
+      if (path === "/api/private-vault/v2/timeline/page") pages++;
+      if (path === "/api/private-vault/v2/timeline/delta") deltas++;
+    });
+    await page.locator("#archive-vault-feed .event-row").first().waitFor();
+    const total = '[data-statistics="messages"] .dashboard-metric strong';
+    async function count(expected) {
+      await page.waitForFunction(({ selector, value }) => document.querySelector(selector)?.textContent === value &&
+        document.querySelector(".vault-stats .insight-note")?.textContent.includes("по всем доступным"),
+      { selector: total, value: String(expected) }, { timeout: 60000 });
+    }
+    await tab(page, "stats").click();
+    await count(274);
+    const initialPages = pages;
+    await server.send({ op: "incremental-history", owner: 41 });
+    await tab(page, "feed").click();
+    await tab(page, "stats").click();
+    await count(275);
+    assert.ok(deltas > 0);
+    assert.equal(pages, initialPages, "additions must not rescan the history");
+    await server.send({ op: "erase-author", owner: 41 });
+    await tab(page, "feed").click();
+    await tab(page, "stats").click();
+    await count(274);
+    assert.ok(pages > initialPages, "erasure requires a fresh authoritative scan");
+  } finally { await browser.close(); await server.close(); }
+});
+
+test("gallery offers labeled attachment deletion and keeps the remaining archive intact", async () => {
+  const { server, browser, open, screenshot } = await accountFixture();
+  try {
+    const first = await open(375);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    await server.send({ op: "prepared-thumbnail", owner: 41 });
+    await server.send({ op: "inline-media", owner: 41 });
+    const page = await open(320);
+    const feed = page.locator("#archive-vault-feed");
+    await feed.locator(".event-row").nth(3).waitFor();
+    await feed.locator(".event-mark.edited").click();
+    const details = page.locator("#archive-vault-details");
+    assert.equal(await details.locator(".record-content .muted").innerText(), "Исходная версия не сохранена");
+    assert.equal(await details.locator(".version").count(), 0);
+    await details.locator(".record-toolbar button").click();
+    await feed.locator(".event-mark.deleted").first().click();
+    assert.equal(await details.locator(".version .muted").count(), 0);
+    await details.locator(".record-toolbar button").click();
+    await tab(page, "gallery").click();
+    const photo = page.locator(".media-card").filter({ has: page.locator('.media-preview[aria-label="prepared.png"]') });
+    const voice = page.locator(".media-card").filter({ has: page.locator('.media-preview[aria-label="sample.ogg"]') });
+    const other = page.locator('.media-preview[aria-label="sample.webm"]');
+    const erase = card => card.getByRole("button", { name: "Удалить вложение" });
+    const dialog = page.locator("#vault-media-erase");
+    const countRequests = [];
+    page.on("request", request => {
+      if (new URL(request.url()).pathname.includes("/erase-attachment/")) countRequests.push(request.url());
+    });
+    await erase(photo).waitFor();
+    assert.equal(await erase(photo).getAttribute("aria-label"), "Удалить вложение");
+    assert.ok(await erase(photo).isEnabled());
+    assert.equal(await erase(photo).locator('svg[aria-hidden="true"]').count(), 1);
+    const removal = await erase(photo).boundingBox();
+    const cardBox = await photo.boundingBox();
+    assert.ok(removal.height >= 44 && cardBox.x + cardBox.width - removal.x - removal.width <= 16);
+    assert.ok(cardBox.y + cardBox.height - removal.y - removal.height <= 16);
+    assert.equal(await photo.getByText("Сохранено", {exact:true}).count(), 0);
+    await screenshot(page, "gallery-delete-320");
+    await erase(photo).click();
+    assert.match(await dialog.innerText(), /Текст и остальные записи сохранятся/);
+    await dialog.getByRole("button", { name: "Отмена", exact: true }).click();
+    assert.equal(countRequests.length, 0);
+    await erase(photo).waitFor();
+    async function remove(card, records) {
+      const prepare = page.waitForResponse(r => new URL(r.url()).pathname.endsWith("/erase-attachment/prepare"));
+      const confirm = page.waitForResponse(r => new URL(r.url()).pathname.endsWith("/erase-attachment/confirm"));
+      await erase(card).click();
+      await dialog.getByRole("button", { name: "Удалить", exact: true }).click();
+      const plan = await prepare;
+      assert.equal(plan.status(), 200);
+      assert.equal((await plan.json()).records, records);
+      assert.equal((await confirm).status(), 202);
+      await card.waitFor({state:"detached"});
+      await other.waitFor();
+      assert.ok(await dialog.isHidden());
+    }
+    await remove(photo, 0);
+    await remove(voice, 1);
+    await tab(page, "feed").click();
+    await feed.locator(".event-mark.edited").click();
+    assert.match(await details.locator(".record-content").innerText(), /Вид с набережной/);
+    await details.locator(".record-toolbar button").click();
+    const reopened = await open(320);
+    await reopened.locator("#archive-vault-feed .event-row").first().waitFor();
+    await tab(reopened, "gallery").click();
+    await reopened.locator('.media-preview[aria-label="sample.webm"]').waitFor();
+    assert.equal(await reopened.locator('.media-preview[aria-label="prepared.png"], .media-preview[aria-label="sample.ogg"]').count(), 0);
+    await screenshot(reopened, "gallery-after-deletion-320");
+  } finally { await browser.close(); await server.close(); }
+});
+
+test("gallery previews cover their tiles, sensitive media share a label and identical edits omit history", async () => {
+  const { server, browser, open, screenshot } = await accountFixture();
+  try {
+    const first = await open(375);
+    await first.locator("#vault-create").click();
+    await tab(first, "feed").waitFor();
+    await first.close();
+    await server.send({op:"visual-media",owner:41});
+    await server.send({op:"prepared-thumbnail",owner:41});
+    const page = await open(320, undefined, { isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+    const touch = await page.context().newCDPSession(page);
+    async function pinch(directions) {
+      for (const distances of directions) {
+        const points = distance => [{ x: 160 - distance, y: 260, id: 1 }, { x: 160 + distance, y: 260, id: 2 }];
+        await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: points(distances[0]) });
+        for (const distance of distances.slice(1)) {
+          await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: points(distance) });
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await new Promise(resolve => setTimeout(resolve, 150));
+        assert.equal(await page.evaluate(() => visualViewport.scale), 1);
+      }
+    }
+    const meta = await page.locator('meta[name=viewport]').getAttribute("content");
+    assert.match(meta, /minimum-scale=1, maximum-scale=1, user-scalable=no/);
+    const feed = page.locator("#archive-vault-feed");
+    await page.getByRole("button", {name:/Identical visible edit/}).click();
+    const details = page.locator("#archive-vault-details");
+    assert.equal(await details.locator(".version").count(), 0);
+    await details.locator(".record-toolbar button").click();
+    await page.locator('[data-mode="view_once"]').click();
+    assert.match(await page.locator('[data-mode="view_once"]').innerText(), /View-once/);
+    assert.equal(await feed.locator(".event-row").count(), 2);
+    await tab(page,"gallery").click();
+    const live = page.locator('.media-preview[aria-label="Live Photo"]');
+    const still = page.locator('.media-preview[aria-label="prepared.png"]');
+    await still.locator("img").waitFor();
+    await page.waitForFunction(()=>document.querySelector('.media-preview[aria-label="prepared.png"]').classList.contains("has-preview"));
+    for (const width of [320,375,430,1080]) {
+      await page.setViewportSize({width,height:812});
+      await still.scrollIntoViewIfNeeded();
+      const image = await still.locator("img").boundingBox(), tile = await still.boundingBox();
+      assert.ok(Math.abs(image.width-tile.width)<=1 && Math.abs(image.height-tile.height)<=1);
+      assert.equal(await still.locator(":scope > svg").isVisible(), false);
+      assert.equal(await still.locator("img").evaluate(el=>getComputedStyle(el).objectFit),"cover");
+      await screenshot(page,"preview-fit-"+width);
+    }
+    for (const filename of ["protected.jpg","once.jpg"]) {
+      const card = page.locator(".media-card").filter({has:page.locator(`.media-preview[aria-label="${filename}"]`)});
+      assert.deepEqual(await card.locator(".media-tag").allTextContents(),["View-once"]);
+      assert.equal(await card.locator(".media-preview img").count(),0);
+    }
+    await page.setViewportSize({width:320,height:450});
+    await page.evaluate(() => window.scrollTo(0, 0));
+    // A real one-finger scroll must remain available, unlike pinch zoom.
+    await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{x:160,y:300,id:1}] });
+    for (const y of [265, 225, 185, 140, 100]) {
+      await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{x:160,y,id:1}] });
+    }
+    await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await page.waitForFunction(() => window.scrollY > 0);
+    await page.setViewportSize({width:320,height:812});
+    await pinch([[30,40,50,60,70,80,90,100], [100,90,80,70,60,50,40,30]]);
+    await live.click();
+    const video = page.locator("#vault-media video");
+    await video.waitFor({state:"attached"});
+    assert.match(await video.getAttribute("poster"), /^blob:/);
+    assert.ok(await video.evaluate(element => element.controls));
+    await pinch([[30,40,50,60,70,80,90,100], [100,90,80,70,60,50,40,30]]);
+    await page.waitForFunction(()=>{
+      const v=document.querySelector("#vault-media video");
+      return v?.readyState>=2 && v.videoWidth===160 && getComputedStyle(v).visibility==="visible";
+    });
+    assert.equal(await page.locator("#vault-media .archive-media-waiting").count(),0);
+    assert.equal(await page.locator("#vault-media .archive-media-loading-still").count(),0);
+    await screenshot(page,"live-photo-ready-320");
+    await page.locator("#vault-media button").click();
+    await live.locator("img").waitFor();
+    assert.equal(await live.locator(":scope > svg").isVisible(),false);
+    assert.ok(await live.locator(".media-preview-play").isVisible());
+  } finally { await browser.close(); await server.close(); }
 });

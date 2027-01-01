@@ -12,6 +12,7 @@ from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from threading import Event
+from weakref import WeakValueDictionary
 
 from aiogram.enums import ContentType
 from aiogram.exceptions import (
@@ -37,6 +38,7 @@ from archive.config import PREFETCH_TTL, ArchiveSettings
 from archive.exports import bundle_export, iter_bundle_parts, write_export
 from archive.intake import (
     VAULT_MEDIA_TYPES,
+    ArchiveCaptureInterrupted,
     ArchiveIngressRoute,
     ArchiveIngressRouting,
     ArchiveWriteMode,
@@ -60,6 +62,7 @@ from archive.protected import (
 )
 from archive.repository import RETAINED_MESSAGE, ArchiveRepository
 from archive.timezones import zone_info, zoned_quiet_delay
+from archive.transfer_budget import transfer_seconds
 from core import texts as T
 from core.errors import MediaError
 from core.paths import local_path
@@ -114,6 +117,8 @@ class ArchiveService:
         self.vault_runtime = None
         self._ingress = ingress
         self._vault_connections_in_flight: dict[int, set[asyncio.Event]] = {}
+        self._recheck_connections: dict[int, tuple[str, float]] = {}
+        self._connection_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self.history_cache = None
         self._vault_authors_in_flight: dict[int, set[asyncio.Event]] = {}
         self.previews = VideoPreviews(
@@ -174,6 +179,8 @@ class ArchiveService:
                 return ArchiveWriteMode.LEGACY if permits_legacy(self.repository.db, owner_id) else None
             mode = self._ingress.mode_for(owner_id)
         except Exception:
+            if self.vault_runtime is not None:
+                raise ArchiveCaptureInterrupted("Archive routing unavailable") from None
             return None
         return mode if isinstance(mode, ArchiveWriteMode) else None
 
@@ -188,12 +195,75 @@ class ArchiveService:
 
     def connection_changed(self, connection) -> None:
         owner_id = connection.user.id
+        self._invalidate_connection(owner_id)
+        if self._ingress_mode(owner_id) is ArchiveWriteMode.LEGACY:
+            self._save_legacy_connection(connection)
+
+    def _invalidate_connection(self, owner_id: int) -> None:
+        self._recheck_connections.pop(owner_id, None)
         for capture in self._vault_connections_in_flight.get(owner_id, ()):
             capture.set()
         if self._ingress is not None and self._ingress.invalidate_vault_connection is not None:
             self._ingress.invalidate_vault_connection(owner_id)
-        if self._ingress_mode(owner_id) is ArchiveWriteMode.LEGACY:
-            self._save_legacy_connection(connection)
+
+    async def _check_previous_connection(self, owner: int, identifier: str) -> None:
+        # Let concurrent messages wait for the same Telegram decision.
+        async with self._connection_locks.setdefault(owner, asyncio.Lock()):
+            # Keep this update in its handler while a transient check is retried.
+            # Waiting handlers share the result instead of hammering Telegram.
+            for attempt in range(3):
+                retry = await self._reconcile_connections(owner, identifier)
+                if retry is None:
+                    return
+                if attempt == 2 or retry > 30:
+                    raise ArchiveCaptureInterrupted("Business connection check unavailable") from None
+                await asyncio.sleep(min(30.0, max(retry, 0.25 * 2**attempt)))
+
+    async def _reconcile_connections(self, owner: int, identifier: str) -> float | None:
+        # A disconnect update can be missed while ThreadDock is offline.
+        now = time.monotonic()
+        last, retry = self._recheck_connections.get(owner, ("", 0))
+        if last == identifier and retry > now:
+            return
+        previous = self.database.other_enabled_connections(owner, identifier)
+        if not previous:
+            return
+        changed = asyncio.Event()
+        inflight = self._vault_connections_in_flight.setdefault(owner, set())
+        inflight.add(changed)
+        try:
+            async with asyncio.timeout(5):
+                for old in previous:
+                    prior = await self.bot.get_business_connection(old)
+                    if changed.is_set() or prior.id != old or prior.user.id != owner:
+                        return None
+                    if prior.is_enabled is not False:
+                        self._recheck_connections[owner] = (identifier, time.monotonic() + 30)
+                        return None
+                current = await self.bot.get_business_connection(identifier)
+                if current.id != identifier or current.user.id != owner or current.is_enabled is not True:
+                    return
+            if changed.is_set() or previous != self.database.other_enabled_connections(owner, identifier):
+                return
+            info = self.database.connection_info(identifier)
+            if not info or info["owner_id"] != owner or not info["enabled"]:
+                return
+            for old in previous:
+                self.database.save_connection(old, owner, False, False)
+            self._invalidate_connection(owner)
+        except TelegramRetryAfter as error:
+            logger.warning("archive_connection_check result=rate_limited")
+            return float(error.retry_after)
+        except (TelegramNetworkError, TelegramServerError, OSError, TimeoutError):
+            logger.warning("archive_connection_check result=unconfirmed")
+            return 0
+        except TelegramAPIError:
+            logger.warning("archive_connection_check result=rejected")
+            return None
+        finally:
+            inflight.discard(changed)
+            if not inflight:
+                self._vault_connections_in_flight.pop(owner, None)
 
     async def ensure_connection(self, identifier: str) -> ArchiveIngressRoute | None:
         info = self.database.connection_info(identifier)
@@ -202,28 +272,47 @@ class ArchiveService:
             connection = await self.bot.get_business_connection(identifier)
             if connection.id != identifier:
                 return None
-            self.database.save_connection(
+            info, inserted = self.database.discover_connection(
                 connection.id,
                 connection.user.id,
                 connection.is_enabled,
                 bool(connection.rights and connection.rights.can_reply),
             )
-            info = self.database.connection_info(identifier)
+            # A disconnect received while getBusinessConnection was awaiting must
+            # win, including the archive's legacy connection details.
+            if info is None or info["owner_id"] != connection.user.id:
+                return None
+            if not inserted:
+                connection = None
         if info is None:
             return None
         owner_id = info["owner_id"]
         mode = self._ingress_mode(owner_id)
+        if (
+            self.vault_runtime is not None
+            and mode is ArchiveWriteMode.VAULT
+            and info["enabled"]
+            and self.database.has_other_enabled_connection(owner_id, identifier)
+        ):
+            await self._check_previous_connection(owner_id, identifier)
+            info = self.database.connection_info(identifier)
+            if not info or info["owner_id"] != owner_id or not info["enabled"]:
+                return None
+            mode = self._ingress_mode(owner_id)
         if mode is ArchiveWriteMode.LEGACY:
             if connection is None and self.repository.connection(owner_id, identifier) is None:
                 connection = await self.bot.get_business_connection(identifier)
                 if (connection.id, connection.user.id) != (identifier, owner_id):
                     return None
                 info = self.database.connection_info(identifier)
-                if info is None or info["owner_id"] != owner_id:
+                if info is None or not info["enabled"] or info["owner_id"] != owner_id or not connection.is_enabled:
                     return None
                 mode = self._ingress_mode(owner_id)
             if connection is not None and mode is ArchiveWriteMode.LEGACY:
-                self._save_legacy_connection(connection)
+                # Authoritative listeners store connection details themselves.
+                # A completed lookup must not overwrite those newer rights.
+                if self.repository.connection(owner_id, identifier) is None:
+                    self._save_legacy_connection(connection)
         return ArchiveIngressRoute(owner_id, mode) if info["enabled"] else None
 
     def author_policy_changed(self, sender_id: int) -> None:
@@ -276,12 +365,21 @@ class ArchiveService:
         if result in {
             VaultCaptureResult.UNSUPPORTED,
             VaultCaptureResult.UNRESOLVED,
+            VaultCaptureResult.PENDING,
+            VaultCaptureResult.METADATA_ONLY,
             VaultCaptureResult.QUOTA,
             VaultCaptureResult.DENIED,
             VaultCaptureResult.TIMEOUT,
             VaultCaptureResult.FAILED,
         }:
             logger.warning("private_archive_ingress result=%s operation=%s", result.value, operation)
+        return result
+
+    def _capture_outcome(self, result) -> VaultCaptureResult:
+        if not isinstance(result, VaultCaptureResult):
+            result = VaultCaptureResult.FAILED
+        if self.vault_runtime is not None and result in {VaultCaptureResult.TIMEOUT, VaultCaptureResult.FAILED}:
+            raise ArchiveCaptureInterrupted("Archive event not committed") from None
         return result
 
     async def _capture_vault(
@@ -293,8 +391,11 @@ class ArchiveService:
         media = message.content_type in VAULT_MEDIA_TYPES
         if not private_source_is_ordinary(message, account_media=media and self.vault_runtime is not None):
             return VaultCaptureResult.UNSUPPORTED
+        supported_text = {ContentType.TEXT}
+        if self.vault_runtime is not None:
+            supported_text.update({ContentType.LOCATION, ContentType.CONTACT, ContentType.POLL})
         if (
-            (not media and message.content_type != ContentType.TEXT)
+            (not media and message.content_type not in supported_text)
             or (
                 media
                 and (
@@ -310,10 +411,10 @@ class ArchiveService:
             or update_id <= 0
         ):
             return VaultCaptureResult.UNSUPPORTED
+        receipts = []
         writer = routing.write_vault_media if media else routing.write_vault
         if writer is None:
             return VaultCaptureResult.DENIED
-        timeout = routing.media_timeout_seconds if media else routing.text_timeout_seconds
         try:
             item = next(
                 captured_messages(
@@ -338,6 +439,17 @@ class ArchiveService:
             ):
                 return VaultCaptureResult.UNSUPPORTED
 
+            if media and self.vault_runtime is not None and not (payload["protected"] or payload["ephemeral"]):
+                from archive.private_thumbnail import candidate
+
+                if variant := candidate(message, payload["media"]):
+                    item["_thumbnail_source"] = variant
+
+            timeout = (
+                transfer_seconds(sum(part.get("size") or 0 for part in payload["media"]), routing.media_timeout_seconds)
+                if media
+                else routing.text_timeout_seconds
+            )
             connection_id, sender_id = item["connection_id"], item["sender_id"]
 
             with self._vault_authorization(owner_id, connection_id) as check:
@@ -347,18 +459,44 @@ class ArchiveService:
 
                 authorize()
                 with account_actions.observe_commit() as receipts:
-                    async with asyncio.timeout(timeout):
-                        result = await writer(item, authorize)
-                if result is VaultCaptureResult.STORED:
-                    await account_actions.deliver(self, receipts, item, check)
-            return result if isinstance(result, VaultCaptureResult) else VaultCaptureResult.FAILED
+                    try:
+                        async with asyncio.timeout(timeout):
+                            result = await writer(item, authorize)
+                    except VaultCaptureDenied:
+                        raise
+                    except Exception:
+                        if not receipts:
+                            raise
+                        result = VaultCaptureResult.PENDING if media else VaultCaptureResult.STORED
+                    if receipts and result in {VaultCaptureResult.TIMEOUT, VaultCaptureResult.FAILED}:
+                        result = VaultCaptureResult.PENDING if media else VaultCaptureResult.STORED
+                if receipts and result in {
+                    VaultCaptureResult.STORED,
+                    VaultCaptureResult.PENDING,
+                    VaultCaptureResult.METADATA_ONLY,
+                }:
+                    try:
+                        await account_actions.deliver(self, receipts, item, check)
+                    except Exception:
+                        # Keep the writer's actual result, including a completed attachment.
+                        logger.warning("private_archive_notice result=unavailable")
         except VaultCaptureDenied:
             return VaultCaptureResult.DENIED
         except TimeoutError:
-            return VaultCaptureResult.TIMEOUT
+            result = (
+                (VaultCaptureResult.PENDING if media else VaultCaptureResult.STORED)
+                if receipts
+                else VaultCaptureResult.TIMEOUT
+            )
         except Exception:
-            # Do not log exceptions that may contain the incoming update or media reference.
-            return VaultCaptureResult.FAILED
+            # A notice failure is not an event failure. Do not retry a committed
+            # update just to resend an ambiguous Telegram notification.
+            result = (
+                (VaultCaptureResult.PENDING if media else VaultCaptureResult.STORED)
+                if receipts
+                else VaultCaptureResult.FAILED
+            )
+        return self._capture_outcome(result)
 
     async def capture(
         self, message: Message, *, edited: bool = False, update_id: int | None = None
@@ -465,22 +603,34 @@ class ArchiveService:
                         )
                         with account_actions.observe_commit() as receipts:
                             result = await routing.delete_vault(item, authorize)
-                        outcomes.add(result)
+                        outcomes.add(self._capture_outcome(result))
                         if result is VaultCaptureResult.STORED and receipts:
                             accepted.append((item, receipts))
                 if accepted:
                     item, receipts = accepted[0]
-                    await account_actions.deliver(self, receipts, item, authorize)
+                    try:
+                        await account_actions.deliver(self, receipts, item, authorize)
+                    except Exception:
+                        logger.warning("private_archive_notice result=unavailable")
         except VaultCaptureDenied:
             return VaultCaptureResult.DENIED
         except TimeoutError:
-            return VaultCaptureResult.TIMEOUT
+            return self._capture_outcome(VaultCaptureResult.TIMEOUT)
         except Exception:
-            return VaultCaptureResult.FAILED
-        for result in (VaultCaptureResult.UNRESOLVED, VaultCaptureResult.STORED, VaultCaptureResult.REPEATED):
+            # Replay the whole Telegram batch. Each deletion has a stable record
+            # identity, including those committed before another element failed.
+            return self._capture_outcome(VaultCaptureResult.FAILED)
+        for result in (
+            VaultCaptureResult.FAILED,
+            VaultCaptureResult.TIMEOUT,
+            VaultCaptureResult.UNRESOLVED,
+            VaultCaptureResult.STORED,
+            VaultCaptureResult.REPEATED,
+            *VaultCaptureResult,
+        ):
             if result in outcomes:
                 return result
-        return VaultCaptureResult.FAILED
+        return self._capture_outcome(VaultCaptureResult.FAILED)
 
     def web_button(
         self, text: str | None = None, *, chat_id: int = 0, message_id: int = 0
@@ -767,6 +917,8 @@ class ArchiveService:
         async def receive(output):
             writer = LimitedWriter(output, limit)
             await self.bot.download(media["file_id"], destination=writer, timeout=30 if urgent else 60)
+            if not writer.written or (media["size"] and media["size"] != writer.written):
+                raise OSError("Incomplete archive download")
             return writer.written
 
         if not self.protected:
@@ -778,8 +930,6 @@ class ArchiveService:
         # The plaintext descriptor has no directory entry and never touches the data volume.
         with self.scratch.reserve(limit), tempfile.TemporaryFile(dir=self.scratch.root) as output:
             size = await receive(output)
-            if not size or (media["size"] and media["size"] != size):
-                raise OSError("Incomplete archive download")
             ref = BlobRef(media["owner_id"], media["id"], size)
             await finish_io(self.protected.seal_partial, ref, output, partial)
             return size

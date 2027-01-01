@@ -262,6 +262,7 @@ class SealedWorkingCopy(unittest.TestCase):
 
     def test_raw_account_vault_requires_current_witness_and_rejects_erasure_rollback(self):
         from archive.config import ArchiveSettings
+        from archive.import_order import source_identity, source_key
         from archive.private_vault import SealedRecord
         from archive.private_vault_media import CiphertextFile
         from archive.vault_runtime import VaultRuntime
@@ -274,6 +275,17 @@ class SealedWorkingCopy(unittest.TestCase):
         age = Path(shutil.which("age")).resolve()
         core_keys = drill.core_keys(self.keys, self.source)
         with closing(core_keys.open_existing(self.source / backup.DATABASE)) as core:
+            # The generic Backup fixture intentionally has only the tables the
+            # offline copy needs. Reopening an Account Vault with imported history
+            # additionally needs the real source identity/clock fields.
+            with core:
+                core.execute("""CREATE TABLE archive_versions(
+                    id INTEGER PRIMARY KEY, message_id TEXT, owner_id INTEGER, changed_at REAL)""")
+                core.execute("INSERT INTO archive_versions VALUES(1,'message',10,1)")
+                core.execute("ALTER TABLE archive_events ADD COLUMN id INTEGER")
+                core.execute("ALTER TABLE archive_events ADD COLUMN version_id INTEGER")
+                core.execute("ALTER TABLE archive_events ADD COLUMN occurred_at REAL")
+                core.execute("UPDATE archive_events SET id=2,version_id=1,occurred_at=2")
             service = SimpleNamespace(
                 settings=SimpleNamespace(data_dir=self.source),
                 bot=SimpleNamespace(id=11),
@@ -298,6 +310,15 @@ class SealedWorkingCopy(unittest.TestCase):
                 capture = drill.age(["age", "-r", public], b"synthetic new post-cutover record")
                 runtime.store.append(
                     SealedRecord(ref, capture), now=1, author=runtime.store.prepare_author(ref, author, 1)
+                )
+                imported_ref = recipient.record_ref(
+                    source_identity(source_key(runtime.author_key, vault), "record", 1), 301
+                )
+                imported = drill.age(["age", "-r", public], b"synthetic imported legacy version")
+                runtime.store.append(
+                    SealedRecord(imported_ref, imported),
+                    now=1,
+                    author=runtime.store.prepare_author(imported_ref, author, 1),
                 )
                 ciphertext = drill.age(["age", "-r", public], b"synthetic new post-cutover attachment")
                 attachment = StoredAttachment(
@@ -337,6 +358,13 @@ class SealedWorkingCopy(unittest.TestCase):
             latest = VaultRuntime(service, age=age, assets=asset)
             with closing(latest.db):
                 self.assertEqual(latest.account_wrap(10), runtime.account_wrap(10))
+                clocks = dict(
+                    latest.db.execute(
+                        "SELECT record_id,event_key FROM private_vault_page_order WHERE vault_id=?", (vault,)
+                    )
+                )
+                self.assertEqual(clocks[imported_ref.record_id], -2)
+                self.assertEqual(clocks[ref.record_id], 0)  # No invented date for an unmatched record.
                 latest.author_policy(author, True)
         checkpoint.write_bytes(latest.checkpoint.read_bytes())
         with self.assertRaises(ValueError):

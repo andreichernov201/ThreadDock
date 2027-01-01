@@ -89,6 +89,105 @@ class FFmpegIntegrationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         )
         return path
 
+    async def test_public_faststart_copies_packets_without_reencoding(self):
+        source = self.video_fixture("public.mp4", extra=("-movflags", "+faststart"))
+        self.tools.public_original = True
+        self.tools.ffmpeg = AsyncMock(wraps=self.tools.ffmpeg)
+        asset, _ = await self.tools.compatible_video(source, self.root)
+        self.assertTrue(any("copy" in call.args[0] for call in self.tools.ffmpeg.call_args_list))
+        self.assertTrue(any("-ss" in call.args[0] for call in self.tools.ffmpeg.call_args_list))
+        self.assertEqual(source.read_bytes(), asset.path(self.root).read_bytes())
+
+    async def test_public_sample_rejects_payload_corruption_that_packet_scan_cannot_see(self):
+        source = self.video_fixture("corrupt-payload.mp4", extra=("-movflags", "+faststart"))
+        packets = json.loads(
+            subprocess.check_output(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_packets",
+                    "-show_entries",
+                    "packet=pos,size,flags",
+                    "-of",
+                    "json",
+                    str(source),
+                ],
+                timeout=30,
+            )
+        )["packets"]
+        first = next(packet for packet in packets if "K" in packet["flags"])
+        position, end = int(first["pos"]), int(first["pos"]) + int(first["size"])
+        data = bytearray(source.read_bytes())
+        changed = False
+        while position + 5 < end:
+            length = int.from_bytes(data[position : position + 4], "big")
+            left, right = position + 4, position + 4 + length
+            if not 1 <= length <= end - left:
+                break
+            if data[left] & 31 == 5 and length > 16:
+                # Preserve all NAL lengths and container offsets; corrupt only
+                # the encoded payload of a synthetic IDR frame.
+                data[left + 1 : right] = b"\xff" * (right - left - 1)
+                changed = True
+                break
+            position = right
+        self.assertTrue(changed)
+        source.write_bytes(data)
+        await self.tools.ffmpeg(
+            [
+                "-xerror",
+                "-i",
+                str(source),
+                "-map",
+                "0:v:0",
+                "-c",
+                "copy",
+                "-bsf:v",
+                "h264_mp4toannexb",
+                "-f",
+                "null",
+                "-",
+            ],
+            self.root,
+        )
+        self.tools.public_original = True
+        with self.assertRaises(MediaError):
+            await self.tools.compatible_video(source, self.root)
+
+    async def test_public_remux_retains_video_packets_with_bounded_validation_and_quality_logs(self):
+        source = self.video_fixture("public-remux.mp4", extra=("-metadata", "title=fixture-sensitive-marker"))
+        self.tools.public_original = True
+        self.tools.ffmpeg = AsyncMock(wraps=self.tools.ffmpeg)
+        with self.assertLogs("services.media", level="INFO") as logged:
+            asset, sound = await self.tools.compatible_video(source, self.root)
+        self.assertTrue(sound)
+        result = asset.path(self.root)
+
+        def video_packets(path):
+            return subprocess.check_output(
+                ["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0", "-c:v", "copy", "-f", "h264", "-"],
+                timeout=30,
+            )
+
+        self.assertEqual(video_packets(source), video_packets(result))
+        calls = [call.args[0] for call in self.tools.ffmpeg.call_args_list]
+        self.assertTrue(any("h264_mp4toannexb" in command for command in calls))
+        self.assertTrue(any("-frames:v" in command for command in calls))
+        self.assertFalse(
+            any(
+                command[-2:] == ["null", "-"] and "-frames:v" not in command and "copy" not in command
+                for command in calls
+            )
+        )
+        joined = " ".join(logged.output)
+        self.assertIn("source_width=320 source_height=180", joined)
+        self.assertIn("output_width=320 output_height=180", joined)
+        self.assertIn("source_total_bps=", joined)
+        self.assertNotIn("fixture-sensitive-marker", joined)
+
     async def test_faststart_mp4_is_verified_and_passed_through(self):
         source = self.video_fixture("fast.mp4", extra=("-movflags", "+faststart"))
         self.tools.probe = AsyncMock(wraps=self.tools.probe)
@@ -242,6 +341,16 @@ class FFmpegIntegrationTests(DatabaseFixture, unittest.IsolatedAsyncioTestCase):
         self.tools.ffmpeg.assert_awaited_once()
         self.assertIn("null", self.tools.ffmpeg.call_args.args[0])
         self.assertFalse((self.root / "video.mp4").exists())
+
+    async def test_damaged_public_faststart_is_rejected(self):
+        self.tools.public_original = True
+        source = self.video_fixture("broken.mp4", extra=("-movflags", "+faststart"))
+        raw = source.read_bytes()
+        for payload in (raw[:-4000] + bytes(4000), raw[:-2000]):
+            source.write_bytes(payload)
+            with self.assertRaises(MediaError):
+                await self.tools.compatible_video(source, self.root)
+            self.assertFalse((self.root / "video.mp4").exists())
 
     async def test_truncated_mp4_is_rejected_and_partial_output_is_removed(self):
         source = self.video_fixture("truncated.mp4", extra=("-movflags", "+faststart"))
@@ -810,6 +919,73 @@ class ExtractorOptionsTests(DatabaseFixture, unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
             self.assertEqual(json.loads(result.stdout.splitlines()[-1])["format_id"], expected)
 
+    def test_fitting_fullhd_transcode_beats_lower_compatible_video_with_audio(self):
+        metadata = self.root / "quality-vs-copy.json"
+        formats = [
+            {
+                "format_id": "low",
+                "url": "https://cdn.example/low.mp4",
+                "protocol": "https",
+                "ext": "mp4",
+                "width": 720,
+                "height": 1280,
+                "vcodec": "h264",
+                "acodec": "aac",
+                "filesize": 10_000_000,
+            },
+            {
+                "format_id": "high",
+                "url": "https://cdn.example/high.mp4",
+                "protocol": "https",
+                "ext": "mp4",
+                "width": 1080,
+                "height": 1920,
+                "vcodec": "vp9",
+                "acodec": "none",
+                "filesize": 22_000_000,
+            },
+            {
+                "format_id": "audio",
+                "url": "https://cdn.example/audio.m4a",
+                "protocol": "https",
+                "ext": "m4a",
+                "vcodec": "none",
+                "acodec": "aac",
+                "filesize": 2_000_000,
+            },
+        ]
+        metadata.write_text(
+            json.dumps(
+                {"id": "example", "title": "Fixture", "extractor": "test", "extractor_key": "Test", "formats": formats}
+            )
+        )
+        for upload in (49_000_000, 500_000_000):
+            with self.subTest(upload=upload):
+                settings = replace(
+                    self.settings,
+                    max_download_bytes=500_000_000,
+                    max_upload_bytes=upload,
+                    api_base="http://127.0.0.1:8081",
+                )
+                command = build_command(
+                    settings,
+                    normalize_url("https://www.instagram.com/reel/example/"),
+                    self.root,
+                    "http://127.0.0.1:1",
+                    expected_id="example",
+                    require_audio=True,
+                )
+                command = command[: command.index("--")] + [
+                    "--simulate",
+                    "--dump-single-json",
+                    "--load-info-json",
+                    str(metadata),
+                ]
+                result = subprocess.run(command, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+                selected = json.loads(result.stdout.splitlines()[-1])
+                self.assertEqual([f["format_id"] for f in selected["requested_formats"]], ["high", "audio"])
+
     def test_instagram_prefers_fullhd_without_changing_other_sites(self):
         metadata = self.root / "quality.json"
         formats = [
@@ -856,6 +1032,73 @@ class ExtractorOptionsTests(DatabaseFixture, unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
             selected = json.loads(result.stdout.splitlines()[-1])
             self.assertEqual([f["format_id"] for f in selected["requested_formats"]], [expected, "audio"])
+
+    def test_high_resolution_source_selection_uses_real_transport_budget(self):
+        metadata = self.root / "large-quality.json"
+        formats = [
+            {
+                "format_id": "1080",
+                "url": "https://cdn.example/1080.mp4",
+                "protocol": "https",
+                "ext": "mp4",
+                "width": 1920,
+                "height": 1080,
+                "vcodec": "avc1",
+                "acodec": "mp4a",
+                "filesize": 20_000_000,
+            },
+            {
+                "format_id": "4k",
+                "url": "https://cdn.example/4k.mp4",
+                "protocol": "https",
+                "ext": "mp4",
+                "width": 3840,
+                "height": 2160,
+                "vcodec": "avc1",
+                "acodec": "mp4a",
+                "filesize": 40_000_000,
+            },
+        ]
+        link = normalize_url("https://www.instagram.com/reel/example/")
+        for size, codec, upload, expected in (
+            (40_000_000, "avc1", 49_000_000, "4k"),
+            (60_000_000, "avc1", 49_000_000, "1080"),
+            (60_000_000, "hevc", 2_000_000_000, "4k"),
+            (None, "avc1", 49_000_000, "1080"),
+        ):
+            with self.subTest(upload=upload, size=size, codec=codec):
+                formats[1]["vcodec"] = codec
+                if size is None:
+                    formats[1].pop("filesize", None)
+                else:
+                    formats[1]["filesize"] = size
+                metadata.write_text(
+                    json.dumps(
+                        {
+                            "id": "fixture",
+                            "title": "Fixture",
+                            "extractor": "test",
+                            "extractor_key": "Test",
+                            "formats": formats,
+                        }
+                    )
+                )
+                settings = replace(
+                    self.settings,
+                    max_download_bytes=2_000_000_000,
+                    max_upload_bytes=upload,
+                    api_base="http://127.0.0.1:8081",
+                )
+                command = build_command(settings, link, self.root, "http://127.0.0.1:1")
+                command = command[: command.index("--")] + [
+                    "--simulate",
+                    "--dump-single-json",
+                    "--load-info-json",
+                    str(metadata),
+                ]
+                result = subprocess.run(command, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+                self.assertEqual(json.loads(result.stdout.splitlines()[-1])["format_id"], expected)
 
     def test_generic_extractor_reserves_space_for_audio_and_treats_estimates_as_hints(self):
         mib = 1024**2

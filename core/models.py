@@ -17,12 +17,24 @@ CHAT_TOOL_DOWNLOAD_PREFIX = "chat-tool:download:"
 class RenderOptions:
     photo_seconds: int = 3
     live_limit: int = 0
+    slideshow: bool = True
 
     def __post_init__(self):
-        if self.photo_seconds not in {2, 3, 5, 10} or self.live_limit not in {0, 5, 10}:
+        if (
+            self.photo_seconds not in {2, 3, 5, 10}
+            or self.live_limit not in {0, 5, 10}
+            or type(self.slideshow) is not bool
+        ):
             raise ValueError("Invalid slideshow options")
 
-    def cache_key(self, base: str) -> str:
+    def cache_key(self, base: str, *, platform: str = "") -> str:
+        if platform and platform != "TikTok" and not self.slideshow:
+            # External album delivery does not change the prepared bytes on
+            # other platforms. Reuse the existing media/Telegram generation.
+            return replace(self, slideshow=True).cache_key(base)
+        if not self.slideshow:
+            # Original albums do not depend on slideshow timing preferences.
+            return hashlib.sha256(f"{base}:originals".encode()).hexdigest()
         if self == RenderOptions():
             return base
         return hashlib.sha256(f"{base}:slides:{self.photo_seconds}:live:{self.live_limit}".encode()).hexdigest()
@@ -153,6 +165,11 @@ class MediaBundle:
     motion_pending: bool = False
     comment: str = ""
     story: bool = False
+    slideshow_pending: bool = False
+    publication_kinds: tuple[str, ...] = ()
+    publication_ids: tuple[str, ...] = ()
+    motion_unverified: bool = False
+    motion_retry_at: int = 0  # assigned by Core when publishing an unresolved generation
 
     def __post_init__(self):
         # The slideshow fallback caption depends on the route even after a
@@ -168,8 +185,9 @@ class MediaBundle:
             return None
         if self.video:
             return self.video
-        if len(self.media) == 1 and self.media[0].kind == "video":
-            return self.media[0]
+        items = self.media or self.originals
+        if len(items) == 1 and items[0].kind in {"video", "live_photo"}:
+            return items[0]
         return None
 
     @property
@@ -194,7 +212,8 @@ class MediaBundle:
         # storing their moving track. Deliver that full track as a regular video;
         # keep the original pair in the bundle for retention and serialization.
         return tuple(
-            replace(asset, kind="video", photo_filename="") if asset.kind == "live_photo" else asset for asset in items
+            replace(asset, kind="video", photo_filename="") if asset.kind in {"live_photo", "video"} else asset
+            for asset in items
         )
 
     def serialize(self, data_root: Path) -> str:
@@ -207,6 +226,8 @@ class MediaBundle:
             asset.path(self.directory)
         data["directory"] = relative
         data["source_url"] = ""
+        if self.platform in {"TikTok", "Instagram"} and (self.originals or len(self.media) > 1):
+            data["album_recipe"] = 2 if self.platform == "TikTok" and self.originals else 1
         return json.dumps(data, ensure_ascii=False)
 
     @staticmethod
@@ -221,6 +242,22 @@ class MediaBundle:
         data = json.loads(payload)
         if not isinstance(data, dict):
             raise ValueError("Invalid cache manifest")
+        if data.get("platform") in {"TikTok", "Instagram"} and (
+            data.get("originals") or len(data.get("media", ())) > 1
+        ):
+            recipe = data.get("album_recipe")
+            still_tiktok = (
+                data.get("platform") == "TikTok"
+                and data.get("originals")
+                and not any(
+                    isinstance(item, dict) and item.get("kind") in {"video", "live_photo"} for item in data["originals"]
+                )
+            )
+            # Only invalidate the former still TikTok results: their metadata
+            # could have been unresolved, yet no uncertainty was recorded.
+            if recipe not in {1, 2} or (still_tiktok and recipe != 2):
+                raise ValueError("Obsolete album preparation")
+        data.pop("album_recipe", None)
         directory = cls._cache_directory(data_root, data.pop("directory"))
         # Production generations are <sha256> or <sha256>-<nonce>.
         # Aliases must pass the canonical key from the row, never the request key.
@@ -231,6 +268,14 @@ class MediaBundle:
         data["originals"] = tuple(Asset(**item) for item in data["originals"])
         data["audio"] = Asset(**data["audio"]) if data["audio"] else None
         data["media"] = tuple(Asset(**item) for item in data.get("media", ()))
+        data["publication_kinds"] = tuple(data.get("publication_kinds", ()))
+        data["publication_ids"] = tuple(data.get("publication_ids", ()))
+        if (
+            type(data.get("motion_unverified", False)) is not bool
+            or type(data.get("motion_retry_at", 0)) is not int
+            or data.get("motion_retry_at", 0) < 0
+        ):
+            raise ValueError("Invalid motion verification state")
         bundle = cls(directory=directory, **data)
         for asset in bundle.assets:
             asset.path(directory)

@@ -21,16 +21,21 @@ from prototypes.private_vault.backup import (
     RESTORE_RECEIPT,
     ErasureCheckpoint,
     VaultBackupError,
+    _inventory,
+    _schema,
     backup_stopped,
     restore_paused,
 )
-from prototypes.private_vault.sqlite_store import EXPERIMENT_SCHEMA, SQLiteVaultStore
+from prototypes.private_vault.sqlite_store import EXPERIMENT_SCHEMA, LEGACY_SCHEMA, SQLiteVaultStore
+from prototypes.private_vault.timeline_index import consistent, upgrade_order
 
 NOW = 1760000000
 PROOF_DIGEST = hashlib.sha256(b"fixture-grant-digest-never-store").digest()
 
 
 class PrivateVaultBackupTests(TestCase):
+    schema = EXPERIMENT_SCHEMA
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -38,7 +43,7 @@ class PrivateVaultBackupTests(TestCase):
         self.source = sqlite3.connect(self.root / "source.sqlite3")
         self.addCleanup(self.source.close)
         self.source.execute("PRAGMA journal_mode=WAL")
-        self.source.executescript(EXPERIMENT_SCHEMA)
+        self.source.executescript(self.schema)
         self.store = SQLiteVaultStore(self.source)
         self.files = CiphertextFiles(self.root / "source-objects")
         self.bundle = self.root / "sealed-backup"
@@ -143,6 +148,35 @@ class PrivateVaultBackupTests(TestCase):
                     repaired.append(record, now=NOW)
         self.assertIsNotNone(self.store.recipient_for_capture(1))
         self.assertEqual(self.source.execute("SELECT count(*) FROM private_vault_challenges").fetchone()[0], 1)
+
+    def test_additive_schema_preserves_exact_053_fixture_and_repeats_safely(self):
+        # The canonical 0.5.3 source schema was independently read from its pinned
+        # checkout. Preserve the old model and every original table/byte.
+        predecessor = PrivateVaultBackupTests()
+        predecessor.schema = LEGACY_SCHEMA
+        self.addCleanup(predecessor.doCleanups)
+        predecessor.setUp()
+        database = predecessor.source
+        self.assertEqual(
+            hashlib.sha256(json.dumps(_schema(database), separators=(",", ":")).encode()).hexdigest(),
+            "53f5d0ac9303c748fbff13e3b21d8d7b9df09f37bbe8bfc0f9eed9379cc48e56",
+        )
+        before = _inventory(database)
+        tables = ("private_vault_records_v2", "private_vault_attachments", "private_vaults")
+        values = {name: [tuple(row) for row in database.execute(f"SELECT * FROM {name}")] for name in tables}
+        files = {path.name: path.read_bytes() for path in predecessor.files.root.iterdir()}
+        for _ in range(2):
+            upgrade_order(database)
+            self.assertTrue(consistent(database))
+            self.assertEqual(_inventory(database), before)
+            for name in tables:
+                self.assertEqual([tuple(row) for row in database.execute(f"SELECT * FROM {name}")], values[name])
+        self.assertEqual({path.name: path.read_bytes() for path in predecessor.files.root.iterdir()}, files)
+        self.assertEqual(
+            database.execute("SELECT sum(bytes) FROM private_vault_media_usage").fetchone()[0],
+            sum(item.receipt.size for item in before.attachments),
+        )
+        self.assertEqual(database.execute("SELECT count(*) FROM private_vault_media_thumbs").fetchone()[0], 0)
 
     def test_refuses_to_stamp_an_old_source_with_a_new_erasure_head(self):
         stale = replace(self.checkpoint, sequence=6)
@@ -281,6 +315,15 @@ class PrivateVaultBackupTests(TestCase):
             self.source.execute(
                 "UPDATE private_vault_attachments SET ciphertext_size=?,ciphertext_sha256=? WHERE vault_id=?",
                 (len(unsealed), hashlib.sha256(unsealed).hexdigest(), self.records[1].ref.vault_id),
+            )
+        with self.assertRaisesRegex(VaultBackupError, "timeline index differs"):
+            self.save()
+        # Isolate the older content validator from the new independent quota check:
+        # even if both metadata and the quota agree, unsealed file bytes are refused.
+        with self.source:
+            self.source.execute(
+                "UPDATE private_vault_media_usage SET bytes=? WHERE vault_id=?",
+                (len(unsealed), self.records[1].ref.vault_id),
             )
         with self.assertRaisesRegex(VaultBackupError, "sealed private attachment"):
             self.save()

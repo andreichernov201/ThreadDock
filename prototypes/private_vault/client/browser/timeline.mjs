@@ -17,7 +17,7 @@ const words = {
     message: "Сообщение",
     play: "Открыть",
     cleared: "Экран очищен. Записи в хранилище не удалены.",
-    loading: "Загружаю записи…",
+    loading: "Загрузка записей…",
     reset: "Эта часть ленты устарела. Загрузите записи снова.",
     omitted: "Часть записей не открылась.",
     unavailable: "Не удалось открыть страницу.",
@@ -127,7 +127,7 @@ export function timelinePanel(root, accessLost, { media, exclude, locale = () =>
           button.type = "button";
           button.addEventListener("click", () => {
             const view = model;
-            media.open((signal) => view.media(version.id, index, signal), attachment.filename);
+            media.open((signal) => view.media(version.id, index, signal), attachment.filename, undefined, undefined, undefined, attachment.kind);
           });
           item.append(" ", button);
         }

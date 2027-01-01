@@ -45,8 +45,6 @@ H.264 приоритетнее HEVC. После получения валидн�
 
 - [yt-dlp TikTok](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/tiktok.py)
 - [yt-dlp Instagram](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/instagram.py)
-- [Cobalt TikTok](https://github.com/imputnet/cobalt/blob/current/api/src/processing/services/tiktok.js)
-- [Cobalt Instagram](https://github.com/imputnet/cobalt/blob/current/api/src/processing/services/instagram.js)
 - [Player profiles](https://github.com/gdSHAY/douyin-wm-downloader/blob/main/tiktok_parser.py)
 - [Mobile API research](https://github.com/vagvalas/tiktok-hd-research)
 

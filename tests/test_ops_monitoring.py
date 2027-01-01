@@ -135,3 +135,99 @@ class LinuxHostOpsTest(unittest.TestCase):
         )
         with patch.object(monitor, "DOCKER", command):
             self.assertEqual(monitor.docker(), (1, "threaddock_ready 0\n"))
+
+
+class PanelTests(unittest.TestCase):
+    def test_only_fresh_known_numeric_fields_are_rendered(self):
+        from ops.panel import report
+
+        snapshot = """threaddock_monitor_collected_timestamp_seconds 100
+threaddock_ready 1
+threaddock_apify_remaining_cents 123
+threaddock_context_percent 90
+threaddock_jobs{queue="jobs",state="queued"} 3
+threaddock_unknown private_marker
+"""
+        view = report(snapshot, 150)
+        self.assertIn("1.23 USD", view)
+        self.assertIn("90%", view)
+        self.assertNotIn("private_marker", view)
+        self.assertNotIn("Core OK", report(snapshot, 281))
+        with self.assertRaises(ValueError):
+            report(snapshot + "threaddock_ready 0", 150)
+
+    def test_worker_load_and_control_have_fixed_targets(self):
+        from ops import panel
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ident = "a" * 64
+            group = root / "system.slice" / f"docker-{ident}.scope"
+            group.mkdir(parents=True)
+            (group / "memory.current").write_text("1048576")
+            (group / "cpu.pressure").write_text("some avg10=2.50 avg60=0.01 total=100")
+            self.assertEqual(monitor.worker_load([ident], root), {"memory_bytes": 1048576, "cpu_psi_percent": "2.50"})
+            self.assertEqual(monitor.worker_load([ident, ident], root), {})
+        with (
+            patch.object(sys, "argv", ["panel", "--local-node", "pause"]),
+            patch.object(panel.subprocess, "run") as run,
+        ):
+            with self.assertRaises(SystemExit):
+                panel.main()
+            run.assert_called_once_with(["/usr/bin/systemctl", "stop", "threaddock-render-node.service"], check=False)
+
+
+class WorkerDetailsTest(unittest.TestCase):
+    def test_sanitized_rolling_stage_metrics_and_client_activity(self):
+        import json
+        import logging
+        from types import SimpleNamespace
+
+        from ops.panel import report
+        from services import worker_metrics
+
+        self.assertEqual(worker_metrics.STAGES, set(monitor._DETAIL_STAGES))
+        self.assertEqual(worker_metrics.REASONS, set(monitor._DETAIL_REASONS))
+        stats = worker_metrics.WorkerMetrics()
+        for index in range(129):
+            stats.emit(
+                logging.makeLogRecord(
+                    {
+                        "msg": f"media_stage stage=transcode outcome=ok elapsed_ms={index} "
+                        "url=https://example.invalid/private-source",
+                    }
+                )
+            )
+        stats.emit(logging.makeLogRecord({"msg": "media_stage stage=node_fetch outcome=slower"}))
+        stats.emit(logging.makeLogRecord({"msg": "media_stage stage=private_label outcome=ok elapsed_ms=8"}))
+        with patch.object(worker_metrics.time, "time", return_value=100):
+            blob = json.dumps(stats.snapshot(SimpleNamespace(idle=[], active=1)))
+        self.assertNotIn("private", blob)
+        values = monitor.worker_samples(blob, 101)
+        self.assertEqual(values['threaddock_monitor_stage_samples{stage="transcode",outcome="ok"}'], 128)
+        self.assertEqual(values['threaddock_monitor_pc_routes{stage="node_fetch",reason="slower"}'], 1)
+        self.assertEqual(values["threaddock_monitor_pc_active"], 1)
+        values["threaddock_monitor_collected_timestamp_seconds"] = 101
+        values[f'threaddock_monitor_release_info{{commit="{"a" * 40}"}}'] = 1
+        rendered = report("\n".join(f"{key} {value}" for key, value in values.items()), 101)
+        self.assertIn("ThreadDock aaaaaaaaaaaa", rendered)
+        self.assertIn("ПК   Готовых каналов 0   Задач 1", rendered)
+        self.assertIn("дольше VPS: 1", rendered)
+        self.assertIn("Перекодирование", rendered)
+        self.assertEqual(monitor.worker_samples(blob, 200), {})
+        with self.assertRaises(ValueError):
+            monitor.worker_samples(blob.replace("transcode", "private_source"), 101)
+
+    @patch.object(monitor, "host_memory", return_value={})
+    @patch.object(monitor, "docker")
+    def test_missing_optional_worker_metrics_do_not_falsely_report_offline(self, docker, _memory):
+        docker.side_effect = [
+            (0, f"{'a' * 64}\tbot\tFalse\n{'b' * 64}\tmedia\tFalse\n"),
+            (0, "threaddock_ready 1\n"),
+            (0, "unexpected container label"),
+            (1, ""),
+        ]
+        snapshot = monitor.collect("threaddock-test", (), None, 100, details=True)
+        self.assertEqual(snapshot["threaddock_ready"], "1")
+        self.assertNotIn("threaddock_monitor_pc_idle", snapshot)
+        self.assertFalse(any(key.startswith("threaddock_monitor_release_info") for key in snapshot))

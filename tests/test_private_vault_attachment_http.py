@@ -67,6 +67,36 @@ class CiphertextAttachmentHTTPTests(unittest.IsolatedAsyncioTestCase):
     def saved(self):
         return self.fx.vault.get_attachment(1, self.child.record_id, now=self.fx.now)
 
+    async def test_prepared_thumbnail_shares_attachment_read_permit_without_reading_original(self):
+        from archive import private_thumbnail as thumb
+        from archive.private_vault import HPKE_MAGIC
+
+        def request(session):
+            data = dict(
+                protocol=thumb.FORMAT,
+                init_data=session["init_data"],
+                parent_ref=asdict(self.parent),
+                attachment_ref=asdict(self.child),
+            )
+            return self.client.post(thumb.PATH, json=data, headers=self.headers(session))
+
+        with patch.object(self.fx.files, "pinned", side_effect=AssertionError("full file accessed")):
+            async with request(self.first) as response:
+                self.assertEqual(response.status, 204)
+            sealed = HPKE_MAGIC + b"x" * 100
+            with self.fx.vault_db:
+                self.fx.vault_db.execute(
+                    "INSERT INTO private_vault_media_thumbs VALUES(?,?,?)",
+                    (self.parent.vault_id, self.child.record_id, sealed),
+                )
+            async with request(self.first) as response:
+                self.assertEqual((response.status, response.content_length), (200, len(sealed)))
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+                self.assertEqual(await response.read(), sealed)
+            async with request(self.second) as response:
+                self.assertEqual(response.status, 403)
+                self.assertNotIn(sealed, await response.read())
+
     async def test_exact_authorized_file_is_ciphertext_only_and_not_enabled_by_default(self):
         normal = await self.open_client(self.fx.app(mounted=False))
         await self.refused(404, client=normal)

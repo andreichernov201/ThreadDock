@@ -6,24 +6,27 @@ import logging
 import shutil
 import tempfile
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 
 from config import PUBLIC_PREPARE_SOURCE_MAX_BYTES
 from core import texts as T
 from core.errors import MediaError
-from core.models import RenderOptions
+from core.instagram_apify import child_fingerprint
+from core.models import MediaBundle, RenderOptions
 from services import media_wire as wire
 from services.apify import Apify
-from services.cobalt import Cobalt
+from services.apify_fallback import fallback_request
+from services.apify_video import prepare_video, verify_candidate
 from services.cookies import local_scope
 from services.http import PublicHttp
-from services.links import normalize_url
+from services.links import VideoLink, normalize_url
 from services.local_media import LocalMedia
 from services.media import MediaTools
 from services.preview import PREVIEW_BYTES, VIDEO_FORMATS, preview_command
 from services.processes import run_process
-from services.resources import Governor, source_permit
+from services.resources import Governor, SourceScratch, source_permit
 from worker.settings import WorkerSettings
 
 
@@ -32,7 +35,17 @@ def require_chat_worker(settings: WorkerSettings) -> None:
         raise MediaError(T.DOWNLOAD_UNAVAILABLE, code="worker_unavailable")
 
 
-async def execute(settings: WorkerSettings, op: str, params: dict, directory: Path, *, verified=None):
+async def execute(
+    settings: WorkerSettings,
+    op: str,
+    params: dict,
+    directory: Path,
+    *,
+    verified=None,
+    source_lock=None,
+    return_limit=None,
+    album=None,
+):
     if op in wire.CHAT_OPERATIONS:
         require_chat_worker(settings)
         if op == "chat_transform":
@@ -59,6 +72,11 @@ async def execute(settings: WorkerSettings, op: str, params: dict, directory: Pa
         )
         data = result.stdout if not result.returncode else b""
         return {"size": len(data)}, data
+    if op == "slideshow":
+        wire.check(not settings.profile and album is not None)
+        render = RenderOptions(wire.integer(params["photo_seconds"], 10), wire.integer(params["live_limit"], 10))
+        video, sound = await MediaTools(settings).slideshow_from_originals(album, directory, render)
+        return wire.encode_bundle(MediaBundle(directory, "", "TikTok", "", video, has_audio=sound), settings)
     if op == "audio":
         asset = await MediaTools(settings).extract_audio(directory / "input", directory)
         if not asset:
@@ -73,12 +91,7 @@ async def execute(settings: WorkerSettings, op: str, params: dict, directory: Pa
     link = normalize_url(wire.string(params.get("url"), 8192))
     wire.check(not link.is_live)
     async with PublicHttp(download_timeout=settings.download_timeout) as http:
-        cobalt = (
-            Cobalt(settings.cobalt_socket, settings.download_timeout)
-            if settings.cobalt_socket and not settings.profile
-            else None
-        )
-        media = LocalMedia(settings, http, cobalt=cobalt)
+        media = LocalMedia(settings, http)
         if op == "resolve":
             wire.check(link.is_short)
             if "apify" in params:
@@ -88,20 +101,63 @@ async def execute(settings: WorkerSettings, op: str, params: dict, directory: Pa
             wire.fields(params, "url")
             return {"url": (await media.resolve(link)).url}, []
         keys = ("url", "photo_seconds", "live_limit", "prefer_tiktok_page")
+        options = {}
+        if "slideshow" in params:
+            keys += ("slideshow",)
+            options["slideshow"] = wire.flag(params["slideshow"])
+        if "apify_provider" in params:
+            wire.fields(params, *keys, "apify_provider")
+            route = fallback_request(link)
+            wire.check(
+                settings.apify_enabled
+                and not settings.profile
+                and route is not None
+                and route == verified
+                and route.provider == params["apify_provider"]
+                and route.canonical_url == link.url
+                and not wire.flag(params["prefer_tiktok_page"])
+            )
+            render = RenderOptions(
+                wire.integer(params["photo_seconds"], 10), wire.integer(params["live_limit"], 10), **options
+            )
+            async with source_permit(source_lock):
+                return wire.encode_bundle(await prepare_video(http, settings, link, route, directory, render), settings)
         if "apify" in params:
             wire.fields(params, *keys, "apify")
             wire.check(wire.flag(params["apify"]) and settings.apify_enabled and not settings.profile)
-            render = RenderOptions(wire.integer(params["photo_seconds"], 10), wire.integer(params["live_limit"], 10))
+            render = RenderOptions(
+                wire.integer(params["photo_seconds"], 10), wire.integer(params["live_limit"], 10), **options
+            )
             wire.check(not wire.flag(params["prefer_tiktok_page"]))
             wire.check(verified is not None)
-            return wire.encode_bundle(await Apify(http, settings).prepare(link, directory, render, verified), settings)
+            async with source_permit(source_lock):
+                return wire.encode_bundle(
+                    await Apify(http, settings).prepare(link, directory, render, verified), settings
+                )
         wire.fields(params, *keys)
-        render = RenderOptions(wire.integer(params["photo_seconds"], 10), wire.integer(params["live_limit"], 10))
+        render = RenderOptions(
+            wire.integer(params["photo_seconds"], 10), wire.integer(params["live_limit"], 10), **options
+        )
         prefer = wire.flag(params["prefer_tiktok_page"])
         scope = local_scope(settings, use_cookies=bool(settings.profile))
         comment = asyncio.create_task(media.comments.text(link)) if link.comment_id else None
         try:
-            bundle = await media.prepare(link.without_comment if comment else link, directory, render, prefer, scope)
+            nodes = settings.render_nodes if not settings.profile and not comment else None
+            bundle = (
+                await nodes.fetch(link, directory, settings, params, source_lock=source_lock, return_limit=return_limit)
+                if nodes
+                else None
+            )
+            if bundle is None:
+                from services.render_nodes import fetch_class
+
+                local_start = time.monotonic()
+                async with source_permit(source_lock):
+                    bundle = await media.prepare(
+                        link.without_comment if comment else link, directory, render, prefer, scope
+                    )
+                    if nodes:
+                        nodes.observe(fetch_class(link, params), False, time.monotonic() - local_start)
             if comment:
                 bundle = replace(bundle, comment=await comment)
         finally:
@@ -145,9 +201,12 @@ class Server:
     def __init__(self, settings: WorkerSettings):
         self.settings = settings
         self.slot = asyncio.Semaphore(settings.slots)
+        self.apify_slot = asyncio.Lock()
         self.governor = Governor(settings.slots)
         self.large_source = (
-            asyncio.Lock()
+            SourceScratch(
+                Path(tempfile.gettempdir()), settings.public_prepare_source_bytes + 2 * settings.max_upload_bytes
+            )
             if settings.public_prepare_source_bytes > settings.max_download_bytes and settings.slots > 1
             else None
         )
@@ -230,17 +289,26 @@ class Server:
 
     async def _lease(self, reader, writer, attempt, settings, op, params, streaming):
         queued = time.monotonic()
+        temp = settings.disk_spool or Path(tempfile.gettempdir())
+        paid = op == "prepare" and ("apify" in params or "apify_provider" in params)
+        # Observe the account only after owning the single paid route and source
+        # scratch permit; the Egress freshness window must cover the actual POST.
         async with (
+            self.apify_slot if paid else nullcontext(),
             self.slot,
-            source_permit(self.large_source if op != "resolve" else None),
-            self.governor.admit(Path(tempfile.gettempdir())) as limit,
+            source_permit(self.large_source if paid or op not in {"prepare", "resolve"} else None),
+            self.governor.admit(temp) as limit,
         ):
             logging.getLogger("services.media_stages").info(
                 "media_stage stage=worker_queue elapsed_ms=%d", round((time.monotonic() - queued) * 1000)
             )
             if limit < settings.slots:
                 settings = replace(settings, threads=1)
-            with tempfile.TemporaryDirectory(prefix="media-") as tmp:
+            if settings.disk_spool is not None and op != "resolve":
+                needed = settings.max_download_bytes + 2 * settings.max_upload_bytes + 16 * 1024**2
+                if shutil.disk_usage(temp).free < needed:
+                    raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full", retryable=True)
+            with tempfile.TemporaryDirectory(prefix="media-", dir=temp) as tmp:
                 directory = Path(tmp)
                 needs_source = op in {"audio", "preview"}
                 if op in wire.CHAT_OPERATIONS:
@@ -259,6 +327,28 @@ class Server:
                     wire.check(needs_source == (size is not None))
                 else:
                     size = params.get("size")
+                album = None
+                if op == "slideshow":
+                    wire.check(not settings.profile)
+                    wire.fields(params, "album", "photo_seconds", "live_limit")
+                    album, files = wire.decode_bundle(
+                        params["album"],
+                        {name: getattr(settings, name) for name in wire.LIMITS},
+                        VideoLink("", "TikTok"),
+                        directory,
+                    )
+                    wire.check(
+                        not album.video
+                        and not album.media
+                        and album.originals
+                        and not album.story
+                        and not album.motion_pending
+                    )
+                    if shutil.disk_usage(directory).free < sum(size for _, size in files) + settings.max_upload_bytes:
+                        raise MediaError(T.SERVICES_PIPELINE_INSUFFICIENT_DISK, code="disk_full")
+                    await wire.send(writer, attempt, "upload_album", {})
+                    for path, size in files:
+                        await wire.receive_file(reader, path, size, output=True)
                 if needs_source:
                     if op == "preview":
                         wire.fields(params, "size", "mime")
@@ -280,19 +370,79 @@ class Server:
                 extraction = settings
                 if op == "prepare" and settings.public_prepare_source_bytes > settings.max_download_bytes:
                     extraction = replace(settings, max_download_bytes=settings.public_prepare_source_bytes)
-                options = {}
-                if op == "prepare" and "apify" in params:
-                    wire.check(wire.flag(params["apify"]) and settings.apify_enabled and not settings.profile)
+                options = (
+                    {"source_lock": self.large_source} if op == "prepare" and self.large_source and not paid else {}
+                )
+                if album is not None:
+                    options["album"] = album
+                if (
+                    op == "prepare"
+                    and extraction.render_nodes
+                    and extraction.max_download_bytes != settings.max_download_bytes
+                ):
+                    options["return_limit"] = settings.max_download_bytes
+                if op == "prepare" and "apify_provider" in params:
+                    wire.check(settings.apify_enabled and not settings.profile and "apify" not in params)
                     link = normalize_url(wire.string(params.get("url"), 8192))
+                    route = fallback_request(link)
+                    wire.check(
+                        route is not None
+                        and route.canonical_url == link.url
+                        and route.provider == params["apify_provider"]
+                    )
                     async with PublicHttp(download_timeout=settings.download_timeout) as http:
-                        verified, (start, end, remaining_cents) = await _race(
-                            Apify(http, settings).preflight(link), _watch_disconnect(reader)
+                        await _race(verify_candidate(http, route), _watch_disconnect(reader))
+                        start, end, remaining_cents, *usage = await _race(
+                            Apify(http, settings).limits(), _watch_disconnect(reader)
                         )
+                    # Generic paid routes require a fresh measured account observation.
+                    wire.check(len(usage) == 2)
                     await wire.send(
                         writer,
                         attempt,
                         "reserve",
-                        {"url": verified[0].url, "start": start, "end": end, "remaining_cents": remaining_cents},
+                        {
+                            "provider": route.provider,
+                            "url": route.canonical_url,
+                            "publication_id": route.publication_id,
+                            "start": start,
+                            "end": end,
+                            "remaining_cents": remaining_cents,
+                            "account_usage_microusd": usage[0],
+                            "observed_at": usage[1],
+                        },
+                    )
+                    _, kind, decision = await wire.receive(reader, attempt)
+                    wire.check(kind == "reserved" and decision == {})
+                    options["verified"] = route
+                if op == "prepare" and "apify" in params:
+                    wire.check(wire.flag(params["apify"]) and settings.apify_enabled and not settings.profile)
+                    link = normalize_url(wire.string(params.get("url"), 8192))
+                    async with PublicHttp(download_timeout=settings.download_timeout) as http:
+                        provider = Apify(http, settings)
+                        verified = await _race(provider.verify_public(link), _watch_disconnect(reader))
+                        await wire.send(
+                            writer,
+                            attempt,
+                            "manifest",
+                            {
+                                "kinds": [item.kind for item in verified[1]],
+                                "identity": child_fingerprint(tuple(item.shortcode for item in verified[1])),
+                            },
+                        )
+                        start, end, remaining_cents, *usage = await _race(provider.limits(), _watch_disconnect(reader))
+                    measured = dict(zip(("account_usage_microusd", "observed_at"), usage, strict=True)) if usage else {}
+                    await wire.send(
+                        writer,
+                        attempt,
+                        "reserve",
+                        {
+                            "url": verified[0].url,
+                            "start": start,
+                            "end": end,
+                            "remaining_cents": remaining_cents,
+                            **measured,
+                        },
                     )
                     _, kind, decision = await wire.receive(reader, attempt)
                     wire.check(kind == "reserved" and decision == {})
@@ -312,6 +462,6 @@ class Server:
                 elif op in wire.CHAT_OPERATIONS and files:
                     size = body["details"]["size"] if op == "chat_transform" else body["size"]
                     await wire.send_file(writer, files[0], size, private=True)
-                elif op == "prepare":
+                elif op in {"prepare", "slideshow"}:
                     for path, (_, size) in zip(files, body["files"], strict=True):
                         await wire.send_file(writer, path, size)

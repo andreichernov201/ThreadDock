@@ -1,21 +1,26 @@
 import { reportingKey, sourceChat } from "../timeline_entry.mjs";
 import { calendarKey } from "./archive_data.mjs";
 
-const limit = 32768;
+const wordLimit = 32768;
 function newer(a, b) {
     if (!b || a.changed !== b.changed) return !b || a.changed > b.changed;
+    const imported = Number(a.position !== null) - Number(b.position !== null);
+    if (imported) return imported < 0;
     if (a.position !== b.position) return a.position < b.position;
-    return a.order > b.order;
+    if (a.fromReply !== b.fromReply) return !a.fromReply;
+    if (a.order !== b.order) return a.order > b.order;
+    if (a.edited !== b.edited) return a.edited;
+    return a.id < b.id;
 }
 
 // Full scans cross bounded decryption windows. Retain numeric observations
 // and grouping keys only. Never cache bodies, words, filenames or chat names.
-export function metricIndex() {
-    const messages = new Map(),
-        activity = new Map(),
-        deletions = new Map(),
-        files = new Map();
-    let expires = Infinity;
+export function metricIndex(seed) {
+    const messages = new Map(seed?.messages),
+        activity = new Map(seed?.activity),
+        deletions = new Map(seed?.deletions),
+        files = new Map(seed?.files);
+    let expires = seed?.expires ?? Infinity;
     function collect(data, deadline) {
         expires = Math.min(expires, deadline);
         const groupKeys = new Map();
@@ -33,23 +38,23 @@ export function metricIndex() {
                 chat: sourceChat(v),
                 outgoing: v.outgoing,
                 changed: v.changed_at,
-                position: v.legacy_source?.position ?? -1,
+                position: facts?.position ?? v.legacy_source?.position ?? null,
+                fromReply: Boolean(facts?.fromReply),
                 order: facts?.order ?? 0,
+                edited: v.kind === "edit",
                 reply: Boolean(facts?.reply),
                 length: 0,
                 link: false,
             };
             if (!newer(row, messages.get(key))) continue;
-            if (!messages.has(key) && messages.size >= limit) return false;
             for (const _ of v.body) row.length++;
             row.link = /(?:https?:\/\/|www\.)\S+/iu.test(v.body);
             messages.set(key, row);
         }
         for (const event of [...data.events, ...(data.keywords ?? [])]) {
-            if (event.category === "new" || activity.has(event.id)) continue;
-            if (activity.size >= limit) return false;
+            if (event.category === "new") continue;
             const time = event.occurred_at;
-            activity.set(event.id, {
+            if (!activity.has(event.id)) activity.set(event.id, {
                 time,
                 chat: event.chat,
                 kind: event.category,
@@ -63,11 +68,10 @@ export function metricIndex() {
             }
         }
         for (const row of data.gallery) {
-            if (!row.available) continue;
+            if (!(row.saved ?? row.available)) continue;
             const id = row.attachment.attachment_id ?? row.attachment.id ??
                 row.version.id + ":" + row.index;
             if (files.has(id)) continue;
-            if (files.size >= limit) return false;
             files.set(id, {
                 time: row.version.sent_at,
                 chat: sourceChat(row.version),
@@ -231,13 +235,13 @@ export function metrics(index, filter, visible, now) {
             if (!deleted.has(v.id)) continue;
             sampled++;
             for (const [word] of v.body.matchAll(/\p{L}{4,}/gu)) {
-                if (word.length <= 80 && content.words.size < limit) {
+                if (word.length <= 80 && content.words.size < wordLimit) {
                     add(content.words, word.toLowerCase());
                 }
             }
         }
     }
-    content.partial = sampled < deleted.size || content.words.size >= limit;
+    content.partial = sampled < deleted.size || content.words.size >= wordLimit;
     const last = new Map(), incoming = [], outgoing = [];
     for (
         const row of rows.sort((a, b) => a.time - b.time || a.order - b.order)

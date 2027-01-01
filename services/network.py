@@ -101,8 +101,10 @@ class SafeProxy:
             raise
 
     @staticmethod
-    async def connect_public(host: str, port: int):
+    async def connect_public(host: str, port: int, *, check_routes=None):
         addresses = await resolve_public_addresses(host, port)
+        if check_routes is not None:
+            await check_routes(addresses)
         # On dual-stack bridges libc may prefer IPv4 even when Instagram
         # only serves anonymous public metadata over IPv6. Keep DNS order
         # within each family and the ordinary IPv4 fallback on connect failure.

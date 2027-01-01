@@ -1,6 +1,6 @@
 [project]
 name = "threaddock"
-version = "0.5.3"
+version = "0.6.0rc2"
 description = "Telegram media downloader and isolated Business message archive"
 readme = "README.md"
 license = "MIT"

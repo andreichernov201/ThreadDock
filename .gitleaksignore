@@ -1,0 +1,4 @@
+# Public Clockworks Actor identifier, not an API credential.
+4d0b78f95e995b2beafa70381b06d4125c3fb364:core/apify_artifact.py:generic-api-key:6
+# Synthetic record key and byte size in the provider gateway test.
+4d0b78f95e995b2beafa70381b06d4125c3fb364:tests/test_apify_provider_gateway.py:generic-api-key:133

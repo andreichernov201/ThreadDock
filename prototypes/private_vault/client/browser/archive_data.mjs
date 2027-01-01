@@ -1,17 +1,17 @@
-import { sourceChat } from "../timeline_entry.mjs";
+import { reportingKey, sourceChat } from "../timeline_entry.mjs";
 
 const categories = Object.freeze({
   edited: "edited",
   deleted: "deleted",
   unknown_deleted: "deleted",
   view_once: "view_once",
-  disappearing: "disappearing",
-  reply_media: "disappearing",
-  protected_media: "attachment",
+  disappearing: "view_once",
+  reply_media: "view_once",
+  protected_media: "view_once",
   profile: "profile",
 });
 
-export const archiveCategories = Object.freeze(["deleted", "edited", "view_once", "disappearing", "attachment", "profile"]);
+export const archiveCategories = Object.freeze(["deleted", "edited", "view_once", "profile"]);
 
 function currentCategory(version) {
   if (version.kind === "edit") return "edited";
@@ -39,7 +39,7 @@ function liveEvents(groups) {
 export function archiveData(model) {
   const snapshot = model?.snapshot?.() ?? (model?.search() ?? []).map(({ id }) => model.details(id));
   const groups = new Map(snapshot.map((group) => [group.id, group]));
-  const chats = new Map(), gallery = [], seen = new Set();
+  const chats = new Map(), files = new Map();
   for (const [group, entry] of groups) {
     // Older versions remain playable from Details; the gallery contains one
     // entry for each known stored attachment, including different versions.
@@ -49,11 +49,13 @@ export function archiveData(model) {
       for (let index = 0; index < version.media.length; index++) {
         const attachment = version.media[index];
         const available = model.canPlay(version.id, index);
-        if (!available && version !== entry.versions[0]) continue;
+        const saved = model.hasStored?.(version.id, index) ?? available;
+        if (!available && !saved && version !== entry.versions[0]) continue;
         const id = attachment.id ?? attachment.attachment_id ?? version.id + ":" + index;
-        if (seen.has(id)) continue;
-        seen.add(id);
-        gallery.push({ group, version, attachment, index, available });
+        const prior = files.get(id);
+        if (!prior || !prior.saved && saved || !prior.available && available) {
+          files.set(id, { group, version, attachment, index, available, saved });
+        }
       }
     }
   }
@@ -71,17 +73,22 @@ export function archiveData(model) {
       keywords.push({ id: event.id, occurred_at: event.occurred_at, category: "keyword", chat });
       return [];
     }
+    // Sort by the actual event, independently of the revision displayed.
+    const order = reportingKey(event.version)?.order ?? 0;
     // A live deletion is a marker, not a blank revision. Only show its
     // preceding still-authorized version from this same message.
     if (event.kind === "deleted" && event.version?.kind === "deleted") {
       const index = group.versions.findIndex(v => v.id === event.version.id);
       const prior = index >= 0 && group.versions[index + 1];
-      if (prior && prior.kind !== "deleted") return [{ ...event, version: prior, chat, category }];
+      if (prior && prior.kind !== "deleted") return [{ ...event, version: prior, chat, category, order }];
     }
-    return [{ ...event, chat, category }];
+    return [{ ...event, chat, category, order }];
   }).sort((a, b) => b.occurred_at - a.occurred_at ||
-    (b.source_event_id ?? 0) - (a.source_event_id ?? 0));
-  gallery.sort((a, b) => b.version.changed_at - a.version.changed_at);
+    (b.source_event_id ?? 0) - (a.source_event_id ?? 0) ||
+    b.order - a.order || a.id.localeCompare(b.id));
+  const gallery = [...files.values()];
+  gallery.sort((a, b) => b.version.changed_at - a.version.changed_at ||
+    (reportingKey(b.version)?.order ?? 0) - (reportingKey(a.version)?.order ?? 0));
   return { groups, events, chats, gallery, keywords };
 }
 

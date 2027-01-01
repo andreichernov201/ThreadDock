@@ -94,3 +94,19 @@ tests:
       - eval_time: 10m
         alertname: ThreadDockRestoreDrillOld
         exp_alerts: []
+  - name: Temporary archive approaches capacity then recovers
+    interval: 1m
+    input_series:
+      - series: 'threaddock_monitor_collected_timestamp_seconds{job="threaddock",instance="fixture"}'
+        values: "0+60x6"
+      - series: 'threaddock_context_percent{job="threaddock",instance="fixture"}'
+        values: "20 79 80 82 25 25"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ThreadDockArchiveCapacity
+        exp_alerts:
+          - exp_labels: {job: threaddock, instance: fixture, severity: critical}
+            exp_annotations: {summary: ThreadDock temporary archive is nearing capacity or cannot be measured}
+      - eval_time: 5m
+        alertname: ThreadDockArchiveCapacity
+        exp_alerts: []

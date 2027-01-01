@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from dataclasses import dataclass
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
@@ -13,6 +14,7 @@ MAX_MOTION_URLS = 5
 MOTION_FIELDS = ("videoURL", "video_url", "livePhotoVideo", "live_photo_video", "video", "livePhoto", "live_photo")
 ADDRESS_FIELDS = ("playAddr", "play_addr", "videoURL", "video_url", "urlList", "UrlList", "url_list", "url")
 NONPUBLIC_FIELDS = ("privateItem", "is_private", "forFriend", "secret", "isProhibited", "takeDown")
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -21,10 +23,13 @@ class SlideMotion:
 
     urls: tuple[str, ...] = ()
     declared: bool = False
+    static: bool = False
 
     def merge(self, fallback: "SlideMotion") -> "SlideMotion":
         return SlideMotion(
-            tuple(dict.fromkeys(self.urls + fallback.urls))[:MAX_MOTION_URLS], self.declared or fallback.declared
+            tuple(dict.fromkeys(self.urls + fallback.urls))[:MAX_MOTION_URLS],
+            self.declared or fallback.declared,
+            (self.static or fallback.static) and not (self.declared or fallback.declared),
         )
 
 
@@ -51,7 +56,10 @@ def slide_motion(image) -> SlideMotion:
                 continue
             if len(candidates) == MAX_MOTION_URLS:
                 return SlideMotion(tuple(candidates), True)
-    return SlideMotion(tuple(candidates), bool(fields))
+    # An explicit false motion flag is evidence of a still; an omitted field is not.
+    static = any(image.get(key) is False for key in (*MOTION_FIELDS, "isLivePhoto", "is_live_photo"))
+    declared = bool(fields) or any(image.get(key) is True for key in ("isLivePhoto", "is_live_photo"))
+    return SlideMotion(tuple(candidates), declared, static and not declared)
 
 
 def image_identity(url: str) -> str:
@@ -86,45 +94,55 @@ def video_candidates(urls) -> tuple[str, ...]:
             result.append(url)
         except (ValueError, TypeError, MediaError):
             continue
-    return tuple(
-        sorted(
-            dict.fromkeys(result),
-            key=lambda url: (
-                "webapp-prime" in urlsplit(url).hostname,
-                urlsplit(url).hostname == "www.tiktok.com",
-            ),
-        )
-    )
+    # The input is already ranked by rendition quality. Sorting all URLs by
+    # hostname here used to put a lower-quality CDN rendition ahead of a better
+    # one served on another TikTok host.
+    return tuple(dict.fromkeys(result))
+
+
+def _parse_player_response(payload: bytes, identifier: str) -> tuple[dict | None, str, int | None]:
+    """Keep a bounded status code for diagnostics, never the provider message/body."""
+    try:
+        data = json.loads(payload)
+        status = data.get("status_code")
+        if type(status) is not int:
+            return None, "invalid_response", None
+        if status != 0:
+            return None, "provider_status", status if 0 < status <= 1_000_000 else None
+        items = data.get("items", [])
+        if not isinstance(items, list):
+            return None, "invalid_response", status
+        matches = [
+            item for item in items if isinstance(item, dict) and str(item.get("id_str") or item.get("id")) == identifier
+        ]
+        if len(matches) != 1:
+            return None, "item_missing" if not matches else "ambiguous_item", status
+        return matches[0], "ok", status
+    except (ValueError, TypeError, AttributeError):
+        return None, "invalid_response", None
 
 
 def parse_player_item(payload: bytes, identifier: str) -> dict | None:
-    try:
-        data = json.loads(payload)
-        if data.get("status_code") != 0:
-            return None
-        return next(
-            (
-                item
-                for item in data.get("items", [])
-                if isinstance(item, dict) and str(item.get("id_str") or item.get("id")) == identifier
-            ),
-            None,
-        )
-    except (ValueError, TypeError, AttributeError):
-        return None
+    return _parse_player_response(payload, identifier)[0]
 
 
-async def player_item(http: PublicHttp, identifier: str) -> dict | None:
+async def _lookup_player(http: PublicHttp, identifier: str) -> tuple[dict | None, str, int | None]:
     if not identifier.isascii() or not identifier.isdigit() or not 10 <= len(identifier) <= 25:
-        return None
+        return None, "invalid_identifier", None
     try:
         async with asyncio.timeout(8):
             response = await http.get_browser(
                 f"https://www.tiktok.com/player/api/v1/items?item_ids={identifier}&aid=1988", 8 * 1024**2
             )
-        return parse_player_item(response.body, identifier)
-    except (MediaError, TimeoutError):
-        return None
+        return _parse_player_response(response.body, identifier)
+    except MediaError as error:
+        return None, "rate_limited" if error.code == "source_rate_limited" else "unavailable", None
+    except TimeoutError:
+        return None, "unavailable", None
+
+
+async def player_item(http: PublicHttp, identifier: str) -> dict | None:
+    return (await _lookup_player(http, identifier))[0]
 
 
 def _still_ids(urls) -> set[str]:
@@ -151,22 +169,43 @@ def _player_motion(item: dict | None, images: tuple[tuple[str, ...], ...]) -> tu
         if not isinstance(actual, dict):
             return None
         expected_ids = _still_ids(expected)
-        actual_ids = _still_ids(actual.get("display_image"))
-        if not expected_ids & actual_ids or seen & (expected_ids | actual_ids):
+        if not expected_ids or seen & expected_ids:
+            return None
+        display_image = actual.get("display_image")
+        if display_image is None:
+            # An omitted identity cannot bind anything on this slide, but
+            # does not invalidate a different independently matched slide.
+            seen.update(expected_ids)
+            result.append(SlideMotion())
+            continue
+        actual_ids = _still_ids(display_image)
+        if not expected_ids & actual_ids or seen & actual_ids:
             # Neither a different still nor an ambiguous duplicate can bind a clip.
             return None
         seen.update(expected_ids | actual_ids)
         result.append(slide_motion(actual))
     # Lack of a motion field is not proof that the mobile post is static.
-    return tuple(result) if any(slide.declared for slide in result) else None
+    return tuple(result) if any(slide.declared or slide.static for slide in result) else None
 
 
 def parse_live_photos(payload: bytes, identifier: str, images: tuple[tuple[str, ...], ...]):
     return _player_motion(parse_player_item(payload, identifier), images)
 
 
-async def public_live_photos(http: PublicHttp, identifier: str, images: tuple[tuple[str, ...], ...]):
-    return _player_motion(await player_item(http, identifier), images)
+@dataclass(frozen=True)
+class MotionLookup:
+    slides: tuple[SlideMotion, ...] | None
+    outcome: str
+    status: int | None = None
+
+
+async def public_live_photos(http: PublicHttp, identifier: str, images: tuple[tuple[str, ...], ...]) -> MotionLookup:
+    item, outcome, status = await _lookup_player(http, identifier)
+    slides = _player_motion(item, images)
+    if item is not None and slides is None:
+        outcome = "unverified"
+    logger.info("tiktok_live_lookup outcome=%s status=%s", outcome, status)
+    return MotionLookup(slides, outcome, status)
 
 
 async def public_video_urls(http: PublicHttp, identifier: str) -> tuple[str, ...]:
@@ -176,7 +215,21 @@ async def public_video_urls(http: PublicHttp, identifier: str) -> tuple[str, ...
     try:
         profiles = item.get("video_info", {}).get("profiles", [])
         profiles = [p for p in profiles if p.get("codec_type") in {"h264", "h265"}]
-        profiles.sort(key=lambda p: (p.get("codec_type") == "h264", int(p.get("bitrate") or 0)), reverse=True)
+
+        def rank(profile):
+            def positive(value):
+                return value if type(value) is int and value > 0 else 0
+
+            address = profile.get("play_addr") or {}
+            width = positive(profile.get("width")) or (
+                positive(address.get("width")) if isinstance(address, dict) else 0
+            )
+            height = positive(profile.get("height")) or (
+                positive(address.get("height")) if isinstance(address, dict) else 0
+            )
+            return width * height, profile.get("codec_type") == "h264", positive(profile.get("bitrate"))
+
+        profiles.sort(key=rank, reverse=True)
         return tuple(
             dict.fromkeys(
                 url

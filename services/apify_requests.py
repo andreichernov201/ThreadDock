@@ -1,15 +1,12 @@
 """Admission and URL boundaries for an explicitly selected external provider."""
 
-import re
 from urllib.parse import urlsplit
 
 from config import Settings
 from core.instagram_apify import APIFY_PUBLIC_POST
+from core.instagram_links import HOST, SHARE_PATH, post_identity
 from core.models import Destination
-from services.links import PLATFORM_HOSTS, LinkError, VideoLink, normalize_url
-
-_POST = re.compile(r"/(p|reels?)/([A-Za-z0-9_-]{1,64})/?")
-_SHARE = re.compile(r"/share/(?:(?:p|reels?)/)?[A-Za-z0-9_-]{1,16}/?")
+from services.links import LinkError, VideoLink, normalize_url
 
 
 def apify_allowed(settings: Settings, destination: Destination) -> bool:
@@ -31,16 +28,13 @@ def apify_link(raw: object, *, shares: bool = True) -> VideoLink | None:
     if link.platform != "Instagram":
         return None
     parts = urlsplit(link.url)
-    if parts.hostname not in PLATFORM_HOSTS["Instagram"]:
-        return None
-    if match := _POST.fullmatch(parts.path):
-        kind = "p" if match[1] == "p" else "reel"
-        path = f"/{kind}/{match[2]}/"
-    elif shares and _SHARE.fullmatch(parts.path):
+    if (post := post_identity(parts.path)) and post[0] in {"p", "reel"}:
+        path = f"/{post[0]}/{post[1]}/"
+    elif shares and SHARE_PATH.fullmatch(parts.path):
         path = parts.path.rstrip("/") + "/"
     else:
         return None
-    return VideoLink(f"https://www.instagram.com{path}", "Instagram")
+    return VideoLink(f"https://{HOST}{path}", "Instagram")
 
 
 def post_code(url: str) -> str:

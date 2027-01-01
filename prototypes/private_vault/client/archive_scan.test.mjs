@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { metricIndex } from "./browser/archive_metrics.mjs";
-import { scanArchive } from "./browser/archive_scan.mjs";
+import { archivePage, scanArchive } from "./browser/archive_scan.mjs";
 import { ACCOUNT_TIMELINE_WINDOW_PAGES, TIMELINE_CIPHERTEXT_BYTES, timelineWindowFull } from "./timeline_page.mjs";
 
 const pace = async () => {};
@@ -58,4 +58,38 @@ test("owner scan reserves a full page within its 6 MiB bound and paired view rem
   assert.equal(timelineWindowFull(9, capacity - TIMELINE_CIPHERTEXT_BYTES + 1, true), true);
   assert.equal(timelineWindowFull(ACCOUNT_TIMELINE_WINDOW_PAGES, 0, true), true);
   assert.equal(timelineWindowFull(8, 0, false), true);
+});
+
+test("more than 768 pages are counted to genuine end of history", async () => {
+  let index = 0, windows = 0, count = 0;
+  const view = { next: async () => ({ status: "loaded", more: ++index < 1000, windowFull: index % 8 === 0 }),
+    nextWindow: () => { windows++; return true; } };
+  const result = await scanArchive(view, { pace, signal: new AbortController().signal,
+    mode: "stats", step: () => { count++; } });
+  assert.equal(result.incomplete, false);
+  assert.equal(count, 1000);
+  assert.equal(windows, 124);
+});
+
+
+test("timeline admission waits for the real hint and refuses delays above its budget", async () => {
+  let attempts = 0;
+  const signal = new AbortController().signal;
+  const start = performance.now();
+  const model = { next: async () => ++attempts === 1 ? { status: "rate_limited", retryAfter: 1 } : { status: "loaded" } };
+  assert.equal((await archivePage(model, pace, signal)).status, "loaded");
+  assert.equal(attempts, 2);
+  assert.ok(performance.now() - start >= 990);
+  attempts = 0;
+  const wait = { next: async () => { attempts++; return { status: "rate_limited", retryAfter: 16 }; } };
+  assert.equal((await archivePage(wait, pace, signal)).retryAfter, 16);
+  assert.equal(attempts, 1);
+});
+
+test("cancelled timeline admission never sends another page", async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  const model = { next: async () => { attempts++; setTimeout(() => controller.abort(), 20); return { status: "rate_limited", retryAfter: 5 }; } };
+  await assert.rejects(archivePage(model, pace, controller.signal), { name: "AbortError" });
+  assert.equal(attempts, 1);
 });
