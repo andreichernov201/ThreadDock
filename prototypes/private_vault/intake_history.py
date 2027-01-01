@@ -128,6 +128,15 @@ class IntakeHistory:
         self, item: CapturedMessage, recipient: VaultRecipient, ref: RecordRef, *, now: int
     ) -> ObservedCapture | VaultCaptureResult:
         update_id, author_id = item["update_id"], item["sender_id"]
+        if item["captured_from_reply"]:
+            if (
+                update_id is not None
+                or item["edited_update"]
+                or item["payload"]["protected"]
+                or item["payload"]["ephemeral"]
+            ):
+                return VaultCaptureResult.UNSUPPORTED
+            update_id = item.get("_reply_observed_update_id")
         if update_id is None or not positive_integer(update_id) or author_id is None:
             return VaultCaptureResult.UNSUPPORTED
         route = self.route_id(recipient, item["connection_id"], item["source_chat_id"], item["telegram_id"])

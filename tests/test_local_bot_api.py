@@ -36,6 +36,15 @@ class LocalBotApiTest(unittest.IsolatedAsyncioTestCase):
         self.bot.get_file.assert_awaited_once_with("voice-fixture", request_timeout=60)
         self.bot.session.stream_content.assert_not_called()
 
+    async def test_archive_uses_exact_local_size_when_api_omits_size(self):
+        self.bot.get_file.return_value.file_size = None
+        files = TelegramFiles(self.bot)
+        self.assertEqual(await files.file_size("voice-fixture"), 7)
+        self.assertEqual([block async for block in files.stream("voice-fixture", size=7)], [b"fixture"])
+        with self.assertRaisesRegex(ValueError, "^Attachment unavailable$"):
+            _ = [block async for block in files.stream("voice-fixture", size=8)]
+        self.bot.session.stream_content.assert_not_called()
+
     async def test_wrong_size_and_missing_or_unmapped_path_fail_without_exposing_path(self):
         self.local_file.write_bytes(b"incorrect-size")
         with self.assertRaisesRegex(ValueError, "^Attachment unavailable$"):

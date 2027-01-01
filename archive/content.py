@@ -11,7 +11,7 @@ from core.messages import temporary_kind
 
 def clean_filename(name: str, fallback: str) -> str:
     name = PurePath(name.replace("\\", "/")).name
-    name = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", name)[:160].strip(" .")
+    name = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]', "_", name)[:160].strip(" .")
     return name or fallback
 
 

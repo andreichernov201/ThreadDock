@@ -208,6 +208,7 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
             ("sticker", sticker, "image/webp"),
             ("sticker", dict(sticker, is_video=True), "video/webm"),
             ("sticker", dict(sticker, is_animated=True), "application/x-tgsticker"),
+            ("document", dict(single, file_name="Файл\x7f.txt"), "application/octet-stream"),
             ("live_photo", live, "application/vnd.threaddock.live-photo"),
         ]
         with patch("archive.vault_runtime.TelegramFiles.stream", stream):
@@ -220,6 +221,14 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         self.assertFalse(list(runtime.files.root.glob("*.part")))
         restored = [self.read_media(path) for path in runtime.files.root.glob("*.age")]
         self.assertCountEqual([row[0]["media"]["mime_type"] for row in restored], [case[2] for case in cases])
+        self.assertEqual(
+            [
+                row[0]["media"]["filename"]
+                for row in restored
+                if row[0]["media"]["mime_type"] == "application/octet-stream"
+            ],
+            ["Файл_.txt"],
+        )
         for header, size, digest in restored:
             payload = b"TDL1\0\0\0\4jpegclip" if header["media"]["mime_type"] == cases[-1][2] else b"clip"
             self.assertEqual((size, digest), (len(payload), hashlib.sha256(payload).hexdigest()))
@@ -332,7 +341,8 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         ):
             self.assertEqual(await service.deleted(event, update_id=414), R.DENIED)
 
-    async def test_event_survives_file_failure_and_retry_restart_once(self):
+    async def test_deleted_file_survives_transfer_failure_and_restarts_once(self):
+        import hashlib
         import time
 
         from archive.intake import VaultCaptureResult as R
@@ -344,9 +354,8 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         db = Database(self.root / "pending.sqlite3", self.root)
         self.addCleanup(db.close)
         db.save_connection("fixture-routing-1", 1, True, True)
-        service = ArchiveService(
-            Settings(token="test", data_dir=self.root, business_enabled=True), db, SimpleNamespace(id=11)
-        )
+        bot = SimpleNamespace(id=11, token="fixture")
+        service = ArchiveService(Settings(token="test", data_dir=self.root, business_enabled=True), db, bot)
         service.repository.ensure_owner(1)
         runtime = self.runtime(service)
         service.use_vault(runtime)
@@ -383,8 +392,12 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
             yield b"v"
             raise ConnectionResetError
 
-        async def recovered(_, file, *, size):
-            self.assertEqual((file, size), (marker, len(payload)))
+        async def get_file(file_id):
+            self.assertEqual(file_id, marker)
+            # Telegram may omit the duplicate size in its getFile result.
+            return SimpleNamespace(file_path="fixture", file_size=None)
+
+        async def recovered(**_):
             yield payload
 
         with patch("archive.vault_runtime.TelegramFiles.stream", broken):
@@ -399,27 +412,46 @@ class RuntimeTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         self.assertGreaterEqual(due, int(time.time()))
         self.assertEqual(attempts, 1)
         self.assertFalse(list(runtime.files.root.glob("*.part")))
+        # Telegram deletion makes the original version visible; it is not
+        # an archive erasure and must not cancel an already authorized file job.
+        deletion = SimpleNamespace(
+            chat=message.chat, business_connection_id=message.business_connection_id, message_ids=[10]
+        )
+        self.assertEqual(await service.deleted(deletion, update_id=12), R.STORED)
+        self.assertEqual(await service.deleted(deletion, update_id=12), R.REPEATED)
+        self.assertEqual(counts(), [2, 0, 1, 0])
+        self.assertEqual(
+            [
+                tuple(row)
+                for row in runtime.db.execute("SELECT kind,retained FROM private_vault_live_history ORDER BY position")
+            ],
+            [("initial", 1), ("deleted", 1)],
+        )
         # New process state, same encrypted directory, witness, and authenticated connection.
         runtime.db.close()
         runtime = self.runtime(service)
         service.use_vault(runtime)
         with runtime.db:
             runtime.db.execute("UPDATE private_vault_media_retries SET due_at=0")
-        with patch("archive.vault_runtime.TelegramFiles.stream", recovered):
-            self.assertEqual(await runtime.stack.resume_media(service._vault_authorization), R.STORED)
-            self.assertIsNone(await runtime.stack.resume_media(service._vault_authorization))
-            self.assertEqual(await service.capture(item(10), update_id=10), R.REPEATED)
-        self.assertEqual(counts(), [1, 1, 0, 0])
-        self.assertEqual(self.read_media(next(runtime.files.root.glob("*.age")))[1], len(payload))
-        # Unavailable size: metadata is retained, no source lookup or retry locator.
+        bot.get_file = get_file
+        bot.session = SimpleNamespace(
+            api=SimpleNamespace(is_local=False, file_url=lambda *_: "fixture"), stream_content=recovered
+        )
+        self.assertEqual(await runtime.stack.resume_media(service._vault_authorization), R.STORED)
+        self.assertIsNone(await runtime.stack.resume_media(service._vault_authorization))
+        self.assertEqual(await service.capture(item(10), update_id=10), R.REPEATED)
+        self.assertEqual(counts(), [2, 1, 0, 0])
+        _, size, digest = self.read_media(next(runtime.files.root.glob("*.age")))
+        self.assertEqual((size, digest), (len(payload), hashlib.sha256(payload).hexdigest()))
+        # Neither Telegram response declares a length: keep metadata, but never start a download.
         with patch("archive.vault_runtime.TelegramFiles.stream", side_effect=AssertionError):
-            self.assertEqual(await service.capture(item(11, file_size=0), update_id=11), R.METADATA_ONLY)
-        self.assertEqual(counts(), [2, 1, 0, 1])
+            self.assertEqual(await service.capture(item(11, file_size=0), update_id=13), R.METADATA_ONLY)
+        self.assertEqual(counts(), [3, 1, 0, 1])
         # Another failure then an operator pauses the owner. Never re-fetch it.
         with patch("archive.vault_runtime.TelegramFiles.stream", broken):
-            self.assertEqual(await service.capture(item(12), update_id=12), R.PENDING)
+            self.assertEqual(await service.capture(item(12), update_id=14), R.PENDING)
         runtime.pause(1)
-        self.assertEqual(counts(), [3, 1, 0, 2])
+        self.assertEqual(counts(), [4, 1, 0, 2])
         with patch("archive.vault_runtime.TelegramFiles.stream", side_effect=AssertionError):
             self.assertIsNone(await runtime.stack.resume_media(service._vault_authorization))
 

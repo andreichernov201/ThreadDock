@@ -46,6 +46,7 @@ class CapturedMessage(TypedDict):
     deleted_update: NotRequired[bool]
     original_missing: NotRequired[bool]
     _thumbnail_source: NotRequired[dict]
+    _reply_observed_update_id: NotRequired[int]
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -161,6 +162,86 @@ def private_source_is_ordinary(message: Message, *, account_media: bool = False)
     )
 
 
+def eligible_vault_reply(message: Message, owner_id: int) -> Message | None:
+    """Use only the original Telegram included in this authorized private conversation."""
+    reply = message.reply_to_message
+    if (
+        reply is None
+        or message.chat.type != "private"
+        or message.chat.id <= 0
+        or reply.chat.id != message.chat.id
+        or reply.chat.type != "private"
+        or reply.business_connection_id not in {None, message.business_connection_id}
+        or reply.message_id <= 0
+        or reply.message_id == message.message_id
+        or reply.date > message.date
+    ):
+        return None
+    for item in (message, reply):
+        if (
+            item.from_user is None
+            or item.from_user.id not in {owner_id, message.chat.id}
+            or item.from_user.is_bot
+            or item.sender_business_bot
+            or item.message_thread_id != message.message_thread_id
+            or item.via_bot
+            or item.receiver_user
+            or item.paid_star_count
+            or not private_source_is_ordinary(item)
+        ):
+            return None
+    return reply
+
+
+def captured_message(
+    message: Message,
+    source: Message,
+    *,
+    owner_id: int,
+    edited: bool,
+    update_id: int | None,
+    author_excluded: Callable[[int | None], bool],
+) -> CapturedMessage | None:
+    """Convert one already authorized source without writing it."""
+    connection_id = message.business_connection_id
+    chat = message.chat
+    if (
+        not connection_id
+        or source.chat.id != chat.id
+        or source.sender_business_bot
+        or source.message_id <= 0
+        or source.business_connection_id not in {None, connection_id}
+    ):
+        return None
+    sender_id = source.from_user.id if source.from_user else None
+    if author_excluded(sender_id):
+        return None
+    sent_at = source.date.timestamp()
+    edit_date = source.edit_date
+    changed_at = edit_date.timestamp() if isinstance(edit_date, datetime) else edit_date
+    from_reply = source is not message
+    if from_reply and changed_at is not None and source.content_type == ContentType.LOCATION:
+        return None
+    title = " ".join(part for part in (chat.first_name, chat.last_name) if part) or chat.title or str(chat.id)
+    return CapturedMessage(
+        owner_id=owner_id,
+        connection_id=connection_id,
+        source_chat_id=chat.id,
+        title=title[:250],
+        username=chat.username or "",
+        telegram_id=source.message_id,
+        sent_at=sent_at,
+        changed_at=changed_at if changed_at is not None else sent_at,
+        outgoing=sender_id == owner_id,
+        sender_id=sender_id,
+        media_group=source.media_group_id,
+        payload=message_payload(source),
+        captured_from_reply=from_reply,
+        edited_update=edit_date is not None if from_reply else edited,
+        update_id=None if from_reply else update_id,
+    )
+
+
 def captured_messages(
     message: Message,
     *,
@@ -170,43 +251,11 @@ def captured_messages(
     author_excluded: Callable[[int | None], bool],
 ) -> Iterator[CapturedMessage]:
     """Convert an already authorized update and its eligible reply, without saving either."""
-    connection_id = message.business_connection_id
-    if not connection_id:
-        return
-    chat = message.chat
-    title = " ".join(part for part in (chat.first_name, chat.last_name) if part) or chat.title or str(chat.id)
-    for item in (message, message.reply_to_message):
-        if (
-            item is None
-            or item.chat.id != chat.id
-            or item.sender_business_bot
-            or item.message_id <= 0
-            or item.business_connection_id not in {None, connection_id}
-        ):
+    for source in (message, message.reply_to_message):
+        if source is None:
             continue
-        sender_id = item.from_user.id if item.from_user else None
-        if author_excluded(sender_id):
-            continue
-        sent_at = item.date.timestamp()
-        edit_date = item.edit_date
-        changed_at = edit_date.timestamp() if isinstance(edit_date, datetime) else edit_date
-        from_reply = item is message.reply_to_message
-        if from_reply and changed_at is not None and item.content_type == ContentType.LOCATION:
-            continue
-        yield CapturedMessage(
-            owner_id=owner_id,
-            connection_id=connection_id,
-            source_chat_id=chat.id,
-            title=title[:250],
-            username=chat.username or "",
-            telegram_id=item.message_id,
-            sent_at=sent_at,
-            changed_at=changed_at if changed_at is not None else sent_at,
-            outgoing=sender_id == owner_id,
-            sender_id=sender_id,
-            media_group=item.media_group_id,
-            payload=message_payload(item),
-            captured_from_reply=from_reply,
-            edited_update=edit_date is not None if from_reply else edited,
-            update_id=None if from_reply else update_id,
+        item = captured_message(
+            message, source, owner_id=owner_id, edited=edited, update_id=update_id, author_excluded=author_excluded
         )
+        if item is not None:
+            yield item

@@ -45,7 +45,9 @@ from archive.intake import (
     CapturedDeletion,
     VaultCaptureDenied,
     VaultCaptureResult,
+    captured_message,
     captured_messages,
+    eligible_vault_reply,
     private_source_is_ordinary,
 )
 from archive.notifications import ArchiveNotifications, archive_button
@@ -385,30 +387,45 @@ class ArchiveService:
     async def _capture_vault(
         self, message: Message, *, owner_id: int, edited: bool, update_id: int | None
     ) -> VaultCaptureResult:
+        if type(update_id) is not int or update_id <= 0 or (edited and message.edit_date is None):
+            return VaultCaptureResult.UNSUPPORTED
+        result = await self._write_vault_source(message, message, owner_id, edited, update_id)
+        if (
+            self.vault_runtime is not None
+            and (reply := eligible_vault_reply(message, owner_id)) is not None
+            and not self.repository.author_excluded(message.from_user.id)
+        ):
+            nested = await self._write_vault_source(message, reply, owner_id, edited, update_id)
+            self._report_vault_capture(nested, "reply")
+        return result
+
+    async def _write_vault_source(
+        self, message: Message, source: Message, owner_id: int, edited: bool, update_id: int
+    ) -> VaultCaptureResult:
         routing = self._ingress
         if routing is None:
             return VaultCaptureResult.DENIED
-        media = message.content_type in VAULT_MEDIA_TYPES
-        if not private_source_is_ordinary(message, account_media=media and self.vault_runtime is not None):
+        from_reply = source is not message
+        media = source.content_type in VAULT_MEDIA_TYPES
+        if not private_source_is_ordinary(
+            source, account_media=media and self.vault_runtime is not None and not from_reply
+        ):
             return VaultCaptureResult.UNSUPPORTED
         supported_text = {ContentType.TEXT}
         if self.vault_runtime is not None:
             supported_text.update({ContentType.LOCATION, ContentType.CONTACT, ContentType.POLL})
         if (
-            (not media and message.content_type not in supported_text)
+            (not media and source.content_type not in supported_text)
             or (
                 media
                 and (
                     routing.write_vault_media is None
-                    or (message.media_group_id is not None and self.vault_runtime is None)
-                    or message.paid_media
+                    or (source.media_group_id is not None and self.vault_runtime is None)
+                    or source.paid_media
                 )
             )
-            or (message.reply_to_message is not None and self.vault_runtime is None)
-            or message.from_user is None
-            or (edited and message.edit_date is None)
-            or type(update_id) is not int
-            or update_id <= 0
+            or (source.reply_to_message is not None and self.vault_runtime is None)
+            or source.from_user is None
         ):
             return VaultCaptureResult.UNSUPPORTED
         receipts = []
@@ -416,22 +433,24 @@ class ArchiveService:
         if writer is None:
             return VaultCaptureResult.DENIED
         try:
-            item = next(
-                captured_messages(
-                    message,
-                    owner_id=owner_id,
-                    edited=edited,
-                    update_id=update_id,
-                    author_excluded=self.repository.author_excluded,
-                ),
-                None,
+            item = captured_message(
+                message,
+                source,
+                owner_id=owner_id,
+                edited=edited,
+                update_id=update_id,
+                author_excluded=self.repository.author_excluded,
             )
-            if item is None or item["captured_from_reply"]:
+            if item is None:
                 return VaultCaptureResult.EXCLUDED
+            if from_reply:
+                # The outer update proves observation, not delivery of an edit to the source.
+                item["edited_update"] = False
+                item["_reply_observed_update_id"] = update_id
             payload = item["payload"]
             paired_photo = (
                 self.vault_runtime is not None
-                and message.content_type == ContentType.LIVE_PHOTO
+                and source.content_type == ContentType.LIVE_PHOTO
                 and [part["kind"] for part in payload["media"]] == ["photo", "live_photo"]
             )
             if (not paired_photo and len(payload["media"]) != int(media)) or (
@@ -442,7 +461,7 @@ class ArchiveService:
             if media and self.vault_runtime is not None and not (payload["protected"] or payload["ephemeral"]):
                 from archive.private_thumbnail import candidate
 
-                if variant := candidate(message, payload["media"]):
+                if variant := candidate(source, payload["media"]):
                     item["_thumbnail_source"] = variant
 
             timeout = (
@@ -470,11 +489,17 @@ class ArchiveService:
                         result = VaultCaptureResult.PENDING if media else VaultCaptureResult.STORED
                     if receipts and result in {VaultCaptureResult.TIMEOUT, VaultCaptureResult.FAILED}:
                         result = VaultCaptureResult.PENDING if media else VaultCaptureResult.STORED
-                if receipts and result in {
-                    VaultCaptureResult.STORED,
-                    VaultCaptureResult.PENDING,
-                    VaultCaptureResult.METADATA_ONLY,
-                }:
+                # Observing an older source is archive-only; do not notify, copy or mark it read.
+                if (
+                    not from_reply
+                    and receipts
+                    and result
+                    in {
+                        VaultCaptureResult.STORED,
+                        VaultCaptureResult.PENDING,
+                        VaultCaptureResult.METADATA_ONLY,
+                    }
+                ):
                     try:
                         await account_actions.deliver(self, receipts, item, check)
                     except Exception:

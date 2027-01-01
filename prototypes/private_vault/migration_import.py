@@ -171,18 +171,16 @@ def _saved_media_index(index) -> bool:
         return False
     seen = set()
     for media in index:
-        if not isinstance(media, dict) or type(media.get("copied_bytes")) is not bool:
+        if not _media_item(media) or not all(
+            type(media.get(flag)) is bool for flag in ("copied_bytes", "protected", "ephemeral")
+        ):
             return False
         if not media["copied_bytes"]:
+            if "attachment_record_id" in media:
+                return False
             continue
         token = media.get("attachment_record_id")
-        if (
-            not isinstance(token, str)
-            or not OPAQUE_ID.fullmatch(token)
-            or token in seen
-            or not _media_item(media)
-            or not all(type(media.get(flag)) is bool for flag in ("protected", "ephemeral"))
-        ):
+        if not isinstance(token, str) or not OPAQUE_ID.fullmatch(token) or token in seen:
             return False
         seen.add(token)
     return True

@@ -33,9 +33,11 @@ from prototypes.private_vault.hpke_sealer import HpkeSealer
 from prototypes.private_vault.migration_import import _check_imported_view
 from prototypes.private_vault.migration_rehearsal import _checked_versions
 from prototypes.private_vault.migration_saved_bytes import _all_legacy_blocks
-from prototypes.private_vault.migration_source import LegacyArchive, MigrationRefused
+from prototypes.private_vault.migration_source import LegacyArchive, MigrationRefused, RefusalCode
 from services.secure_storage import RuntimeStorage
 from storage.lock import InstanceLock
+
+MAX_LIVE_RECORDS = 5000
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,7 +99,7 @@ class ImportReceipt:
                 size += len(block)
                 yield block
         if size != ref.size:
-            raise MigrationRefused("Incomplete attachment")
+            raise MigrationRefused("Incomplete attachment", code=RefusalCode.ATTACHMENT)
 
     def record(self, row):
         _update(self.archive, [*row[:6], hashlib.sha256(row[6]).hexdigest(), row[7].hex()])
@@ -115,7 +117,7 @@ def _context(source, owner, imported):
         (owner, imported["message"], imported["chat"]),
     ).fetchone()
     if not row:
-        raise MigrationRefused("Missing source relationship")
+        raise MigrationRefused("Missing source relationship", code=RefusalCode.RELATIONSHIP)
     imported.update(dict(row))
     if imported["position_from_latest"] == 0:
         for subject in ("chat", "message"):
@@ -124,7 +126,7 @@ def _context(source, owner, imported):
                 (owner, imported[subject]),
             ).fetchall()
             if len(aliases) > 128:
-                raise MigrationRefused("Too many aliases")
+                raise MigrationRefused("Too many aliases", code=RefusalCode.RECORD_LIMIT)
             imported[f"{subject}_aliases"] = [alias[0] for alias in aliases]
 
 
@@ -151,17 +153,17 @@ def _publish(runtime, state, pending, staged_files, receipt, clock, expected_hea
             db.execute("BEGIN IMMEDIATE")
             head.require_applied(db, runtime.author_key)
             if runtime.store.paired_status(state.owner_id) != state:
-                raise MigrationRefused("Changed enrollment")
+                raise MigrationRefused("Changed enrollment", code=RefusalCode.POLICY)
             if pending.execute(
                 "SELECT 1 FROM records WHERE e<=? LIMIT 1", (max(int(clock()), head.expiry_through),)
             ).fetchone():
-                raise MigrationRefused("Retention elapsed while importing")
+                raise MigrationRefused("Retention elapsed while importing", code=RefusalCode.RETENTION)
             existing_bytes = db.execute(
                 "SELECT coalesce(sum(ciphertext_size),0) FROM private_vault_attachments"
             ).fetchone()[0]
             added_bytes = pending.execute("SELECT coalesce(sum(s),0) FROM objects").fetchone()[0]
             if existing_bytes + added_bytes > runtime.service.config.storage_bytes:
-                raise MigrationRefused("Attachment quota changed")
+                raise MigrationRefused("Attachment quota changed", code=RefusalCode.STORAGE)
             db.executemany(
                 "INSERT INTO private_vault_records_v2 VALUES(?,?,?,?,?,?,?,?)", pending.execute("SELECT * FROM records")
             )
@@ -240,12 +242,12 @@ async def migrate(
         source.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok"
         or source.execute("PRAGMA foreign_key_check").fetchone()
     ):
-        raise MigrationRefused("Invalid archive")
+        raise MigrationRefused("Invalid archive", code=RefusalCode.INTEGRITY)
     state = runtime.store.paired_status(owner)
     if not state or not state.key_pair or not state.consent_epoch or (live is None and state.capture_enabled):
         raise MigrationRefused("The selected archive is not ready for import")
     if live and live.state != state:
-        raise MigrationRefused("Changed enrollment")
+        raise MigrationRefused("Changed enrollment", code=RefusalCode.POLICY)
     db = runtime.db
     if (runtime.checkpoint.parent / ("import-" + state.vault_id)).exists():
         raise MigrationRefused("Legacy import requires manual reconciliation")
@@ -274,15 +276,13 @@ async def migrate(
         head.require_applied(db, runtime.author_key)
         if head.reset_for(state.vault_id) or head.erasures_for(state.vault_id):
             raise MigrationRefused("History was erased")
-    legacy = LegacyArchive(
-        source, saved_bytes=True, shared_owner_state=True, historical_events=include_historical_events
-    )
+    legacy = LegacyArchive.in_place(source, historical_events=include_historical_events)
     counts = legacy.inventory(owner)
     historical = legacy.historical_inventory(owner)
     if not (counts.retained.versions or historical.events):
-        raise MigrationRefused("No retained versions or historical events")
-    if live and counts.retained.versions + historical.events > 5000:
-        raise MigrationRefused("Live import exceeds the bounded record count")
+        raise MigrationRefused("No retained versions or historical events", code=RefusalCode.EMPTY)
+    if live and counts.retained.versions + historical.events > MAX_LIVE_RECORDS:
+        raise MigrationRefused("Live import exceeds the bounded record count", code=RefusalCode.RECORD_LIMIT)
     pair = state.key_pair
     fingerprint = key_fingerprint(pair.record_key + "/" + pair.attachment_key)
     publish = approval is not None or live is not None
@@ -332,7 +332,7 @@ async def migrate(
                 sealed = writer.prepare(record, ref, capture, now=now)
                 sealed_bytes += len(sealed.ciphertext)
                 if live and sealed_bytes > 32 * 1024**2:
-                    raise MigrationRefused("Live import exceeds the bounded metadata budget")
+                    raise MigrationRefused("Live import exceeds the bounded metadata budget", code=RefusalCode.STORAGE)
                 if publish:
                     row = (*astuple(ref), sealed.ciphertext, tag)
                     pending.execute("INSERT INTO records VALUES(?,?,?,?,?,?,?,?)", row)
@@ -346,7 +346,7 @@ async def migrate(
                 await asyncio.sleep(0)
                 live.require_current()
                 if shutil.disk_usage(staging).free < 512 * 1024**2:
-                    raise MigrationRefused("Insufficient disk reserve for live import")
+                    raise MigrationRefused("Insufficient disk reserve for live import", code=RefusalCode.STORAGE)
             ref = record.record_ref(receipt.identity("record", version.source_id), version.expires_at)
             capture = version.capture
             permit = ledger.permit(ref, capture["sender_id"], int(capture["sent_at"]))
@@ -354,7 +354,14 @@ async def migrate(
             imported = capture["payload"]["legacy_import"]
             _context(source, owner, imported)
             _update(receipt.source, (version.expires_at, capture))
-            for old, item in zip(version.saved_media, imported.get("media_metadata", ()), strict=True):
+            saved = {item.source.identifier: item for item in version.saved_media}
+            for item in imported.get("media_metadata", ()):
+                # No imported descriptor needs a reusable Telegram locator.
+                item.pop("file_id", None)
+                item.pop("unique_id", None)
+                old = saved.pop(item["id"], None)
+                if old is None:
+                    continue
                 child = media.record_ref(receipt.identity("attachment", old.source.identifier), ref.expires_at)
                 metadata = Attachment(
                     owner, ref.record_id, old.filename, old.mime_type, old.source.size, old.protected, old.ephemeral
@@ -362,14 +369,16 @@ async def migrate(
                 if old.source.size > limits.media_download_bytes or (
                     not verify and used + old.source.size > limits.storage_bytes
                 ):
-                    raise MigrationRefused("Attachment quota exceeded")
+                    raise MigrationRefused("Attachment quota exceeded", code=RefusalCode.STORAGE)
                 if live and shutil.disk_usage(staging).free < old.source.size + 512 * 1024**2:
-                    raise MigrationRefused("Insufficient disk reserve for live import")
+                    raise MigrationRefused("Insufficient disk reserve for live import", code=RefusalCode.STORAGE)
                 stream = receipt.stream(blobs, old.source, live)
                 if publish:
                     object_count += 1
                     if object_count > MAX_OBJECTS or (live and object_count > 2000):
-                        raise MigrationRefused("Attachment staging exceeds its recovery budget")
+                        raise MigrationRefused(
+                            "Attachment staging exceeds its recovery budget", code=RefusalCode.STORAGE
+                        )
                     async with staged_files.stage(
                         media,
                         child,
@@ -388,7 +397,7 @@ async def migrate(
                     obj = runtime.store.get_attachment(owner, child.record_id, now=now) if verify else None
                 if publish or verify:
                     if not obj or obj.ref != child or obj.parent_id != ref.record_id:
-                        raise MigrationRefused("Missing or changed attachment")
+                        raise MigrationRefused("Missing or changed attachment", code=RefusalCode.ATTACHMENT)
                     (staged_files if publish else runtime.files).verify(obj)
                     row = (
                         child.vault_id,
@@ -403,8 +412,15 @@ async def migrate(
                         pending.execute("INSERT INTO objects VALUES(?,?,?,?,?,?,?,?,?)", row)
                 used += obj.receipt.size if obj else old.source.size
                 if not verify and used > limits.storage_bytes:
-                    raise MigrationRefused("Attachment quota exceeded")
+                    raise MigrationRefused("Attachment quota exceeded", code=RefusalCode.STORAGE)
                 item.update(copied_bytes=True, attachment_record_id=child.record_id)
+            if saved:
+                raise MigrationRefused("Unmatched saved attachments", code=RefusalCode.RELATIONSHIP)
+            # Imported versions are display-only. Media delivery uses only a
+            # derived Vault object ID for bytes verified in the source snapshot.
+            for part in capture["payload"]["media"]:
+                part.pop("file_id", None)
+                part.pop("unique_id", None)
             _check_imported_view(capture)
             prepare_record(ref, capture, tag)
         historical_count = placeholder_count = 0
@@ -424,7 +440,7 @@ async def migrate(
             historical_count += 1
             placeholder_count += detail["kind"] == "unknown_deleted"
         if (historical_count, placeholder_count) != (historical.events, historical.messages):
-            raise MigrationRefused("The historical inventory changed")
+            raise MigrationRefused("The historical inventory changed", code=RefusalCode.RELATIONSHIP)
         if verify:
             if not hmac.compare_digest(receipt.source.digest(), committed[0]) or not hmac.compare_digest(
                 receipt.archive.digest(), committed[1]

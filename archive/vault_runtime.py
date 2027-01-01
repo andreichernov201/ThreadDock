@@ -8,7 +8,7 @@ import os
 import sqlite3
 import stat
 import time
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from secrets import token_bytes
@@ -48,13 +48,36 @@ class TelegramFiles:
     def __init__(self, bot):
         self.bot = bot
 
+    @staticmethod
+    @contextmanager
+    def _local_file(api, path):
+        try:
+            path = api.wrap_local_file.to_local(path)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with open(os.open(path, flags), "rb") as source:
+                info = os.fstat(source.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("Attachment unavailable")
+                yield source, info.st_size
+        except OSError:
+            # The on-disk filename can contain bot credentials.
+            raise ValueError("Attachment unavailable") from None
+
     async def file_size(self, file_id):
-        # getFile may include size when the original Business update did not.
+        # Both the Business update and getFile can omit file_size.
         lookup = getattr(self.bot, "get_file", None)
         if lookup is None:
             return None
         file = await lookup(file_id)
-        return file.file_size if file.file_path else None
+        if not file.file_path:
+            return None
+        if file.file_size is not None:
+            return file.file_size
+        api = self.bot.session.api
+        if api.is_local:
+            with self._local_file(api, file.file_path) as (_, size):
+                return size
+        return None
 
     async def stream(self, file_id, *, size):
         session = self.bot.session
@@ -64,28 +87,23 @@ class TelegramFiles:
             file = await self.bot.get_file(file_id, request_timeout=max(60, download_timeout(size)))
         else:
             file = await self.bot.get_file(file_id)
-        if not file.file_path or file.file_size != size:
+        # When getFile omits size, the caller still supplies a declared
+        # length which the attachment writer checks against the full stream.
+        if not file.file_path or file.file_size not in (None, size):
             raise ValueError("Attachment unavailable")
         if session.api.is_local:
             # Local Bot API already owns this file. Never copy it to a scratch file.
-            try:
-                path = session.api.wrap_local_file.to_local(file.file_path)
-                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-                with open(os.open(path, flags), "rb") as source:
-                    info = os.fstat(source.fileno())
-                    if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            with self._local_file(session.api, file.file_path) as (source, actual_size):
+                if actual_size != size:
+                    raise ValueError("Attachment unavailable")
+                remaining = size
+                while remaining:
+                    block = await asyncio.to_thread(source.read, min(16 * CHUNK_BYTES, remaining))
+                    if not block:
                         raise ValueError("Attachment unavailable")
-                    remaining = size
-                    while remaining:
-                        block = await asyncio.to_thread(source.read, min(16 * CHUNK_BYTES, remaining))
-                        if not block:
-                            raise ValueError("Attachment unavailable")
-                        remaining -= len(block)
-                        for offset in range(0, len(block), CHUNK_BYTES):
-                            yield block[offset : offset + CHUNK_BYTES]
-            except OSError:
-                # The on-disk filename can contain bot credentials.
-                raise ValueError("Attachment unavailable") from None
+                    remaining -= len(block)
+                    for offset in range(0, len(block), CHUNK_BYTES):
+                        yield block[offset : offset + CHUNK_BYTES]
             return
         url = session.api.file_url(self.bot.token, file.file_path)
         async with aclosing(

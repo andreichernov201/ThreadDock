@@ -37,6 +37,7 @@ class ProtectedRefreshTests(unittest.TestCase):
             "b03b075bbc59de120966e82acff62652253e5bbb",
             "eabb81cb0365aa1f60a999f1adda0c2e3e8641d9",
             "a7d3c3d5a927b0ce462b6be5e25c1f72b6d03d5d",
+            "b52e26f24de9e54102c12aaf27a3852284277f29",
         ):
             with self.subTest(modern=modern):
                 self.assertNotIn(modern, refresh.LEGACY_COBALT_PREDECESSORS)
@@ -69,6 +70,7 @@ class ProtectedRefreshTests(unittest.TestCase):
         rc2 = "b03b075bbc59de120966e82acff62652253e5bbb"
         release = "eabb81cb0365aa1f60a999f1adda0c2e3e8641d9"
         share_hotfix = "a7d3c3d5a927b0ce462b6be5e25c1f72b6d03d5d"
+        photo_hotfix = "b52e26f24de9e54102c12aaf27a3852284277f29"
         self.assertEqual(
             refresh.REVIEWED_PREDECESSORS,
             {
@@ -83,9 +85,10 @@ class ProtectedRefreshTests(unittest.TestCase):
                 rc2,
                 release,
                 share_hotfix,
+                photo_hotfix,
             },
         )
-        for modern in (rc2, release, share_hotfix):
+        for modern in (rc2, release, share_hotfix, photo_hotfix):
             refresh.require_vault_checkpoint_pin(modern, "b" * 64)
             for rejected in (None, "b" * 63):
                 with self.subTest(modern=modern, rejected=rejected), self.assertRaises(ValueError):
