@@ -45,6 +45,8 @@ REVIEWED_ACCOUNT_RUNTIME_SHA256S = frozenset(
     {
         # Reviewed migration/lifecycle runtime from 8a64d4fcc414110a06be810066e9dc2b8ddb4a6f.
         "5d1ca17c6dd99e78342213f3c278bedaa696afbd126f217de15d3fccf10bfec2",
+        # File capture reliability; unchanged Vault schema.
+        "4ff8836857129c2768d517d96c4dbc04983a4c68d1ef6551a5f26c48011ea1fb",
     }
 )
 
@@ -73,6 +75,8 @@ REVIEWED_ACCOUNT_STORAGE_UPGRADES = frozenset(
     {
         # Additive schema from 940eaf81, exact 0.5.3 inventory verified before/after.
         "f0bcff72a71c4e25ddb263be40376759d59e76ce72be92f8f5061f6973cb5c58",
+        # Reply intake and legacy attachment compatibility, verified against existing archives.
+        "0b07acd251cf525a035fd56f0935c3128371a7bd9e98121ff84a8e310bdb3f98",
     }
 )
 

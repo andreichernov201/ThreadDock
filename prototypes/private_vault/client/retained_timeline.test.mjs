@@ -150,3 +150,30 @@ test("canonical imported event projection retains source chronology without gues
   assert.equal(canonical[2].version.body, "Before");
   assert.ok(canonical.every((event) => event.favorite));
 });
+
+test("available and missing legacy attachments coexist without locators for missing files", () => {
+  const savedId = "eddfd7f0e2e9415480d9a094fd02a371";
+  const media = { kind: "document", filename: "available.txt", mime_type: "text/plain", size: 12,
+    protected: false, ephemeral: false, copied_bytes: true, attachment_record_id: savedId };
+  const unavailable = { ...media, filename: "missing.txt", copied_bytes: false };
+  delete unavailable.attachment_record_id;
+  unavailable.attachment_id = savedId;
+  unavailable.file_id = "fixture-never-exposed";
+  const imported = (attachments) => version("source-2", {
+    update_id: null,
+    payload: {
+      ...original.payload,
+      legacy_import: {
+        format: "threaddock.private-vault.legacy-metadata.v1", sequence: 2, position_from_latest: 0,
+        message: 7, chat: 2, version: 2, favorite: false, events: [], media_metadata: attachments,
+      },
+    },
+  }).view;
+  const mixed = imported([unavailable, media]);
+  assert.deepEqual(mixed.media.map(item => [item.filename, item.attachment_id]), [
+    ["missing.txt", undefined], ["available.txt", savedId],
+  ]);
+  assert.equal(Object.hasOwn(mixed.media[0], "file_id"), false);
+  assert.deepEqual(mixed.saved_attachments.map(item => item.id), [savedId]);
+  assert.throws(() => imported([{ ...unavailable, attachment_record_id: savedId }]));
+});

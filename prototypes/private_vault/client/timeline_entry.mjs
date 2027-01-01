@@ -10,7 +10,7 @@ function sourceTime(value) {
   return Number.isFinite(value) && value > 0 && value <= 253402300799;
 }
 
-function attachment(item) {
+function attachment(item, linked = true) {
   if (
     !item || !boundedText(item.kind, 32) || !boundedText(item.filename, 320) ||
     !boundedText(item.mime_type, 256) || !Number.isSafeInteger(item.size) || item.size < 0
@@ -18,8 +18,8 @@ function attachment(item) {
     throw new Error("Invalid private timeline attachment");
   }
   return Object.freeze({ kind: item.kind, filename: item.filename, mime_type: item.mime_type, size: item.size,
-    ...(isOpaqueId(item.attachment_id) && { attachment_id: item.attachment_id }),
-    ...(/^[0-9a-f]{64}$/.test(item.source_media_key ?? "") && { source_media_key: item.source_media_key }) });
+    ...(linked && isOpaqueId(item.attachment_id) && { attachment_id: item.attachment_id }),
+    ...(linked && /^[0-9a-f]{64}$/.test(item.source_media_key ?? "") && { source_media_key: item.source_media_key }) });
 }
 
 const legacyFormat = "threaddock.private-vault.legacy-metadata.v1";
@@ -79,17 +79,24 @@ function importedHistory(payload) {
   }
   const seen = new Set();
   const saved = [];
-  for (const media of item.media_metadata) {
-    if (!media || typeof media.copied_bytes !== "boolean") throw new Error("Invalid saved attachment");
-    if (!media.copied_bytes) continue;
-    const id = media.attachment_record_id;
-    if (!isOpaqueId(id) || seen.has(id) || typeof media.protected !== "boolean" || typeof media.ephemeral !== "boolean") {
+  const attachments = item.media_metadata.map((media) => {
+    if (!media || typeof media.copied_bytes !== "boolean" ||
+        typeof media.protected !== "boolean" || typeof media.ephemeral !== "boolean") {
       throw new Error("Invalid saved attachment");
     }
+    const descriptor = { ...attachment(media, false), protected: media.protected, ephemeral: media.ephemeral };
+    if (!media.copied_bytes) {
+      if (Object.hasOwn(media, "attachment_record_id")) throw new Error("Invalid unavailable attachment");
+      return Object.freeze(descriptor);
+    }
+    const id = media.attachment_record_id;
+    if (!isOpaqueId(id) || seen.has(id)) throw new Error("Invalid saved attachment");
     seen.add(id);
-    saved.push(Object.freeze({ id, ...attachment(media), attachment_id: id, protected: media.protected, ephemeral: media.ephemeral }));
-  }
-  return { position: item.position_from_latest, saved, source: linkedSource(item) };
+    const available = Object.freeze({ ...descriptor, id, attachment_id: id });
+    saved.push(available);
+    return available;
+  });
+  return { position: item.position_from_latest, saved, attachments, source: linkedSource(item) };
 }
 
 const historicalFormat = "threaddock.private-vault.historical-event.v1";
@@ -217,7 +224,8 @@ export function timelineVersion(ref, capture) {
     protected: payload.protected,
     ephemeral: payload.ephemeral,
     temporary_kind: payload.temporary_kind,
-    media: Object.freeze(payload.media.map(attachment)),
+    media: Object.freeze(history?.attachments?.length
+      ? history.attachments : payload.media.map(item => attachment(item, !history))),
     ...(history && { saved_attachments: Object.freeze(history.saved) }),
     ...(history?.source && { legacy_source: history.source }),
     ...(original_missing ? { original_missing: true } : {}),

@@ -1,6 +1,8 @@
 """Owner admission and recovery for a running, protected history import."""
 
 import asyncio
+import hashlib
+import json
 import time
 from contextlib import closing
 from types import SimpleNamespace
@@ -9,8 +11,10 @@ from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
+from archive.blobs import BlobRef
 from archive.config import ArchiveSettings
-from archive.intake import ArchiveWriteMode
+from archive.intake import ArchiveWriteMode, captured_messages
+from archive.private_vault import RecordRef
 from archive.private_vault_candidate import CandidateAssets, PrivateVaultCandidateWeb
 from archive.private_vault_enrollment import VerifiedVaultSession
 from archive.private_vault_paired_http import PairedPrivateVaultWeb
@@ -20,7 +24,8 @@ from archive.telegram_identity import TelegramEnvironment, TelegramIdentity, Tel
 from archive.vault_runtime import VaultRuntime
 from archive.web import create_web_app
 from prototypes.private_vault.age_sealer import AgeSealer
-from prototypes.private_vault.rehearsal import NOW, actor
+from prototypes.private_vault.migration_source import LegacyArchive, MigrationRefused
+from prototypes.private_vault.rehearsal import NOW, actor, fixture
 from storage.database import Database
 from tests.test_archive import signed_data
 from tests.test_private_vault_saved_migration import SavedMigrationFixture
@@ -70,7 +75,7 @@ class LiveTransferTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         )
 
     async def test_signed_ranks_merge_with_existing_record_and_retry(self):
-        from archive.private_vault import PrivateVaultWriter, RecordRef
+        from archive.private_vault import PrivateVaultWriter
         from prototypes.private_vault.hpke_sealer import HpkeSealer
         from prototypes.private_vault.timeline_rehearsal import capture
 
@@ -153,6 +158,42 @@ class LiveTransferTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         service = self.connected_vault()
         queue = self.runtime.history_transfer = self.queue()
         self.addAsyncCleanup(queue.close)
+        # Legacy archive settings could retain an event and its file descriptor
+        # without staging any bytes. Mix those rows with one authentic saved copy.
+        db = service.repository.db
+        with db:
+            message = db.execute("SELECT id FROM archive_messages WHERE owner_id=1").fetchone()[0]
+            for index, status in enumerate(("staged", "protected", "remote"), 1):
+                filename = f"synthetic-{status}.txt"
+                descriptor = {
+                    "file_id": f"old-locator-{index}",
+                    "unique_id": f"old-object-{index}",
+                    "filename": filename,
+                    "kind": "document",
+                    "mime_type": "text/plain",
+                    "size": index,
+                }
+                db.execute(
+                    """INSERT INTO archive_media
+                       (id,owner_id,message_id,file_id,unique_id,kind,filename,mime_type,size,
+                        protected,ephemeral,created_at,status)
+                       VALUES (?,1,?,?,?,'document',?,'text/plain',?,1,1,?,?)""",
+                    (
+                        f"{index:032x}",
+                        message,
+                        descriptor["file_id"],
+                        descriptor["unique_id"],
+                        filename,
+                        index,
+                        NOW - 29,
+                        status,
+                    ),
+                )
+                db.execute(
+                    """UPDATE archive_versions SET payload=json_insert(payload,'$.media[#]',json(?))
+                       WHERE owner_id=1 AND message_id=?""",
+                    (json.dumps(descriptor), message),
+                )
         before, enrollment = self.protected_source_rows(), self.store.paired_status(1)
         claims = {owner: signed_data(service.settings.token, user_id=owner) for owner in (1, 2)}
 
@@ -221,6 +262,136 @@ class LiveTransferTests(SavedMigrationFixture, IsolatedAsyncioTestCase):
         self.assertIsNone(
             self.runtime.db.execute("SELECT DISTINCT expires_at FROM private_vault_records_v2").fetchone()[0]
         )
+        payloads = []
+        for row in self.runtime.db.execute("SELECT * FROM private_vault_records_v2"):
+            ref = RecordRef(*row[:6])
+            payloads.append(self.decrypt(1, row[6], ref.seal_info(1))["capture"]["payload"])
+        self.assertEqual(len(payloads), 2)
+        self.assertTrue(
+            all("file_id" not in media and "unique_id" not in media for p in payloads for media in p["media"])
+        )
+        latest = next(p for p in payloads if p["legacy_import"]["position_from_latest"] == 0)
+        metadata = latest["legacy_import"]["media_metadata"]
+        self.assertEqual(len(metadata), 4)
+        self.assertEqual(
+            {m["status"] for m in metadata if not m["copied_bytes"]},
+            {"staged", "protected", "remote"},
+        )
+        for media in metadata:
+            self.assertNotIn("file_id", media)
+            self.assertNotIn("unique_id", media)
+            self.assertEqual("attachment_record_id" in media, media["copied_bytes"])
+            self.assertTrue(media["protected"] and media["ephemeral"])
+        (saved,) = [m for m in metadata if m["copied_bytes"]]
+        attachment = self.store.get_attachment(1, saved["attachment_record_id"], now=NOW)
+        encoded = self.runtime.files.path(attachment).read_bytes()
+        # Match the raw file section via the stream's authenticated metadata,
+        # not a copy of the input ciphertext or a generic nonempty check.
+        plaintext = self.command(self.age.executable, "-d", "-i", self.identities[1], data=encoded).stdout
+        self.assertEqual(hashlib.sha256(plaintext[-self.size :]).hexdigest(), self.plaintext_sha)
+
+    async def test_transfer_exact_legacy_inventory_with_one_remote_file(self):
+        service = self.connected_vault()
+        repo = service.repository
+        (template,) = captured_messages(
+            fixture(1, sent_at=NOW - 30),
+            owner_id=1,
+            edited=False,
+            update_id=100,
+            author_excluded=lambda _: False,
+        )
+        media = template["payload"]["media"]
+        expected_digests = {self.plaintext_sha}
+        with patch("archive.repository.time.time", return_value=NOW - 20):
+            for index in range(149):
+                telegram_id = 1000 + index
+                payload = template["payload"] | {"media": media if index < 26 else []}
+                message_id = repo.ingest(
+                    **(template | {"telegram_id": telegram_id, "payload": payload, "update_id": telegram_id})
+                )
+                repo.delete_messages(
+                    1,
+                    template["connection_id"],
+                    template["source_chat_id"],
+                    [telegram_id],
+                    template["title"],
+                    template["username"],
+                )
+                if index >= 26:
+                    continue
+                identifier = repo.db.execute(
+                    "SELECT id FROM archive_media WHERE owner_id=1 AND message_id=?", (message_id,)
+                ).fetchone()[0]
+                with repo.db:
+                    if index == 25:
+                        repo.db.execute("UPDATE archive_media SET status='remote' WHERE id=?", (identifier,))
+                    else:
+                        data = f"synthetic attachment {telegram_id}".encode()
+                        expected_digests.add(hashlib.sha256(data).hexdigest())
+                        ref = BlobRef(1, identifier, len(data))
+                        copied = self.blobs.write_stream(ref, iter((data,)))
+                        repo.db.execute(
+                            "UPDATE archive_media SET status='ready',size=?,local_path=? WHERE id=?",
+                            (len(data), copied.relative, identifier),
+                        )
+        with repo.db:
+            repo.db.execute("UPDATE archive_tasks SET status='done' WHERE owner_id=1")
+        before = self.protected_source_rows()
+        legacy = LegacyArchive.in_place(repo.db, historical_events=True)
+        inventory = legacy.inventory(1).retained
+        self.assertEqual((inventory.versions, inventory.media_metadata), (151, 27))
+        with self.assertRaisesRegex(MigrationRefused, "without verified local saved bytes"):
+            LegacyArchive(repo.db, saved_bytes=True, shared_owner_state=True, historical_events=True).inventory(1)
+        queue = self.queue()
+        self.addAsyncCleanup(queue.close)
+        self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "queued")
+        await queue._task
+        self.assertEqual(queue.status(1), "transferred")
+        vault = self.runtime.db
+        self.assertEqual(vault.execute("SELECT count(*) FROM private_vault_records_v2").fetchone()[0], 151)
+        objects = vault.execute("SELECT record_id FROM private_vault_attachments").fetchall()
+        self.assertEqual(len(objects), 26)
+        actual_digests = set()
+        for (identifier,) in objects:
+            stored = self.store.get_attachment(1, identifier, now=NOW)
+            _, _, digest = self.read_media(self.runtime.files.path(stored))
+            actual_digests.add(digest)
+        self.assertEqual(actual_digests, expected_digests)
+        self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "transferred")
+        self.assertEqual(self.protected_source_rows(), before)
+
+    async def test_unavailable_never_substitutes_for_claimed_saved_copy(self):
+        service = self.connected_vault()
+        queue = self.queue()
+        self.addAsyncCleanup(queue.close)
+        db = service.repository.db
+        with db:
+            db.execute("UPDATE archive_media SET local_path=NULL WHERE id=?", (self.ref.identifier,))
+        before = self.protected_source_rows()
+        with self.assertLogs("archive.private_vault_transfer", level="WARNING") as logs:
+            self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "queued")
+            await queue._task
+        self.assertRegex(logs.records[-1].getMessage(), r"^archive_transfer blocked code=legacy_attachment count=\d+$")
+        self.assertEqual(queue.status(1), "blocked")
+        self.assertEqual(self.protected_source_rows(), before)
+        self.assertIsNone(self.runtime.db.execute("SELECT 1 FROM private_vault_imports").fetchone())
+        self.assertIsNone(self.runtime.db.execute("SELECT 1 FROM private_vault_records_v2").fetchone())
+
+    async def test_record_count_limit_has_its_own_code(self):
+        self.connected_vault()
+        queue = self.queue()
+        self.addAsyncCleanup(queue.close)
+        with (
+            patch("archive.vault_migrate.MAX_LIVE_RECORDS", 1),
+            self.assertLogs("archive.private_vault_transfer", level="WARNING") as logs,
+        ):
+            self.assertEqual(queue.approve(actor(1, "transfer"), NOW), "queued")
+            await queue._task
+        self.assertRegex(
+            logs.records[-1].getMessage(), r"^archive_transfer blocked code=legacy_record_limit count=\d+$"
+        )
+        self.assertEqual(queue.status(1), "blocked")
+        self.assertIsNone(self.runtime.db.execute("SELECT 1 FROM private_vault_imports").fetchone())
 
     async def test_restarts_resume_approval_but_changed_consent_blocks_publication(self):
         self.connected_vault()

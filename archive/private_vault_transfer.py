@@ -349,9 +349,7 @@ class LiveHistoryTransfers:
                         raise VaultAccessDenied("Source inventory changed")
                     from prototypes.private_vault.migration_source import LegacyArchive
 
-                    LegacyArchive(
-                        self._db, saved_bytes=True, shared_owner_state=True, historical_events=True
-                    ).inventory(owner)
+                    LegacyArchive.in_place(self._db, historical_events=True).inventory(owner)
                     yield
                 finally:
                     self._db.rollback()

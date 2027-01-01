@@ -192,16 +192,15 @@ export async function openPrivateTimeline(
           }
           version.mediaLinks = mediaAdapter ? ordinaryLinks(row.ref, capture.payload, mediaAdapter.accepts) : [];
           if (mediaAdapter?.account) {
-            const saved = version.view.saved_attachments;
-            const source = saved ?? capture.payload.media;
-            if (saved?.length) version.view = viewWithMedia(version.view, saved);
+            const source = version.view.media;
             version.stored = source.map(item => {
-              const id = saved ? item.id : item.attachment_id;
+              const id = item.attachment_id;
               return isOpaqueId(id) && (incoming.available ? incoming.available.has(row.ref.record_id + ":" + id) : mediaAdapter.accepts(item.mime_type));
             });
             version.mediaLinks = source.map((item, index) => {
-              const attachmentId = saved ? item.id : item.attachment_id;
-              const { protected: protectedMedia, ephemeral } = saved ? item : capture.payload;
+              const attachmentId = item.attachment_id;
+              const protectedMedia = item.protected ?? capture.payload.protected;
+              const ephemeral = item.ephemeral ?? capture.payload.ephemeral;
               if (!version.stored[index] || !mediaAdapter.accepts(item.mime_type)) return null;
               return { parentRef: row.ref, attachmentId, disposition: { protected: protectedMedia, ephemeral } };
             });

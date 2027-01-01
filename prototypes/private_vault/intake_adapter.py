@@ -176,9 +176,10 @@ class VaultTextIntake:
         return _CapturePlan(recipient, attachment, ref, author, now)
 
     async def _prepare(self, plan: _CapturePlan, item: CapturedMessage) -> SealedRecord:
-        if "_thumbnail_source" in item:
+        if "_thumbnail_source" in item or "_reply_observed_update_id" in item:
             item = item.copy()
-            del item["_thumbnail_source"]
+            item.pop("_thumbnail_source", None)
+            item.pop("_reply_observed_update_id", None)
         return await finish_io(self._writer.prepare, plan.recipient, plan.ref, item, now=plan.now)
 
     async def __call__(self, item: CapturedMessage, authorize: Callable[[], None]) -> VaultCaptureResult:
@@ -384,7 +385,7 @@ class PairedVaultIntake(VaultTextIntake):
         paired_photo = self.permits is not None and [part["kind"] for part in parts] == ["photo", "live_photo"]
         if (
             (len(parts) != 1 and not paired_photo)
-            or item["captured_from_reply"]
+            or (item["captured_from_reply"] and (not deferred or payload["protected"] or payload["ephemeral"]))
             or (
                 self.permits is None
                 and (

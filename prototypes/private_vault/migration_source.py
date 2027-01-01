@@ -25,6 +25,16 @@ class RefusalCode(StrEnum):
     TEMPORARY = "legacy_temporary_kind"
     SEQUENCE = "legacy_sequence"
     VIEW = "legacy_timeline"
+    ATTACHMENT = "legacy_attachment"
+    BUSY = "legacy_tasks"
+    EMPTY = "legacy_no_history"
+    INTEGRITY = "legacy_integrity"
+    POLICY = "legacy_policy"
+    RECORD_LIMIT = "legacy_record_limit"
+    RELATIONSHIP = "legacy_relationship"
+    RETENTION = "legacy_retention"
+    SHAPE = "legacy_record_shape"
+    STORAGE = "legacy_storage_limit"
 
 
 class MigrationRefused(ValueError):
@@ -155,36 +165,36 @@ _UNSUPPORTED = (
 
 def _json_object(raw: str) -> dict:
     if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_RECORD_BYTES:
-        raise MigrationRefused("An archived payload is outside the rehearsal size limit")
+        raise MigrationRefused("An archived payload is outside the rehearsal size limit", code=RefusalCode.SHAPE)
 
     def unique_object(pairs):
         value = dict(pairs)
         if len(pairs) != len(value):
-            raise MigrationRefused("Duplicate archived payload field")
+            raise MigrationRefused("Duplicate archived payload field", code=RefusalCode.SHAPE)
         return value
 
     def reject_constant(_):
-        raise MigrationRefused("Non-finite archived payload value")
+        raise MigrationRefused("Non-finite archived payload value", code=RefusalCode.SHAPE)
 
     try:
         value = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
     except (json.JSONDecodeError, RecursionError):
-        raise MigrationRefused("Invalid archived payload") from None
+        raise MigrationRefused("Invalid archived payload", code=RefusalCode.SHAPE) from None
     if not isinstance(value, dict):
-        raise MigrationRefused("An archived payload does not match the record format")
+        raise MigrationRefused("An archived payload does not match the record format", code=RefusalCode.SHAPE)
     return value
 
 
 def _flag(value: int) -> bool:
     if type(value) not in (int, bool) or value not in (0, 1):
-        raise MigrationRefused("An archived flag has an unknown representation")
+        raise MigrationRefused("An archived flag has an unknown representation", code=RefusalCode.FLAGS)
     return bool(value)
 
 
 def _deadline(message, source_days: int, approved_seconds: int | None, now: int) -> int | None:
     sent_at = message["sent_at"]
     if type(sent_at) not in (float, int) or not isfinite(sent_at) or not 0 < sent_at <= now:
-        raise MigrationRefused("An archived message has an invalid source timestamp")
+        raise MigrationRefused("An archived message has an invalid source timestamp", code=RefusalCode.SHAPE)
     original = floor(sent_at)
     deadlines = []
     if source_days and not _flag(message["favorite"]):
@@ -192,7 +202,7 @@ def _deadline(message, source_days: int, approved_seconds: int | None, now: int)
     if approved_seconds is not None:
         deadlines.append(original + approved_seconds)
     if deadlines and min(deadlines) <= now:
-        raise MigrationRefused("The source contains history past its allowed retention")
+        raise MigrationRefused("The source contains history past its allowed retention", code=RefusalCode.RETENTION)
     return min(deadlines) if deadlines else None
 
 
@@ -212,14 +222,33 @@ def _profile_fields(value):
 
 class LegacyArchive:
     def __init__(
-        self, source, *, saved_bytes: bool = False, shared_owner_state: bool = False, historical_events: bool = False
+        self,
+        source,
+        *,
+        saved_bytes: bool = False,
+        shared_owner_state: bool = False,
+        historical_events: bool = False,
+        allow_metadata_only: bool = False,
     ):
         self._source = source
         self._saved_bytes = saved_bytes
         self._shared_owner_state = shared_owner_state
         if historical_events and not shared_owner_state:
             raise MigrationRefused("Historical event transfer requires the shared owner state")
+        if allow_metadata_only and not (saved_bytes and shared_owner_state):
+            raise ValueError("Metadata-only attachments require in-place archive transfer")
         self._historical_events = historical_events
+        self._allow_metadata_only = allow_metadata_only
+
+    @classmethod
+    def in_place(cls, source, *, historical_events: bool):
+        return cls(
+            source,
+            saved_bytes=True,
+            shared_owner_state=True,
+            historical_events=historical_events,
+            allow_metadata_only=True,
+        )
 
     def verify_copy(self) -> None:
         marker = self._source.execute("SELECT value FROM state WHERE key=?", (SOURCE_MARKER,)).fetchone()
@@ -245,7 +274,9 @@ class LegacyArchive:
                 "SELECT 1 FROM archive_media_removals WHERE owner_id=? LIMIT 1", (owner_id,)
             ).fetchone()
         ):
-            raise MigrationRefused("The selected owner has attachment erasures that this Vault cannot preserve")
+            raise MigrationRefused(
+                "The selected owner has attachment erasures that this Vault cannot preserve", code=RefusalCode.POLICY
+            )
         # In-place imports keep numeric summaries and identity tables in Core.
         # Standalone rehearsal bundles must still reject unsupported side tables.
         additional = _SHARED_ONLY if self._shared_owner_state else _STANDALONE_ONLY
@@ -257,12 +288,21 @@ class LegacyArchive:
                 elif reason == "chat events without a message":
                     query += " AND kind!='profile'"
             if self._source.execute(query + " LIMIT 1", (owner_id,)).fetchone() is not None:
-                raise MigrationRefused(f"The selected owner has unsupported {reason}")
-        condition = (
-            "a.local_path IS NULL OR a.status!='ready' OR a.size<=0 OR a.vault_message_id IS NOT NULL"
-            if self._saved_bytes
-            else "a.local_path IS NOT NULL OR a.vault_message_id IS NOT NULL OR a.status NOT IN ('remote','protected')"
-        )
+                code = {
+                    "excluded chat or author": RefusalCode.POLICY,
+                    "existing Telegram attachment copies": RefusalCode.ATTACHMENT,
+                    "unsettled legacy tasks": RefusalCode.BUSY,
+                }.get(reason, RefusalCode.RELATIONSHIP)
+                raise MigrationRefused(f"The selected owner has unsupported {reason}", code=code)
+        if self._saved_bytes:
+            saved = "(a.local_path IS NOT NULL AND a.status='ready' AND a.size>0)"
+            metadata = "(a.local_path IS NULL AND a.status IN ('staged','remote','protected') AND a.size>=0)"
+            supported = f"({saved} OR {metadata})" if self._allow_metadata_only else saved
+            condition = f"NOT {supported} OR a.vault_message_id IS NOT NULL"
+        else:
+            condition = (
+                "a.local_path IS NOT NULL OR a.vault_message_id IS NOT NULL OR a.status NOT IN ('remote','protected')"
+            )
         if self._source.execute(
             f"""SELECT 1 FROM archive_media a JOIN archive_messages m ON (m.id,m.owner_id)=(a.message_id,a.owner_id)
                 WHERE a.owner_id=? AND {RETAINED_MESSAGE} AND ({condition}
@@ -274,7 +314,7 @@ class LegacyArchive:
                 if self._saved_bytes
                 else "with unsupported attachment copies or pending attachment transfer"
             )
-            raise MigrationRefused(f"The selected owner has retained media {action}")
+            raise MigrationRefused(f"The selected owner has retained media {action}", code=RefusalCode.ATTACHMENT)
         historical = self.historical_inventory(owner_id) if self._historical_events else ScopeCounts()
         totals, retained = [], []
         for table in _OWNED_TABLES:
@@ -308,7 +348,7 @@ class LegacyArchive:
             (owner_id, message_id, _MAX_RELATED + 1),
         ):
             if len(events) == _MAX_RELATED:
-                raise MigrationRefused("An archived message has too many linked events")
+                raise MigrationRefused("An archived message has too many linked events", code=RefusalCode.RECORD_LIMIT)
             event = dict(row)
             event["payload"] = _json_object(event["payload"])
             if self._historical_events and (
@@ -319,7 +359,7 @@ class LegacyArchive:
                 or type(event["occurred_at"]) not in (int, float)
                 or not 0 < event["occurred_at"] <= 253402300799
             ):
-                raise MigrationRefused("Unverified linked event shape")
+                raise MigrationRefused("Unverified linked event shape", code=RefusalCode.SHAPE)
             events.append(event)
         media = []
         saved = []
@@ -329,16 +369,28 @@ class LegacyArchive:
             (owner_id, message_id, _MAX_RELATED + 1),
         ):
             if len(media) == _MAX_RELATED:
-                raise MigrationRefused("An archived message has too many attachment references")
+                raise MigrationRefused(
+                    "An archived message has too many attachment references", code=RefusalCode.RECORD_LIMIT
+                )
             item = dict(row)
             item["protected"] = _flag(item["protected"])
             item["ephemeral"] = _flag(item["ephemeral"])
             item["copied_bytes"] = False
             path = item.pop("local_path")
             if self._saved_bytes:
-                ref = BlobRef(owner_id, item["id"], item["size"])
+                if path is None and self._allow_metadata_only and item["status"] in {"staged", "remote", "protected"}:
+                    # No copy was ever committed. Keep the descriptive reference without opening Telegram.
+                    media.append(item)
+                    continue
+                try:
+                    ref = BlobRef(owner_id, item["id"], item["size"])
+                except (TypeError, ValueError):
+                    raise MigrationRefused("Invalid saved legacy attachment", code=RefusalCode.ATTACHMENT) from None
                 if path != ref.relative:
-                    raise MigrationRefused("A saved legacy attachment path does not match the archive reference")
+                    raise MigrationRefused(
+                        "A saved legacy attachment path does not match the archive reference",
+                        code=RefusalCode.ATTACHMENT,
+                    )
                 saved.append(
                     LegacySavedMedia(ref, item["filename"], item["mime_type"], item["protected"], item["ephemeral"])
                 )
@@ -387,7 +439,7 @@ class LegacyArchive:
                     "SELECT 1 FROM archive_author_optouts WHERE sender_id IN (?,?)", (owner_id, peer)
                 ).fetchone()
             ):
-                raise MigrationRefused("Unverified historical event scope")
+                raise MigrationRefused("Unverified historical event scope", code=RefusalCode.RELATIONSHIP)
             payload = _json_object(row["payload"])
             if row["kind"] == "unknown_deleted":
                 if (
@@ -413,7 +465,7 @@ class LegacyArchive:
                         (row["message_id"], row["message_id"], row["message_id"], row["event_id"]),
                     ).fetchone()
                 ):
-                    raise MigrationRefused("Unverified legacy unknown-deletion shape")
+                    raise MigrationRefused("Unverified legacy unknown-deletion shape", code=RefusalCode.SHAPE)
             else:
                 if (
                     row["message_id"] is not None
@@ -421,11 +473,11 @@ class LegacyArchive:
                     or not all(_profile_fields(payload[key]) for key in ("before", "after"))
                     or payload["before"] == payload["after"]
                 ):
-                    raise MigrationRefused("Unverified legacy profile change")
+                    raise MigrationRefused("Unverified legacy profile change", code=RefusalCode.SHAPE)
                 final = payload["after"]
                 digest = hashlib.sha256((final["title"] + final["username"]).encode()).hexdigest()
                 if row["dedupe"] != f"profile:{row['chat_id']}:{digest}:{int(at // 60)}":
-                    raise MigrationRefused("Unverified profile event provenance")
+                    raise MigrationRefused("Unverified profile event provenance", code=RefusalCode.RELATIONSHIP)
             yield row, payload
 
     def historical_inventory(self, owner_id: int) -> ScopeCounts:
@@ -445,7 +497,7 @@ class LegacyArchive:
             "SELECT enabled,retention_days FROM archive_owners WHERE owner_id=?", (owner_id,)
         ).fetchone()
         if scope is None or not _flag(scope["enabled"]) or not 0 <= scope["retention_days"] <= 3650:
-            raise MigrationRefused("The source owner does not have a supported archive")
+            raise MigrationRefused("The source owner does not have a supported archive", code=RefusalCode.POLICY)
         for source, payload in self._historical_rows(owner_id):
             at = source["occurred_at"]
             unknown = source["kind"] == "unknown_deleted"
@@ -469,7 +521,7 @@ class LegacyArchive:
                     (owner_id, identifier),
                 ).fetchall()
                 if len(aliases) > 128 or any(not _identifier(item[0]) for item in aliases):
-                    raise MigrationRefused("Too many historical event aliases")
+                    raise MigrationRefused("Too many historical event aliases", code=RefusalCode.RECORD_LIMIT)
                 detail[f"{subject}_aliases"] = [alias[0] for alias in aliases]
             yield HistoricalEvent(
                 source["event_id"],
@@ -490,7 +542,7 @@ class LegacyArchive:
             "SELECT enabled,retention_days FROM archive_owners WHERE owner_id=?", (owner_id,)
         ).fetchone()
         if scope is None or not _flag(scope["enabled"]) or not 0 <= scope["retention_days"] <= 3650:
-            raise MigrationRefused("The source owner does not have a supported archive")
+            raise MigrationRefused("The source owner does not have a supported archive", code=RefusalCode.POLICY)
         ordinary_only = (
             """AND NOT EXISTS (SELECT 1 FROM archive_events e
             WHERE e.owner_id=m.owner_id AND e.message_id=m.id AND e.kind='unknown_deleted')"""
@@ -507,7 +559,9 @@ class LegacyArchive:
         for message in messages:
             original_id = message["id"]
             if self._historical_events and not all(_identifier(message[key]) for key in ("id", "chat_id")):
-                raise MigrationRefused("An archived source identifier is outside the timeline contract")
+                raise MigrationRefused(
+                    "An archived source identifier is outside the timeline contract", code=RefusalCode.RELATIONSHIP
+                )
             deadline = _deadline(message, scope["retention_days"], retention_seconds, now)
             events, media, saved = self._related(owner_id, original_id)
             by_media = {(item["unique_id"], item["kind"]): item for item in media}
@@ -519,7 +573,9 @@ class LegacyArchive:
             for index, version in enumerate(versions):
                 payload = _json_object(version["payload"])
                 if self._historical_events and not _identifier(version["id"]):
-                    raise MigrationRefused("An archived version identifier is outside the timeline contract")
+                    raise MigrationRefused(
+                        "An archived version identifier is outside the timeline contract", code=RefusalCode.RELATIONSHIP
+                    )
                 if (
                     "legacy_import" in payload
                     or not isinstance(version["body"], str)
@@ -532,13 +588,17 @@ class LegacyArchive:
                     or not isfinite(version["changed_at"])
                     or not message["sent_at"] <= version["changed_at"] <= now
                 ):
-                    raise MigrationRefused("An archived version or attachment relationship is inconsistent")
+                    raise MigrationRefused(
+                        "An archived version or attachment relationship is inconsistent", code=RefusalCode.RELATIONSHIP
+                    )
                 _legacy_payload(payload, version["sequence"])
                 protected, ephemeral = payload["protected"], payload["ephemeral"]
                 for item in payload["media"]:
                     stored = by_media[item["unique_id"], item["kind"]]
                     if (protected and not stored["protected"]) or (ephemeral and not stored["ephemeral"]):
-                        raise MigrationRefused("A stored attachment would weaken its archived disposition")
+                        raise MigrationRefused(
+                            "A stored attachment would weaken its archived disposition", code=RefusalCode.POLICY
+                        )
                 # Preserve the source snapshot's fields; the latest version carries the
                 # final disposition and all related events, not copies of attachment bytes.
                 imported = {
